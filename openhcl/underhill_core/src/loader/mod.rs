@@ -4,6 +4,7 @@
 //! Functionality to prepare VTL0 to run.
 
 use self::vtl2_config::RuntimeParameters;
+use self::vtl2_config::SlitParameter;
 use crate::loader::vtl0_config::LinuxInfo;
 use crate::worker::ChipsetMmioRanges;
 use crate::worker::FirmwareType;
@@ -80,60 +81,13 @@ pub enum Error {
     InvalidAcpiTableLength,
     #[error("duplicate ACPI override {0:?}")]
     DuplicateAcpiTable([u8; 4]),
-    #[error("present non-isolated IGVM SLIT has no original table bytes")]
-    MissingHostIgvmSlit,
-    #[error("invalid SLIT for generated ACPI topology")]
-    Slit(#[from] SlitValidationError),
+    #[error("parsing IGVM SLIT")]
+    Slit(#[from] acpi::slit::ParseSlitError),
+    #[error("SRAT domain {domain} is outside {num_nodes} SLIT localities")]
+    SratDomain { domain: u32, num_nodes: usize },
     #[cfg(guest_arch = "aarch64")]
     #[error("expected GICv3 topology")]
     ExpectedGicV3,
-}
-
-/// An error validating SLIT generation inputs.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum SlitValidationError {
-    /// The locality count is zero or exceeds the supported range.
-    #[error("invalid SLIT locality count {0}")]
-    Localities(usize),
-    /// The generated table length cannot be represented as `usize`.
-    #[error("SLIT length calculation overflows for {0} localities")]
-    SizeOverflow(usize),
-    /// The generated table exceeds the caller's or ACPI's size limit.
-    #[error("SLIT length {actual} exceeds limit {limit}")]
-    TooLarge {
-        /// The required table length.
-        actual: usize,
-        /// The permitted table length.
-        limit: usize,
-    },
-    /// An explicit distance references an absent locality.
-    #[error("SLIT distance index {src}->{dst} is outside {num_nodes} localities")]
-    Index {
-        /// The source locality.
-        src: u32,
-        /// The destination locality.
-        dst: u32,
-        /// The configured locality count.
-        num_nodes: usize,
-    },
-    /// An explicit distance uses a reserved value or a non-10 diagonal.
-    #[error("invalid SLIT distance {src}->{dst}: {distance}")]
-    Distance {
-        /// The source locality.
-        src: u32,
-        /// The destination locality.
-        dst: u32,
-        /// The invalid distance.
-        distance: u8,
-    },
-    /// A locally emitted SRAT domain is not covered by the SLIT.
-    #[error("SRAT domain {domain} is outside {num_nodes} SLIT localities")]
-    SratDomain {
-        /// The uncovered SRAT domain.
-        domain: u32,
-        /// The configured locality count.
-        num_nodes: usize,
-    },
 }
 
 pub const PV_CONFIG_BASE_PAGE: u64 = cfg_select! {
@@ -225,7 +179,8 @@ pub fn load(
 
                 let slit_info = runtime_params
                     .slit()
-                    .map(|slit| SlitInfo::from(&slit.parsed));
+                    .map(SlitParameter::to_slit_info)
+                    .transpose()?;
                 load_linux(LoadLinuxParams {
                     gm,
                     mem_layout,
@@ -307,43 +262,17 @@ struct LoadLinuxParams<'a> {
     slit_info: Option<&'a SlitInfo>,
 }
 
-/// Checks the locality count, table size, distance indices, and distances before
-/// allocating the generated SLIT matrix.
-fn validate_slit_info(info: &SlitInfo, max_table_size: usize) -> Result<(), SlitValidationError> {
-    let n = info.num_nodes;
-    if n == 0 || u32::try_from(n).is_err() {
-        return Err(SlitValidationError::Localities(n));
-    }
-
-    let table_size = n
-        .checked_mul(n)
-        .and_then(|matrix_size| {
-            matrix_size.checked_add(
-                size_of::<acpi_spec::Header>() + size_of::<acpi_spec::slit::SlitHeader>(),
-            )
-        })
-        .ok_or(SlitValidationError::SizeOverflow(n))?;
-    let limit = max_table_size.min(u32::MAX as usize);
-    if table_size > limit {
-        return Err(SlitValidationError::TooLarge {
-            actual: table_size,
-            limit,
-        });
-    }
-
-    for &(src, dst, distance) in &info.distances {
-        if src as usize >= n || dst as usize >= n {
-            return Err(SlitValidationError::Index {
-                src,
-                dst,
-                num_nodes: n,
-            });
-        }
-        if distance < 10 || src == dst && distance != 10 {
-            return Err(SlitValidationError::Distance { src, dst, distance });
+impl SlitParameter {
+    fn to_slit_info(&self) -> Result<SlitInfo, acpi::slit::ParseSlitError> {
+        match self {
+            Self::Parsed(slit) => Ok(SlitInfo::from(slit)),
+            // Linux-direct builds its own ACPI tables even on non-isolated VMs.
+            Self::Passthrough(bytes) => Ok(SlitInfo::from(&acpi::slit::Slit::parse(
+                bytes,
+                bytes.len(),
+            )?)),
         }
     }
-    Ok(())
 }
 
 /// Checks that processor, memory, and generic-initiator domain IDs fit within
@@ -353,7 +282,7 @@ fn validate_slit_srat_domains(
     processor_topology: &ProcessorTopology,
     mem_layout: &MemoryLayout,
     generic_initiators: &[GenericInitiator],
-) -> Result<(), SlitValidationError> {
+) -> Result<(), Error> {
     let domains = processor_topology
         .vps()
         .map(|vp| vp.vnode)
@@ -361,7 +290,7 @@ fn validate_slit_srat_domains(
         .chain(generic_initiators.iter().map(|gi| gi.vnode));
     for domain in domains {
         if domain as usize >= info.num_nodes {
-            return Err(SlitValidationError::SratDomain {
+            return Err(Error::SratDomain {
                 domain,
                 num_nodes: info.num_nodes,
             });
@@ -388,7 +317,6 @@ fn load_linux(params: LoadLinuxParams<'_>) -> Result<VpContext, Error> {
     } = params;
 
     if let Some(info) = slit_info {
-        validate_slit_info(info, vtl2_config::SLIT_MAX_SIZE)?;
         validate_slit_srat_domains(info, processor_topology, mem_layout, &[])?;
     }
 
@@ -591,8 +519,8 @@ pub fn write_uefi_config(
         entropy
     }));
 
-    let mut build_madt = true;
-    let mut build_srat = true;
+    let mut get_provided_madt = false;
+    let mut get_provided_srat = false;
     let mut get_provided_slit = false;
     let mut get_provided_pptt = false;
 
@@ -604,32 +532,18 @@ pub fn write_uefi_config(
         for table in &platform_config.acpi_tables {
             let (header, _) = acpi_spec::Header::read_from_prefix(table)
                 .map_err(|_| Error::InvalidAcpiTableLength)?;
-            match &header.signature {
-                b"APIC" => {
-                    if !build_madt {
-                        return Err(Error::DuplicateAcpiTable(header.signature));
-                    }
-                    build_madt = false;
+            let provided = match &header.signature {
+                b"APIC" => Some(&mut get_provided_madt),
+                b"SRAT" => Some(&mut get_provided_srat),
+                b"SLIT" => Some(&mut get_provided_slit),
+                b"PPTT" => Some(&mut get_provided_pptt),
+                _ => None,
+            };
+            if let Some(provided) = provided {
+                if *provided {
+                    return Err(Error::DuplicateAcpiTable(header.signature));
                 }
-                b"SRAT" => {
-                    if !build_srat {
-                        return Err(Error::DuplicateAcpiTable(header.signature));
-                    }
-                    build_srat = false;
-                }
-                b"SLIT" => {
-                    if get_provided_slit {
-                        return Err(Error::DuplicateAcpiTable(header.signature));
-                    }
-                    get_provided_slit = true;
-                }
-                b"PPTT" => {
-                    if get_provided_pptt {
-                        return Err(Error::DuplicateAcpiTable(header.signature));
-                    }
-                    get_provided_pptt = true;
-                }
-                _ => {}
+                *provided = true;
             }
             cfg.add_raw(config::BlobStructureType::AcpiTable, table);
         }
@@ -637,10 +551,15 @@ pub fn write_uefi_config(
 
     // - Data that comes from the IGVM parameters
 
-    if build_madt || build_srat {
-        let slit_info = igvm_parameters
-            .slit()
-            .map(|slit| SlitInfo::from(&slit.parsed));
+    {
+        let slit_info = if isolated {
+            igvm_parameters
+                .slit()
+                .map(SlitParameter::to_slit_info)
+                .transpose()?
+        } else {
+            None
+        };
 
         let acpi_builder = AcpiTablesBuilder {
             processor_topology,
@@ -669,39 +588,32 @@ pub fn write_uefi_config(
         };
 
         // Build the ACPI tables as specified.
-        if build_madt {
+        if !get_provided_madt {
             cfg.add_raw(
                 config::BlobStructureType::AcpiTable,
                 &acpi_builder.build_madt(),
             );
         }
 
-        if build_srat {
+        if !get_provided_srat {
             cfg.add_raw(
                 config::BlobStructureType::AcpiTable,
                 &acpi_builder.build_srat(),
             );
         }
-        if !get_provided_slit {
+
+        if isolated {
             if let Some(info) = &slit_info {
-                validate_slit_info(info, vtl2_config::SLIT_MAX_SIZE)?;
-                if build_srat {
-                    validate_slit_srat_domains(info, processor_topology, mem_layout, &[])?;
-                }
+                validate_slit_srat_domains(info, processor_topology, mem_layout, &[])?;
             }
             if let Some(slit) = acpi_builder.build_slit() {
                 cfg.add_raw(config::BlobStructureType::AcpiTable, &slit);
             }
-        }
-    } else if !isolated && !get_provided_slit {
-        // The host supplied both MADT and SRAT. Keep the original IGVM SLIT
-        // until the host also supplies a SLIT override.
-        if let Some(slit) = igvm_parameters.slit() {
-            let bytes = slit
-                .host_igvm_parameter
-                .as_deref()
-                .ok_or(Error::MissingHostIgvmSlit)?;
-            cfg.add_raw(config::BlobStructureType::AcpiTable, bytes);
+        } else if !get_provided_slit {
+            // Older hosts supply the original SLIT through IGVM rather than GET.
+            if let Some(SlitParameter::Passthrough(bytes)) = igvm_parameters.slit() {
+                cfg.add_raw(config::BlobStructureType::AcpiTable, bytes);
+            }
         }
     }
 
@@ -1185,23 +1097,6 @@ mod tests {
         assert_eq!(&output[get.len()][10..24], b"HOST  HOSTIGVM");
     }
 
-    /// Reports missing original bytes instead of silently omitting a raw SLIT.
-    #[test]
-    fn raw_slit_requires_original_table_bytes() {
-        let params = runtime(&slit_bytes(), &[], true).unwrap();
-        let error = emit(
-            vec![get_table(b"APIC"), get_table(b"SRAT")],
-            &params,
-            false,
-            0,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<Error>(),
-            Some(Error::MissingHostIgvmSlit)
-        ));
-    }
-
     /// Prefers host overrides and rejects duplicate singleton ACPI tables.
     #[test]
     fn emitted_get_precedence_and_duplicate_errors() {
@@ -1241,66 +1136,47 @@ mod tests {
         ));
     }
 
-    /// A GET SLIT takes precedence even if the unused IGVM SLIT does not cover
-    /// a local domain. Isolated VMs still validate their IGVM topology.
+    /// Isolated guests ignore GET and validate their locally generated topology.
     #[test]
-    fn get_slit_bypasses_unused_igvm_domain_validation() {
-        let params = runtime(&slit_bytes(), &[0; 36], false).unwrap();
-        let mut body = 3u64.to_le_bytes().to_vec();
-        body.extend_from_slice(&[10, 20, 20, 20, 10, 20, 20, 20, 10]);
-        let get_slit = table(b"SLIT", &body);
-        assert_eq!(
-            acpi::slit::Slit::parse(&get_slit, vtl2_config::SLIT_MAX_SIZE)
-                .unwrap()
-                .num_nodes(),
-            3
-        );
-
-        let output = emit(vec![get_slit.clone()], &params, false, 2).unwrap();
-        assert_eq!(signatures(&output), [*b"SLIT", *b"APIC", *b"SRAT"]);
-        assert_eq!(output[0], get_slit);
-
-        for (get, isolated) in [(vec![], false), (vec![get_slit], true)] {
-            let error = emit(get, &params, isolated, 2).unwrap_err();
-            assert!(matches!(
-                error.downcast_ref::<Error>(),
-                Some(Error::Slit(SlitValidationError::SratDomain {
-                    domain: 2,
-                    num_nodes: 2,
-                }))
-            ));
-        }
-    }
-
-    /// Rebuilds SLIT when either topology table is local, checking domains only
-    /// when SRAT is local.
-    #[test]
-    fn partial_overrides_regenerate_slit_with_conditional_srat_coverage() {
-        let bytes = slit_bytes();
-        let params = runtime(&bytes, &[0; 36], false).unwrap();
-        for (get_signature, expected) in [
-            (b"APIC", [*b"APIC", *b"SRAT", *b"SLIT"]),
-            (b"SRAT", [*b"SRAT", *b"APIC", *b"SLIT"]),
-        ] {
-            let output = emit(vec![get_table(get_signature)], &params, false, 0).unwrap();
-            assert_eq!(signatures(&output), expected);
-            let generated = &output[2];
-            assert_ne!(generated, &bytes);
-            assert_eq!(&generated[10..24], b"HVLITEHVLITETB");
-            let parsed = acpi::slit::Slit::parse(generated, vtl2_config::SLIT_MAX_SIZE).unwrap();
-            assert_eq!(parsed.num_nodes(), 2);
-            assert_eq!(
-                parsed.distances().collect::<Vec<_>>(),
-                [(0, 1, 17), (1, 0, 29)]
-            );
-        }
-        assert!(emit(vec![get_table(b"SRAT")], &params, false, 2).is_ok());
-        let error = emit(vec![get_table(b"APIC")], &params, false, 2).unwrap_err();
+    fn isolated_slit_must_cover_local_srat() {
+        let params = runtime(&slit_bytes(), &[], true).unwrap();
+        let error = emit(vec![get_table(b"SLIT")], &params, true, 2).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<Error>(),
-            Some(Error::Slit(_))
+            Some(Error::SratDomain {
+                domain: 2,
+                num_nodes: 2
+            })
         ));
-        assert!(emit(vec![], &params, false, 2).is_err());
+    }
+
+    #[test]
+    fn nonisolated_uefi_preserves_slit_with_local_topology_tables() {
+        let bytes = slit_bytes();
+        let params = runtime(&bytes, &[0; 36], false).unwrap();
+        for get in [vec![], vec![get_table(b"APIC")], vec![get_table(b"SRAT")]] {
+            let output = emit(get, &params, false, 2).unwrap();
+            assert_eq!(output.len(), 3);
+            assert_eq!(output[2], bytes);
+        }
+        let info = params.slit().unwrap().to_slit_info().unwrap();
+        assert_eq!(info.num_nodes, 2);
+        assert_eq!(info.distances, [(0, 1, 17), (1, 0, 29)]);
+    }
+
+    #[test]
+    fn unsupported_slit_revision_only_passes_through_nonisolated_uefi() {
+        let mut bytes = slit_bytes();
+        bytes[8] = 2;
+        checksum(&mut bytes);
+        let params = runtime(&bytes, &[0; 36], false).unwrap();
+        assert_eq!(emit(vec![], &params, false, 0).unwrap()[2], bytes);
+        let get = get_table(b"SLIT");
+        let output = emit(vec![get.clone()], &params, false, 0).unwrap();
+        assert_eq!(signatures(&output), [*b"SLIT", *b"APIC", *b"SRAT"]);
+        assert_eq!(output[0], get);
+        assert!(params.slit().unwrap().to_slit_info().is_err());
+        assert!(runtime(&bytes, &[], true).is_err());
     }
 
     /// Ignores all host overrides for isolated VMs and emits no raw PPTT.
@@ -1322,6 +1198,7 @@ mod tests {
         assert_eq!(signatures(&output), [*b"APIC", *b"SRAT", *b"SLIT"]);
         assert_eq!(&output[2][10..24], b"HVLITEHVLITETB");
         assert_ne!(output[2], slit_bytes());
+        assert_eq!(&output[2][36..], &slit_bytes()[36..]);
         let isolated = runtime(&slit_bytes(), &[], true).unwrap();
         assert_eq!(emit(vec![], &isolated, true, 0).unwrap(), output);
     }
@@ -1371,108 +1248,20 @@ mod tests {
             }];
             let result = validate_slit_srat_domains(&info, &topology, &memory, &initiators);
             if vp_domain < 2 && memory_domain < 2 && initiator_domain < 2 {
-                assert_eq!(result, Ok(()));
+                result.unwrap();
             } else {
                 let expected_domain = [vp_domain, memory_domain, initiator_domain]
                     .into_iter()
                     .find(|&domain| domain >= 2)
                     .unwrap();
-                assert_eq!(
+                assert!(matches!(
                     result,
-                    Err(SlitValidationError::SratDomain {
-                        domain: expected_domain,
+                    Err(Error::SratDomain {
+                        domain,
                         num_nodes: 2,
-                    })
-                );
+                    }) if domain == expected_domain
+                ));
             }
         }
-    }
-
-    /// Rejects matrix indices and distances before SLIT construction.
-    #[test]
-    fn rejects_bad_slit_indices_and_distances() {
-        for distances in [
-            vec![(0, 2, 20)],
-            vec![(2, 0, 20)],
-            vec![(u32::MAX, 0, 20)],
-            vec![(0, u32::MAX, 20)],
-        ] {
-            let info = SlitInfo {
-                num_nodes: 2,
-                distances,
-            };
-            assert!(matches!(
-                validate_slit_info(&info, vtl2_config::SLIT_MAX_SIZE),
-                Err(SlitValidationError::Index { .. })
-            ));
-        }
-        for distances in [
-            vec![(0, 0, 9)],
-            vec![(0, 0, 11)],
-            vec![(1, 1, 255)],
-            vec![(0, 1, 0)],
-            vec![(1, 0, 9)],
-        ] {
-            let info = SlitInfo {
-                num_nodes: 2,
-                distances,
-            };
-            assert!(matches!(
-                validate_slit_info(&info, vtl2_config::SLIT_MAX_SIZE),
-                Err(SlitValidationError::Distance { .. })
-            ));
-        }
-    }
-
-    /// Checks invalid counts, encoded length overflow, and exact size limits.
-    #[test]
-    fn rejects_invalid_slit_sizes_before_allocation() {
-        for num_nodes in [0, usize::MAX] {
-            let info = SlitInfo {
-                num_nodes,
-                distances: vec![],
-            };
-            let expected = if num_nodes == 0 || u32::try_from(num_nodes).is_err() {
-                SlitValidationError::Localities(num_nodes)
-            } else {
-                SlitValidationError::SizeOverflow(num_nodes)
-            };
-            assert_eq!(validate_slit_info(&info, usize::MAX), Err(expected));
-        }
-        for (num_nodes, table_size) in [
-            (65536, 4_294_967_340u64),
-            (u32::MAX as usize, u64::from(u32::MAX).pow(2) + 44),
-        ] {
-            let info = SlitInfo {
-                num_nodes,
-                distances: vec![],
-            };
-            let expected = match usize::try_from(table_size) {
-                Ok(actual) => SlitValidationError::TooLarge {
-                    actual,
-                    limit: u32::MAX as usize,
-                },
-                Err(_) => SlitValidationError::SizeOverflow(num_nodes),
-            };
-            assert_eq!(validate_slit_info(&info, usize::MAX), Err(expected));
-        }
-        let info = SlitInfo {
-            num_nodes: 65535,
-            distances: vec![],
-        };
-        assert_eq!(validate_slit_info(&info, u32::MAX as usize), Ok(()));
-        let info = SlitInfo {
-            num_nodes: 2,
-            distances: vec![],
-        };
-        assert_eq!(
-            validate_slit_info(&info, 47),
-            Err(SlitValidationError::TooLarge {
-                actual: 48,
-                limit: 47,
-            })
-        );
-        assert_eq!(validate_slit_info(&info, 48), Ok(()));
-        assert_eq!(validate_slit_info(&info, usize::MAX), Ok(()));
     }
 }

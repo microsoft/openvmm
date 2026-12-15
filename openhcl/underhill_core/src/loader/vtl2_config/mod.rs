@@ -33,21 +33,32 @@ use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
-pub(super) const SLIT_MAX_SIZE: usize =
-    (paravisor::PARAVISOR_CONFIG_SLIT_SIZE_PAGES * HV_PAGE_SIZE) as usize;
-
-/// Parsed SLIT data and original table bytes retained for non-isolated VMs.
-#[derive(Debug, Inspect)]
-pub(super) struct SlitParameter {
-    #[inspect(flatten, with = "inspect_slit")]
-    pub(super) parsed: Slit,
-    pub(super) host_igvm_parameter: Option<Vec<u8>>,
+/// Only non-isolated VMs retain the original IGVM table for UEFI passthrough.
+#[derive(Debug)]
+pub(super) enum SlitParameter {
+    Parsed(Slit),
+    Passthrough(Vec<u8>),
 }
 
-/// Inspects the locality count and overrides of the default SLIT distances.
-fn inspect_slit(slit: &Slit) -> impl Inspect + '_ {
-    inspect::adhoc(move |req| {
-        req.respond()
+impl Inspect for SlitParameter {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let mut response = req.respond();
+        let parsed;
+        let slit = match self {
+            Self::Parsed(slit) => slit,
+            Self::Passthrough(bytes) => {
+                response.field("host_igvm_parameter", bytes);
+                parsed = match Slit::parse(bytes, bytes.len()) {
+                    Ok(slit) => slit,
+                    Err(err) => {
+                        response.field("parse_error", err.to_string());
+                        return;
+                    }
+                };
+                &parsed
+            }
+        };
+        response
             .field("num_nodes", slit.num_nodes())
             .child("distance_overrides", |req| {
                 let mut resp = req.respond();
@@ -55,17 +66,6 @@ fn inspect_slit(slit: &Slit) -> impl Inspect + '_ {
                     resp.field(&format!("{src}->{dst}"), distance);
                 }
             });
-    })
-}
-
-impl SlitParameter {
-    /// Parses a SLIT and retains its original bytes only for non-isolated VMs.
-    fn new(bytes: Vec<u8>, isolated: bool) -> anyhow::Result<Self> {
-        let parsed = Slit::parse(&bytes, SLIT_MAX_SIZE).context("parsing IGVM SLIT")?;
-        Ok(Self {
-            parsed,
-            host_igvm_parameter: (!isolated).then_some(bytes),
-        })
     }
 }
 
@@ -100,7 +100,7 @@ impl RuntimeParameters {
         &self.parsed_openhcl_boot.vtl2_memory
     }
 
-    /// The VM's parsed SLIT and original table bytes provided by the host.
+    /// The VM's parsed SLIT or original host table.
     pub(super) fn slit(&self) -> Option<&SlitParameter> {
         self.slit.as_ref()
     }
@@ -416,7 +416,7 @@ pub fn write_persisted_info(
     Ok(())
 }
 
-/// Reads and parses the supplied SLIT, and reads PPTT for non-isolated VMs.
+/// Isolated VMs keep only validated SLIT data and never read the PPTT.
 fn read_acpi_parameters(
     isolated: bool,
     mapping: &Vtl2ParamsMap<'_>,
@@ -424,13 +424,20 @@ fn read_acpi_parameters(
     let mut read = |offset, bytes: &mut [u8]| mapping.read_at(offset, bytes);
     let slit = read_acpi_parameter(
         (paravisor::PARAVISOR_CONFIG_SLIT_PAGE_INDEX * HV_PAGE_SIZE) as usize,
-        SLIT_MAX_SIZE,
+        (paravisor::PARAVISOR_CONFIG_SLIT_SIZE_PAGES * HV_PAGE_SIZE) as usize,
         *b"SLIT",
         &mut read,
     )
     .context("reading IGVM SLIT")?
-    .map(|bytes| SlitParameter::new(bytes, isolated))
-    .transpose()?;
+    .map(|bytes| {
+        if isolated {
+            Slit::parse(&bytes, bytes.len()).map(SlitParameter::Parsed)
+        } else {
+            Ok(SlitParameter::Passthrough(bytes))
+        }
+    })
+    .transpose()
+    .context("parsing IGVM SLIT")?;
 
     let pptt = if !isolated {
         read_acpi_parameter(
@@ -581,6 +588,9 @@ mod inspect_helpers {
 pub(super) mod tests {
     use super::*;
     use test_with_tracing::test;
+
+    const SLIT_MAX_SIZE: usize =
+        (paravisor::PARAVISOR_CONFIG_SLIT_SIZE_PAGES * HV_PAGE_SIZE) as usize;
 
     pub(crate) fn checksum(table: &mut [u8]) {
         table[9] = 0;
@@ -783,24 +793,19 @@ pub(super) mod tests {
 
     #[test]
     fn table_byte_ownership_and_isolated_pptt() {
-        let bytes = slit_bytes();
-        let pointer = bytes.as_ptr();
-        let slit = SlitParameter::new(bytes.clone(), true).unwrap();
-        assert!(slit.host_igvm_parameter.is_none());
-        let slit = SlitParameter::new(bytes, false).unwrap();
-        assert_eq!(slit.host_igvm_parameter.as_ref().unwrap().as_ptr(), pointer);
+        let isolated = runtime(&slit_bytes(), &[], true).unwrap();
+        assert!(isolated.pptt().is_none());
+        let Some(SlitParameter::Parsed(slit)) = isolated.slit() else {
+            panic!("expected parsed SLIT");
+        };
         assert_eq!(
-            slit.parsed.distances().collect::<Vec<_>>(),
+            slit.distances().collect::<Vec<_>>(),
             [(0, 1, 17), (1, 0, 29)]
         );
 
-        let isolated = runtime(&slit_bytes(), &[], true).unwrap();
-        assert!(isolated.pptt().is_none());
-        assert!(isolated.slit().unwrap().host_igvm_parameter.is_none());
         let nonisolated = runtime(&slit_bytes(), &table(b"PPTT", &[]), false).unwrap();
-        assert_eq!(
-            nonisolated.slit().unwrap().host_igvm_parameter.as_deref(),
-            Some(slit_bytes().as_slice())
+        assert!(
+            matches!(nonisolated.slit(), Some(SlitParameter::Passthrough(bytes)) if *bytes == slit_bytes())
         );
         assert_eq!(nonisolated.pptt().unwrap(), table(b"PPTT", &[]));
     }
@@ -886,7 +891,17 @@ pub(super) mod tests {
         let mut bad = valid_slit;
         bad[44] = 9;
         checksum(&mut bad);
-        assert!(runtime(&bad, &valid_pptt, false).is_err());
-        assert!(runtime(&bad, &[], true).is_err());
+        // Passthrough checks the ACPI envelope; generation also checks distances.
+        let params = runtime(&bad, &valid_pptt, false).unwrap();
+        assert!(matches!(
+            params.slit().unwrap().to_slit_info(),
+            Err(acpi::slit::ParseSlitError::Distance { distance: 9, .. })
+        ));
+        assert!(matches!(
+            runtime(&bad, &[], true)
+                .unwrap_err()
+                .downcast_ref::<acpi::slit::ParseSlitError>(),
+            Some(acpi::slit::ParseSlitError::Distance { distance: 9, .. })
+        ));
     }
 }
