@@ -4147,6 +4147,55 @@ mod tests {
                 assert_eq!(status.code, i32::from(Code::FailedPrecondition));
             }
 
+            // Recoverable controller error: the service becomes retryable and
+            // leaves an existing WaitVM pending.
+            let mut svc = service(driver.clone(), None);
+            let mut controller = with_controller(&mut svc);
+            let (wait_response, wait_result) = mesh::oneshot();
+            svc.wait_vm_response = Some((mesh::CancelContext::new(), wait_response));
+            let (result, ()) = futures::join!(svc.save_vm(request("recoverable")), async {
+                let Some(VmControllerRpc::SaveSnapshot(rpc)) = controller.next().await else {
+                    panic!("expected a SaveSnapshot request");
+                };
+                let (_dir, response) = rpc.split();
+                response.complete(Err(RemoteError::new(anyhow::anyhow!(
+                    "controller save failed"
+                ))));
+            });
+            let status = grpc_error(result.unwrap_err());
+            assert_eq!(status.code, i32::from(Code::Unknown));
+            assert!(matches!(svc.lifecycle, VmLifecycle::Paused));
+            assert!(!svc.snapshot_saved);
+            assert!(svc.save_guard.is_none());
+            drop(
+                svc.operation_gate
+                    .try_acquire(VmOperation::Topology)
+                    .expect("a recoverable save failure releases the gate"),
+            );
+            let mut wait_result = std::pin::pin!(wait_result);
+            assert!(
+                wait_result.as_mut().now_or_never().is_none(),
+                "a recoverable save failure must leave WaitVM pending"
+            );
+
+            // A retry reaches the controller again rather than failing the
+            // terminal lifecycle precondition. Keep the retry recoverable so
+            // the test can inspect WaitVM's unchanged state afterwards.
+            let (retry_result, ()) = futures::join!(svc.save_vm(request("retry")), async {
+                let Some(VmControllerRpc::SaveSnapshot(rpc)) = controller.next().await else {
+                    panic!("expected a retry SaveSnapshot request");
+                };
+                let (_dir, response) = rpc.split();
+                response.complete(Err(RemoteError::new(anyhow::anyhow!(
+                    "retry controller save failed"
+                ))));
+            });
+            assert!(retry_result.is_err());
+            assert!(
+                wait_result.as_mut().now_or_never().is_none(),
+                "a retry failure must also leave WaitVM pending"
+            );
+
             // Cancelled save: the gate stays held and the service stays terminal.
             let mut svc = service(driver.clone(), None);
             let mut controller = with_controller(&mut svc);
