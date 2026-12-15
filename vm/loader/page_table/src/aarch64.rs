@@ -270,14 +270,21 @@ const PAGE_SIZE_4K: u64 = 1 << PAGE_SHIFT_4K;
 const PAGE_SIZE_2M: u64 = 1 << PAGE_SHIFT_2M;
 const PAGE_SIZE_1G: u64 = 1 << PAGE_SHIFT_1G;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Arm64PageMapError {
+    #[error("out of page table memory")]
     OutOfMemory,
+    #[error("non-canonical virtual address")]
     NonCanonicalVirtAddress,
+    #[error("misaligned virtual address")]
     MisalignedVirtAddress,
+    #[error("misaligned physical address")]
     MisalignedPhysAddress,
+    #[error("invalid mapping size")]
     InvalidMappingSize,
+    #[error("empty mapping")]
     EmptyMapping,
+    #[error("address already mapped")]
     AlreadyMapped,
 }
 

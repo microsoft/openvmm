@@ -12,6 +12,8 @@ use pal_async::wait::PolledWait;
 use std::io;
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 use task_control::AsyncRun;
 use task_control::Cancelled;
 use task_control::StopTask;
@@ -47,6 +49,10 @@ const DEFAULT_NUM_REQUEST_QUEUES: u32 = 2;
 /// costs a guest MSI-X vector plus a kernel worker thread.
 const MAX_REQUEST_QUEUES: u32 = 8;
 
+/// Static busy-poll duration before arming guest->host kick notifications and
+/// sleeping.
+const POLL_DURATION: Duration = Duration::from_micros(100);
+
 /// PCI configuration space values for virtio-fs devices.
 #[repr(C)]
 #[derive(IntoBytes, Immutable, KnownLayout)]
@@ -71,7 +77,10 @@ pub struct VirtioFsDeviceOptions {
 #[derive(InspectMut)]
 pub struct VirtioFsDevice {
     task_name: Box<str>,
-    driver: VmTaskDriver,
+    /// The driver for each queue, indexed by queue number. Each queue has its
+    /// own worker, so requests on different queues are served concurrently.
+    #[inspect(iter_by_index)]
+    drivers: Vec<VmTaskDriver>,
     #[inspect(skip)]
     config: VirtioFsDeviceConfig,
     #[inspect(skip)]
@@ -116,9 +125,20 @@ impl VirtioFsDevice {
         let length = std::cmp::min(tag.len(), config.tag.len());
         config.tag[..length].copy_from_slice(&tag.as_bytes()[..length]);
 
+        let task_name = format!("virtiofs-{}", tag);
+        // One worker per queue, counting the high-priority queue.
+        let drivers = (0..1 + num_request_queues)
+            .map(|index| {
+                driver_source
+                    .builder()
+                    .target_vp(index)
+                    .build(format!("{task_name}-{index}"))
+            })
+            .collect();
+
         Self {
-            task_name: format!("virtiofs-{}", tag).into(),
-            driver: driver_source.simple(),
+            task_name: task_name.into(),
+            drivers,
             config,
             fs: Arc::new(fuse::Session::new(fs)),
             workers: Vec::new(),
@@ -178,8 +198,13 @@ impl VirtioDevice for VirtioFsDevice {
             notify_corruption: self.notify_corruption.clone(),
         });
 
-        let queue_event = PolledWait::new(&self.driver, resources.event)
-            .context("failed to create polled wait")?;
+        let driver = self
+            .drivers
+            .get(idx as usize)
+            .context("virtio-fs queue index out of range")?
+            .clone();
+        let queue_event =
+            PolledWait::new(&driver, resources.event).context("failed to create polled wait")?;
         let queue = VirtioQueue::new(
             *features,
             resources.params,
@@ -191,7 +216,7 @@ impl VirtioDevice for VirtioFsDevice {
         .context("failed to create virtio queue")?;
 
         tc.insert(
-            self.driver.clone(),
+            driver,
             &*self.task_name,
             VirtioFsQueue {
                 queue,
@@ -258,8 +283,10 @@ impl AsyncRun<VirtioFsQueue> for VirtioFsWorker {
         stop: &mut StopTask<'_>,
         state: &mut VirtioFsQueue,
     ) -> Result<(), Cancelled> {
+        let check = stop.check_handle()?;
         loop {
-            let work = stop.until_stopped(state.queue.next()).await?;
+            check.check()?;
+            let work = next_work(stop, &check, &mut state.queue).await?;
             let Some(work) = work else { break };
             match work {
                 Ok(work) => {
@@ -277,6 +304,32 @@ impl AsyncRun<VirtioFsQueue> for VirtioFsWorker {
         }
         Ok(())
     }
+}
+
+async fn next_work(
+    stop: &mut StopTask<'_>,
+    check: &task_control::StopCheck<'_>,
+    queue: &mut VirtioQueue,
+) -> Result<Option<io::Result<VirtioQueueCallbackWork>>, Cancelled> {
+    if let Some(work) = queue.try_next().transpose() {
+        return Ok(Some(work));
+    }
+
+    // Briefly poll the ring without arming guest->host kicks so bursts on
+    // dedicated queue workers don't bounce into epoll_wait/IOCP on every op.
+    let deadline = Instant::now() + POLL_DURATION;
+    loop {
+        check.check()?;
+        if let Some(work) = queue.try_next().transpose() {
+            return Ok(Some(work));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::hint::spin_loop();
+    }
+
+    stop.until_stopped(queue.next()).await
 }
 
 fn process_virtiofs_request(

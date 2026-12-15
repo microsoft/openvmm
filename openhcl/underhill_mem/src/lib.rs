@@ -816,10 +816,6 @@ impl ProtectIsolatedMemory for HardwareIsolatedMemoryProtector {
         // finishes last will control the outcome.
         let mut inner = self.inner.lock();
 
-        inner
-            .default_vtl_permissions
-            .set(target_vtl, vtl_protections);
-
         let mut ranges = Vec::new();
         for ram_range in self.layout.ram().iter() {
             let mut protect_start = ram_range.range.start();
@@ -851,6 +847,10 @@ impl ProtectIsolatedMemory for HardwareIsolatedMemoryProtector {
                 ranges.push(MemoryRange::new(protect_start..end_address));
             }
         }
+
+        inner
+            .default_vtl_permissions
+            .set(target_vtl, vtl_protections);
 
         tracing::trace!("Applying default vtl protections.");
 

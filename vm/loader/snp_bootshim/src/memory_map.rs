@@ -24,15 +24,19 @@ use uefi_specs::uefi::boot::EfiMemoryType;
 const CAPACITY: usize = 256;
 
 /// A memory-map failure, which maps directly to an EFI status.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Error {
     /// No memory fits the request, or the map is full.
+    #[error("out of memory map resources")]
     OutOfResources,
     /// The request is invalid.
+    #[error("invalid memory map parameter")]
     InvalidParameter,
     /// The pages were not allocated by the allocator.
+    #[error("pages were not allocated")]
     NotFound,
     /// Memory acceptance failed.
+    #[error("memory acceptance failed")]
     Accept,
 }
 

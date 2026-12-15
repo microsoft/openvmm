@@ -461,9 +461,12 @@ dependencies = [
  "net_backend_resources",
  "net_tap",
  "netvsp_resources",
+ "ntapi",
  "openvmm_defs",
  "openvmm_helpers",
+ "pal",
  "pal_async",
+ "parking_lot",
  "petri",
  "petri_artifact_resolver_openvmm_known_paths",
  "petri_artifacts_common",
@@ -471,6 +474,7 @@ dependencies = [
  "petri_artifacts_vmm_test",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "test_with_tracing",
  "tracing",
@@ -1423,7 +1427,6 @@ dependencies = [
  "thiserror 2.0.16",
  "unix_socket",
  "vmsocket",
- "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -1726,6 +1729,22 @@ dependencies = [
  "nvme_spec",
  "pal",
  "scsi_buffers",
+]
+
+[[package]]
+name = "disk_physical"
+version = "0.0.0"
+dependencies = [
+ "disk_backend",
+ "disk_backend_resources",
+ "disk_file",
+ "inspect",
+ "pal",
+ "scsi_buffers",
+ "tempfile",
+ "thiserror 2.0.16",
+ "vm_resource",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -3355,6 +3374,7 @@ dependencies = [
 name = "guestmem_core"
 version = "0.0.0"
 dependencies = [
+ "test_with_tracing",
  "thiserror 2.0.16",
  "zerocopy",
 ]
@@ -3836,7 +3856,10 @@ name = "hyperv_ic_resources"
 version = "0.0.0"
 dependencies = [
  "mesh",
+ "test_with_tracing",
+ "thiserror 2.0.16",
  "vm_resource",
+ "widestring",
 ]
 
 [[package]]
@@ -4724,6 +4747,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "bitvec",
+ "blocking",
  "futures",
  "getrandom 0.4.2",
  "guestmem",
@@ -6013,6 +6037,7 @@ name = "opentmk_decoder"
 version = "0.0.0"
 dependencies = [
  "bitfield-struct 0.11.0",
+ "thiserror 2.0.16",
  "zerocopy",
 ]
 
@@ -6048,6 +6073,7 @@ dependencies = [
  "opentmk_exec_packet",
  "postcard",
  "spin",
+ "thiserror 2.0.16",
  "uart_16550",
  "uefi",
  "zerocopy",
@@ -6133,7 +6159,6 @@ dependencies = [
  "framebuffer",
  "futures",
  "futures-concurrency",
- "gdma_resources",
  "get_resources",
  "getrandom 0.4.2",
  "guestmem",
@@ -6259,6 +6284,7 @@ dependencies = [
  "dirs",
  "disk_backend_resources",
  "disk_crypt_resources",
+ "disk_physical",
  "disk_vhdmp",
  "firmware_uefi_resources",
  "floppy_resources",
@@ -6393,6 +6419,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "disk_backend_resources",
+ "disk_physical",
  "disk_vhd1",
  "disk_vhdmp",
  "disk_vmdk",
@@ -6407,6 +6434,7 @@ dependencies = [
  "pal_async",
  "sparse_mmap",
  "tempfile",
+ "test_with_tracing",
  "tracing",
  "vm_resource",
 ]
@@ -6453,6 +6481,7 @@ dependencies = [
  "disk_delay",
  "disk_file",
  "disk_layered",
+ "disk_physical",
  "disk_prwrap",
  "disk_vhd1",
  "disk_vhdmp",
@@ -6793,6 +6822,7 @@ dependencies = [
  "inspect",
  "mesh",
  "open_enum",
+ "pal_async",
  "pal_event",
  "parking_lot",
  "test_with_tracing",
@@ -8213,6 +8243,7 @@ dependencies = [
  "minimal_rt_build",
  "sidecar_defs",
  "spin",
+ "thiserror 2.0.16",
  "uart_16550",
  "x86defs",
  "zerocopy",
@@ -8947,9 +8978,11 @@ dependencies = [
 name = "tmk_core"
 version = "0.0.0"
 dependencies = [
+ "aarch64defs",
  "arrayvec",
  "minimal_rt",
  "minimal_rt_build",
+ "thiserror 2.0.16",
  "tmk_protocol",
  "x86defs",
 ]
@@ -11458,6 +11491,7 @@ dependencies = [
  "disklayer_vhdx",
  "fs-err",
  "futures",
+ "gdma_resources",
  "get_resources",
  "guestmem",
  "guid",

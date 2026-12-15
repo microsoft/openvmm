@@ -27,12 +27,14 @@ tracing.workspace = true
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+disk_physical.workspace = true
 disk_vhdmp.workspace = true
 sparse_mmap.workspace = true
 
 [dev-dependencies]
 pal_async.workspace = true
 tempfile.workspace = true
+test_with_tracing.workspace = true
 
 [lints]
 workspace = true
