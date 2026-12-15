@@ -51,6 +51,7 @@ pub(crate) enum Change {
     Plug,
     Unplug,
     UnplugAll,
+    Discard,
 }
 
 #[derive(MeshPayload)]
@@ -95,6 +96,16 @@ impl DynamicRamClient {
     /// Granularity of plug and unplug operations in bytes.
     pub fn plug_granule(&self) -> u64 {
         self.granule
+    }
+
+    /// Discards host-page-aligned, plugged RAM without changing its logical
+    /// plug state. Pin and cache admission is restored before completion.
+    /// The caller must prevent guest use until this operation completes.
+    pub async fn discard(&self, address: u64, len: u64) -> Result<(), RamError> {
+        self.control
+            .call(RamRequest::Change, (address, len, Change::Discard))
+            .await
+            .map_err(RamError::failed)?
     }
 
     /// Reports the owner's terminal failure, including one that already occurred.
