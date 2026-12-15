@@ -165,7 +165,7 @@ impl HwControl {
             (HWC_INIT_DATA_QUEUE_DEPTH, 1),
             (HWC_INIT_DATA_MAX_REQUEST, 0x1000),
             (HWC_INIT_DATA_MAX_RESPONSE, 0x1000),
-            (HWC_INIT_DATA_MAX_NUM_CQS, queues.max_cqs()),
+            (HWC_INIT_DATA_MAX_NUM_CQS, queues.max_cq_id()),
             (HWC_INIT_DATA_PDID, 0),
             (HWC_INIT_DATA_GPA_MKEY, 0),
         ];
@@ -593,6 +593,50 @@ mod tests {
             })
             .await
         }
+    }
+
+    #[test]
+    fn advertised_cq_id_limit_bounds_all_allocated_cqs() {
+        let pool = DefaultPool::new();
+        let queues = helper::queues(&pool, None);
+        let hwc = HwControl::new(
+            queues.clone(),
+            helper::SQ,
+            helper::RQ,
+            helper::CQ,
+            helper::EQ,
+            0,
+        )
+        .unwrap();
+
+        let mut cq_id_limit = None;
+        for offset in (0..PAGE_SIZE64).step_by(size_of::<Eqe>()) {
+            let eqe: Eqe = queues.gm.read_plain(helper::EQ + offset).unwrap();
+            if eqe.params.event_type() == GDMA_EQE_HWC_INIT_DONE {
+                break;
+            }
+            if eqe.params.event_type() == GDMA_EQE_HWC_INIT_DATA {
+                let (data, _) = HwcInitTypeData::read_from_prefix(&eqe.data).unwrap();
+                if data.ty() == HWC_INIT_DATA_MAX_NUM_CQS {
+                    cq_id_limit = Some(data.value());
+                }
+            }
+        }
+        let cq_id_limit = cq_id_limit.expect("HWC init must advertise a CQ ID limit");
+        assert!(hwc.cq_id < cq_id_limit);
+
+        let mut last_id = hwc.cq_id;
+        for _ in 1..queues.max_cqs() {
+            last_id = queues
+                .alloc_cq(helper::region(helper::CQ), hwc._eq_id)
+                .unwrap();
+            assert!(last_id < cq_id_limit);
+        }
+        assert_eq!(last_id + 1, cq_id_limit);
+        assert!(matches!(
+            queues.alloc_cq(helper::region(helper::CQ), hwc._eq_id),
+            Err(QueueAllocError::NoMoreQueues)
+        ));
     }
 
     #[test]

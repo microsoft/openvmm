@@ -335,6 +335,10 @@ impl Queues {
         self.cqs.len() as u32
     }
 
+    pub fn max_cq_id(&self) -> u32 {
+        (self.cqs.len() + ID_OFFSET) as u32
+    }
+
     pub fn max_eqs(&self) -> u32 {
         self.eqs.len() as u32
     }

@@ -74,8 +74,6 @@ use gdma_defs::SMC_MSG_TYPE_REPORT_HWC_TIMEOUT_VERSION;
 use gdma_defs::Sge;
 use gdma_defs::SmcMessageType;
 use gdma_defs::SmcProtoHdr;
-use gdma_defs::bnic::ManaCommandCode;
-use gdma_defs::bnic::ManaQueryDeviceCfgResp;
 use inspect::Inspect;
 use pal_async::driver::Driver;
 use std::collections::HashMap;
@@ -382,7 +380,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
         let mut eq = Eq::new_eq(dma_buffer.subblock(0, PAGE_SIZE), DoorbellPage::null(), 0);
 
         let mut cq_id = None;
-        let mut max_num_cqs = None;
+        let mut max_cq_id = None;
         let mut rq_id = None;
         let mut sq_id = None;
         let mut db_id = None;
@@ -422,7 +420,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
                     let data = HwcInitTypeData::read_from_prefix(&eqe.data[..]).unwrap().0; // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
                     match data.ty() {
                         HWC_INIT_DATA_CQID => cq_id = Some(data.value()),
-                        HWC_INIT_DATA_MAX_NUM_CQS => max_num_cqs = Some(data.value()),
+                        HWC_INIT_DATA_MAX_NUM_CQS => max_cq_id = Some(data.value()),
                         HWC_INIT_DATA_RQID => rq_id = Some(data.value()),
                         HWC_INIT_DATA_SQID => sq_id = Some(data.value()),
                         HWC_INIT_DATA_GPA_MKEY => gpa_mkey = Some(data.value()),
@@ -456,10 +454,10 @@ impl<T: DeviceBacking> GdmaDriver<T> {
         let pdid = pdid.context("pdid not provided")?;
 
         let cq_id = cq_id.context("cq id not provided")?;
-        let max_num_cqs = max_num_cqs.context("max number of CQs not provided")?;
+        let max_cq_id = max_cq_id.context("CQ ID limit not provided")?;
         anyhow::ensure!(
-            cq_id < max_num_cqs,
-            "HWC CQ ID {cq_id:#x} exceeds advertised CQ limit {max_num_cqs:#x}",
+            cq_id < max_cq_id,
+            "HWC CQ ID {cq_id:#x} exceeds advertised CQ limit {max_cq_id:#x}",
         );
         let cq = Cq::new_cq(
             dma_buffer.subblock(CQ_PAGE * PAGE_SIZE, PAGE_SIZE),
@@ -530,7 +528,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
             max_cq_mod_ctx = max_vf_resources.max_cq_mod_ctx,
             max_mod_cq = max_vf_resources.max_mod_cq,
             max_msix = max_vf_resources.max_msix,
-            hwc_max_num_cqs = max_num_cqs,
+            hwc_max_cq_id = max_cq_id,
             "Max VF resources"
         );
 
@@ -982,7 +980,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
                 .read_obj::<Resp>(RESPONSE_PAGE * PAGE_SIZE + size_of_val(&resp_hdr));
             self.push_rqe();
 
-            if let Err(err) = validate_response(&hdr, &resp_hdr, size_of::<Resp>(), received_size) {
+            if let Err(err) = validate_response(&hdr, &resp_hdr, received_size) {
                 tracelimit::error_ratelimited!(
                     error = &err as &dyn std::error::Error,
                     request_type = hdr.req.msg_type,
@@ -1638,10 +1636,6 @@ enum ResponseValidationError {
         "HWC declared response size exceeds receive capacity, size={size}, capacity={capacity}"
     )]
     DeclaredTooLarge { size: u32, capacity: usize },
-    #[error(
-        "HWC response declares more bytes than received, declared={declared}, received={received}"
-    )]
-    DeclaredExceedsReceived { declared: u32, received: u32 },
     #[error("HWC response failed with {0:#x}")]
     FailedStatus(u32),
 }
@@ -1649,7 +1643,6 @@ enum ResponseValidationError {
 fn validate_response(
     req_hdr: &GdmaReqHdr,
     resp_hdr: &GdmaRespHdr,
-    payload_size: usize,
     received_size: Option<u32>,
 ) -> Result<(), ResponseValidationError> {
     let header_size = size_of::<GdmaRespHdr>();
@@ -1707,36 +1700,12 @@ fn validate_response(
         });
     }
 
-    let is_dev_config = req_hdr.resp.msg_type == ManaCommandCode::MANA_QUERY_DEV_CONFIG.0;
-    let min_payload_size = if is_dev_config {
-        // V1 ends before the MTU and link-speed fields. Older firmware may
-        // omit those fields even when a newer response version is requested.
-        std::mem::offset_of!(ManaQueryDeviceCfgResp, adapter_mtu)
-    } else {
-        payload_size
-    };
-    let min_response_size = size_of::<GdmaRespHdr>() + min_payload_size;
-    if (received_size as usize) < min_response_size {
-        return Err(ResponseValidationError::Truncated {
-            received: received_size,
-            minimum: min_response_size,
-        });
-    }
-    if (resp_hdr.response.msg_size as usize) < min_response_size {
+    // The response buffer is zeroed before each request, so omitted payload
+    // fields remain zero without requiring command-specific size rules.
+    if (declared_size as usize) < header_size {
         return Err(ResponseValidationError::TooSmall {
-            received: resp_hdr.response.msg_size,
-            minimum: min_response_size,
-        });
-    }
-    // Older firmware may declare the full device-config size but send only
-    // the V1 fields. Allow that specific mismatch and reject all others.
-    let legacy_dev_config = is_dev_config
-        && declared_size as usize == header_size + size_of::<ManaQueryDeviceCfgResp>()
-        && received_size as usize == min_response_size;
-    if declared_size > received_size && !legacy_dev_config {
-        return Err(ResponseValidationError::DeclaredExceedsReceived {
-            declared: declared_size,
-            received: received_size,
+            received: declared_size,
+            minimum: header_size,
         });
     }
     Ok(())
@@ -1751,8 +1720,7 @@ mod tests {
     use ResponseValidationError::MessageTypeMismatch;
     use ResponseValidationError::TooSmall;
     use ResponseValidationError::Truncated;
-    use gdma_defs::bnic::MANA_QUERY_DEV_CONFIG_RESPONSE_V4;
-    use gdma_defs::bnic::ManaCreateWqobjResp;
+    use gdma_defs::bnic::ManaCommandCode;
     use test_with_tracing::test;
 
     #[test]
@@ -1855,10 +1823,7 @@ mod tests {
         resp_hdr.activity_id = activity_id;
         resp_hdr.status = status;
 
-        assert_eq!(
-            validate_response(&hdr, &resp_hdr, size_of::<()>(), Some(32)),
-            expected
-        );
+        assert_eq!(validate_response(&hdr, &resp_hdr, Some(32)), expected);
     }
 
     #[test]
@@ -1908,11 +1873,11 @@ mod tests {
         resp_hdr.response.hwc_msg_id = hdr.req.hwc_msg_id;
         resp_hdr.response.msg_size = 32;
 
-        assert_eq!(validate_response(&hdr, &resp_hdr, 0, Some(32)), Ok(()));
+        assert_eq!(validate_response(&hdr, &resp_hdr, Some(32)), Ok(()));
         resp_hdr.status = 1;
         resp_hdr.response.msg_size = 0;
         assert_eq!(
-            validate_response(&hdr, &resp_hdr, 0, Some(32)),
+            validate_response(&hdr, &resp_hdr, Some(32)),
             Err(FailedStatus(1))
         );
     }
@@ -1938,7 +1903,7 @@ mod tests {
                 resp_hdr.response.hwc_msg_id = channel;
                 resp_hdr.response.msg_size = if status == 0 { 32 } else { 0 };
                 resp_hdr.status = status;
-                let result = validate_response(&hdr, &resp_hdr, 0, Some(32));
+                let result = validate_response(&hdr, &resp_hdr, Some(32));
                 if result.is_ok() || result == Err(FailedStatus(status)) {
                     failures.push((field, status, result));
                 }
@@ -1964,41 +1929,17 @@ mod tests {
         resp_hdr.response.msg_size = msg_size;
         resp_hdr.status = status;
 
-        assert_eq!(
-            validate_response(
-                &hdr,
-                &resp_hdr,
-                size_of::<ManaCreateWqobjResp>(),
-                received_size,
-            ),
-            expected
-        );
+        assert_eq!(validate_response(&hdr, &resp_hdr, received_size), expected);
     }
 
     #[test]
     fn test_create_wq_response_size_header_only() {
-        check_create_wq_response_size(
-            32,
-            Some(48),
-            0,
-            Err(TooSmall {
-                received: 32,
-                minimum: 48,
-            }),
-        );
+        check_create_wq_response_size(32, Some(48), 0, Ok(()));
     }
 
     #[test]
-    fn test_create_wq_response_size_truncated_payload() {
-        check_create_wq_response_size(
-            47,
-            Some(48),
-            0,
-            Err(TooSmall {
-                received: 47,
-                minimum: 48,
-            }),
-        );
+    fn test_create_wq_response_size_short_declared_payload() {
+        check_create_wq_response_size(47, Some(48), 0, Ok(()));
     }
 
     #[test]
@@ -2038,16 +1979,8 @@ mod tests {
     }
 
     #[test]
-    fn test_create_wq_response_size_truncated_received_payload() {
-        check_create_wq_response_size(
-            48,
-            Some(47),
-            0,
-            Err(Truncated {
-                received: 47,
-                minimum: 48,
-            }),
-        );
+    fn test_create_wq_response_size_short_received_payload() {
+        check_create_wq_response_size(48, Some(47), 0, Ok(()));
     }
 
     #[test]
@@ -2067,15 +2000,7 @@ mod tests {
 
     #[test]
     fn test_create_wq_response_size_unknown_received_size_short_declared() {
-        check_create_wq_response_size(
-            47,
-            None,
-            0,
-            Err(TooSmall {
-                received: 47,
-                minimum: 48,
-            }),
-        );
+        check_create_wq_response_size(47, None, 0, Ok(()));
     }
 
     #[test]
@@ -2101,6 +2026,36 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_response_short_payloads() {
+        for msg_type in [
+            ManaCommandCode::MANA_QUERY_DEV_CONFIG.0,
+            ManaCommandCode::MANA_CREATE_WQ_OBJ.0,
+        ] {
+            let mut hdr = GdmaReqHdr::new_zeroed();
+            hdr.resp.msg_type = msg_type;
+            let mut resp_hdr = GdmaRespHdr::new_zeroed();
+            resp_hdr.response.msg_type = msg_type;
+            for (declared, received) in [
+                (32, 32),
+                (47, 48),
+                (48, 47),
+                (72, 72),
+                (80, 80),
+                (80, 72),
+                (81, 72),
+                (80, 73),
+            ] {
+                resp_hdr.response.msg_size = declared;
+                assert_eq!(
+                    validate_response(&hdr, &resp_hdr, Some(received)),
+                    Ok(()),
+                    "msg_type={msg_type:#x}, declared={declared}, received={received}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_validate_response_size_bounds() {
         let hdr = GdmaReqHdr::new_zeroed();
         let mut resp_hdr = GdmaRespHdr::new_zeroed();
@@ -2110,14 +2065,13 @@ mod tests {
             (4097, Some(4096), 0, false),
             (4097, None, 0, false),
             (48, Some(4097), 0, false),
-            (49, Some(48), 0, false),
+            (49, Some(48), 0, true),
             (48, Some(64), 0, true),
             (0, Some(4097), 1, false),
         ] {
             resp_hdr.response.msg_size = declared;
             resp_hdr.status = status;
-            let result =
-                validate_response(&hdr, &resp_hdr, size_of::<ManaCreateWqobjResp>(), received);
+            let result = validate_response(&hdr, &resp_hdr, received);
             assert_eq!(
                 result.is_ok() || result == Err(FailedStatus(1)),
                 accepted,
@@ -2126,99 +2080,12 @@ mod tests {
         }
     }
 
-    fn check_query_dev_config_response_size(
-        msg_size: u32,
-        received_size: u32,
-        expected: Result<(), ResponseValidationError>,
-    ) {
-        let mut hdr = GdmaReqHdr::new_zeroed();
-        hdr.req.msg_type = ManaCommandCode::MANA_QUERY_DEV_CONFIG.0;
-        hdr.resp.msg_type = hdr.req.msg_type;
-        hdr.resp.msg_version = MANA_QUERY_DEV_CONFIG_RESPONSE_V4;
-        let mut resp_hdr = GdmaRespHdr::new_zeroed();
-        resp_hdr.response.msg_type = hdr.resp.msg_type;
-        resp_hdr.response.msg_size = msg_size;
-
-        assert_eq!(
-            validate_response(
-                &hdr,
-                &resp_hdr,
-                size_of::<ManaQueryDeviceCfgResp>(),
-                Some(received_size),
-            ),
-            expected
-        );
-    }
-
-    #[test]
-    fn test_query_dev_config_response_size_truncated_v1() {
-        check_query_dev_config_response_size(
-            71,
-            72,
-            Err(TooSmall {
-                received: 71,
-                minimum: 72,
-            }),
-        );
-    }
-
-    #[test]
-    fn test_query_dev_config_response_size_v1_compatible() {
-        check_query_dev_config_response_size(72, 72, Ok(()));
-    }
-
-    #[test]
-    fn test_query_dev_config_response_size_v4() {
-        check_query_dev_config_response_size(80, 80, Ok(()));
-    }
-
-    #[test]
-    fn test_query_dev_config_response_size_v1_received_with_v4_size() {
-        check_query_dev_config_response_size(80, 72, Ok(()));
-    }
-
-    #[test]
-    fn test_query_dev_config_response_size_legacy_exception_is_exact() {
-        let mut hdr = GdmaReqHdr::new_zeroed();
-        hdr.resp.msg_type = ManaCommandCode::MANA_QUERY_DEV_CONFIG.0;
-        let mut resp_hdr = GdmaRespHdr::new_zeroed();
-        resp_hdr.response.msg_type = hdr.resp.msg_type;
-        for (declared, received) in [(81, 72), (4096, 72), (80, 73)] {
-            resp_hdr.response.msg_size = declared;
-            let result = validate_response(
-                &hdr,
-                &resp_hdr,
-                size_of::<ManaQueryDeviceCfgResp>(),
-                Some(received),
-            );
-            assert!(
-                result.is_err(),
-                "only 80/72 may exceed received size: {declared}/{received}: {result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_query_dev_config_response_size_truncated_received_v1() {
-        check_query_dev_config_response_size(
-            80,
-            71,
-            Err(Truncated {
-                received: 71,
-                minimum: 72,
-            }),
-        );
-    }
-
     fn check_empty_response_size(msg_size: u32, expected: Result<(), ResponseValidationError>) {
         let hdr = GdmaReqHdr::new_zeroed();
         let mut resp_hdr = GdmaRespHdr::new_zeroed();
         resp_hdr.response.msg_size = msg_size;
 
-        assert_eq!(
-            validate_response(&hdr, &resp_hdr, size_of::<()>(), Some(32)),
-            expected
-        );
+        assert_eq!(validate_response(&hdr, &resp_hdr, Some(32)), expected);
     }
 
     #[test]
