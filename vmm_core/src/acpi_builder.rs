@@ -1264,7 +1264,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
         if let Some(config) = hotplug {
             dsdt_data.add_object(&acpi::cpu_hotplug::notification_device(
                 config,
-                0..self.processor_topology.vp_count(),
+                self.processor_topology.vp_count(),
             ));
         }
         self.build_acpi_tables_inner(
@@ -1473,11 +1473,6 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
     /// the ACPI tables.
     pub fn build_madt(&self) -> Vec<u8> {
         self.with_madt(None, |t| t.to_vec(&OEM_INFO))
-    }
-
-    /// Builds a MADT with absent, online-capable slots beyond the boot count.
-    pub fn build_madt_with_cpu_hotplug(&self, boot_count: u32) -> Vec<u8> {
-        self.with_madt(Some(boot_count), |t| t.to_vec(&OEM_INFO))
     }
 
     /// Helper method to construct an SRAT without constructing the rest of
@@ -1699,7 +1694,7 @@ mod test {
                 .unwrap();
             let pcie = vec![];
             let builder = new_builder(&mem, &topology, &pcie);
-            let madt = builder.build_madt_with_cpu_hotplug(2);
+            let madt = builder.with_madt(Some(2), |t| t.to_vec(&OEM_INFO));
             assert_eq!(
                 madt.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)),
                 0
@@ -1732,7 +1727,10 @@ mod test {
                     (4, offset + 3, 2)
                 ]
             );
-            assert_eq!(builder.build_madt(), builder.build_madt_with_cpu_hotplug(4));
+            assert_eq!(
+                builder.build_madt(),
+                builder.with_madt(Some(4), |t| t.to_vec(&OEM_INFO))
+            );
         }
     }
 

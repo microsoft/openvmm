@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! CPU slot descriptions and GED notifications for DSDT and SSDT consumers.
+//! CPU slot descriptions and GED notifications for the DSDT.
 
 use crate::aml::*;
 use alloc::format;
@@ -19,19 +19,6 @@ pub struct CpuHotplugConfig {
     pub mmio_base: u32,
     /// GED interrupt.
     pub gsi: u32,
-}
-
-/// Builds CPU objects for UEFI, whose DSDT already describes the BSP as `\P001`.
-pub fn ssdt(config: &CpuHotplugConfig) -> Vec<u8> {
-    let mut table = crate::ssdt::Ssdt::new();
-    for (index, &apic_id) in config.apic_ids.iter().enumerate().skip(1) {
-        table.add_object(&processor(config, index as u32, apic_id));
-    }
-    table.add_object(&notification_device(
-        config,
-        1..config.apic_ids.len() as u32,
-    ));
-    table.to_bytes()
 }
 
 fn cpu_name(uid: u32) -> Vec<u8> {
@@ -115,8 +102,8 @@ pub fn processor(config: &CpuHotplugConfig, index: u32, apic_id: u32) -> Device 
     cpu
 }
 
-/// Describes the GED and scans the given CPU slots on an interrupt.
-pub fn notification_device(config: &CpuHotplugConfig, slots: core::ops::Range<u32>) -> Device {
+/// Describes the GED and scans all potential CPU slots on an interrupt.
+pub fn notification_device(config: &CpuHotplugConfig, maximum: u32) -> Device {
     let mut ged = Device::new(b"\\_SB.CPGD");
     ged.add_object(&NamedString::new(b"_HID", b"ACPI0013"));
     // Other ACPI0013 devices use numeric UIDs, so use a distinct string UID.
@@ -135,7 +122,7 @@ pub fn notification_device(config: &CpuHotplugConfig, slots: core::ops::Range<u3
     let mut event = Method::new(b"_EVT");
     event.set_arg_count(1);
     event.is_serialized = true;
-    for index in slots {
+    for index in 0..maximum {
         let name = cpu_name(index + 1);
         let mut absolute = vec![b'\\'];
         absolute.extend(&name);

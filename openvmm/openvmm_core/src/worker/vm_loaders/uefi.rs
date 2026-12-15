@@ -53,8 +53,6 @@ pub enum Error {
 }
 
 pub struct UefiLoadSettings {
-    /// Whether CPU hotplug is enabled.
-    pub cpu_hotplug: bool,
     pub debugging: bool,
     pub battery: bool,
     pub hibernation: bool,
@@ -348,13 +346,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     ]))
     .add(&config::ProcessorInformation {
         max_processor_count: processor_topology.vp_count(),
-        // With hotplug, firmware describes only the BSP; the VMM's SSDT
-        // describes the other processors.
-        processor_count: if settings.cpu_hotplug {
-            1
-        } else {
-            processor_topology.vp_count()
-        },
+        processor_count: processor_topology.vp_count(),
         processors_per_virtual_socket: processor_topology.reserved_vps_per_socket(),
         threads_per_processor: if processor_topology.smt_enabled() {
             2

@@ -1289,12 +1289,10 @@ impl InitializedVm {
                 "CPU hotplug is not supported by this hypervisor, host, or architecture"
             );
             anyhow::ensure!(
-                matches!(
-                    &cfg.load_mode,
-                    LoadMode::Linux { .. } | LoadMode::Uefi { .. }
-                ) && cfg.hypervisor.with_isolation.is_none()
+                matches!(&cfg.load_mode, LoadMode::Linux { .. })
+                    && cfg.hypervisor.with_isolation.is_none()
                     && cfg.hypervisor.with_vtl2.is_none(),
-                "CPU hotplug requires non-isolated Linux direct boot or UEFI without VTL2"
+                "CPU hotplug requires non-isolated Linux direct boot without VTL2; UEFI is not yet supported"
             );
             anyhow::ensure!(
                 cfg.vmbus.is_none(),
@@ -3909,10 +3907,7 @@ impl LoadedVmInner {
             } => {
                 let acpi_tables = [
                     // MADT
-                    Some(hotplug.as_ref().map_or_else(
-                        || acpi_builder.build_madt(),
-                        |config| acpi_builder.build_madt_with_cpu_hotplug(config.boot_count),
-                    )),
+                    Some(acpi_builder.build_madt()),
                     // SRAT
                     Some(acpi_builder.build_srat()),
                     // SLIT
@@ -3929,13 +3924,11 @@ impl LoadedVmInner {
                     acpi_builder.build_dmar(),
                     // UEFI supplies its own DSDT; supplement it with our devices.
                     build_ssdt(&self.chipset_capabilities, &self.virtio_mmio_devices),
-                    hotplug.as_ref().map(acpi::cpu_hotplug::ssdt),
                 ];
                 let acpi_tables: Vec<_> =
                     acpi_tables.iter().flatten().map(|t| t.as_ref()).collect();
 
                 let load_settings = super::vm_loaders::uefi::UefiLoadSettings {
-                    cpu_hotplug: hotplug.is_some(),
                     debugging: enable_debugging,
                     memory_protections: enable_memory_protections,
                     frontpage: !disable_frontpage,
