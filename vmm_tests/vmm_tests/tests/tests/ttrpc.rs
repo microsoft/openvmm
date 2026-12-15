@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Integration tests for OpenVMM's VM-service RPC interface.
+//! Integration tests for OpenVMM's TTRPC interface.
 
 // Tests for the resource-passing protocols, which share the TTRPC socket. The
 // UNIX fd-passing test resolves a tap `fd_name`, which is Linux-only; the
@@ -2688,40 +2688,13 @@ async fn launch_openvmm(
     socket_path: &Path,
     pidfile_path: &Path,
 ) -> anyhow::Result<(TestChild, mesh_rpc::Client, Task<anyhow::Result<()>>)> {
-    let (child, stderr_task) = launch_openvmm_server(
-        driver,
-        log_source,
-        openvmm,
-        socket_path,
-        pidfile_path,
-        "ttrpc",
-    )
-    .await?;
-    let client = mesh_rpc::Client::new(
-        driver,
-        mesh_rpc::client::UnixDialier::new(driver.clone(), socket_path.to_path_buf()),
-    );
-    Ok((child, client, stderr_task))
-}
-
-async fn launch_openvmm_server(
-    driver: &DefaultDriver,
-    log_source: &petri::PetriLogSource,
-    openvmm: &ResolvedArtifact,
-    socket_path: &Path,
-    pidfile_path: &Path,
-    transport: &str,
-) -> anyhow::Result<(TestChild, Task<anyhow::Result<()>>)> {
-    tracing::info!(socket_path = %socket_path.display(), transport, "launching OpenVMM");
+    tracing::info!(socket_path = %socket_path.display(), "launching OpenVMM with ttrpc");
 
     let (stderr_read, stderr_write) = std::io::pipe()?;
     let (stdout_read, stdout_write) = std::io::pipe()?;
     let child = std::process::Command::new(openvmm)
         .arg("--rpc")
-        .arg(format!(
-            "path={},transport={transport}",
-            socket_path.display()
-        ))
+        .arg(format!("path={},transport=ttrpc", socket_path.display()))
         .arg("--pidfile")
         .arg(pidfile_path)
         .stdin(Stdio::null())
@@ -2783,7 +2756,12 @@ async fn launch_openvmm_server(
         "pidfile should contain the child PID"
     );
 
-    Ok((child, stderr_task))
+    let client = mesh_rpc::Client::new(
+        driver,
+        mesh_rpc::client::UnixDialier::new(driver.clone(), socket_path.to_path_buf()),
+    );
+
+    Ok((child, client, stderr_task))
 }
 
 /// Sends a resource-passing client handshake with `magic` and validates the

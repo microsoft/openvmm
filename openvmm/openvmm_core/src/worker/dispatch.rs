@@ -991,6 +991,7 @@ impl vmm_core::partition_unit::VpThread for VpThread {
             .await
             .context("processor thread exited during binding")
             .and_then(|result| result)
+            .with_context(|| format!("failed to bind vp {}", self.index.index()))
         {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -4902,7 +4903,6 @@ impl LoadedVm {
             requested: state.desired,
             present: state.present,
             pending_removal: state.pending,
-            error: state.error,
             errors: state.errors,
         })
     }

@@ -2014,7 +2014,6 @@ impl VmService {
                 requested_processors: state.requested,
                 present_processors: state.present,
                 pending_removal: state.pending_removal,
-                error: state.error,
                 errors: state
                     .errors
                     .into_iter()

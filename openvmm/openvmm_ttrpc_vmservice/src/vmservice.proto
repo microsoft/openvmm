@@ -259,9 +259,10 @@ message ProcessorState {
     repeated uint32 present_processors = 3;
     // Includes guest-cooperation, host-stop, and guest completion waits.
     repeated uint32 pending_removal = 4;
-    // A refusal before detach is cleared by a new accepted request.
+    reserved 5;
+    reserved "error";
+    // A new accepted request for a CPU clears that CPU's refusal before detach.
     // Failures after detach require reset. Never force-remove on timeout.
-    optional string error = 5;
     repeated ProcessorError errors = 6;
 }
 

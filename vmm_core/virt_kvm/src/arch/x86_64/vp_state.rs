@@ -735,11 +735,18 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
         let kvm = self.kvm();
         // Empty is NestedState::at_reset's sentinel, not a saved payload.
         kvm.reset_nested_state(vmx)?;
-        if !vmx {
-            kvm.set_msrs(&[
-                (MSR_VM_HSAVE_PA, 0),
-                (MSR_AMD64_TSC_RATIO, SVM_TSC_RATIO_DEFAULT),
-            ])?;
+        if self.vp.partition.cpu_hotplug && self.vp.partition.caps.vendor.is_amd_compatible() {
+            kvm.set_msrs(&[(MSR_VM_HSAVE_PA, 0)])?;
+            let svm = self.vp.partition.cpuid.result(
+                x86defs::cpuid::CpuidFunction::ExtendedSvmVersionAndFeatures.0,
+                0,
+                &[0; 4],
+            );
+            // Older kernels do not implement userspace TSC_RATIO access.
+            // A guest without this feature cannot have changed the ratio.
+            if x86defs::cpuid::ExtendedSvmVersionAndFeaturesEdx::from(svm[3]).tsc_rate_msr() {
+                kvm.set_msrs(&[(MSR_AMD64_TSC_RATIO, SVM_TSC_RATIO_DEFAULT)])?;
+            }
         }
         Ok(())
     }

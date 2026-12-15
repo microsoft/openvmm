@@ -90,6 +90,5 @@ pub struct ProcessorState {
     pub requested: Vec<u32>,
     pub present: Vec<u32>,
     pub pending_removal: Vec<u32>,
-    pub error: Option<String>,
     pub errors: Vec<(u32, String)>,
 }

@@ -46,6 +46,12 @@ petri::multitest!(vec![
         stable_tsc_supported,
         async |driver, hv| tsc_hotplug(driver, hv, TscAdmission::AfterReset).await,
     ),
+    native::kvm::test(
+        "kvm::hotplug_nested_readd",
+        false,
+        nested_tsc_supported,
+        async |driver, hv| tsc_hotplug(driver, hv, TscAdmission::NestedReadd).await,
+    ),
     native::mshv::test(
         "mshv::hotplug_requires_partition_scrub",
         true,
@@ -92,6 +98,14 @@ fn stable_tsc_supported() -> bool {
 enum TscAdmission {
     Readd,
     AfterReset,
+    NestedReadd,
+}
+
+fn nested_tsc_supported() -> bool {
+    let probe = || -> anyhow::Result<bool> {
+        Ok(kvm::Kvm::new()?.check_extension(kvm::KVM_CAP_NESTED_STATE)? > 0)
+    };
+    stable_tsc_supported() && probe().unwrap_or(true)
 }
 
 async fn tsc_hotplug(
@@ -109,7 +123,7 @@ async fn tsc_hotplug(
         hv_config: None,
         vmtime: &time_source,
         isolation: virt::ProtoPartitionIsolation::None,
-        nested_virt: false,
+        nested_virt: matches!(admission, TscAdmission::NestedReadd),
     })?;
     let (partition, binders) = proto.build(virt::PartitionConfig {
         cpu_hotplug: true,
@@ -130,12 +144,12 @@ async fn tsc_hotplug(
     let mut bsp = bsp_binder.bind()?;
     drop(ap_binder.bind()?);
     match admission {
-        TscAdmission::Readd => {}
+        TscAdmission::Readd | TscAdmission::NestedReadd => {}
         TscAdmission::AfterReset => bsp.reset()?,
     }
     std::thread::sleep(Duration::from_millis(20));
     let mut ap = match admission {
-        TscAdmission::Readd => ap_binder.bind()?,
+        TscAdmission::Readd | TscAdmission::NestedReadd => ap_binder.bind()?,
         TscAdmission::AfterReset => late_binder.bind()?,
     };
     // Bracket the AP read so host scheduling delays cannot masquerade as skew.
