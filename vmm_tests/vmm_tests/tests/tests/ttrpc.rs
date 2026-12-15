@@ -14,7 +14,7 @@ mod handle_passing;
 #[cfg(target_os = "linux")]
 mod snp;
 
-#[cfg(all(target_os = "linux", guest_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", guest_arch = "x86_64", guest_is_native))]
 mod cpu_hotplug;
 
 use anyhow::Context;

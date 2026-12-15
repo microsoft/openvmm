@@ -373,14 +373,6 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
         };
         self.kvm().set_mp_state(state)?;
 
-        let mut event_flags = 0;
-        if nmi_pending {
-            event_flags |= kvm::KVM_VCPUEVENT_VALID_NMI_PENDING;
-        }
-        if interrupt_shadow {
-            event_flags |= kvm::KVM_VCPUEVENT_VALID_SHADOW;
-        }
-
         let mut events = kvm::kvm_vcpu_events {
             exception: kvm::kvm_vcpu_events__bindgen_ty_1 {
                 injected: 0,
@@ -402,7 +394,8 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
                 pad: 0,
             },
             sipi_vector: 0,
-            flags: event_flags,
+            // KVM ignores false values unless their fields are marked valid.
+            flags: kvm::KVM_VCPUEVENT_VALID_NMI_PENDING | kvm::KVM_VCPUEVENT_VALID_SHADOW,
             exception_has_payload: 0,
             exception_payload: 0,
             ..Default::default()

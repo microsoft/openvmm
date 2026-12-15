@@ -142,15 +142,29 @@ async fn tsc_hotplug(
     let [mut bsp_binder, mut ap_binder, mut late_binder] =
         binders.try_into().ok().context("expected three VPs")?;
     let mut bsp = bsp_binder.bind()?;
-    drop(ap_binder.bind()?);
+    {
+        // Leave stale state behind that re-admission must reset.
+        let mut ap = ap_binder.bind()?;
+        let mut state = ap.access_state(Vtl::Vtl0);
+        let mut registers = state.registers()?;
+        registers.rip = 0x1234;
+        state.set_registers(&registers)?;
+        let mut activity = state.activity()?;
+        activity.mp_state = vp::MpState::Running;
+        activity.nmi_pending = true;
+        activity.interrupt_shadow = true;
+        state.set_activity(&activity)?;
+        state.commit()?;
+        anyhow::ensure!(state.activity()? == activity, "activity seed was not applied");
+    }
     match admission {
         TscAdmission::Readd | TscAdmission::NestedReadd => {}
         TscAdmission::AfterReset => bsp.reset()?,
     }
     std::thread::sleep(Duration::from_millis(20));
-    let mut ap = match admission {
-        TscAdmission::Readd | TscAdmission::NestedReadd => ap_binder.bind()?,
-        TscAdmission::AfterReset => late_binder.bind()?,
+    let (mut ap, ap_index) = match admission {
+        TscAdmission::Readd | TscAdmission::NestedReadd => (ap_binder.bind()?, 1),
+        TscAdmission::AfterReset => (late_binder.bind()?, 2),
     };
     // Bracket the AP read so host scheduling delays cannot masquerade as skew.
     // Allow two milliseconds for clock-read/synchronization precision, not an
@@ -163,6 +177,14 @@ async fn tsc_hotplug(
         actual.wrapping_sub(before.wrapping_sub(tolerance))
             <= after.wrapping_sub(before) + 2 * tolerance,
         "admitted AP TSC {actual} is outside BSP interval {before}..{after} at {khz} kHz"
+    );
+    let caps = partition.caps();
+    let ap_info = topology.vp_arch(VpIndex::new(ap_index));
+    let mut state = ap.access_state(Vtl::Vtl0);
+    anyhow::ensure!(
+        state.registers()?.rip == vp::Registers::at_reset(caps, &ap_info).rip
+            && state.activity()? == vp::Activity::at_reset(caps, &ap_info),
+        "admitted AP retained state from before removal"
     );
     Ok(())
 }
