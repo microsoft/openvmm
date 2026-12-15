@@ -121,7 +121,6 @@ async fn virtio_net_forced_bounce(
                         port_name: "s0rc0rp1".into(),
                         resource: VirtioPciDeviceHandle(
                             VirtioNetHandle {
-                                enable_rx_gso: false,
                                 max_queues: None,
                                 mac_address: MacAddress::new([0x00, 0x15, 0x5d, 0x88, 0x00, 0x01]),
                                 endpoint: ConsommeHandle {
