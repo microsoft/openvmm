@@ -1113,7 +1113,9 @@ impl Buffer for AlpcMessageBuffer<'_> {
     }
 
     unsafe fn extend_written(&mut self, len: usize) {
-        // SAFETY: guaranteed by caller.
+        // SAFETY: the caller guarantees that the first `len` bytes of the
+        // spare capacity returned by `unwritten` have been initialized, so the
+        // new length is within the capacity and fully initialized.
         unsafe {
             self.0.set_len(self.0.len() + len);
         }
@@ -1121,7 +1123,7 @@ impl Buffer for AlpcMessageBuffer<'_> {
 }
 
 impl Connection {
-    fn send_event(&self, event: OutgoingEvent<'_>) -> io::Result<()> {
+    fn send_event(&self, event: OutgoingEvent<'_, '_>) -> io::Result<()> {
         let mut message;
         let mut resources = Vec::new();
         let mut section_view = None;
@@ -1168,7 +1170,7 @@ impl Connection {
 }
 
 impl SendEvent for Connection {
-    fn event(&self, event: OutgoingEvent<'_>) {
+    fn event(&self, event: OutgoingEvent<'_, '_>) {
         let len = event.len();
         match self.send_event(event) {
             Ok(_) => (),

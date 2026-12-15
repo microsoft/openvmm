@@ -427,7 +427,7 @@ struct PacketSender {
 }
 
 impl SendEvent for PacketSender {
-    fn event(&self, event: OutgoingEvent<'_>) {
+    fn event(&self, event: OutgoingEvent<'_, '_>) {
         let (packet, fds) = match serialize_event(event) {
             Ok(r) => r,
             Err(err) => {
@@ -454,7 +454,7 @@ impl SendEvent for PacketSender {
     }
 }
 
-fn serialize_event(event: OutgoingEvent<'_>) -> io::Result<(Vec<u8>, Vec<OsResource>)> {
+fn serialize_event(event: OutgoingEvent<'_, '_>) -> io::Result<(Vec<u8>, Vec<OsResource>)> {
     // Serialize the event to a memfd if it's too large to send inline.
     if event.len() > MAX_SMALL_EVENT_SIZE {
         return serialize_large_event(event);
@@ -477,7 +477,7 @@ fn serialize_event(event: OutgoingEvent<'_>) -> io::Result<(Vec<u8>, Vec<OsResou
 }
 
 #[cfg(target_os = "linux")]
-fn serialize_large_event(event: OutgoingEvent<'_>) -> io::Result<(Vec<u8>, Vec<OsResource>)> {
+fn serialize_large_event(event: OutgoingEvent<'_, '_>) -> io::Result<(Vec<u8>, Vec<OsResource>)> {
     let packet = protocol::PacketHeader {
         packet_type: protocol::PacketType::LARGE_EVENT,
         ..FromZeros::new_zeroed()
@@ -495,7 +495,7 @@ fn serialize_large_event(event: OutgoingEvent<'_>) -> io::Result<(Vec<u8>, Vec<O
 }
 
 #[cfg(not(target_os = "linux"))]
-fn serialize_large_event(_event: OutgoingEvent<'_>) -> io::Result<(Vec<u8>, Vec<OsResource>)> {
+fn serialize_large_event(_event: OutgoingEvent<'_, '_>) -> io::Result<(Vec<u8>, Vec<OsResource>)> {
     Err(io::Error::new(
         ErrorKind::Unsupported,
         "event too large for this OS",
@@ -1627,8 +1627,10 @@ mod tests {
         #[expect(unsafe_code)]
         fn raise_fd_limit() {
             const WANT: libc::rlim_t = 65536;
-            // SAFETY: `rlimit` is plain data; a zeroed value is valid.
-            let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
             // SAFETY: passing a valid pointer to an `rlimit`.
             if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
                 return;

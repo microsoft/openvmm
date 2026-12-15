@@ -655,10 +655,9 @@ impl RemoteNode {
                 None
             }
             RemoteNodeState::Failed => None,
-            RemoteNodeState::Active(conn) => Some((
-                conn.clone(),
-                OutgoingEvent::new(port_id, seq, event, self.clone()),
-            )),
+            RemoteNodeState::Active(conn) => {
+                Some((conn.clone(), OutgoingEvent::new(port_id, seq, event, self)))
+            }
         };
         // Send outside the lock, since the connection may log, and the log may
         // be sent back through this node.
@@ -1690,12 +1689,16 @@ enum NonMessageEvent {
 }
 
 /// An event to be sent to a remote node.
-pub struct OutgoingEvent<'a> {
+///
+/// `'r` is the lifetime of the borrow of the remote node, and `'m` is the
+/// lifetime of the message data. These are separate because [`Message`] is
+/// invariant in its lifetime.
+pub struct OutgoingEvent<'r, 'm> {
     port_id: PortId,
     seq: Seq,
-    event: EventAndEncoder<'a>,
+    event: EventAndEncoder<'m>,
     len: usize,
-    remote_node: Arc<RemoteNode>,
+    remote_node: &'r Arc<RemoteNode>,
 }
 
 enum EventAndEncoder<'a> {
@@ -1706,8 +1709,13 @@ enum EventAndEncoder<'a> {
     Other(NonMessageEvent),
 }
 
-impl<'a> OutgoingEvent<'a> {
-    fn new(port_id: PortId, seq: Seq, event: PortEvent<'a>, remote_node: Arc<RemoteNode>) -> Self {
+impl<'r, 'm> OutgoingEvent<'r, 'm> {
+    fn new(
+        port_id: PortId,
+        seq: Seq,
+        event: PortEvent<'m>,
+        remote_node: &'r Arc<RemoteNode>,
+    ) -> Self {
         let mut len = size_of::<protocol::Event>();
         let event = match event {
             PortEvent::Message { message, close } => {
@@ -1823,7 +1831,7 @@ impl<'a> OutgoingEvent<'a> {
                             message.encode_into(&mut message_buf, &mut resources);
                             for resource in resources {
                                 let data = match resource {
-                                    Resource::Port(port) => port.prepare_to_send(&self.remote_node),
+                                    Resource::Port(port) => port.prepare_to_send(self.remote_node),
                                     Resource::Os(r) => {
                                         os_resources.extend([r]);
                                         protocol::ResourceData::new_zeroed()
@@ -1844,7 +1852,7 @@ impl<'a> OutgoingEvent<'a> {
 
 /// Trait for sending events to a remote node.
 pub trait SendEvent: Send + Sync {
-    fn event(&self, event: OutgoingEvent<'_>);
+    fn event(&self, event: OutgoingEvent<'_, '_>);
 }
 
 /// Trait for establishing a connection to a remote node.
@@ -2544,7 +2552,7 @@ pub mod tests {
     }
 
     impl SendEvent for EventsFrom {
-        fn event(&self, event: OutgoingEvent<'_>) {
+        fn event(&self, event: OutgoingEvent<'_, '_>) {
             let mut buffer = Vec::with_capacity(event.len());
             let mut os_resources = Vec::new();
             event.write_to(&mut buffer, &mut os_resources);
@@ -2663,7 +2671,7 @@ pub mod tests {
         }
 
         impl SendEvent for ReentrantEventsFrom {
-            fn event(&self, event: OutgoingEvent<'_>) {
+            fn event(&self, event: OutgoingEvent<'_, '_>) {
                 if !self.reentered.swap(true, Ordering::SeqCst) {
                     // Neither the port nor the node may be locked while sending.
                     assert!(event.remote_node.state.try_write().is_some());
@@ -2738,7 +2746,7 @@ pub mod tests {
         }
 
         impl SendEvent for DisconnectingEventsFrom {
-            fn event(&self, event: OutgoingEvent<'_>) {
+            fn event(&self, event: OutgoingEvent<'_, '_>) {
                 self.handle.get().unwrap().disconnect();
                 let mut buffer = Vec::with_capacity(event.len());
                 event.write_to(&mut buffer, &mut Vec::new());

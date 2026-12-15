@@ -33,7 +33,9 @@ impl MemfdBuilder {
             ));
         }
         let len = (len + 4095) & !4095;
-        // SAFETY: calling as documented.
+        // SAFETY: the name is a valid NUL-terminated string, the flags are
+        // valid for `memfd_create`, and on success the new fd is owned by
+        // nothing else.
         let file = unsafe {
             let fd = libc::memfd_create(
                 c"mesh".as_ptr(),
@@ -79,7 +81,8 @@ impl MemfdBuilder {
         // Unmap first or the seal operation will fail.
         self.unmap();
         let file = self.file.take().unwrap();
-        // SAFETY: calling as documented.
+        // SAFETY: `file` is a valid fd, and `F_ADD_SEALS` takes an integer
+        // argument and does not access memory.
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, SEALS) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -174,5 +177,44 @@ impl Deref for SealedMemfd {
 impl Drop for SealedMemfd {
     fn drop(&mut self) {
         self.unmap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MemfdBuilder;
+    use super::SealedMemfd;
+    use test_with_tracing::test;
+
+    #[test]
+    fn zero_len_rejected() {
+        assert!(MemfdBuilder::new(0).is_err());
+    }
+
+    #[test]
+    fn write_seal_and_read_back() {
+        // Not page aligned, so the length is rounded up.
+        let mut builder = MemfdBuilder::new(5000).unwrap();
+        assert_eq!(builder.len(), 8192);
+        assert!(builder.iter().all(|&b| b == 0));
+        builder[..4].copy_from_slice(b"mesh");
+        builder[8191] = 0xaa;
+        let file = builder.seal().unwrap();
+
+        let sealed = SealedMemfd::new(file).unwrap();
+        assert_eq!(sealed.len(), 8192);
+        assert_eq!(&sealed[..4], b"mesh");
+        assert_eq!(sealed[8191], 0xaa);
+        assert!(sealed[4..8191].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn unsealed_rejected() {
+        // Drop the builder without sealing, but keep the file open by
+        // duplicating its fd first.
+        let builder = MemfdBuilder::new(4096).unwrap();
+        let file = builder.file.as_ref().unwrap().try_clone().unwrap();
+        drop(builder);
+        assert!(SealedMemfd::new(file).is_err());
     }
 }
