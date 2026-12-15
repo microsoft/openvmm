@@ -21,6 +21,7 @@ use crate::emuplat;
 use crate::partition::BindHvliteVp;
 use crate::partition::HvlitePartition;
 use crate::vmgs_non_volatile_store::HvLiteVmgsNonVolatileStore;
+use crate::worker::memory::BuiltMemory;
 use crate::worker::memory_layout::ACPI_HOTPLUG_MMIO_SIZE_PER_SLOT;
 use crate::worker::memory_layout::ChipsetMmioRanges;
 use crate::worker::memory_layout::MemoryLayoutInput;
@@ -59,10 +60,8 @@ use ide_resources::IdeDeviceConfig;
 use igvm::IgvmFile;
 use input_core::InputData;
 use input_core::MultiplexedInputHandle;
-use membacking::FileMappingMode;
 use membacking::GuestMemoryBuilder;
 use membacking::GuestMemoryManager;
-use membacking::Mappable;
 use membacking::SharedMemoryBacking;
 use memory_range::MemoryRange;
 use mesh::MeshPayload;
@@ -460,6 +459,8 @@ pub(crate) struct InitializedVm {
     gm: GuestMemory,
     cfg: Manifest,
     mem_layout: MemoryLayout,
+    ram_control: Option<super::memory::NumaRamControlResolver>,
+    ram_resize: Option<super::memory::RamResize>,
     resolved_pcie_root_complex_ranges: Vec<ResolvedPcieRootComplexRanges>,
     virtio_mmio_devices: Vec<VirtioMmioResource>,
     pcie_hotplug_mmio: Option<MemoryRange>,
@@ -901,6 +902,7 @@ struct LoadedVmInner {
     chipset_devices: ChipsetDevices,
     _vmtime: SpawnedUnit<VmTimeKeeper>,
     memory_manager: GuestMemoryManager,
+    ram_resize: Option<super::memory::RamResize>,
     gm: GuestMemory,
     vtl0_hvsock_relay: Option<HvsockRelay>,
     vtl2_hvsock_relay: Option<HvsockRelay>,
@@ -1132,12 +1134,10 @@ impl InitializedVm {
     {
         let acpi_hotplug_port_count =
             pcie_topology::acpi_hotplug_port_count(&cfg.pcie_root_complexes, &cfg.pcie_switches)?;
-        let node_mem_sizes: Vec<u64> = cfg
-            .numa
-            .nodes
-            .iter()
-            .map(|n| n.mem.as_ref().map_or(0, |m| m.mem_size))
-            .collect();
+        let ram_plan =
+            super::memory::prepare(&cfg.numa, &cfg.hypervisor, &cfg.load_mode, guest_ram)?;
+        let node_mem_sizes = ram_plan.boot_ram_sizes();
+        let hotplug_requests = ram_plan.hotplug_requests();
 
         let vmtime_keeper = VmTimeKeeper::new(&driver_source.simple(), VmTime::from_100ns(0));
         let vmtime_source = vmtime_keeper
@@ -1349,6 +1349,7 @@ impl InitializedVm {
             ram_start_address,
             vtl2_framebuffer_size,
             physical_address_size,
+            hotplug_ram: &hotplug_requests,
         })
         .context("invalid memory configuration")?;
         let mem_layout = resolved_layout.memory_layout;
@@ -1451,44 +1452,6 @@ impl InitializedVm {
             }
         }
 
-        // Build per-node RAM backing requests. Each NUMA node with memory
-        // gets its own backing (memfd), enabling per-node hugepage settings
-        // and host NUMA binding.
-        let num_nodes = cfg.numa.nodes.len();
-
-        // Group RAM ranges by vnode.
-        let mut ranges_by_node: Vec<Vec<MemoryRange>> = vec![Vec::new(); num_nodes];
-        for r in mem_layout.ram() {
-            ranges_by_node[r.vnode as usize].push(r.range);
-        }
-
-        // VTL2 memory goes on the first node with memory.
-        if let Some(vtl2_range) = mem_layout.vtl2_range() {
-            let first_mem_node = cfg
-                .numa
-                .nodes
-                .iter()
-                .position(|n| n.mem.is_some())
-                .unwrap_or(0);
-            ranges_by_node[first_mem_node].push(vtl2_range);
-        }
-
-        // A guest RAM source can only be applied to single-node
-        // configurations.
-        let nodes_with_ranges = ranges_by_node.iter().filter(|r| !r.is_empty()).count();
-        if guest_ram.is_some() && nodes_with_ranges > 1 {
-            anyhow::bail!("guest RAM source not supported with {nodes_with_ranges} memory nodes");
-        }
-        let mut existing_mappable = match guest_ram {
-            None => None,
-            Some(GuestRamSource::MapShared(fd)) => {
-                Some((Mappable::from(fd), FileMappingMode::Shared))
-            }
-            Some(GuestRamSource::MapPrivate(fd)) => {
-                Some((Mappable::from(fd), FileMappingMode::CopyOnWrite))
-            }
-        };
-
         let mut memory_builder = GuestMemoryBuilder::new();
         memory_builder = memory_builder
             .supports_locking(
@@ -1499,39 +1462,6 @@ impl InitializedVm {
             .x86_legacy_support(
                 matches!(cfg.load_mode, LoadMode::Pcat { .. }) || cfg.chipset.with_hyperv_vga,
             );
-
-        for (vnode, ranges) in ranges_by_node.into_iter().enumerate() {
-            if ranges.is_empty() {
-                continue;
-            }
-
-            let mem = cfg.numa.nodes[vnode]
-                .mem
-                .as_ref()
-                .with_context(|| format!("node {vnode} has RAM ranges but no memory config"))?;
-
-            if let Some(size) = mem.hugepage_size
-                && !mem.hugepages
-            {
-                anyhow::bail!("node {vnode}: hugepage_size={size} requires hugepages=on");
-            }
-
-            let mut backing = membacking::RamBackingRequest::new(ranges)
-                .prefetch(mem.prefetch_memory)
-                .private_memory(mem.private_memory)
-                .transparent_hugepages(mem.transparent_hugepages)
-                .host_numa_node(mem.host_numa_node);
-            if mem.hugepages {
-                backing = backing.hugepages(mem.hugepage_size);
-            }
-            if let Some((mappable, file_mapping_mode)) = existing_mappable.take() {
-                backing = backing
-                    .existing_mappable(mappable)
-                    .file_mapping_mode(file_mapping_mode);
-            }
-
-            memory_builder = memory_builder.add_backing(backing);
-        }
 
         #[cfg(all(windows, feature = "virt_whp"))]
         if !cfg.vpci_resources.is_empty() {
@@ -1552,15 +1482,13 @@ impl InitializedVm {
             _ => None,
         };
 
-        let max_addr = mem_layout
-            .end_of_layout()
-            .max(mem_layout.vtl2_range().map_or(0, |r| r.end()));
-
-        let mut memory_manager = memory_builder
-            .build(max_addr)
-            .await
-            .context("failed to build guest memory")?;
-
+        let BuiltMemory {
+            manager: mut memory_manager,
+            ram_control,
+            resize: ram_resize,
+        } = ram_plan
+            .build(memory_builder, &mem_layout, &driver_source.simple())
+            .await?;
         let gm = memory_manager
             .client()
             .guest_memory()
@@ -1635,6 +1563,8 @@ impl InitializedVm {
             gm,
             cfg,
             mem_layout,
+            ram_control,
+            ram_resize,
             resolved_pcie_root_complex_ranges,
             virtio_mmio_devices,
             pcie_hotplug_mmio: resolved_layout.pcie_hotplug_mmio,
@@ -1669,6 +1599,8 @@ impl InitializedVm {
             gm,
             cfg,
             mem_layout,
+            ram_control,
+            ram_resize,
             resolved_pcie_root_complex_ranges,
             virtio_mmio_devices,
             pcie_hotplug_mmio,
@@ -1683,6 +1615,10 @@ impl InitializedVm {
         } = self;
 
         let mut resolver = ResourceResolver::new();
+
+        if let Some(memory) = &ram_control {
+            resolver.add_async_resolver(memory.clone());
+        }
 
         // Expose the partition reference time source, if available.
         if cfg.hypervisor.with_hv {
@@ -1746,6 +1682,7 @@ impl InitializedVm {
             chipset_device_worker::resolver::RemoteChipsetDeviceResolver(
                 OpenVmmRemoteDynamicResolvers {
                     vmgs: vmgs_client.clone(),
+                    ram_control,
                 },
             ),
         );
@@ -3273,6 +3210,9 @@ impl InitializedVm {
             }
         }
 
+        if let Some(resize) = &ram_resize {
+            resize.validate_controllers().await?;
+        }
         let (chipset, devices) = chipset_builder.build()?;
         let (fatal_error_send, _fatal_error_recv) = mesh::channel();
         let chipset = vmm_core::vmotherboard_adapter::AdaptedChipset::new(
@@ -3350,6 +3290,7 @@ impl InitializedVm {
                 chipset_devices: devices,
                 _vmtime: vmtime,
                 memory_manager,
+                ram_resize,
                 gm,
                 vtl0_hvsock_relay,
                 vtl2_hvsock_relay,
@@ -4076,6 +4017,21 @@ impl LoadedVm {
                     VmRpc::Reset(rpc) => {
                         rpc.handle_failable(async |()| self.reset(true).await).await
                     }
+                    VmRpc::ResizeRam(rpc) => {
+                        rpc.handle_failable(async |(vnode, size)| {
+                            self.inner.ram_resize.as_ref()
+                                .context("VM has no dynamic-memory controller")?
+                                .resize(vnode, size).await
+                        }).await;
+                    }
+                    VmRpc::QueryMemory(rpc) => {
+                        rpc.handle_failable(async |()| {
+                            match &self.inner.ram_resize {
+                                Some(memory) => memory.query().await,
+                                None => Ok(super::memory::fixed_memory_state(&self.inner.numa_cfg)),
+                            }
+                        }).await;
+                    }
                     VmRpc::ClearHalt(rpc) => {
                         rpc.handle(async |()| self.inner.partition_unit.clear_halt().await)
                             .await
@@ -4730,6 +4686,12 @@ impl LoadedVm {
         let resume = self.pause().await;
 
         self.state_units.reset().await?;
+        super::memory::reset(
+            &self.inner.memory_manager,
+            self.inner.ram_resize.as_ref(),
+            self.inner.mem_layout.hotplug_ram(),
+        )
+        .await?;
         // TODO: _vmnic
         // TODO: gdb?
 
@@ -5026,6 +4988,7 @@ impl WatchdogCallback for WatchdogTimeout {
 #[derive(MeshPayload, Clone)]
 struct OpenVmmRemoteDynamicResolvers {
     vmgs: Option<vmgs_broker::VmgsClient>,
+    ram_control: Option<super::memory::NumaRamControlResolver>,
 }
 
 impl chipset_device_worker::RemoteDynamicResolvers for OpenVmmRemoteDynamicResolvers {
@@ -5037,6 +5000,9 @@ impl chipset_device_worker::RemoteDynamicResolvers for OpenVmmRemoteDynamicResol
     ) -> anyhow::Result<()> {
         if let Some(vmgs) = self.vmgs {
             resolver.add_resolver(vmgs);
+        }
+        if let Some(memory) = self.ram_control {
+            resolver.add_async_resolver(memory);
         }
         Ok(())
     }

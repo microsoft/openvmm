@@ -118,6 +118,7 @@
       - [virtio-9p]()
       - [virtio-net]()
       - [virtio-pmem]()
+      - [virtio-mem](./reference/devices/virtio/mem.md)
       - [virtio-rtc](./reference/devices/virtio/rtc.md)
   - [VMBus]()
       - [storvsp](./reference/devices/vmbus/storvsp.md)
