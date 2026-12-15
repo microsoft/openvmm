@@ -33,7 +33,6 @@ pub(super) fn prepare_snapshot_restore(
     let time_abi = microvm::TimeAbiRestoreOptions {
         cpu_profile: opt.microvm.cpu_profile.as_deref().unwrap_or("auto"),
         hooks: &hooks,
-        reference_time: opt.microvm.x_time_abi_reftime,
     };
     prepare_snapshot_restore_for_config(
         snapshot,

@@ -14,26 +14,24 @@ use virt::time_abi::HostTimeSample;
 use virt::time_abi::TimeAbiCode;
 use virt::time_abi::TimeAbiError;
 use virt::time_abi::TimeAbiTestHooks;
-use virt::time_abi::downtime::MAX_DOWNTIME_NS;
 
 /// The manifest's time contract, recorded at the capture anchor.
 ///
-/// A capture in the reference-time mode records `R_c`
-/// ([`Self::reference_time`]), which marks its contract, and 0 in the fields
-/// that only the raw-TSC mode uses: the TSC rate tolerance and the VM-time
-/// cut.
+/// A capture records `R_c` ([`Self::reference_time`]), and 0 in the fields
+/// that only the time ABI's former raw-TSC mode used: the TSC rate tolerance
+/// and the VM-time cut. A restore refuses a contract without `R_c`, which a
+/// raw-TSC capture recorded.
 #[derive(Clone, Debug, PartialEq, Eq, Protobuf)]
 #[mesh(package = "openvmm.snapshot")]
 pub struct SnapshotTimeContract {
     /// The time ABI version: 1.
     #[mesh(1)]
     pub time_abi_version: u32,
-    /// `F_s`, the declared TSC rate of the snapshot lineage, in Hz. In the
-    /// reference-time mode, the rate that the guest calibrated at its cold
-    /// boot, which serves diagnosis only.
+    /// `F_s`, the TSC rate of the snapshot lineage, in Hz: the rate that the
+    /// guest calibrated at its cold boot, which serves diagnosis only.
     #[mesh(2)]
     pub tsc_frequency_hz: u64,
-    /// The TSC rate tolerance: 250, or 0 in the reference-time mode.
+    /// The TSC rate tolerance of the former raw-TSC mode: 0.
     #[mesh(3)]
     pub tsc_tolerance_ppm: u32,
     /// `L_s`, the LAPIC timer rate, in Hz.
@@ -61,14 +59,13 @@ pub struct SnapshotTimeContract {
     /// The generation counter of the captured VM process.
     #[mesh(11)]
     pub capture_generation: u32,
-    /// The host monotonic interval from the saved VM-time cut to the capture
-    /// anchor, on the clock that the anchor samples, or 0 in the
-    /// reference-time mode, whose restore does not advance VM time.
+    /// The interval from the saved VM-time cut to the capture anchor, which
+    /// the former raw-TSC mode recorded: 0, since a restore does not advance
+    /// VM time.
     #[mesh(12)]
     pub vm_time_cut_to_anchor_ns: u64,
     /// `R_c`, the partition's reference time at the capture anchor, in 100 ns
-    /// units: present exactly in the contract of a capture in the time ABI's
-    /// reference-time mode.
+    /// units, which a capture in the former raw-TSC mode did not record.
     #[mesh(13)]
     pub reference_time: Option<u64>,
 }
@@ -103,24 +100,6 @@ impl SnapshotTimeContract {
                 })?,
             },
         })
-    }
-
-    /// Returns the interval by which VM time and the RTC must advance from
-    /// their saved cut to the destination restore anchor.
-    pub fn vm_time_downtime_ns(&self, anchor_downtime_ns: u64) -> Result<u64, TimeAbiError> {
-        let cut_to_anchor_ns = self.vm_time_cut_to_anchor_ns;
-        let downtime_ns = anchor_downtime_ns
-            .checked_add(cut_to_anchor_ns)
-            .filter(|value| *value <= MAX_DOWNTIME_NS)
-            .ok_or_else(|| {
-                TimeAbiError::new(
-                    TimeAbiCode::DowntimeExcessive,
-                    format!(
-                        "VM-time downtime {anchor_downtime_ns} + {cut_to_anchor_ns} ns exceeds {MAX_DOWNTIME_NS} ns"
-                    ),
-                )
-            })?;
-        Ok(downtime_ns)
     }
 }
 
@@ -276,12 +255,6 @@ pub struct TimeAbiParameters {
     pub generation: u32,
     /// The active test hooks.
     pub hooks: TimeAbiTestHooks,
-    /// Whether the microVM runs in the time ABI's reference-time mode, an
-    /// experimental opt-in: its partition has the Hyper-V guest interface
-    /// with the mode's partition profile, and the guest keeps time with the
-    /// Hyper-V reference TSC page. A restore in the mode needs a snapshot
-    /// that a capture in the mode took.
-    pub reference_time: bool,
 }
 
 #[cfg(test)]

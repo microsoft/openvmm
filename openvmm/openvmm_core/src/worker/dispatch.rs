@@ -965,12 +965,8 @@ struct LoadedVmInner {
     partition: Arc<dyn HvlitePartition>,
     chipset_devices: ChipsetDevices,
     _vmtime: SpawnedUnit<VmTimeKeeper>,
-    /// The time ABI state, when the partition uses the time ABI in its
-    /// raw-TSC mode.
-    #[cfg(guest_arch = "x86_64")]
-    time_abi: Option<time_abi::TimeAbiState>,
-    /// The reference-time state, when the partition uses the time ABI in its
-    /// reference-time mode.
+    /// The time ABI state, when the partition is a microVM with the time
+    /// ABI, which keeps time on the Hyper-V reference TSC page.
     #[cfg(guest_arch = "x86_64")]
     reference_time: Option<time_abi::ReferenceTimeState>,
     memory_manager: GuestMemoryManager,
@@ -1213,20 +1209,6 @@ impl InitializedVm {
             .map(|n| n.mem.as_ref().map_or(0, |m| m.mem_size))
             .collect();
 
-        // A time ABI snapshot records how long before the capture anchor VM
-        // time stopped, measured on the anchor's host monotonic clock.
-        #[cfg(guest_arch = "x86_64")]
-        let vmtime_keeper =
-            if cfg.machine_profile == MachineProfile::Microvm && cfg.microvm.time_abi.is_some() {
-                VmTimeKeeper::with_stop_clock(
-                    &driver_source.simple(),
-                    VmTime::from_100ns(0),
-                    time_abi::host_monotonic_ns,
-                )
-            } else {
-                VmTimeKeeper::new(&driver_source.simple(), VmTime::from_100ns(0))
-            };
-        #[cfg(not(guest_arch = "x86_64"))]
         let vmtime_keeper = VmTimeKeeper::new(&driver_source.simple(), VmTime::from_100ns(0));
         let vmtime_source = vmtime_keeper
             .builder()
@@ -1281,8 +1263,8 @@ impl InitializedVm {
                 )?,
             })
         } else if microvm::uses_reference_time(&cfg) {
-            // The time ABI's reference-time mode gives a microVM the Hyper-V
-            // guest interface, which the mode's partition profile restricts.
+            // The time ABI gives a microVM the Hyper-V guest interface, which
+            // its partition profile restricts.
             Some(virt::HvConfig {
                 allow_device_assignment: false,
                 vtl2: None,
@@ -1374,10 +1356,8 @@ impl InitializedVm {
                     cfg.microvm.restored_host_profile.as_ref(),
                     &parameters.hooks,
                 )?;
-                let (mode, time_abi_config, hypervisor_leaves) = time_abi::partition_mode(
-                    parameters.reference_time,
-                    processor_topology.vp_count(),
-                );
+                let (time_abi_config, hypervisor_leaves) =
+                    time_abi::partition_config(processor_topology.vp_count());
                 let effective_cpuid = Arc::new(virt::cpu_profile::cpuid::effective_cpuid(
                     &profile,
                     &processor_topology,
@@ -1387,7 +1367,6 @@ impl InitializedVm {
                     cpu_profile::cpu_profile_config(&profile, &effective_cpuid);
                 (
                     Some(time_abi::PartitionTimeAbi {
-                        mode,
                         profile,
                         effective_cpuid,
                     }),
@@ -2096,11 +2075,8 @@ impl InitializedVm {
             .unwrap();
 
         #[cfg(guest_arch = "x86_64")]
-        let mut reference_time = None;
-        #[cfg(guest_arch = "x86_64")]
-        let time_abi_state = match time_abi_partition {
+        let reference_time = match time_abi_partition {
             Some(time_abi::PartitionTimeAbi {
-                mode: time_abi::PartitionTimeMode::ReferenceTime,
                 profile,
                 effective_cpuid,
             }) => {
@@ -2152,86 +2128,7 @@ impl InitializedVm {
                         })
                         .unwrap(),
                 );
-                reference_time = Some(state);
-                None
-            }
-            Some(time_abi::PartitionTimeAbi {
-                mode: time_abi::PartitionTimeMode::RawTsc(msrs),
-                profile,
-                effective_cpuid,
-            }) => {
-                let parameters = cfg
-                    .microvm
-                    .time_abi
-                    .as_ref()
-                    .context("time ABI parameters are missing")?;
-                let hypervisor = &cfg.microvm.hypervisor_id;
-                let restore = snapshot_restore.time_abi.as_ref();
-                anyhow::ensure!(
-                    saved_state.is_some() == restore.is_some(),
-                    "a time ABI restore requires both the saved state and the time ABI restore inputs"
-                );
-                if let Some(input) = restore {
-                    anyhow::ensure!(
-                        input.cpu_profile.id == profile.id(),
-                        "the partition's CPU profile '{}' is not the snapshot's '{}'",
-                        profile.id(),
-                        input.cpu_profile.id
-                    );
-                }
-                cpu_profile::check_cpu_profile(
-                    partition.as_ref(),
-                    hypervisor,
-                    &profile,
-                    &effective_cpuid,
-                    restore.map(|input| &input.cpu_profile),
-                )?;
-                let report = time_abi::declare_rates(
-                    partition.as_ref(),
-                    &msrs,
-                    hypervisor,
-                    profile.id().to_owned(),
-                    restore.map(|input| virt::time_abi::DeclaredRates {
-                        tsc_hz: input.contract.tsc_frequency_hz,
-                        apic_hz: input.contract.apic_frequency_hz,
-                    }),
-                    &parameters.hooks,
-                )?;
-                // The portb device takes the host fields of its time samples
-                // from the clock, which pairs host UTC with the guest TSC
-                // through the offset that the VM measures at every start.
-                let clock = Arc::new(time_abi::TimeAbiClock::new(
-                    msrs.clone(),
-                    &report,
-                    &parameters.hooks,
-                ));
-                resolver.add_resolver(time_abi::TimeSampleSourceResolver(clock.clone()));
-                let guest_tsc_offset: time_abi::MeasureOffset = {
-                    let partition = partition.clone();
-                    let hypervisor = hypervisor.clone();
-                    Box::new(move || time_abi::guest_tsc_offset(partition.as_ref(), &hypervisor))
-                };
-                let unit = state_units
-                    .add(time_abi::TIME_ABI_UNIT)
-                    .spawn(driver_source.simple(), {
-                        let msrs = msrs.clone();
-                        let report = report.clone();
-                        move |recv| {
-                            state_unit::run_unit(time_abi::TimeAbiUnit { msrs, report }, recv)
-                        }
-                    })
-                    .unwrap();
-                Some(time_abi::TimeAbiState {
-                    _unit: unit,
-                    msrs,
-                    profile,
-                    effective_cpuid,
-                    report,
-                    clock,
-                    guest_tsc_offset,
-                    generation: parameters.generation,
-                    hooks: parameters.hooks.clone(),
-                })
+                Some(state)
             }
             None => {
                 anyhow::ensure!(
@@ -3718,8 +3615,6 @@ impl InitializedVm {
                 chipset_devices: devices,
                 _vmtime: vmtime,
                 #[cfg(guest_arch = "x86_64")]
-                time_abi: time_abi_state,
-                #[cfg(guest_arch = "x86_64")]
                 reference_time,
                 memory_manager,
                 gm,
@@ -4288,16 +4183,8 @@ impl LoadedVm {
         Ok(true)
     }
 
-    /// Starts the state units, first measuring the time ABI's guest TSC
-    /// offset, which must follow the TSC writes of a cold boot, a restore, or
-    /// a reset and precede any VP run.
+    /// Starts the state units.
     async fn start_units(&mut self) -> anyhow::Result<()> {
-        #[cfg(guest_arch = "x86_64")]
-        if let Some(time_abi) = &self.inner.time_abi {
-            time_abi
-                .measure_offset()
-                .context("failed to measure the guest TSC offset")?;
-        }
         self.state_units.start().await
     }
 

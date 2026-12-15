@@ -272,12 +272,11 @@ pub(super) fn validate_inventory(
 impl LoadedVm {
     /// Prepares to restore `saved_state` into the loaded VM: checks that a
     /// time ABI restore has partition state, and starts the profile span of
-    /// the restore. A raw-TSC restore drops the VPs' saved TSC values, which
-    /// its synchronized TSC set supersedes, and holds their LAPIC timers until
-    /// it advances them. A reference-time restore on a backend whose time runs
-    /// (KVM) does so too, since restarting reference time sets the TSCs; on one
-    /// whose time stands still, the saved state restores as it is, while time
-    /// is frozen.
+    /// the restore. On a backend whose time runs (KVM), a time ABI restore
+    /// drops the VPs' saved TSC values, which restarting reference time
+    /// supersedes, and holds their LAPIC timers until it sets them again; on
+    /// one whose time stands still, the saved state restores as it is, while
+    /// time is frozen.
     pub(super) async fn begin_snapshot_restore(
         &mut self,
         #[cfg_attr(not(guest_arch = "x86_64"), expect(unused_variables))] saved_state: &SavedState,
@@ -287,25 +286,19 @@ impl LoadedVm {
         {
             let time_abi_restore = self.snapshot_restore.time_abi.is_some();
             validate_snapshot_restore_partition_presence(saved_state, time_abi_restore)?;
-            if time_abi_restore {
-                let mode = if self.inner.reference_time.is_none() {
-                    Some(vmm_core::partition_unit::TimeAbiRestore::RawTsc)
-                } else if self
+            if time_abi_restore
+                && self
                     .inner
                     .partition
                     .reference_time()
                     .is_some_and(|backend| !backend.freezes_time())
-                {
-                    Some(vmm_core::partition_unit::TimeAbiRestore::ReferenceTime)
-                } else {
-                    None
-                };
-                if let Some(mode) = mode {
-                    self.inner
-                        .partition_unit
-                        .prepare_time_abi_restore(mode)
-                        .await;
-                }
+            {
+                self.inner
+                    .partition_unit
+                    .prepare_time_abi_restore(
+                        vmm_core::partition_unit::TimeAbiRestore::ReferenceTime,
+                    )
+                    .await;
             }
         }
         Ok(ProfileSpan::start())

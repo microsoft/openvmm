@@ -12,13 +12,8 @@ use virt::PartitionMemoryMapper;
 
 /// Backend partition operations required by the microVM lifecycle.
 pub trait MicrovmPartition: Send + Sync {
-    /// Returns the NVX time ABI primitives, if the partition was built with a
-    /// time ABI configuration in its raw-TSC mode.
-    #[cfg(guest_arch = "x86_64")]
-    fn time_abi(&self) -> Option<&dyn virt::time_abi::TimeAbiBackend>;
-
-    /// Returns the reference-time primitives, if the partition was built with
-    /// a time ABI configuration in its reference-time mode.
+    /// Returns the reference-time primitives of the NVX time ABI, if the
+    /// partition was built with a time ABI configuration.
     #[cfg(guest_arch = "x86_64")]
     fn reference_time(&self) -> Option<&dyn virt::time_abi::reftime::ReferenceTimeBackend>;
 
@@ -32,11 +27,6 @@ impl<T> MicrovmPartition for T
 where
     T: BasicPartitionStateAccess + ArchPartition + PartitionMemoryMapper + PartitionAccessState,
 {
-    #[cfg(guest_arch = "x86_64")]
-    fn time_abi(&self) -> Option<&dyn virt::time_abi::TimeAbiBackend> {
-        Partition::time_abi(self)
-    }
-
     #[cfg(guest_arch = "x86_64")]
     fn reference_time(&self) -> Option<&dyn virt::time_abi::reftime::ReferenceTimeBackend> {
         Partition::reference_time(self)

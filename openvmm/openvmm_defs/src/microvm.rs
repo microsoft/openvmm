@@ -2783,7 +2783,6 @@ mod tests {
             cpu_profile: "auto".to_owned(),
             generation: 0,
             hooks: Default::default(),
-            reference_time: false,
         });
         config.chipset = BaseChipsetManifest {
             with_generic_cmos_rtc: true,
@@ -2881,18 +2880,13 @@ mod tests {
         }
     }
 
-    /// A microVM in the time ABI's reference-time mode takes its Hyper-V
-    /// guest interface from the time ABI, so it refuses every other Hyper-V
-    /// configuration, as any microVM does.
+    /// A microVM takes its Hyper-V guest interface from the time ABI, whose
+    /// partition profile restricts it, so it refuses every other Hyper-V
+    /// configuration.
     #[test]
-    fn reference_time_microvms_refuse_other_hyperv_configurations() {
-        let reference_time = || {
-            let mut config = valid_microvm_config();
-            config.microvm.time_abi.as_mut().unwrap().reference_time = true;
-            config
-        };
-        validate_machine_config(&reference_time(), Some("kvm")).unwrap();
-        let mut config = reference_time();
+    fn microvms_refuse_other_hyperv_configurations() {
+        validate_machine_config(&valid_microvm_config(), Some("kvm")).unwrap();
+        let mut config = valid_microvm_config();
         config.hypervisor.with_hv = true;
         assert_eq!(
             validate_machine_config(&config, Some("kvm"))

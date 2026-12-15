@@ -493,8 +493,8 @@ MSRs (field 1), reference time (field 2), and the reference TSC page MSR (field
 3), each where the partition models Hyper-V.
 
 Field 4, `reference_tsc_sequence`, holds the sequence number of the reference
-TSC page, which the hypervisor keeps, for a partition in the time ABI's
-reference-time mode on MSHV or WHP: the register `ReferenceTscSequence`,
+TSC page, which the hypervisor keeps, for a microVM partition on MSHV or WHP,
+whose guest keeps time on the page: the register `ReferenceTscSequence`,
 `0x0009001A` on MSHV and `0x501A` on WHP. A guest reads the page between two
 reads of the sequence number, and retries when they differ, so a capture that
 stops a VP between them needs a restore that leaves the page with another
@@ -506,10 +506,10 @@ the new partition's page can reach the saved sequence number again, and the VP
 combines the page's contents from both sides of the capture. KVM keeps the page
 in guest RAM, which the snapshot holds, and increments the sequence number that
 it finds there when it rewrites the page, so a KVM partition has no such
-element. Only a snapshot of the reference-time mode holds it, and an OpenVMM
-without the mode refuses such a snapshot's time contract before it reads the
-saved state (see
-[The reference-time mode](../user_guide/openvmm/snapshots.md#the-reference-time-mode)).
+element. Only a microVM snapshot holds it, and an OpenVMM whose time ABI
+predates reference time refuses such a snapshot's time contract before it
+reads the saved state (see
+[Time and CPU compatibility](../user_guide/openvmm/snapshots.md#time-and-cpu-compatibility)).
 
 ## Extending the format
 

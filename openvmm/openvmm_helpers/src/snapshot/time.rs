@@ -18,7 +18,6 @@ use virt::time_abi::TIME_ABI_VERSION;
 use virt::time_abi::TimeAbiCode;
 use virt::time_abi::TimeAbiError;
 use virt::time_abi::TimeAbiTestHooks;
-use virt::time_abi::downtime::select_downtime;
 use virt::time_abi::downtime::select_reference_downtime;
 use virt::time_abi::rate;
 
@@ -37,9 +36,10 @@ fn identity(bytes: &[u8], description: &str) -> Result<[u8; 16], TimeAbiError> {
 
 /// Validates a snapshot's time contract before a restore relies on it.
 ///
-/// The contract of a capture in the reference-time mode, which records `R_c`,
-/// holds 0 in the fields that only the raw-TSC mode uses: the TSC rate
-/// tolerance and the VM-time cut.
+/// The contract records `R_c`, the partition's reference time at the capture
+/// anchor, and 0 in the fields that only the time ABI's former raw-TSC mode
+/// used: the TSC rate tolerance and the VM-time cut. A contract without `R_c`
+/// is a raw-TSC capture's, which no restore accepts.
 pub fn validate_time_contract(contract: &SnapshotTimeContract) -> Result<(), TimeAbiError> {
     let SnapshotTimeContract {
         time_abi_version,
@@ -61,14 +61,15 @@ pub fn validate_time_contract(contract: &SnapshotTimeContract) -> Result<(), Tim
             "time ABI version {time_abi_version} is not {TIME_ABI_VERSION}"
         )));
     }
-    let tolerance_ppm = if reference_time.is_some() {
-        0
-    } else {
-        rate::TSC_TOLERANCE_PPM
-    };
-    if *tsc_tolerance_ppm != tolerance_ppm {
+    if reference_time.is_none() {
+        return Err(manifest_error(
+            "the snapshot was captured in the time ABI's raw-TSC mode, which this OpenVMM no \
+             longer restores; recapture it",
+        ));
+    }
+    if *tsc_tolerance_ppm != 0 {
         return Err(manifest_error(format!(
-            "TSC tolerance {tsc_tolerance_ppm} ppm is not {tolerance_ppm}"
+            "TSC tolerance {tsc_tolerance_ppm} ppm is not 0"
         )));
     }
     rate::check_plausible_tsc_hz(*tsc_frequency_hz)
@@ -85,14 +86,10 @@ pub fn validate_time_contract(contract: &SnapshotTimeContract) -> Result<(), Tim
     }
     identity(host_id, "host identity")?;
     identity(host_boot_id, "host boot identity")?;
-    if reference_time.is_some() {
-        if *vm_time_cut_to_anchor_ns != 0 {
-            return Err(manifest_error(format!(
-                "the reference-time mode's VM-time cut is {vm_time_cut_to_anchor_ns} ns, not 0"
-            )));
-        }
-    } else {
-        contract.vm_time_downtime_ns(0)?;
+    if *vm_time_cut_to_anchor_ns != 0 {
+        return Err(manifest_error(format!(
+            "the VM-time cut is {vm_time_cut_to_anchor_ns} ns, not 0"
+        )));
     }
     if *capture_generation == u32::MAX {
         return Err(TimeAbiError::new(
@@ -191,14 +188,10 @@ pub struct TimeAbiRestorePreflight {
 }
 
 /// Runs the time ABI's restore preflight on a machine contract: it
-/// checks the time ABI records, the backend, the time ABI's mode, the CPU
-/// profile and host CPU generation, and the downtime against the destination
-/// host's identity and clocks.
-///
-/// A restore in the reference-time mode (`reference_time`) needs a snapshot
-/// that a capture in the mode took, and a restore in the raw-TSC mode one
-/// that a capture in that mode took (`E_MANIFEST_TIME`). Its downtime has no
-/// bounds.
+/// checks the time ABI records, the backend, the CPU profile and host CPU
+/// generation, and measures the downtime against the destination host's
+/// identity and clocks, without bounds, since a restore moves no clock that
+/// the VMM keeps by it.
 ///
 /// The snapshot's profile must be pinned in this OpenVMM with the same
 /// digest, and the embedded document must be the pinned profile's canonical
@@ -208,11 +201,9 @@ pub struct TimeAbiRestorePreflight {
 /// document is decoded and checked against the recorded digest instead
 /// (`E_PROFILE_DIGEST`). `host` must be in the profile's generation. The
 /// worker recomputes the effective CPUID and compares it with the record.
-#[expect(clippy::too_many_arguments)]
 pub fn preflight_time_abi_restore(
     contract: &SnapshotMachineContract,
     hypervisor: &str,
-    reference_time: bool,
     requested_cpu_profile: &str,
     host: Option<cpu_profile::HostCpuSignature>,
     destination: &HostIdentity,
@@ -231,21 +222,6 @@ pub fn preflight_time_abi_restore(
                 contract.source_hypervisor
             ),
         ));
-    }
-    let mode = |reference_time: bool| {
-        if reference_time {
-            "reference-time"
-        } else {
-            "raw-TSC"
-        }
-    };
-    if time.reference_time.is_some() != reference_time {
-        return Err(manifest_error(format!(
-            "the snapshot was captured in the time ABI's {} mode and cannot be restored in its \
-             {} mode",
-            mode(time.reference_time.is_some()),
-            mode(reference_time)
-        )));
     }
     let host_profile = cpu_profile::is_host_profile_id(&record.id);
     if requested_cpu_profile != cpu_profile::AUTO
@@ -290,13 +266,7 @@ pub fn preflight_time_abi_restore(
         cpu_profile::check_generation(profile, &host)?;
     }
     let capture = capture_record(time)?;
-    let downtime = if reference_time {
-        select_reference_downtime(&capture, destination, now, hooks).downtime
-    } else {
-        let downtime = select_downtime(&capture, destination, now, hooks)?;
-        time.vm_time_downtime_ns(downtime.nanos)?;
-        downtime
-    };
+    let downtime = select_reference_downtime(&capture, destination, now, hooks).downtime;
     Ok(TimeAbiRestorePreflight {
         capture,
         downtime,
@@ -329,7 +299,7 @@ pub(super) mod tests {
         SnapshotTimeContract {
             time_abi_version: TIME_ABI_VERSION,
             tsc_frequency_hz: 2_100_000_000,
-            tsc_tolerance_ppm: 250,
+            tsc_tolerance_ppm: 0,
             apic_frequency_hz: rate::LAPIC_HZ_HYPERV,
             capture_tsc: 12_345_678,
             capture_utc_ns: 1_700_000_000_000_000_000,
@@ -338,18 +308,8 @@ pub(super) mod tests {
             host_id: vec![1; 16],
             host_boot_id: vec![2; 16],
             capture_generation: 3,
-            vm_time_cut_to_anchor_ns: 200,
-            reference_time: None,
-        }
-    }
-
-    /// Returns the time contract of a capture in the reference-time mode.
-    pub(in crate::snapshot) fn test_reference_time_contract() -> SnapshotTimeContract {
-        SnapshotTimeContract {
-            tsc_tolerance_ppm: 0,
             vm_time_cut_to_anchor_ns: 0,
             reference_time: Some(987_654_321),
-            ..test_time_contract()
         }
     }
 
@@ -439,11 +399,18 @@ pub(super) mod tests {
     #[test]
     fn time_contract_rules() {
         validate_time_contract(&test_time_contract()).unwrap();
-        let mutations: [(fn(&mut SnapshotTimeContract), TimeAbiCode); 9] = [
+        let mutations: [(fn(&mut SnapshotTimeContract), TimeAbiCode); 11] = [
             // A snapshot of any other time ABI version must be recaptured.
             (|c| c.time_abi_version = 0, TimeAbiCode::ManifestTime),
             (|c| c.time_abi_version = 2, TimeAbiCode::ManifestTime),
-            (|c| c.tsc_tolerance_ppm = 251, TimeAbiCode::ManifestTime),
+            // A raw-TSC capture records no R_c, and the raw-TSC mode's TSC
+            // rate tolerance and VM-time cut.
+            (|c| c.reference_time = None, TimeAbiCode::ManifestTime),
+            (|c| c.tsc_tolerance_ppm = 250, TimeAbiCode::ManifestTime),
+            (
+                |c| c.vm_time_cut_to_anchor_ns = 200,
+                TimeAbiCode::ManifestTime,
+            ),
             (|c| c.tsc_frequency_hz = 100, TimeAbiCode::ManifestTime),
             (
                 |c| c.apic_frequency_hz = 100_000_000,
@@ -474,72 +441,6 @@ pub(super) mod tests {
                 "{contract:?}"
             );
         }
-    }
-
-    // Test: Validate the time contract of a capture in the reference-time
-    //       mode, which records R_c, then ones that hold a raw-TSC field, and
-    //       a raw-TSC contract without the TSC rate tolerance.
-    // Expected: A reference-time contract holds 0 in the TSC rate tolerance
-    //       and the VM-time cut; one that holds either, and a raw-TSC one
-    //       without its tolerance, fails with E_MANIFEST_TIME.
-    #[test]
-    fn reference_time_contract_rules() {
-        validate_time_contract(&test_reference_time_contract()).unwrap();
-        let mutations: [fn(&mut SnapshotTimeContract); 3] = [
-            |c| c.tsc_tolerance_ppm = 250,
-            |c| c.vm_time_cut_to_anchor_ns = 200,
-            |c| c.reference_time = None,
-        ];
-        for mutate in mutations {
-            let mut contract = test_reference_time_contract();
-            mutate(&mut contract);
-            assert_eq!(
-                code(validate_time_contract(&contract)),
-                TimeAbiCode::ManifestTime,
-                "{contract:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn vm_time_downtime_starts_at_the_saved_cut() {
-        use virt::time_abi::downtime::MAX_DOWNTIME_NS;
-
-        let contract = test_time_contract();
-        assert_eq!(contract.vm_time_downtime_ns(1_000).unwrap(), 1_200);
-
-        // D + Q is bounded inclusively, like D, and a sum beyond 64 bits is
-        // excessive too.
-        let cut = contract.vm_time_cut_to_anchor_ns;
-        assert_eq!(
-            contract.vm_time_downtime_ns(MAX_DOWNTIME_NS - cut).unwrap(),
-            MAX_DOWNTIME_NS
-        );
-        for anchor_downtime_ns in [MAX_DOWNTIME_NS - cut + 1, MAX_DOWNTIME_NS, u64::MAX] {
-            assert_eq!(
-                contract
-                    .vm_time_downtime_ns(anchor_downtime_ns)
-                    .unwrap_err()
-                    .code,
-                TimeAbiCode::DowntimeExcessive,
-                "{anchor_downtime_ns}"
-            );
-        }
-
-        // Q alone may reach the bound, which leaves no room for D.
-        let mut longest = contract.clone();
-        longest.vm_time_cut_to_anchor_ns = MAX_DOWNTIME_NS;
-        validate_time_contract(&longest).unwrap();
-        assert_eq!(
-            longest.vm_time_downtime_ns(1).unwrap_err().code,
-            TimeAbiCode::DowntimeExcessive
-        );
-        let mut excessive = contract;
-        excessive.vm_time_cut_to_anchor_ns = MAX_DOWNTIME_NS + 1;
-        assert_eq!(
-            code(validate_time_contract(&excessive)),
-            TimeAbiCode::DowntimeExcessive
-        );
     }
 
     #[test]
@@ -703,15 +604,9 @@ pub(super) mod tests {
         now: &HostTimeSample,
         hooks: &TimeAbiTestHooks,
     ) -> Result<TimeAbiRestorePreflight, TimeAbiError> {
-        // The restore runs in the mode of the snapshot's capture.
-        let reference_time = contract
-            .time
-            .as_ref()
-            .is_some_and(|time| time.reference_time.is_some());
         preflight_time_abi_restore(
             contract,
             hypervisor,
-            reference_time,
             requested,
             signature
                 .map(|signature| cpu_profile::HostCpuSignature::new(*b"GenuineIntel", signature)),
@@ -721,46 +616,34 @@ pub(super) mod tests {
         )
     }
 
-    // Test: Restore a raw-TSC snapshot in the reference-time mode, and a
-    //       reference-time snapshot in the raw-TSC mode.
-    // Expected: Each fails with E_MANIFEST_TIME, naming both modes.
+    // Test: Restore a snapshot that a capture in the time ABI's raw-TSC mode
+    //       took, which recorded no R_c.
+    // Expected: It fails with E_MANIFEST_TIME, naming the raw-TSC mode.
     #[test]
-    fn restore_preflight_refuses_another_mode() {
-        let (contract, destination, now) = test_restore();
-        let mut reference_time = contract.clone();
-        reference_time.time = Some(test_reference_time_contract());
-        for (contract, restore_in_reference_time) in [(&contract, true), (&reference_time, false)] {
-            let error = preflight_time_abi_restore(
-                contract,
-                "whp",
-                restore_in_reference_time,
-                "auto",
-                Some(cpu_profile::HostCpuSignature::new(
-                    *b"GenuineIntel",
-                    TEST_SIGNATURE,
-                )),
-                &destination,
-                &now,
-                &TimeAbiTestHooks::default(),
-            )
-            .unwrap_err();
-            assert_eq!(error.code, TimeAbiCode::ManifestTime);
-            assert!(
-                error.message.contains("raw-TSC") && error.message.contains("reference-time"),
-                "{}",
-                error.message
-            );
-        }
+    fn restore_preflight_refuses_a_raw_tsc_snapshot() {
+        let (mut contract, destination, now) = test_restore();
+        contract.time.as_mut().unwrap().reference_time = None;
+        let error = preflight(
+            &contract,
+            "whp",
+            "auto",
+            Some(TEST_SIGNATURE),
+            &destination,
+            &now,
+            &TimeAbiTestHooks::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, TimeAbiCode::ManifestTime);
+        assert!(error.message.contains("raw-TSC"), "{}", error.message);
     }
 
-    // Test: Restore a reference-time snapshot where host time moved back
-    //       since its capture, and with a downtime beyond 365 days.
+    // Test: Restore a snapshot where host time moved back since its capture,
+    //       and with a downtime beyond 365 days.
     // Expected: Both restore: the first with a downtime of 0, the second with
-    //       the whole downtime, since the mode bounds neither.
+    //       the whole downtime, since a restore bounds neither.
     #[test]
-    fn reference_time_restore_preflight_has_no_downtime_bounds() {
-        let (mut contract, destination, now) = test_restore();
-        contract.time = Some(test_reference_time_contract());
+    fn restore_preflight_has_no_downtime_bounds() {
+        let (contract, destination, now) = test_restore();
         let restore = |now: &HostTimeSample, hooks: &TimeAbiTestHooks| {
             preflight(
                 &contract,
@@ -934,70 +817,10 @@ pub(super) mod tests {
             TimeAbiCode::GenerationExhausted
         );
 
-        let rollback = HostTimeSample {
-            utc_ns: now.utc_ns,
-            monotonic_ns: now.monotonic_ns - 10_000_000_000,
-        };
-        assert_eq!(
-            fail(&contract, "whp", "auto", host, &rollback, &hooks),
-            TimeAbiCode::DowntimeNegative
-        );
-        let excessive = TimeAbiTestHooks {
-            downtime_add_s: virt::time_abi::downtime::MAX_DOWNTIME_NS / 1_000_000_000,
-            ..Default::default()
-        };
-        assert_eq!(
-            fail(&contract, "whp", "auto", host, &now, &excessive),
-            TimeAbiCode::DowntimeExcessive
-        );
         // `--cpu-profile host` names no pinned profile.
         assert_eq!(
             fail(&contract, "whp", cpu_profile::HOST, host, &now, &hooks),
             TimeAbiCode::ProfileUnknown
-        );
-    }
-
-    #[test]
-    fn restore_preflight_bounds_the_anchor_and_vm_time_downtimes() {
-        use virt::time_abi::downtime::MAX_DOWNTIME_NS;
-
-        // The destination sample is 5 s after the anchor on the same host
-        // boot, so this hook makes D exactly 365 days.
-        let (contract, destination, now) = test_restore();
-        let boundary = TimeAbiTestHooks {
-            downtime_add_s: MAX_DOWNTIME_NS / 1_000_000_000 - 5,
-            ..Default::default()
-        };
-        let restore = |contract: &SnapshotMachineContract, hooks: &TimeAbiTestHooks| {
-            preflight(
-                contract,
-                "whp",
-                "auto",
-                Some(TEST_SIGNATURE),
-                &destination,
-                &now,
-                hooks,
-            )
-        };
-        let mut uncut = contract.clone();
-        uncut.time.as_mut().unwrap().vm_time_cut_to_anchor_ns = 0;
-        assert_eq!(
-            restore(&uncut, &boundary).unwrap().downtime.nanos,
-            MAX_DOWNTIME_NS
-        );
-        // The test snapshot's VM time stopped 200 ns before its anchor, so the
-        // same D would advance VM time beyond the bound.
-        assert_eq!(
-            restore(&contract, &boundary).unwrap_err().code,
-            TimeAbiCode::DowntimeExcessive
-        );
-        let beyond = TimeAbiTestHooks {
-            downtime_add_s: boundary.downtime_add_s + 1,
-            ..Default::default()
-        };
-        assert_eq!(
-            restore(&uncut, &beyond).unwrap_err().code,
-            TimeAbiCode::DowntimeExcessive
         );
     }
 

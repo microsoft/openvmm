@@ -2,9 +2,8 @@
 // Licensed under the MIT License.
 
 //! The time ABI verification mode for host qualification
-//! (`--x-time-abi-verify`), in the raw-TSC or, with `--x-time-abi-reftime`,
-//! the reference-time mode: the VM worker builds the microVM partition and
-//! runs the mode's preflight, and the controller prints one
+//! (`--x-time-abi-verify`): the VM worker builds the microVM partition and
+//! runs the time ABI's preflight, and the controller prints one
 //! `NVX-TIME-ABI-VERIFY:` line and exits without running the guest.
 
 use anyhow::Context;
@@ -73,30 +72,21 @@ fn report_field(node: &inspect::Node, name: &str) -> anyhow::Result<String> {
 }
 
 /// Formats the line of a passed verification from the worker's `time-abi`
-/// inspect node, whose `mode` selects its fields: the reference-time mode
-/// reports the CPU profile and the rates, and the raw-TSC mode reports the
-/// declared and native rates and how the backend routes the identity MSRs
-/// and sets the TSCs.
+/// inspect node: the time ABI's mode, which is reference time, the CPU
+/// profile, and the rates.
 fn success_line(hypervisor: &str, node: &inspect::Node) -> anyhow::Result<String> {
     let field = |name: &str| report_field(node, name);
-    match field("mode")?.as_str() {
-        "reference-time" => Ok(format!(
-            "{PREFIX} v=1 status=ok backend={hypervisor} mode=reference-time cpu_profile={} tsc_hz={} lapic_hz={}",
-            field("cpu_profile")?,
-            field("tsc_hz")?,
-            field("apic_hz")?,
-        )),
-        "raw-tsc" => Ok(format!(
-            "{PREFIX} v=1 status=ok backend={hypervisor} cpu_profile={} tsc_hz={} native_tsc_hz={} lapic_hz={} msr_route={} sync={}",
-            field("cpu_profile")?,
-            field("tsc_hz")?,
-            field("native_tsc_hz")?,
-            field("apic_hz")?,
-            field("msr_route")?,
-            field("sync")?,
-        )),
-        mode => anyhow::bail!("the time ABI report has an unknown mode '{mode}'"),
-    }
+    let mode = field("mode")?;
+    anyhow::ensure!(
+        mode == "reference-time",
+        "the time ABI report has an unknown mode '{mode}'"
+    );
+    Ok(format!(
+        "{PREFIX} v=1 status=ok backend={hypervisor} mode=reference-time cpu_profile={} tsc_hz={} lapic_hz={}",
+        field("cpu_profile")?,
+        field("tsc_hz")?,
+        field("apic_hz")?,
+    ))
 }
 
 /// Formats the line of a failed verification: the stable time ABI code in
@@ -136,7 +126,7 @@ pub(crate) fn fatal_error_message(err: &anyhow::Error) -> String {
     }
 }
 
-/// Returns the first bracketed stable code, such as `E_TSC_SYNC_UNSUPPORTED`
+/// Returns the first bracketed stable code, such as `E_REFTIME_UNSUPPORTED`
 /// or `E_PORT_FORWARD_BIND`, in an error chain.
 fn stable_code(detail: &str) -> Option<&str> {
     let mut rest = detail;
@@ -171,32 +161,6 @@ mod tests {
     #[test]
     fn success_line_reports_the_preflight() {
         let node = inspect::Node::Dir(vec![
-            entry("mode", "raw-tsc".to_owned()),
-            entry("tsc_hz", 2_100_000_000_u64),
-            entry("apic_hz", 200_000_000_u64),
-            entry("tsc_invariant_control", 0_u64),
-            entry("hypervisor", "mshv".to_owned()),
-            entry("cpu_profile", "intel.skylake-sp.v1".to_owned()),
-            entry("msr_route", "ExitToVmm".to_owned()),
-            entry("sync", "FrozenWrite".to_owned()),
-            entry("native_tsc_hz", 2_100_000_000_u64),
-        ]);
-        assert_eq!(
-            success_line("mshv", &node).unwrap(),
-            "NVX-TIME-ABI-VERIFY: v=1 status=ok backend=mshv cpu_profile=intel.skylake-sp.v1 tsc_hz=2100000000 native_tsc_hz=2100000000 lapic_hz=200000000 msr_route=ExitToVmm sync=FrozenWrite"
-        );
-        let inspect::Node::Dir(mut entries) = node else {
-            unreachable!()
-        };
-        entries.retain(|entry| entry.name != "sync");
-        let err = success_line("mshv", &inspect::Node::Dir(entries)).unwrap_err();
-        assert!(err.to_string().contains("'sync'"), "{err}");
-        assert!(success_line("mshv", &inspect::Node::Unevaluated).is_err());
-    }
-
-    #[test]
-    fn success_line_reports_the_reference_time_preflight() {
-        let node = inspect::Node::Dir(vec![
             entry("mode", "reference-time".to_owned()),
             entry("hypervisor", "kvm".to_owned()),
             entry("cpu_profile", "amd.genoa.v1".to_owned()),
@@ -208,9 +172,19 @@ mod tests {
             success_line("kvm", &node).unwrap(),
             "NVX-TIME-ABI-VERIFY: v=1 status=ok backend=kvm mode=reference-time cpu_profile=amd.genoa.v1 tsc_hz=2596151000 lapic_hz=1000000000"
         );
-        let unknown = inspect::Node::Dir(vec![entry("mode", "other".to_owned())]);
-        let err = success_line("kvm", &unknown).unwrap_err();
-        assert!(err.to_string().contains("'other'"), "{err}");
+        let inspect::Node::Dir(mut entries) = node else {
+            unreachable!()
+        };
+        entries.retain(|entry| entry.name != "apic_hz");
+        let err = success_line("kvm", &inspect::Node::Dir(entries)).unwrap_err();
+        assert!(err.to_string().contains("'apic_hz'"), "{err}");
+        assert!(success_line("kvm", &inspect::Node::Unevaluated).is_err());
+        // The raw-TSC mode's report is no longer one.
+        for mode in ["raw-tsc", "other"] {
+            let unknown = inspect::Node::Dir(vec![entry("mode", mode.to_owned())]);
+            let err = success_line("kvm", &unknown).unwrap_err();
+            assert!(err.to_string().contains(&format!("'{mode}'")), "{err}");
+        }
         let modeless = inspect::Node::Dir(vec![entry("tsc_hz", 1_u64)]);
         let err = success_line("kvm", &modeless).unwrap_err();
         assert!(err.to_string().contains("'mode'"), "{err}");
@@ -218,11 +192,11 @@ mod tests {
 
     #[test]
     fn failure_line_carries_the_code_and_escaped_detail() {
-        let err = anyhow::anyhow!("[E_TSC_SYNC_UNSUPPORTED] no \"sync\"\nset")
+        let err = anyhow::anyhow!("[E_REFTIME_UNSUPPORTED] no \"reference\"\ntime")
             .context("failed to launch vm worker");
         assert_eq!(
             failure_line("kvm", &err),
-            "NVX-TIME-ABI-VERIFY: v=1 status=fail backend=kvm code=E_TSC_SYNC_UNSUPPORTED detail=\"failed to launch vm worker: [E_TSC_SYNC_UNSUPPORTED] no \\\"sync\\\" set\""
+            "NVX-TIME-ABI-VERIFY: v=1 status=fail backend=kvm code=E_REFTIME_UNSUPPORTED detail=\"failed to launch vm worker: [E_REFTIME_UNSUPPORTED] no \\\"reference\\\" time\""
         );
         let err = anyhow::anyhow!("kvm device unavailable [E_lower] x");
         assert!(failure_line("kvm", &err).contains(" code=none "));
@@ -235,17 +209,17 @@ mod tests {
         // `{err:?}` appends a backtrace when RUST_BACKTRACE or
         // RUST_LIB_BACKTRACE enables capture, so compare whole messages with
         // the same rendering and leading lines with literals.
-        let err = anyhow::anyhow!("[E_TSC_SYNC_UNSUPPORTED] no synchronized set")
+        let err = anyhow::anyhow!("[E_REFTIME_CLOCK_UNSTABLE] no stable clock")
             .context("failed to create the partition")
             .context("failed to launch vm worker");
         let message = fatal_error_message(&err);
         assert_eq!(
             message,
-            format!("fatal error: [E_TSC_SYNC_UNSUPPORTED] {err:?}")
+            format!("fatal error: [E_REFTIME_CLOCK_UNSTABLE] {err:?}")
         );
         assert_eq!(
             message.lines().next(),
-            Some("fatal error: [E_TSC_SYNC_UNSUPPORTED] failed to launch vm worker")
+            Some("fatal error: [E_REFTIME_CLOCK_UNSTABLE] failed to launch vm worker")
         );
 
         let err = anyhow::anyhow!("[E_TEST_HOOK] unknown hook");

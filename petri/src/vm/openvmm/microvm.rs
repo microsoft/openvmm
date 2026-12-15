@@ -161,7 +161,6 @@ pub(super) async fn microvm_config(
             cpu_profile: cold_boot_cpu_profile(openvmm, firmware).await.to_owned(),
             generation: 0,
             hooks: Default::default(),
-            reference_time: false,
         })
     } else {
         None
