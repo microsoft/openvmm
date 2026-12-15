@@ -1009,6 +1009,7 @@ async fn virtio_fs_dax_overlapping_mappings(
                             fs: VirtioFsBackend::SectionFs {
                                 root_path: dir_path,
                             },
+                            num_request_queues: None,
                         }
                         .into_resource(),
                     )

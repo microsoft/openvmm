@@ -651,37 +651,22 @@ impl SparseMapping {
         if len == 0 {
             return Ok(());
         }
-        let is_cow = is_copy_on_write_protection(protection);
-        // Hold the lock across the change for copy-on-write so a concurrent
-        // unmap cannot split a view that is becoming copy-on-write. For non-CoW
-        // protections, record `protection_modified` before releasing the lock
-        // so concurrent raises (e.g. soft large pages) don't serialize
-        // `VirtualProtectEx` across separate views.
+        // Hold the lock across the change so a concurrent unmap/map cannot
+        // split or restore a view whose protection is changing, and only
+        // update metadata if `VirtualProtectEx` succeeds.
         let mut mappings = self.mappings.lock();
+        // SAFETY: `validate_offset_len` confirmed the range lies within the
+        // reservation.
+        unsafe {
+            virtual_protect(
+                self.process.as_ref(),
+                self.address.wrapping_add(offset),
+                len,
+                protection,
+            )?;
+        }
         mappings.mark_protection_modified(offset, end, protection);
-        if !is_cow {
-            drop(mappings);
-            // SAFETY: `validate_offset_len` confirmed the range lies within the
-            // reservation.
-            unsafe {
-                virtual_protect(
-                    self.process.as_ref(),
-                    self.address.wrapping_add(offset),
-                    len,
-                    protection,
-                )?;
-            }
-        } else {
-            // SAFETY: `validate_offset_len` confirmed the range lies within the
-            // reservation.
-            unsafe {
-                virtual_protect(
-                    self.process.as_ref(),
-                    self.address.wrapping_add(offset),
-                    len,
-                    protection,
-                )?;
-            }
+        if is_copy_on_write_protection(protection) {
             mappings.mark_copy_on_write(offset, end);
         }
         Ok(())

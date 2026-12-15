@@ -798,6 +798,31 @@ mod tests {
         mapping.unmap(0, 3 * page_size).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn test_failed_protect_does_not_block_split_or_overlap() {
+        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(3 * page_size).unwrap();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        temp.as_file().set_len(3 * page_size as u64).unwrap();
+        let ro_file = std::fs::File::open(temp.path()).unwrap();
+        let ro_mappable = new_mappable_from_file(&ro_file, false, false).unwrap();
+
+        mapping
+            .map_file(0, 3 * page_size, &ro_mappable, 0, false)
+            .unwrap();
+        // Raising a read-only section to read-write fails and must not mark
+        // the view as having modified protections.
+        mapping.protect(0, page_size, PAGE_READWRITE).unwrap_err();
+
+        mapping.unmap(page_size, page_size).unwrap();
+        mapping
+            .map_file(0, page_size, &ro_mappable, 0, false)
+            .unwrap();
+    }
+
     #[test]
     fn test_decommit_zeros_pages() {
         let page_size = SparseMapping::page_size();
