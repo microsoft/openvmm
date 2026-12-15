@@ -22,8 +22,7 @@ describes the source definitions.
 * `--max-processors <COUNT>`: Opt in to CPU hot-add/remove with a fixed maximum
   topology (1 <= processors <= maximum <= 256; MSHV's maximum is 255).
   Omit it for static CPUs. Requires a supported x86-64 KVM/MSHV Linux guest.
-  See [CPU Hotplug](cpu_hotplug.md) for firmware and guest prerequisites,
-  guest coordination, resource behavior, and console/RPC examples.
+  See [CPU Hotplug](cpu_hotplug.md) for usage and requirements.
 * `--memory <SPEC>`: Configure guest RAM. Defaults to `size=1G`.
   `SPEC` can be a size-only shorthand, such as `--memory 4G`, or a
   comma-separated key/value list:
