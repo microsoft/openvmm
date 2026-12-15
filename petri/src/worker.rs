@@ -185,6 +185,14 @@ impl Worker {
         inspection.results()
     }
 
+    pub(crate) async fn inspect_update(
+        &self,
+        path: &str,
+        value: &str,
+    ) -> anyhow::Result<inspect::Value> {
+        Ok(inspect::update(path, value, &self.handle).await?)
+    }
+
     pub(crate) async fn shutdown(mut self) -> anyhow::Result<()> {
         self.handle.stop();
         self.handle.join().await?;
