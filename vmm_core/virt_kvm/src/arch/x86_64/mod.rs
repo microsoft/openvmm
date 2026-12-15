@@ -626,6 +626,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             memory_backing_mode,
             ram_ranges,
             hv1_enabled: self.config.hv_config.is_some(),
+            cpu_hotplug: config.cpu_hotplug,
             gm: config.guest_memory.clone(),
             bsp_cpuid: kvm_cpuid_entries(
                 &cpuid,
@@ -962,12 +963,14 @@ impl virt::BindProcessor for KvmProcessorBinder {
                 ),
                 (hvdef::HV_X64_MSR_SCONTROL, 1),
             ])?;
-            // KVM caches SINT acknowledgement routes when the routing table is
-            // installed, before an on-demand VP exists or has its final index.
-            self.partition
-                .gsi_routing
-                .lock()
-                .update_routes(&self.partition.kvm);
+            if self.partition.cpu_hotplug {
+                // On-demand VPs can be absent or have a temporary index when
+                // routes are installed. Static VPs already have dense indices.
+                self.partition
+                    .gsi_routing
+                    .lock()
+                    .update_routes(&self.partition.kvm);
+            }
         }
 
         // Unlike the Microsoft hypervisor, KVM allows this MSR to be

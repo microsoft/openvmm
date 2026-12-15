@@ -155,6 +155,8 @@ struct KvmPartitionInner {
     #[inspect(iter_by_index)]
     ram_ranges: Vec<MemoryRange>,
     hv1_enabled: bool,
+    #[cfg(guest_arch = "x86_64")]
+    cpu_hotplug: bool,
     gm: GuestMemory,
     #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
