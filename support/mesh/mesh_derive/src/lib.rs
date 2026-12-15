@@ -501,11 +501,18 @@ fn derive_transparent_struct(
     let this = quote! { #this_ident #ty_generics };
 
     Ok(quote! {
-        // SAFETY: the type has only one field, so it can be encoded/decoded
-        // just by encoding/decoding the struct. And the offset is correct.
+        // SAFETY: the type has only one field, of type `Inner` at `OFFSET`, so
+        // it is fully initialized when that field is. The closure below fails
+        // to compile if the type is `repr(packed)` such that the field
+        // may be misaligned.
         unsafe impl #impl_generics #protobuf_mod::transparent::Transparent for #this #where_clause {
             type Inner = #inner_type;
-            const OFFSET: usize = ::core::mem::offset_of!(#this, #inner_field);
+            const OFFSET: usize = {
+                let _ = |this: &Self| {
+                    let Self { #inner_field: _field } = this;
+                };
+                ::core::mem::offset_of!(#this, #inner_field)
+            };
         }
 
         impl #impl_generics #protobuf_mod::DefaultEncoding for #this #where_clause {
@@ -602,18 +609,55 @@ fn derive_struct(
         .iter()
         .map(|field| &field.field_encoding_type)
         .collect::<Vec<_>>();
+    let field_bindings = (0..field_data.len())
+        .map(|i| format_ident!("_f{}", i))
+        .collect::<Vec<_>>();
+    let field_names = field_names.collect::<Vec<_>>();
 
+    // The generated unsafe impls rely on the following, which are verified at
+    // compile time by the closure in `OFFSETS`, by exhaustively destructuring a
+    // `&Self` and checking the type of each field reference:
+    //
+    // * the listed fields are all of `Self`'s fields (relevant with
+    //   `impl_for`, where the fields are declared on a different type);
+    // * each field's actual type matches the type the encoders and decoders
+    //   are instantiated for (also relevant with `impl_for`); and
+    // * each field is suitably aligned, i.e. the type is not `repr(packed)`
+    //   with a field that may be misaligned (error E0793).
+    //
+    // The type check deliberately avoids coercion sites so that, e.g., deref
+    // coercion cannot make mismatched types compile.
     Ok(quote! {
+        // SAFETY: all fields are listed with their `offset_of!` offsets, and
+        // the closure verifies that the list is complete and that the fields
+        // are aligned.
         unsafe impl #message_impl_generics #protobuf_mod::table::StructMetadata for #this #message_where_clause {
             const NUMBERS: &'static [u32] = &[#(#field_numbers,)*];
-            const OFFSETS: &'static [usize] = &[#(::core::mem::offset_of!(Self, #field_names),)*];
+            const OFFSETS: &'static [usize] = {
+                let _ = |this: &Self| {
+                    fn field_type<T: ?Sized>(_: &T) -> ::core::marker::PhantomData<T> {
+                        ::core::marker::PhantomData
+                    }
+                    let Self { #(#field_names: #field_bindings,)* } = this;
+                    #(
+                        let #field_bindings = field_type(#field_bindings);
+                        let _: ::core::marker::PhantomData<#field_types> = #field_bindings;
+                    )*
+                };
+                &[#(::core::mem::offset_of!(Self, #field_names),)*]
+            };
         }
 
+        // SAFETY: there is one encoder per field, in order, each for the
+        // field's type (verified in `StructMetadata` above).
         unsafe impl #encode_impl_generics #protobuf_mod::table::encode::StructEncodeMetadata<#resource_type> for #this #encode_where_clause {
             const ENCODERS: &'static [#protobuf_mod::table::encode::ErasedEncoderEntry] =
                 &[#(<#field_encodings as #protobuf_mod::FieldEncode<#field_types, #resource_type>>::ENTRY.erase(),)*];
         }
 
+        // SAFETY: there is one decoder per field, in order, each for the
+        // field's type (verified in `StructMetadata` above). The derived type
+        // is valid once all its fields are initialized.
         unsafe impl #decode_impl_generics #protobuf_mod::table::decode::StructDecodeMetadata<'encoding, #resource_type> for #this #decode_where_clause {
             const DECODERS: &'static [#protobuf_mod::table::decode::ErasedDecoderEntry] =
                 &[#(<#field_encodings as #protobuf_mod::FieldDecode<'encoding, #field_types, #resource_type>>::ENTRY.erase(),)*];
@@ -841,7 +885,11 @@ fn derive_enum(
                         Some(#variant_destructured) => {
                             let p = #field_ident as *mut #field_type;
                             item.forget();
-                            // SAFETY: the inner field is valid.
+                            // SAFETY: `p` points to the initialized, aligned
+                            // field of the enum in `item`'s storage, which is
+                            // not accessed through `item` again until `v`'s
+                            // value has been taken. `item` no longer owns the
+                            // value, so `v` is its sole owner.
                             unsafe { #protobuf_mod::inplace::InplaceOption::new_init_unchecked(&mut *p.cast::<::core::mem::MaybeUninit::<#field_type>>()) }
                         }
                         _ => {
@@ -861,12 +909,20 @@ fn derive_enum(
                             } else {
                                 ::core::mem::size_of::<Self>() - ::core::mem::size_of::<#field_type>()
                             };
-                            // SAFETY: the offset is in bounds and the storage is unaliased.
-                            #protobuf_mod::inplace::InplaceOption::uninit(unsafe { &mut *item.as_mut_ptr().byte_add(offset).cast() })
+                            // SAFETY: `offset + size_of::<field>()` is at most
+                            // `size_of::<Self>()`, so the range is within
+                            // `item`'s storage, which is uninitialized,
+                            // exclusively borrowed, and not accessed through
+                            // `item` again until `v`'s value has been taken.
+                            // `offset` is a multiple of the field's alignment,
+                            // since both sizes are multiples of it (the enum's
+                            // alignment is at least the field's).
+                            #protobuf_mod::inplace::InplaceOption::uninit(unsafe { &mut *item.as_mut_ptr().byte_add(offset).cast::<::core::mem::MaybeUninit::<#field_type>>() })
                         }
                     };
                     <#field_encoding as #protobuf_mod::FieldDecode<_, _>>::read_field_in_sequence(&mut v, field)?;
                     let #field_ident = v.take().unwrap();
+                    ::core::mem::drop(v);
                     item.set(#variant_destructured);
                 }
             });
@@ -902,9 +958,8 @@ fn derive_enum(
                 #variant_destructured_ref => {
                     const NUMBERS: &[u32] = &[#(#field_number,)*];
                     let entries = const { &[#(<#field_encoding as #protobuf_mod::FieldEncode<#field_types, #resource_type>>::ENTRY.erase(),)*] };
-                    // SAFETY: the fields are in the same object as `self`, at or
-                    // after its start.
-                    let offsets = &[#(unsafe { ::core::ptr::from_ref(#field_idents).byte_offset_from_unsigned(&self) },)*];
+                    // The fields are within `self`, so these do not underflow.
+                    let offsets = &[#(::core::ptr::from_ref(#field_idents).addr() - ::core::ptr::from_ref(&self).addr(),)*];
                     writer.field(#variant_index).sequence().field().message(|message| {
                         // SAFETY: the encoders and offsets are correct for this enum variant.
                         unsafe {
@@ -924,9 +979,8 @@ fn derive_enum(
                 &mut #variant_destructured_ref => {
                     const NUMBERS: &[u32] = &[#(#field_number,)*];
                     let entries = const { &[#(<#field_encoding as #protobuf_mod::FieldEncode<#field_types, #resource_type>>::ENTRY.erase(),)*] };
-                    // SAFETY: the fields are in the same object as `self`, at or
-                    // after its start.
-                    let offsets = &[#(unsafe { ::core::ptr::from_ref(#field_idents).byte_offset_from_unsigned(self) },)*];
+                    // The fields are within `*self`, so these do not underflow.
+                    let offsets = &[#(::core::ptr::from_ref(#field_idents).addr() - ::core::ptr::from_ref::<Self>(self).addr(),)*];
                     sizer.field(#variant_index).sequence().field().message(|message| {
                         // SAFETY: the encoders and offsets are correct for this enum variant.
                         unsafe {
@@ -948,7 +1002,11 @@ fn derive_enum(
                     let mut tuple: ::core::mem::MaybeUninit<#tuple> = match item.take() {
                         Some(#variant_destructured) => {
                             init = true;
-                            ::core::mem::MaybeUninit::new((#(#field_idents,)*))
+                            // Bind the tuple before wrapping it so that its
+                            // type must exactly match the decoders' types (no
+                            // coercion), which matters for `impl_for`.
+                            let fields = (#(#field_idents,)*);
+                            ::core::mem::MaybeUninit::new(fields)
                         }
                         _ => ::core::mem::MaybeUninit::uninit(),
                     };
