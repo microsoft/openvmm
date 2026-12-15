@@ -341,9 +341,8 @@ pub struct Flags {
     pub ipmi_enabled: bool,
     pub tpm_large_buffers_enabled: bool,
     pub hv_disabled: bool,
-    pub external_processor_namespace: bool,
 
-    #[bits(27)]
+    #[bits(28)]
     _reserved: u64,
 }
 

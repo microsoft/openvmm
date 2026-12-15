@@ -4,13 +4,11 @@ CPU hotplug adds and removes CPUs from a running x86-64 Linux VM on KVM or MSHV.
 
 ## Requirements
 
-- A non-isolated VM with an IOAPIC, one NUMA node, and SMT and VTL2 disabled.
-- For UEFI boot, mu_msvm firmware interface 2.2 or a later 2.x minor, with external
-  CPU namespace support.
+- A non-isolated Linux direct-boot VM with an IOAPIC, one NUMA node, and SMT,
+  VTL2 and VMBus disabled. UEFI boot and VMBus are not yet supported.
 - On MSHV, a host driver with partition scrub (`MSHV_SCRUB_PARTITION`) support.
 - On KVM with Hyper-V enlightenments, host support for direct synthetic timers.
-- Guest CPU-hotplug support. VMBus also needs guest support for newly present CPUs
-  and channel retargeting. Nested MSHV with VMBus is not supported.
+- Guest CPU-hotplug support.
 
 ## Usage
 

@@ -164,8 +164,8 @@ pub struct Options {
     pub processors: u32,
     /// maximum processor identities for runtime allocation
     ///
-    /// Requires a supported x86 KVM/MSHV Linux guest. UEFI and VMBus need
-    /// compatible firmware and guest support; see the CPU Hotplug guide.
+    /// Requires a supported x86 KVM/MSHV Linux direct-boot guest without
+    /// VMBus; see the CPU Hotplug guide.
     #[clap(long, value_name = "COUNT")]
     pub max_processors: Option<u32>,
 

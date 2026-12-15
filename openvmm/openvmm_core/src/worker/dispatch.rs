@@ -1289,12 +1289,14 @@ impl InitializedVm {
                 "CPU hotplug is not supported by this hypervisor, host, or architecture"
             );
             anyhow::ensure!(
-                matches!(
-                    &cfg.load_mode,
-                    LoadMode::Linux { .. } | LoadMode::Uefi { .. }
-                ) && cfg.hypervisor.with_isolation.is_none()
+                matches!(&cfg.load_mode, LoadMode::Linux { .. })
+                    && cfg.hypervisor.with_isolation.is_none()
                     && cfg.hypervisor.with_vtl2.is_none(),
-                "CPU hotplug requires non-isolated Linux direct boot or UEFI without VTL2"
+                "CPU hotplug requires non-isolated Linux direct boot without VTL2; UEFI is not yet supported"
+            );
+            anyhow::ensure!(
+                cfg.vmbus.is_none(),
+                "CPU hotplug is not yet supported with VMBus"
             );
             anyhow::ensure!(
                 cfg.numa.nodes.len() == 1 && cfg.processor_topology.enable_smt != Some(true),

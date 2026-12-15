@@ -39,10 +39,6 @@ pub enum Error {
     PcieAcpi(#[source] vmm_core::acpi_builder::PcieAcpiBuildError),
     #[error("SMBIOS field `{0}` cannot be configured on UEFI boot")]
     UnsupportedSmbiosField(&'static str),
-    #[error(
-        "UEFI CPU hotplug requires firmware interface 2.2 with external processor namespace support"
-    )]
-    CpuHotplugFirmware,
     #[cfg(guest_arch = "aarch64")]
     #[error("UEFI boot with GICv2 is not supported")]
     GicV2NotSupported,
@@ -147,18 +143,6 @@ fn check_timer_interface(image: &[u8]) -> Result<(), Error> {
 const FIRMWARE_INTERFACE_MINIMUM_MAJOR: u16 = 1;
 const FIRMWARE_INTERFACE_MAXIMUM_MAJOR: u16 = 2;
 const FIRMWARE_INTERFACE_MINIMUM_MINOR: u16 = 0;
-
-fn check_cpu_hotplug_firmware(image: &[u8]) -> Result<(), Error> {
-    let supported = loader::uefi::firmware_version::find_in_firmware_image(image)
-        .map_err(Error::FirmwareVersion)?
-        .is_some_and(|version| {
-            version.interface_version_major == 2 && version.interface_version_minor >= 2
-        });
-    if !supported {
-        return Err(Error::CpuHotplugFirmware);
-    }
-    Ok(())
-}
 
 fn firmware_interface_is_compatible(major: u16, minor: u16) -> bool {
     (FIRMWARE_INTERFACE_MINIMUM_MAJOR..=FIRMWARE_INTERFACE_MAXIMUM_MAJOR).contains(&major)
@@ -292,9 +276,6 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     if timer.is_some() {
         check_timer_interface(image)?;
     }
-    if settings.cpu_hotplug_boot_count.is_some() {
-        check_cpu_hotplug_firmware(image)?;
-    }
 
     let mut entropy = [0; 64];
     getrandom::fill(&mut entropy).expect("rng failure");
@@ -346,8 +327,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         .with_pci_resources_pre_assigned(true)
         .with_force_dma_bounce_enabled(settings.force_dma_bounce)
         .with_hv_disabled(!settings.hv)
-        .with_disable_sha1_pcr(settings.disable_sha1_pcr)
-        .with_external_processor_namespace(settings.cpu_hotplug_boot_count.is_some());
+        .with_disable_sha1_pcr(settings.disable_sha1_pcr);
 
     let mut cfg = config::Blob::new();
     cfg.add(&config::BiosInformation {
@@ -773,19 +753,6 @@ mod tests {
         assert!(firmware_interface_is_compatible(2, u16::MAX));
         assert!(!firmware_interface_is_compatible(3, 0));
         assert!(!firmware_interface_is_compatible(u16::MAX, 0));
-    }
-
-    #[test]
-    fn cpu_hotplug_requires_external_processor_namespace_firmware() {
-        for interface in [None, Some((1, 1)), Some((2, 0)), Some((2, 1))] {
-            assert!(matches!(
-                check_cpu_hotplug_firmware(&firmware_image(interface)),
-                Err(Error::CpuHotplugFirmware)
-            ));
-        }
-        for interface in [(2, 2), (2, 3)] {
-            check_cpu_hotplug_firmware(&firmware_image(Some(interface))).unwrap();
-        }
     }
 
     #[test]
