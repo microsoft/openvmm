@@ -16,6 +16,9 @@ use virt::Processor as _;
 use virt::ProtoPartition as _;
 use virt::ResetPartition as _;
 use virt::VpIndex;
+use virt::X86Partition as _;
+use virt::irqcon::ApicInterrupt;
+use virt::irqcon::DeliveryMode;
 use virt::state::StateElement as _;
 use virt::vp;
 use virt::vp::AccessVpState as _;
@@ -103,7 +106,13 @@ enum TscAdmission {
 
 fn nested_tsc_supported() -> bool {
     let probe = || -> anyhow::Result<bool> {
-        Ok(kvm::Kvm::new()?.check_extension(kvm::KVM_CAP_NESTED_STATE)? > 0)
+        let kvm = kvm::Kvm::new()?;
+        // Partition creation also requires guest VMX or SVM support.
+        let guest_vmx_or_svm = kvm.supported_cpuid()?.iter().any(|leaf| {
+            (leaf.function == 1 && leaf.ecx & (1 << 5) != 0)
+                || (leaf.function == 0x8000_0001 && leaf.ecx & (1 << 2) != 0)
+        });
+        Ok(guest_vmx_or_svm && kvm.check_extension(kvm::KVM_CAP_NESTED_STATE)? > 0)
     };
     stable_tsc_supported() && probe().unwrap_or(true)
 }
@@ -157,6 +166,11 @@ async fn tsc_hotplug(
         state.commit()?;
         anyhow::ensure!(state.activity()? == activity, "activity seed was not applied");
     }
+    // A SIPI sent to the absent AP must not start it after re-admission.
+    partition.request_apic_interrupt(
+        Vtl::Vtl0,
+        ApicInterrupt::new(DeliveryMode::SIPI, topology.vp_arch(VpIndex::new(1)).apic_id, 0x10),
+    );
     match admission {
         TscAdmission::Readd | TscAdmission::NestedReadd => {}
         TscAdmission::AfterReset => bsp.reset()?,
@@ -297,6 +311,8 @@ async fn hotplug_rebind_resets_state(
             state.set_debug_regs(&debug)?;
             let mut activity = state.activity()?;
             activity.mp_state = vp::MpState::Running;
+            activity.nmi_pending = true;
+            activity.interrupt_shadow = true;
             state.set_activity(&activity)?;
             state.set_xcr(&vp::Xcr0 {
                 value: XsaveFeatures::LEGACY.into_bits(),
@@ -321,10 +337,7 @@ async fn hotplug_rebind_resets_state(
             state.commit()?;
             anyhow::ensure!(state.registers()?.rip == registers.rip, "RIP seed was not applied");
             anyhow::ensure!(state.debug_regs()? == debug, "debug-register seed was not applied");
-            anyhow::ensure!(
-                state.activity()?.mp_state == vp::MpState::Running,
-                "running-state seed was not applied"
-            );
+            anyhow::ensure!(state.activity()? == activity, "activity seed was not applied");
             anyhow::ensure!(state.xcr()?.value == 3, "XCR0 seed was not applied");
             anyhow::ensure!(state.xsave()? == xsave, "XSAVE seed was not applied");
             anyhow::ensure!(state.synic_msrs()? == synic, "SynIC seed was not applied");

@@ -1105,6 +1105,11 @@ impl virt::BindProcessor for KvmProcessorBinder {
             vp.kvm
                 .reset_nested_state(self.partition.caps.vendor.is_intel_compatible())?;
         }
+        if self.initialized {
+            // Reading the MP state consumes INIT/SIPI sent while the AP was
+            // absent; KVM's register and APIC setters leave them pending.
+            vp.kvm.get_mp_state()?;
+        }
 
         // 1. Reset the APIC state to clear the directed EOI bit, which is
         //    set by KVM by default but our IO-APIC does not support.

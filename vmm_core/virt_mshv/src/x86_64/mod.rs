@@ -965,6 +965,11 @@ impl virt::BindProcessor for MshvProcessorBinder {
                 // The guest must leave VMX/SVM during cooperative offlining.
                 // Re-admission uses INIT; whole-VM reset still uses scrub.
                 virt::x86::vp::x86_init(&mut &mut this, &inner.vp_info)?;
+                // INIT keeps pending NMI and interrupt shadow; a re-added
+                // processor must start without them.
+                let activity =
+                    virt::x86::vp::Activity::at_reset(&this.partition.caps, &inner.vp_info);
+                (&mut this).set_activity(&activity)?;
             } else {
                 (&mut this)
                     .reset_all(&inner.vp_info)
