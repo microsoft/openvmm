@@ -528,7 +528,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
             max_cq_mod_ctx = max_vf_resources.max_cq_mod_ctx,
             max_mod_cq = max_vf_resources.max_mod_cq,
             max_msix = max_vf_resources.max_msix,
-            hwc_max_cq_id = max_cq_id,
+            max_cq_id = max_cq_id,
             "Max VF resources"
         );
 
