@@ -88,8 +88,14 @@ impl<T> Decoded<T> {
     }
 
     /// Returns the allocation as a byte slice.
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        // SAFETY: ptr is non-null and points to `len` bytes owned by self.
+    ///
+    /// # Safety
+    ///
+    /// Every byte in the allocation, including any padding or unused space,
+    /// must be initialized.
+    pub(crate) unsafe fn as_bytes(&self) -> &[u8] {
+        // SAFETY: ptr is non-null and points to `len` bytes owned by self,
+        // all initialized per the caller's contract.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<u8>(), self.len as usize) }
     }
 }

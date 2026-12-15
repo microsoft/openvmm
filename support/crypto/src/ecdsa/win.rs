@@ -15,7 +15,6 @@ use crate::win::encode_object;
 use std::sync::LazyLock;
 use windows::Win32::Foundation::STATUS_INVALID_SIGNATURE;
 use windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE;
-use windows::Win32::Security::Cryptography::BCRYPT_ECCKEY_BLOB;
 use windows::Win32::Security::Cryptography::BCRYPT_ECCPUBLIC_BLOB;
 use windows::Win32::Security::Cryptography::BCRYPT_ECDSA_P384_ALGORITHM;
 use windows::Win32::Security::Cryptography::BCRYPT_ECDSA_PUBLIC_P384_MAGIC;
@@ -43,7 +42,16 @@ use windows::Win32::Security::Cryptography::X509_OBJECT_IDENTIFIER;
 use windows::Win32::Security::Cryptography::X509_PUBLIC_KEY_INFO;
 use windows::Win32::Security::Cryptography::szOID_ECC_CURVE_P384;
 use windows::Win32::Security::Cryptography::szOID_ECC_PUBLIC_KEY;
+use zerocopy::Immutable;
 use zerocopy::IntoBytes;
+
+/// Native-endian header of a `BCRYPT_ECCKEY_BLOB`.
+#[repr(C)]
+#[derive(IntoBytes, Immutable)]
+struct EccKeyBlobHeader {
+    magic: u32,
+    key_size: u32,
+}
 
 static ECDSA_P384: LazyLock<Result<AlgHandle, EcdsaError>> = LazyLock::new(|| {
     let mut handle = BCRYPT_ALG_HANDLE::default();
@@ -260,15 +268,13 @@ impl EcdsaPublicKeyInner {
             return Err(invalid_err("unexpected EC public key coordinate lengths"));
         }
 
-        // BCRYPT_ECCKEY_BLOB consists of two native-endian u32 fields: dwMagic
-        // and cbKey.
-        let header: [u32; 2] = [
-            match curve {
+        let header = EccKeyBlobHeader {
+            magic: match curve {
                 EcdsaCurve::P384 => BCRYPT_ECDSA_PUBLIC_P384_MAGIC,
             },
-            key_size as u32,
-        ];
-        let mut blob = Vec::with_capacity(size_of::<BCRYPT_ECCKEY_BLOB>() + key_size * 2);
+            key_size: key_size as u32,
+        };
+        let mut blob = Vec::with_capacity(size_of::<EccKeyBlobHeader>() + key_size * 2);
         blob.extend_from_slice(header.as_bytes());
         blob.extend_from_slice(&public_key.qx);
         blob.extend_from_slice(&public_key.qy);
@@ -427,7 +433,7 @@ impl EcdsaPublicKeyInner {
         .map_err(|e| err(e, "exporting the public key"))?;
 
         // BCrypt ECC public blob layout: BCRYPT_ECCKEY_BLOB header + X + Y
-        let header_size = size_of::<BCRYPT_ECCKEY_BLOB>();
+        let header_size = size_of::<EccKeyBlobHeader>();
         let key_size = self.curve.key_size();
 
         Ok(EcdsaPublicKeyComponents {

@@ -64,7 +64,7 @@ fn last_err(op: &'static str) -> X509Error {
 ///
 /// Invariant: `.0` is a certificate context from
 /// `CertCreateCertificateContext` owned by this value.
-pub(crate) struct CertContext(pub(crate) NonNull<CERT_CONTEXT>);
+pub(crate) struct CertContext(NonNull<CERT_CONTEXT>);
 
 // SAFETY: certificate contexts are reference-counted, thread-safe objects that
 // are not tied to the thread that created them.
@@ -563,7 +563,7 @@ impl X509CertificateInner {
                 )
             }
             super::X509KeyPair::Ecdsa(key) => (
-                key.0.as_pub().0.to_public_key_info()?,
+                key.0.as_pub().to_public_key_info()?,
                 szOID_ECDSA_SHA384,
                 Vec::new(),
             ),

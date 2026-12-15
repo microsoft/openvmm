@@ -38,7 +38,10 @@ use windows::Win32::Security::Cryptography::PKCS_PRIVATE_KEY_INFO;
 use windows::Win32::Security::Cryptography::szOID_RSA_RSA;
 #[cfg(any(test, feature = "export_private"))]
 use windows::core::PSTR;
+use zerocopy::FromBytes;
+use zerocopy::Immutable;
 use zerocopy::IntoBytes;
+use zerocopy::KnownLayout;
 
 fn err(err: windows_result::Error, op: &'static str) -> RsaError {
     RsaError(crate::BackendError::Windows(err, op))
@@ -54,6 +57,46 @@ pub(crate) struct RsaKeyPairInner(pub(crate) KeyHandle);
 
 #[repr(transparent)]
 pub(crate) struct RsaPublicKeyInner(pub(crate) KeyHandle);
+
+/// Native-endian header of a `BCRYPT_RSAKEY_BLOB`.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+struct RsaKeyBlobHeader {
+    magic: u32,
+    bit_length: u32,
+    public_exponent_size: u32,
+    modulus_size: u32,
+    prime1_size: u32,
+    prime2_size: u32,
+}
+
+/// Padding structures whose algorithm identifiers are static strings.
+enum SignaturePadding {
+    Pkcs1(BCRYPT_PKCS1_PADDING_INFO),
+    Pss(BCRYPT_PSS_PADDING_INFO),
+}
+
+impl SignaturePadding {
+    fn pkcs1(hash: HashAlgorithm) -> Self {
+        Self::Pkcs1(BCRYPT_PKCS1_PADDING_INFO {
+            pszAlgId: hash.bcrypt_alg_id(),
+        })
+    }
+
+    fn pss(hash: HashAlgorithm) -> Self {
+        Self::Pss(BCRYPT_PSS_PADDING_INFO {
+            pszAlgId: hash.bcrypt_alg_id(),
+            cbSalt: hash.output_size() as u32,
+        })
+    }
+
+    fn as_bcrypt(&self) -> (*const c_void, BCRYPT_FLAGS) {
+        match self {
+            Self::Pkcs1(info) => (std::ptr::from_ref(info).cast(), BCRYPT_PAD_PKCS1),
+            Self::Pss(info) => (std::ptr::from_ref(info).cast(), BCRYPT_PAD_PSS),
+        }
+    }
+}
 
 /// Parse a BCRYPT_RSAFULLPRIVATE_BLOB or BCRYPT_RSAPUBLIC_BLOB into its
 /// big-endian component byte ranges.
@@ -179,7 +222,9 @@ impl RsaKeyPairInner {
         let blob_buf =
             unsafe { decode_object::<BCRYPT_RSAKEY_BLOB>(CNG_RSA_PRIVATE_KEY_BLOB, pkcs1_der) }
                 .map_err(RsaError)?;
-        let blob = blob_buf.as_bytes();
+        // SAFETY: CNG RSA blobs contain a padding-free header followed by
+        // initialized key component bytes, with no unused allocation space.
+        let blob = unsafe { blob_buf.as_bytes() };
         let magic = blob_buf.get().Magic;
         let blob_type = match magic {
             windows::Win32::Security::Cryptography::BCRYPT_RSAFULLPRIVATE_MAGIC => {
@@ -248,15 +293,11 @@ impl RsaKeyPairInner {
     #[cfg(any(test, feature = "export_private"))]
     pub fn to_private_components(&self) -> Result<super::RsaPrivateKeyComponents, RsaError> {
         use windows::Win32::Security::Cryptography::BCRYPT_RSAFULLPRIVATE_MAGIC;
-        use zerocopy::FromBytes;
-
         let blob = export_key(&self.0, BCRYPT_RSAFULLPRIVATE_BLOB)?;
 
-        // BCRYPT_RSAKEY_BLOB consists of six native-endian u32 fields.
-        let ([magic, _bits, cb_e, cb_n, cb_p, cb_q], mut rest) =
-            <[u32; 6]>::read_from_prefix(&blob)
-                .map_err(|_| invalid_err("exported RSA private key blob is too small"))?;
-        if magic != BCRYPT_RSAFULLPRIVATE_MAGIC.0 {
+        let (header, mut rest) = RsaKeyBlobHeader::read_from_prefix(&blob)
+            .map_err(|_| invalid_err("exported RSA private key blob is too small"))?;
+        if header.magic != BCRYPT_RSAFULLPRIVATE_MAGIC.0 {
             return Err(invalid_err(
                 "exported RSA private key blob has an invalid magic value",
             ));
@@ -273,18 +314,18 @@ impl RsaKeyPairInner {
             rest = remaining;
             Ok(bytes)
         };
-        let public_exponent = take_component(cb_e)?.to_vec();
-        let modulus = take_component(cb_n)?.to_vec();
-        let prime1 = take_component(cb_p)?.to_vec();
-        let prime2 = take_component(cb_q)?.to_vec();
-        let _exponent1 = take_component(cb_p)?;
-        let _exponent2 = take_component(cb_q)?;
-        let _coefficient = take_component(cb_p)?;
+        let public_exponent = take_component(header.public_exponent_size)?.to_vec();
+        let modulus = take_component(header.modulus_size)?.to_vec();
+        let prime1 = take_component(header.prime1_size)?.to_vec();
+        let prime2 = take_component(header.prime2_size)?.to_vec();
+        let _exponent1 = take_component(header.prime1_size)?;
+        let _exponent2 = take_component(header.prime2_size)?;
+        let _coefficient = take_component(header.prime1_size)?;
         // The private exponent is exported at modulus width.
         let private_exponent =
-            crate::helpers::unpad_component(take_component(cb_n)?).ok_or_else(|| {
-                invalid_err("exported RSA private key has an empty or zero private exponent")
-            })?;
+            crate::helpers::unpad_component(take_component(header.modulus_size)?).ok_or_else(
+                || invalid_err("exported RSA private key has an empty or zero private exponent"),
+            )?;
         if !rest.is_empty() {
             return Err(invalid_err(
                 "exported RSA private key blob has trailing bytes",
@@ -351,15 +392,7 @@ impl RsaKeyPairInner {
         hash_algorithm: HashAlgorithm,
     ) -> Result<Vec<u8>, RsaError> {
         let digest = hash_algorithm.hash(data);
-        let pad = BCRYPT_PKCS1_PADDING_INFO {
-            pszAlgId: hash_algorithm.bcrypt_alg_id(),
-        };
-        sign_hash(
-            &self.0,
-            &digest,
-            std::ptr::from_ref(&pad).cast(),
-            BCRYPT_PAD_PKCS1,
-        )
+        sign_hash(&self.0, &digest, &SignaturePadding::pkcs1(hash_algorithm))
     }
 
     pub fn pss_sign(
@@ -368,16 +401,7 @@ impl RsaKeyPairInner {
         hash_algorithm: HashAlgorithm,
     ) -> Result<Vec<u8>, RsaError> {
         let digest = hash_algorithm.hash(data);
-        let pad = BCRYPT_PSS_PADDING_INFO {
-            pszAlgId: hash_algorithm.bcrypt_alg_id(),
-            cbSalt: hash_algorithm.output_size() as u32,
-        };
-        sign_hash(
-            &self.0,
-            &digest,
-            std::ptr::from_ref(&pad).cast(),
-            BCRYPT_PAD_PSS,
-        )
+        sign_hash(&self.0, &digest, &SignaturePadding::pss(hash_algorithm))
     }
 
     pub(crate) fn as_pub(&self) -> &RsaPublicKeyInner {
@@ -390,9 +414,9 @@ impl RsaKeyPairInner {
 fn sign_hash(
     key: &KeyHandle,
     digest: &[u8],
-    pad_info: *const c_void,
-    flags: BCRYPT_FLAGS,
+    padding: &SignaturePadding,
 ) -> Result<Vec<u8>, RsaError> {
+    let (pad_info, flags) = padding.as_bcrypt();
     let mut needed: u32 = 0;
     // SAFETY: `key` is a valid private key handle; `pad_info` points to the
     // padding structure that `flags` selects, whose algorithm string is
@@ -432,9 +456,9 @@ fn verify_hash(
     key: &KeyHandle,
     digest: &[u8],
     signature: &[u8],
-    pad_info: *const c_void,
-    flags: BCRYPT_FLAGS,
+    padding: &SignaturePadding,
 ) -> Result<bool, RsaError> {
+    let (pad_info, flags) = padding.as_bcrypt();
     // SAFETY: `key` is a valid key handle; `pad_info` points to the padding
     // structure that `flags` selects, whose algorithm string is static, and
     // `padding` outlives the call. `digest` and `signature` are valid slices.
@@ -460,25 +484,23 @@ fn verify_hash(
 }
 
 fn parse_public_components(blob: &[u8]) -> Result<PublicComponents<'_>, RsaError> {
-    use zerocopy::FromBytes;
-
-    let ([magic, _bits, cb_e, cb_n, _cb_p, _cb_q], rest) = <[u32; 6]>::read_from_prefix(blob)
+    let (header, rest) = RsaKeyBlobHeader::read_from_prefix(blob)
         .map_err(|_| invalid_err("exported RSA public key blob is too small"))?;
-    if magic != BCRYPT_RSAPUBLIC_MAGIC.0 {
+    if header.magic != BCRYPT_RSAPUBLIC_MAGIC.0 {
         return Err(invalid_err(
             "exported RSA public key blob has an invalid magic value",
         ));
     }
-    if cb_e == 0 || cb_n == 0 {
+    if header.public_exponent_size == 0 || header.modulus_size == 0 {
         return Err(invalid_err(
             "exported RSA public key has an empty component",
         ));
     }
     let (public_exponent, rest) = rest
-        .split_at_checked(cb_e as usize)
+        .split_at_checked(header.public_exponent_size as usize)
         .ok_or_else(|| invalid_err("exported RSA public key blob is truncated"))?;
     let (modulus, rest) = rest
-        .split_at_checked(cb_n as usize)
+        .split_at_checked(header.modulus_size as usize)
         .ok_or_else(|| invalid_err("exported RSA public key blob is truncated"))?;
     if !rest.is_empty() {
         return Err(invalid_err(
@@ -497,8 +519,11 @@ impl RsaPublicKeyInner {
         // with a BCRYPT_RSAKEY_BLOB header.
         let blob = unsafe { decode_object::<BCRYPT_RSAKEY_BLOB>(CNG_RSA_PUBLIC_KEY_BLOB, der) }
             .map_err(RsaError)?;
-        parse_public_components(blob.as_bytes())?;
-        import_key(blob.as_bytes(), BCRYPT_RSAPUBLIC_BLOB).map(Self)
+        // SAFETY: a CNG RSA public blob consists entirely of its padding-free
+        // header and initialized public exponent and modulus bytes.
+        let bytes = unsafe { blob.as_bytes() };
+        parse_public_components(bytes)?;
+        import_key(bytes, BCRYPT_RSAPUBLIC_BLOB).map(Self)
     }
 
     pub fn to_pkcs1_der(&self) -> Result<Vec<u8>, RsaError> {
@@ -518,17 +543,15 @@ impl RsaPublicKeyInner {
             .enumerate()
             .find_map(|(i, &b)| (b != 0).then(|| ((n.len() - i) as u32) * 8 - b.leading_zeros()))
             .unwrap_or(0);
-        // BCRYPT_RSAKEY_BLOB consists of six native-endian u32 fields: Magic,
-        // BitLength, cbPublicExp, cbModulus, cbPrime1, cbPrime2.
-        let header: [u32; 6] = [
-            BCRYPT_RSAPUBLIC_MAGIC.0,
+        let header = RsaKeyBlobHeader {
+            magic: BCRYPT_RSAPUBLIC_MAGIC.0,
             bit_length,
-            cb_e as u32,
-            cb_n as u32,
-            0,
-            0,
-        ];
-        let mut blob = Vec::with_capacity(size_of::<BCRYPT_RSAKEY_BLOB>() + cb_e + cb_n);
+            public_exponent_size: cb_e as u32,
+            modulus_size: cb_n as u32,
+            prime1_size: 0,
+            prime2_size: 0,
+        };
+        let mut blob = Vec::with_capacity(size_of::<RsaKeyBlobHeader>() + cb_e + cb_n);
         blob.extend_from_slice(header.as_bytes());
         blob.extend_from_slice(e);
         blob.extend_from_slice(n);
