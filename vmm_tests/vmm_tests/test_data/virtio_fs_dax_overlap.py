@@ -98,6 +98,7 @@ def main() -> None:
             proc = multiprocessing.Process(
                 target=concurrent_slot_reader,
                 args=(str(path), ready, stop, errors),
+                daemon=True,
             )
             proc.start()
             try:
@@ -115,7 +116,10 @@ def main() -> None:
             finally:
                 stop.set()
                 proc.join(timeout=10)
-                assert not proc.is_alive(), "reader process hung"
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=5)
+                    raise AssertionError("reader process hung")
             if not errors.empty():
                 raise AssertionError(f"concurrent reader failed: {errors.get()}")
             assert proc.exitcode == 0, f"reader exited with {proc.exitcode}"

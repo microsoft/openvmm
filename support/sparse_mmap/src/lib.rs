@@ -755,6 +755,49 @@ mod tests {
         assert_eq!(buf, [0x55; 8]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[should_panic(expected = "protection was modified")]
+    fn test_overlapping_map_over_protected_section_panics() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(3 * page_size).unwrap();
+        let shmem = alloc_shared_memory(3 * page_size, "orig").unwrap();
+        mapping.map_file(0, 3 * page_size, &shmem, 0, true).unwrap();
+        mapping.protect(0, page_size, PAGE_READONLY).unwrap();
+
+        let _ = mapping.map_file(page_size, page_size, &shmem, 0, true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[should_panic(expected = "protection was modified")]
+    fn test_partial_unmap_of_protected_section_panics() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(3 * page_size).unwrap();
+        let shmem = alloc_shared_memory(3 * page_size, "orig").unwrap();
+        mapping.map_file(0, 3 * page_size, &shmem, 0, true).unwrap();
+        mapping.protect(0, page_size, PAGE_READONLY).unwrap();
+
+        let _ = mapping.unmap(page_size, page_size);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_whole_unmap_of_protected_section_succeeds() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(3 * page_size).unwrap();
+        let shmem = alloc_shared_memory(3 * page_size, "orig").unwrap();
+        mapping.map_file(0, 3 * page_size, &shmem, 0, true).unwrap();
+        mapping.protect(0, page_size, PAGE_READONLY).unwrap();
+        mapping.unmap(0, 3 * page_size).unwrap();
+    }
+
     #[test]
     fn test_decommit_zeros_pages() {
         let page_size = SparseMapping::page_size();
