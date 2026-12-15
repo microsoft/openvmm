@@ -34,19 +34,28 @@ Private backing uses the existing single-VA-mapper restriction: it cannot be
 copied into secondary or remote guest-memory mappers. Host NUMA placement and
 optional THP apply to the node's memory. On Linux, nodes can use different
 backing policies. Enabling growth on any node enables reclaim for the whole VM.
-Prefetch, explicit hugepages, and existing RAM backing files are therefore
-unsupported even on fixed-size nodes.
+Prefetch and existing RAM backing files are therefore unsupported even on
+fixed-size nodes.
+
+On Linux, shared hugetlb backing is supported per node. Startup RAM consumes
+pool pages during VM creation, while initially unplugged growth capacity
+does not reserve them.
+PLUG allocates pages before exposing RAM and UNPLUG returns them to the pool.
+Pool pressure returns BUSY without changing the plugged count, allowing the
+guest to retry. Private hugetlb backing is unsupported.
 
 The window is separate from firmware-enumerated boot RAM and is not a PCI BAR.
 The full window remains available for the guest to select blocks from; lowering
 the target does not shrink the usable address extent.
 
-The device block size is 2 MiB.
+The device block size is 2 MiB, or the backing hugepage size if larger.
 Additional capacity (`max - size`) and runtime targets must be multiples of the
 device block size. OpenVMM aligns the guest address window and rounds its length
 up to the larger of 128 MiB and the device block size. The extra address space
 does not increase the plug limit. A Linux guest with larger memory-hotplug
 blocks may not be able to use the entire window or reach every target.
+For example, 1 GiB hugetlb backing uses 1 GiB device blocks and target increments.
+Backing extents must also satisfy the memory owner's alignment requirements.
 
 Each node's boot RAM is followed by its aligned, contiguous growth window
 before the next node is placed. Fixed address holes can split boot RAM or

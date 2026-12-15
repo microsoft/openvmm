@@ -36,6 +36,7 @@ const LINUX_HOTPLUG_ALIGNMENT_128M: u64 = 128 * 1024 * 1024;
 
 struct HotplugRamPlan {
     request: HotplugRamRequest,
+    block_size: u64,
     max_plugged_size: u64,
 }
 
@@ -261,13 +262,24 @@ impl<'a> RamPlan<'a> {
             if max_plugged_size == 0 {
                 continue;
             }
+            let block_size = if memory.hugepages {
+                memory.hugepage_size.unwrap_or(RAM_PLUG_GRANULE_2M)
+            } else {
+                RAM_PLUG_GRANULE_2M
+            }
+            .max(RAM_PLUG_GRANULE_2M);
             anyhow::ensure!(
-                max_plugged_size.is_multiple_of(RAM_PLUG_GRANULE_2M),
-                "node {vnode}: max minus size must be a multiple of {RAM_PLUG_GRANULE_2M} bytes"
+                block_size.is_power_of_two(),
+                "node {vnode}: RAM device block size must be a power of two"
             );
+            anyhow::ensure!(
+                max_plugged_size.is_multiple_of(block_size),
+                "node {vnode}: max minus size must be a multiple of {block_size} bytes"
+            );
+            let alignment = LINUX_HOTPLUG_ALIGNMENT_128M.max(block_size);
             let size = max_plugged_size
-                .checked_add(LINUX_HOTPLUG_ALIGNMENT_128M - 1)
-                .map(|size| size & !(LINUX_HOTPLUG_ALIGNMENT_128M - 1))
+                .checked_add(alignment - 1)
+                .map(|size| size & !(alignment - 1))
                 .with_context(|| format!("node {vnode}: hotplug RAM window size overflows"))?;
             windows.push(HotplugRamPlan {
                 request: HotplugRamRequest {
@@ -275,8 +287,9 @@ impl<'a> RamPlan<'a> {
                         .try_into()
                         .context("guest NUMA node index exceeds 32 bits")?,
                     size,
-                    alignment: LINUX_HOTPLUG_ALIGNMENT_128M,
+                    alignment,
                 },
+                block_size,
                 max_plugged_size,
             });
         }
@@ -377,7 +390,7 @@ impl RamPlan<'_> {
                 );
                 Ok(RamWindow {
                     range: range.clone(),
-                    block_size: RAM_PLUG_GRANULE_2M,
+                    block_size: window.block_size,
                     max_plugged_size: window.max_plugged_size,
                 })
             })
@@ -656,6 +669,83 @@ mod tests {
         validate_configuration(&numa, &hypervisor, true).unwrap();
         let fixed = topology(vec![memory(block, Some(block))]);
         validate_configuration(&fixed, &hypervisor, false).unwrap();
+    }
+
+    #[test_with_tracing::test]
+    fn hotplug_geometry_respects_backing_page_size() {
+        let hypervisor = HypervisorConfig::default();
+        for page_size in [None, Some(RAM_PLUG_GRANULE_2M), Some(1 << 30)] {
+            let block_size = page_size.unwrap_or(RAM_PLUG_GRANULE_2M);
+            let alignment = LINUX_HOTPLUG_ALIGNMENT_128M.max(block_size);
+            let mut numa = topology(vec![memory(0, Some(block_size))]);
+            let memory = numa.nodes[0].mem.as_mut().unwrap();
+            memory.hugepages = true;
+            memory.hugepage_size = page_size;
+            validate_configuration(&numa, &hypervisor, true).unwrap();
+            let plan = RamPlan::new(&numa, None, true).unwrap();
+            assert_eq!(plan.windows[0].block_size, block_size);
+            assert_eq!(plan.hotplug_requests()[0].alignment, alignment);
+            assert_eq!(plan.hotplug_requests()[0].size, alignment);
+
+            numa.nodes[0].mem.as_mut().unwrap().max_mem_size = Some(block_size / 2);
+            assert!(RamPlan::new(&numa, None, true).is_err());
+        }
+    }
+
+    #[async_test]
+    #[ignore = "requires Linux 1 GiB hugetlb memfd support; no pool pages needed"]
+    async fn hugepage_window_resolves_with_its_backing_granularity(
+        driver: pal_async::DefaultDriver,
+    ) {
+        let page = 1 << 30;
+        let range = MemoryRange::new(page..2 * page);
+        let mut numa = topology(vec![
+            memory(RAM_PLUG_GRANULE_2M, None),
+            memory(0, Some(page)),
+        ]);
+        let growth = numa.nodes[1].mem.as_mut().unwrap();
+        growth.hugepages = true;
+        growth.hugepage_size = Some(page);
+        validate_configuration(&numa, &HypervisorConfig::default(), true).unwrap();
+        let layout = MemoryLayout::new_from_resolved_ranges(
+            vec![MemoryRangeWithNode {
+                range: MemoryRange::new(0..RAM_PLUG_GRANULE_2M),
+                vnode: 0,
+            }],
+            vec![MemoryRangeWithNode { range, vnode: 1 }],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let built = RamPlan::new(&numa, None, true)
+            .unwrap()
+            .build(GuestMemoryBuilder::new(), &layout, &driver)
+            .await
+            .unwrap();
+        let control = built
+            .ram_control
+            .as_ref()
+            .unwrap()
+            .resolve(
+                &ResourceResolver::new(),
+                NumaRamControlHandle { vnode: 1 },
+                target_input(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(control.control.block_size(), page);
+        assert_eq!(control.control.base(), range.start());
+        assert_eq!(control.max_plugged_size, page);
+        assert_eq!(control.control.plugged_size().await.unwrap(), 0);
+        assert!(matches!(
+            control
+                .control
+                .plug(range.start(), RAM_PLUG_GRANULE_2M)
+                .await,
+            Err(vmcore::ram_control::RamError::InvalidRange)
+        ));
     }
 
     #[async_test]
