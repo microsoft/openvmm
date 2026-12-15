@@ -34,9 +34,6 @@
 //! Another alternative might be to use weak linkage somehow, but this is not
 //! exposed in stable Rust.
 
-// UNSAFETY: Transmutes between function types to erase generics.
-#![expect(unsafe_code)]
-
 use mesh_node::message::MeshPayload;
 use mesh_node::message::SerializeMessage;
 use mesh_node::resource::Resource;
@@ -45,7 +42,10 @@ use mesh_protobuf::MessageEncode;
 use mesh_protobuf::encoding::SerializedMessageEncoder;
 use mesh_protobuf::protobuf::MessageSizer;
 use mesh_protobuf::protobuf::MessageWriter;
+use parking_lot::MappedRwLockReadGuard;
 use parking_lot::RwLock;
+use parking_lot::RwLockReadGuard;
+use std::any::Any;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -94,101 +94,74 @@ impl<T> Clone for DeserializeFn<T> {
     }
 }
 
-static SERIALIZE: RwLock<Option<HashMap<TypeId, ([usize; 2], usize)>>> = RwLock::new(None);
+/// Map from `TypeId::of::<T>()` to a `(SerializeFn<T>, DeserializeFn<T>)`.
+static SERIALIZE: RwLock<Option<HashMap<TypeId, Box<dyn Any + Send + Sync>>>> = RwLock::new(None);
 
 static SERIALIZED_MESSAGE_SERIALIZE: SerializeFn<SerializedMessage> =
     SerializeFn(static_ref::StaticRef::new(&DynEncoder::<
         SerializedMessageEncoder,
     >(PhantomData)));
+
+static SERIALIZED_MESSAGE_DESERIALIZE: DeserializeFn<SerializedMessage> =
+    DeserializeFn(Result::<SerializedMessage, mesh_protobuf::Error>::Ok);
+
+/// Returns the serializer and deserializer for `SerializedMessage` if `T` is
+/// `SerializedMessage`.
+fn serialized_message_entries<T: 'static>() -> Option<(SerializeFn<T>, DeserializeFn<T>)> {
+    let serialize = (&SERIALIZED_MESSAGE_SERIALIZE as &dyn Any).downcast_ref::<SerializeFn<T>>()?;
+    let deserialize =
+        (&SERIALIZED_MESSAGE_DESERIALIZE as &dyn Any).downcast_ref::<DeserializeFn<T>>()?;
+    Some((*serialize, *deserialize))
+}
+
 pub fn ensure_serializable<T: 'static + MeshPayload>() -> (SerializeFn<T>, DeserializeFn<T>) {
-    let id = TypeId::of::<T>();
-    if id == TypeId::of::<SerializedMessage>() {
-        (
-            // SAFETY: SerializeFn<T> is the same as SerializeFn<SerializedMessage>
-            unsafe {
-                std::mem::transmute::<SerializeFn<SerializedMessage>, SerializeFn<T>>(
-                    SERIALIZED_MESSAGE_SERIALIZE,
-                )
-            },
-            // SAFETY: DeserializeFn<T> is the same as DeserializeFn<SerializedMessage>
-            unsafe {
-                std::mem::transmute::<DeserializeFn<SerializedMessage>, DeserializeFn<T>>(
-                    DeserializeFn(Result::<SerializedMessage, mesh_protobuf::Error>::Ok),
-                )
-            },
-        )
-    } else if let Some((serialize, deserialize)) = entries(id) {
-        (
-            // SAFETY: a function pointer of the appropriate type was put into the map.
-            unsafe { std::mem::transmute::<[usize; 2], SerializeFn<T>>(serialize) },
-            // SAFETY: a function pointer of the appropriate type was put into the map.
-            unsafe { std::mem::transmute::<usize, DeserializeFn<T>>(deserialize) },
-        )
+    if let Some(entries) = serialized_message_entries::<T>() {
+        entries
+    } else if let Some(entries) = entries::<T>() {
+        entries
     } else {
         let serialize = SerializeFn(static_ref::StaticRef::new(&DynEncoder::<
             <T as MeshPayload>::Encoding,
         >(PhantomData)));
         let deserialize = DeserializeFn(SerializedMessage::into_message);
-        set_entries(
-            id,
-            // SAFETY: converting a fat pointer to usize*2 has no safety requirements.
-            unsafe { std::mem::transmute::<SerializeFn<T>, [usize; 2]>(serialize) },
-            deserialize.0 as usize,
-        );
+        set_entries(TypeId::of::<T>(), Box::new((serialize, deserialize)));
         (serialize, deserialize)
     }
 }
 
-fn set_entries(id: TypeId, serialize: [usize; 2], deserialize: usize) {
+// Keep locking and map operations non-generic to avoid per-message-type codegen.
+fn set_entries(id: TypeId, entries: Box<dyn Any + Send + Sync>) {
     SERIALIZE
         .write()
         .get_or_insert_default()
-        .insert(id, (serialize, deserialize));
+        .insert(id, entries);
 }
 
-fn entries(id: TypeId) -> Option<([usize; 2], usize)> {
-    Some(*SERIALIZE.read().as_ref()?.get(&id)?)
+fn entry(id: TypeId) -> Option<MappedRwLockReadGuard<'static, dyn Any + Send + Sync>> {
+    RwLockReadGuard::try_map(SERIALIZE.read(), |entries| {
+        Some(entries.as_ref()?.get(&id)?.as_ref())
+    })
+    .ok()
 }
 
-fn serialize_entry(id: TypeId) -> Option<[usize; 2]> {
-    let (serialize, _) = entries(id)?;
-    Some(serialize)
-}
-
-fn deserialize_entry(id: TypeId) -> Option<usize> {
-    let (_, deserialize) = entries(id)?;
-    Some(deserialize)
+fn entries<T: 'static>() -> Option<(SerializeFn<T>, DeserializeFn<T>)> {
+    entry(TypeId::of::<T>())?
+        .downcast_ref::<(SerializeFn<T>, DeserializeFn<T>)>()
+        .copied()
 }
 
 /// Gets the serializer for `T`, if [`ensure_serializable::<T>`] has been
 /// called.
 pub fn serializer<T: 'static>() -> Option<SerializeFn<T>> {
-    let id = TypeId::of::<T>();
-    if id == TypeId::of::<SerializedMessage>() {
-        // SAFETY: SerializeFn<T> is the same as SerializeFn<SerializedMessage>.
-        Some(unsafe {
-            std::mem::transmute::<SerializeFn<SerializedMessage>, SerializeFn<T>>(
-                SERIALIZED_MESSAGE_SERIALIZE,
-            )
-        })
-    } else {
-        let f = serialize_entry(id)?;
-        // SAFETY: a function pointer of the appropriate type was put into the map.
-        Some(unsafe { std::mem::transmute::<[usize; 2], SerializeFn<T>>(f) })
-    }
+    let (serialize, _) = serialized_message_entries::<T>().or_else(entries::<T>)?;
+    Some(serialize)
 }
 
 /// Gets the deserializer for `T`, if [`ensure_serializable::<T>`] has been
 /// called.
 pub fn deserializer<T: 'static>() -> Option<DeserializeFn<T>> {
-    let id = TypeId::of::<T>();
-    let f = if id == TypeId::of::<SerializedMessage>() {
-        DeserializeFn(Result::<SerializedMessage, mesh_protobuf::Error>::Ok).0 as usize
-    } else {
-        deserialize_entry(id)?
-    };
-    // SAFETY: a function pointer of the appropriate type was put into the map.
-    Some(unsafe { std::mem::transmute::<usize, DeserializeFn<T>>(f) })
+    let (_, deserialize) = serialized_message_entries::<T>().or_else(entries::<T>)?;
+    Some(deserialize)
 }
 
 // A message that might be able to be serialized.
@@ -250,6 +223,9 @@ pub fn lazy_parse<T: 'static + Send>(
 }
 
 mod static_ref {
+    // UNSAFETY: Implementing a `'static` reference without a `T: 'static` bound.
+    #![expect(unsafe_code)]
+
     use std::ops::Deref;
 
     /// This is equivalent to a `&'static T`, except that it does not require a
@@ -292,4 +268,65 @@ mod static_ref {
 
     /// SAFETY: &'static T is Sync if T is Sync.
     unsafe impl<T: ?Sized + Sync> Sync for StaticRef<T> {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LazyMessage;
+    use super::deserializer;
+    use super::ensure_serializable;
+    use super::lazy_parse;
+    use super::serializer;
+    use mesh_node::message::OwnedMessage;
+    use mesh_node::resource::SerializedMessage;
+    use test_with_tracing::test;
+
+    #[derive(mesh_protobuf::Protobuf, Debug, Clone, PartialEq, Eq)]
+    struct LazyTestMessage {
+        a: u32,
+        b: String,
+    }
+
+    #[test]
+    fn registered_functions_round_trip() {
+        // Use a type private to this test so that the global registry is in a
+        // known state.
+        assert!(serializer::<LazyTestMessage>().is_none());
+        assert!(deserializer::<LazyTestMessage>().is_none());
+        let (_, deserialize) = ensure_serializable::<LazyTestMessage>();
+        // A second call finds the existing registration.
+        let (serialize, _) = ensure_serializable::<LazyTestMessage>();
+
+        let msg = LazyTestMessage {
+            a: 5,
+            b: "hello".into(),
+        };
+
+        // Serialize via an explicit serializer and via a registry lookup.
+        let explicit =
+            OwnedMessage::new(LazyMessage::new(msg.clone(), Some(serialize))).serialize();
+        let looked_up = OwnedMessage::new(LazyMessage::new(msg.clone(), None)).serialize();
+        assert_eq!(explicit.data, looked_up.data);
+
+        assert_eq!((deserialize.0)(explicit).unwrap(), msg);
+        let mut cache = None::<super::DeserializeFn<LazyTestMessage>>;
+        assert_eq!(lazy_parse(looked_up, &mut cache).unwrap(), msg);
+        assert!(cache.is_some());
+    }
+
+    #[test]
+    fn serialized_message_is_identity() {
+        let (_, deserialize) = ensure_serializable::<SerializedMessage>();
+        assert!(serializer::<SerializedMessage>().is_some());
+        let serialized = SerializedMessage::from_message((1u32, String::from("x")));
+        let data = serialized.data.clone();
+        let parsed = (deserialize.0)(serialized).unwrap();
+        assert_eq!(parsed.data, data);
+        let parsed = (deserializer::<SerializedMessage>().unwrap().0)(parsed).unwrap();
+        assert_eq!(parsed.data, data);
+
+        // Serializing an unserialized `SerializedMessage` writes its contents.
+        let reserialized = OwnedMessage::new(LazyMessage::new(parsed, None)).serialize();
+        assert_eq!(reserialized.data, data);
+    }
 }
