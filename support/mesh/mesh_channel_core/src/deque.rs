@@ -341,8 +341,11 @@ impl Drop for ErasedVecDeque {
 mod tests {
     use super::ElementVtable;
     use super::ErasedVecDeque;
+    use std::cell::Cell;
     use std::fmt::Debug;
     use std::mem::MaybeUninit;
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
     use std::ptr::from_ref;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
@@ -528,6 +531,43 @@ mod tests {
         unsafe { deque.push_back(MaybeUninit::new(ZstDrop).as_ptr().cast()) };
         drop(deque);
         assert_eq!(DROPS.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn test_reuse_after_clear_panics() {
+        struct PanicOnce<'a> {
+            id: usize,
+            drops: &'a [Cell<usize>; 4],
+        }
+
+        impl Drop for PanicOnce<'_> {
+            fn drop(&mut self) {
+                let count = self.drops[self.id].get() + 1;
+                self.drops[self.id].set(count);
+                assert!(self.id != 0 || count != 1, "destructor panic");
+            }
+        }
+
+        let drops = [const { Cell::new(0) }; 4];
+        let mut deque = ErasedVecDeque::new(const { &ElementVtable::new::<PanicOnce<'_>>() });
+        for id in 0..3 {
+            let value = MaybeUninit::new(PanicOnce { id, drops: &drops });
+            // SAFETY: moving a valid `PanicOnce` into the queue.
+            unsafe { deque.push_back(value.as_ptr().cast()) };
+        }
+
+        assert!(catch_unwind(AssertUnwindSafe(|| deque.clear())).is_err());
+        assert!(deque.is_empty());
+        assert_eq!(drops.each_ref().map(Cell::get), [1, 0, 0, 0]);
+
+        let value = MaybeUninit::new(PanicOnce {
+            id: 3,
+            drops: &drops,
+        });
+        // SAFETY: moving a valid `PanicOnce` into the queue.
+        unsafe { deque.push_back(value.as_ptr().cast()) };
+        drop(deque);
+        assert_eq!(drops.each_ref().map(Cell::get), [1, 0, 0, 1]);
     }
 
     // Test: Reuse a queue after freeing its buffer while its head was not at
