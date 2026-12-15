@@ -36,6 +36,7 @@ serde_json = { workspace = true, features = ["std"] }
 sha2.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
+which.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

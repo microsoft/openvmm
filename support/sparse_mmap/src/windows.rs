@@ -1155,7 +1155,7 @@ pub fn alloc_shared_memory(size: usize, _name: &str) -> io::Result<Mappable> {
     }
 }
 
-/// Allocates a hugetlb mappable shared memory object of `size` bytes.
+/// Allocates shared memory of `size` bytes backed by explicit large pages.
 ///
 /// On Windows this creates a large-page section (`SEC_LARGE_PAGES`). Only the
 /// large-page minimum size reported by `GetLargePageMinimum` (2 MB on x64) is
@@ -1166,7 +1166,7 @@ pub fn alloc_shared_memory(size: usize, _name: &str) -> io::Result<Mappable> {
 /// user right), which is enabled on a thread-scoped impersonation token only
 /// for the duration of the section-creation call, so the process token is left
 /// unchanged.
-pub fn alloc_shared_memory_hugetlb(
+pub fn alloc_shared_memory_large_pages(
     size: usize,
     _name: &str,
     hugepage_size: Option<usize>,
@@ -1312,7 +1312,7 @@ mod tests {
     use super::PAGE_SIZE;
     use super::SparseMapping;
     use super::alloc_shared_memory;
-    use super::alloc_shared_memory_hugetlb;
+    use super::alloc_shared_memory_large_pages;
     use std::io;
     use trycopy::try_copy;
     use windows_sys::Win32::System::Memory::PAGE_READWRITE;
@@ -1380,7 +1380,7 @@ mod tests {
 
         // A hugepage size other than the large-page minimum is rejected up
         // front (before SeLockMemoryPrivilege is ever needed).
-        let err = alloc_shared_memory_hugetlb(
+        let err = alloc_shared_memory_large_pages(
             large_page_minimum,
             "test",
             Some(large_page_minimum * 2),
@@ -1391,8 +1391,9 @@ mod tests {
 
         // A size that is not a multiple of the large-page minimum is likewise
         // rejected up front.
-        let err = alloc_shared_memory_hugetlb(large_page_minimum + PAGE_SIZE, "test", None, None)
-            .unwrap_err();
+        let err =
+            alloc_shared_memory_large_pages(large_page_minimum + PAGE_SIZE, "test", None, None)
+                .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -1415,7 +1416,7 @@ mod tests {
         assert_ne!(large_page_minimum, 0, "large pages not supported");
 
         let size = large_page_minimum;
-        let shmem = alloc_shared_memory_hugetlb(size, "test", Some(large_page_minimum), None)
+        let shmem = alloc_shared_memory_large_pages(size, "test", Some(large_page_minimum), None)
             .expect("large-page allocation failed (is SeLockMemoryPrivilege held?)");
 
         let sparse = SparseMapping::new(size).unwrap();

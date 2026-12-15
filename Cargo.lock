@@ -485,6 +485,7 @@ dependencies = [
  "tracing",
  "virtio_resources",
  "vm_resource",
+ "which 8.0.0",
  "windows 0.62.0",
 ]
 
@@ -4752,6 +4753,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "bitvec",
+ "blocking",
  "futures",
  "getrandom 0.4.2",
  "guestmem",
@@ -5134,9 +5136,9 @@ dependencies = [
 
 [[package]]
 name = "mshv-bindings"
-version = "0.7.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b4b2414499597c6e31b1cd25239f19e8e8c55023b3bf8fcfa44d927cff6a123"
+checksum = "3afc9f67bc95eec8d1b936515e84351ec6698ad511e2ee0f45c13531265504cc"
 dependencies = [
  "libc",
  "num_enum",
@@ -5148,9 +5150,9 @@ dependencies = [
 
 [[package]]
 name = "mshv-ioctls"
-version = "0.7.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c30d1b5b76a709e30b46248f52bbb44dde04a659d6d58255c7f06c88d528d210"
+checksum = "a282f87d11105de6fca8e4b0a61833508db1198c0141c17ddf244224f8b0a2e9"
 dependencies = [
  "libc",
  "mshv-bindings",
@@ -6162,7 +6164,6 @@ dependencies = [
  "framebuffer",
  "futures",
  "futures-concurrency",
- "gdma_resources",
  "get_resources",
  "getrandom 0.4.2",
  "guestmem",
@@ -6826,6 +6827,7 @@ dependencies = [
  "inspect",
  "mesh",
  "open_enum",
+ "pal_async",
  "pal_event",
  "parking_lot",
  "test_with_tracing",
@@ -11494,6 +11496,7 @@ dependencies = [
  "disklayer_vhdx",
  "fs-err",
  "futures",
+ "gdma_resources",
  "get_resources",
  "guestmem",
  "guid",
