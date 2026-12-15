@@ -31,6 +31,7 @@ use device_emulators::write_as_u32_chunks;
 use guid::Guid;
 use inspect::Inspect;
 use inspect::InspectMut;
+use pal_async::task::Task;
 use parking_lot::Mutex;
 use pci_core::capabilities::msix::MsixEmulator;
 use pci_core::capabilities::pci_express::PciExpressCapability;
@@ -61,6 +62,8 @@ pub struct NvmeController {
     qe_sizes: Arc<Mutex<IoQueueEntrySizes>>,
     #[inspect(flatten, mut)]
     workers: NvmeWorkers,
+    #[inspect(skip)]
+    requests: Option<Task<()>>,
 }
 
 #[derive(Inspect)]
@@ -172,7 +175,12 @@ impl NvmeController {
             registers: RegState::new(),
             workers: admin,
             qe_sizes,
+            requests: None,
         }
+    }
+
+    pub(crate) fn set_request_task(&mut self, requests: Task<()>) {
+        self.requests = Some(requests);
     }
 
     /// Returns a client for manipulating the NVMe controller at runtime.
@@ -442,11 +450,19 @@ impl ChangeDeviceState for NvmeController {
             registers,
             qe_sizes,
             workers,
+            requests: _,
         } = self;
         workers.reset().await;
         cfg_space.reset();
         *registers = RegState::new();
         *qe_sizes.lock() = Default::default();
+    }
+
+    async fn teardown(mut self) {
+        if let Some(requests) = self.requests.take() {
+            requests.cancel().await;
+        }
+        self.workers.teardown().await;
     }
 }
 

@@ -461,9 +461,12 @@ dependencies = [
  "net_backend_resources",
  "net_tap",
  "netvsp_resources",
+ "ntapi",
  "openvmm_defs",
  "openvmm_helpers",
+ "pal",
  "pal_async",
+ "parking_lot",
  "petri",
  "petri_artifact_resolver_openvmm_known_paths",
  "petri_artifacts_common",
@@ -471,11 +474,13 @@ dependencies = [
  "petri_artifacts_vmm_test",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "test_with_tracing",
  "tracing",
  "virtio_resources",
  "vm_resource",
+ "which 8.0.0",
  "windows 0.62.0",
 ]
 
@@ -1423,7 +1428,6 @@ dependencies = [
  "thiserror 2.0.16",
  "unix_socket",
  "vmsocket",
- "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -1726,6 +1730,22 @@ dependencies = [
  "nvme_spec",
  "pal",
  "scsi_buffers",
+]
+
+[[package]]
+name = "disk_physical"
+version = "0.0.0"
+dependencies = [
+ "disk_backend",
+ "disk_backend_resources",
+ "disk_file",
+ "inspect",
+ "pal",
+ "scsi_buffers",
+ "tempfile",
+ "thiserror 2.0.16",
+ "vm_resource",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -4728,6 +4748,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "bitvec",
+ "blocking",
  "futures",
  "getrandom 0.4.2",
  "guestmem",
@@ -5110,9 +5131,9 @@ dependencies = [
 
 [[package]]
 name = "mshv-bindings"
-version = "0.7.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b4b2414499597c6e31b1cd25239f19e8e8c55023b3bf8fcfa44d927cff6a123"
+checksum = "3afc9f67bc95eec8d1b936515e84351ec6698ad511e2ee0f45c13531265504cc"
 dependencies = [
  "libc",
  "num_enum",
@@ -5124,9 +5145,9 @@ dependencies = [
 
 [[package]]
 name = "mshv-ioctls"
-version = "0.7.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c30d1b5b76a709e30b46248f52bbb44dde04a659d6d58255c7f06c88d528d210"
+checksum = "a282f87d11105de6fca8e4b0a61833508db1198c0141c17ddf244224f8b0a2e9"
 dependencies = [
  "libc",
  "mshv-bindings",
@@ -6138,7 +6159,6 @@ dependencies = [
  "framebuffer",
  "futures",
  "futures-concurrency",
- "gdma_resources",
  "get_resources",
  "getrandom 0.4.2",
  "guestmem",
@@ -6263,6 +6283,7 @@ dependencies = [
  "dirs",
  "disk_backend_resources",
  "disk_crypt_resources",
+ "disk_physical",
  "disk_vhdmp",
  "firmware_uefi_resources",
  "floppy_resources",
@@ -6397,6 +6418,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "disk_backend_resources",
+ "disk_physical",
  "disk_vhd1",
  "disk_vhdmp",
  "disk_vmdk",
@@ -6458,6 +6480,7 @@ dependencies = [
  "disk_delay",
  "disk_file",
  "disk_layered",
+ "disk_physical",
  "disk_prwrap",
  "disk_vhd1",
  "disk_vhdmp",
@@ -6798,6 +6821,7 @@ dependencies = [
  "inspect",
  "mesh",
  "open_enum",
+ "pal_async",
  "pal_event",
  "parking_lot",
  "test_with_tracing",
@@ -11466,6 +11490,7 @@ dependencies = [
  "disklayer_vhdx",
  "fs-err",
  "futures",
+ "gdma_resources",
  "get_resources",
  "guestmem",
  "guid",

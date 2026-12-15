@@ -44,7 +44,8 @@ describes the source definitions.
     opt out.
   * `hugepages[=on|off]` - allocate guest RAM from explicit large/huge pages
     (Linux hugetlb pages or a Windows `SEC_LARGE_PAGES` section). Requires
-    shared memory.
+    shared memory. On Linux, fixed RAM is allocated from the hugetlb pool at
+    startup; VM creation fails if the pool cannot satisfy the request.
   * `hugepage_size=<SIZE>` - request a specific large-page size, such
     as `2MB` or `1GB`. Requires `hugepages=on`; defaults to 2 MB. On
     Windows only 2 MB is supported.
@@ -201,6 +202,8 @@ describes the source definitions.
   * A fixed VHD1 file with a `.vhd` extension on any supported host
   * A dynamic or differencing VHD1 file with a `.vhd` extension on Windows
   * A VHDX file with a `.vhdx` extension
+  * On Windows, a whole physical disk such as `\\.\PhysicalDriveN`, whose size
+    and sector sizes are queried from the device
 
   On Linux, raw files and block devices use the `disk_blockdevice` backend
   (io_uring-based async I/O) by default. Append `;direct` to the path to
@@ -213,7 +216,9 @@ describes the source definitions.
   guest NUMA node with its own memory backing and optional VP assignment.
 
   Supported keys (in addition to all `--memory` keys except `file`):
-  * `host_numa_node=<N>` - bind memory allocation to host NUMA node N
+  * `host_numa_node=<N>` - bind memory allocation to host NUMA node N. For
+    explicit Linux hugetlb RAM, OpenVMM applies the policy before allocating
+    pages; failure to establish the policy fails the allocation.
   * `vps=<LIST>` - explicit VP indices for this node. Uses bracket syntax
     with comma-separated indices and dash ranges: `vps=[0,1]`,
     `vps=[0-3]`, `vps=[0,1,4-5]`. When omitted, VPs are assigned by
@@ -278,7 +283,9 @@ describes the source definitions.
   You can specify this argument multiple times to create multiple file systems.
 * `--virtio-fs`: Expose a virtio-fs file system. The format is the same as `--virtio-9p`. The
   file system can be mounted in a Linux guest using `mount -t virtiofs tag /mnt/point`.
-  You can specify this argument multiple times to create multiple file systems.
+  You can specify this argument multiple times to create multiple file systems. Append
+  `,num_queues=<count>` to set the number of request queues (default 2), each served
+  by its own worker thread.
 * `--virtio-fs-bus <BUS>`: Select the bus for `--virtio-fs` and
   `--virtio-fs-shmem` devices. Accepted values are `auto`, `mmio`, `pci`,
   `pcie:PORT`, and `vpci`. Defaults to `auto`. A `pcie_port` prefix on either

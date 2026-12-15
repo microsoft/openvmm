@@ -169,6 +169,10 @@ impl LxVolume {
         self.state.options.sandbox
     }
 
+    pub fn emulates_kill_priv(&self) -> bool {
+        self.state.options.metadata
+    }
+
     fn check_sandbox_enforcement(&self, path: &Path) -> lx::Result<()> {
         if !self.state.options.sandbox {
             return Ok(());
