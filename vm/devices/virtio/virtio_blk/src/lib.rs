@@ -19,10 +19,12 @@ use inspect::Inspect;
 use inspect::InspectMut;
 use inspect_counters::Counter;
 use pal_async::wait::PolledWait;
+use parking_lot::Mutex;
 use scsi_buffers::RequestBuffers;
 use std::future::Future;
 use std::future::poll_fn;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use task_control::AsyncRun;
@@ -30,6 +32,7 @@ use task_control::InspectTaskMut;
 use task_control::StopTask;
 use task_control::TaskControl;
 use unicycle::FuturesUnordered;
+use virtio::ConfigRevision;
 use virtio::DeviceTraits;
 use virtio::DeviceTraitsSharedMemory;
 use virtio::QueueResources;
@@ -59,10 +62,12 @@ const DEFAULT_SEG_MAX: u32 = virtio::DEFAULT_QUEUE_SIZE as u32 - 2;
 
 /// The virtio-blk device.
 pub struct VirtioBlkDevice {
+    disk: Disk,
     workers: Vec<QueueWorker>,
     read_only: bool,
     supports_discard: bool,
-    config: VirtioBlkConfig,
+    config: Arc<Mutex<VirtioBlkConfig>>,
+    resize: TaskControl<ResizeWatcher, ()>,
 }
 
 impl InspectMut for VirtioBlkDevice {
@@ -260,13 +265,60 @@ impl AsyncRun<BlkQueueState> for BlkWorker {
     }
 }
 
+struct ResizeWatcher {
+    disk: Disk,
+    config: Arc<Mutex<VirtioBlkConfig>>,
+    control: virtio::VirtioDeviceControl,
+}
+
+impl AsyncRun<()> for ResizeWatcher {
+    async fn run(
+        &mut self,
+        stop: &mut StopTask<'_>,
+        _: &mut (),
+    ) -> Result<(), task_control::Cancelled> {
+        let mut sector_count = self.disk.sector_count();
+        loop {
+            if let Some(capacity) = capacity_in_512_sectors(sector_count, self.disk.sector_size()) {
+                let previous = std::mem::replace(&mut self.config.lock().capacity, capacity);
+                if previous != capacity {
+                    self.control.notify_config();
+                }
+            } else {
+                tracelimit::warn_ratelimited!("virtio-blk capacity exceeds u64");
+            }
+            sector_count = stop
+                .until_stopped(self.disk.wait_resize(sector_count))
+                .await?;
+        }
+    }
+}
+
+fn checked_capacity(disk: &Disk) -> Option<u64> {
+    capacity_in_512_sectors(disk.sector_count(), disk.sector_size())
+}
+
+fn capacity_in_512_sectors(sector_count: u64, sector_size: u32) -> Option<u64> {
+    sector_count.checked_mul(u64::from(sector_size) / 512)
+}
+
+fn current_capacity(disk: &Disk, last_valid: u64) -> u64 {
+    checked_capacity(disk).unwrap_or_else(|| {
+        tracelimit::warn_ratelimited!("virtio-blk capacity exceeds u64");
+        last_valid
+    })
+}
+
 impl VirtioBlkDevice {
     /// Creates a new virtio-blk device backed by the given disk.
+    ///
+    /// Pass the same control handle to the transport to receive config notifications.
     pub fn new(
         driver_source: &VmTaskDriverSource,
         disk: Disk,
         read_only: bool,
         serial: Option<String>,
+        control: virtio::VirtioDeviceControl,
     ) -> anyhow::Result<Self> {
         Self::with_options(
             driver_source,
@@ -274,6 +326,7 @@ impl VirtioBlkDevice {
             read_only,
             serial,
             VirtioBlkOptions::default(),
+            control,
         )
     }
 
@@ -284,6 +337,7 @@ impl VirtioBlkDevice {
         read_only: bool,
         serial: Option<String>,
         options: VirtioBlkOptions,
+        control: virtio::VirtioDeviceControl,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             (1..=256).contains(&options.queue_count),
@@ -294,7 +348,6 @@ impl VirtioBlkDevice {
             "virtio-blk I/O depth must be nonzero"
         );
         let serial = serial.map(parse_serial).transpose()?;
-        let sector_count = disk.sector_count();
         let sector_size = disk.sector_size();
         let physical_sector_size = disk.physical_sector_size();
 
@@ -311,7 +364,7 @@ impl VirtioBlkDevice {
         let config = VirtioBlkConfig {
             // Capacity in 512-byte sectors (spec §5.2.4). The protocol always
             // uses 512-byte units regardless of the disk's native sector size.
-            capacity: sector_count * (sector_size as u64 / 512),
+            capacity: checked_capacity(&disk).context("virtio-blk capacity exceeds u64")?,
             // Maximum bytes in a single segment (VIRTIO_BLK_F_SIZE_MAX). Not
             // specified.
             size_max: 0,
@@ -355,6 +408,13 @@ impl VirtioBlkDevice {
             _padding: [0; 4],
         };
 
+        let config = Arc::new(Mutex::new(config));
+        let mut resize = TaskControl::new(ResizeWatcher {
+            disk: disk.clone(),
+            config: config.clone(),
+            control,
+        });
+        resize.insert(driver_source.simple(), "virtio-blk-resize", ());
         let supports_discard = disk.unmap_behavior() != disk_backend::UnmapBehavior::Ignored;
 
         let workers = (0..options.queue_count)
@@ -375,10 +435,12 @@ impl VirtioBlkDevice {
             .collect();
 
         Ok(Self {
+            disk,
             workers,
             read_only,
             supports_discard,
             config,
+            resize,
         })
     }
 }
@@ -400,6 +462,7 @@ fn parse_serial(serial: String) -> anyhow::Result<[u8; VIRTIO_BLK_ID_BYTES]> {
 
 impl VirtioDevice for VirtioBlkDevice {
     fn traits(&self) -> DeviceTraits {
+        let num_queues = self.config.lock().num_queues;
         // FUTURE: investigate adding VIRTIO_BLK_F_WRITE_ZEROES support
         // by adding an explicit write_zeroes operation to the DiskIo
         // backend trait, rather than emulating it with bounce-buffer writes.
@@ -409,7 +472,7 @@ impl VirtioDevice for VirtioBlkDevice {
             .with_flush(true)
             .with_topology(true)
             .with_ro(self.read_only)
-            .with_mq(self.config.num_queues > 1)
+            .with_mq(num_queues > 1)
             .with_discard(self.supports_discard);
 
         DeviceTraits {
@@ -419,20 +482,36 @@ impl VirtioDevice for VirtioBlkDevice {
                 .with_ring_event_idx(true)
                 .with_ring_indirect_desc(true)
                 .with_ring_packed(true),
-            max_queues: self.config.num_queues,
+            max_queues: num_queues,
             // Config space is 60 bytes (size_of minus 4 bytes of struct padding).
             device_register_length: (size_of::<VirtioBlkConfig>() - 4) as u32,
             shared_memory: DeviceTraitsSharedMemory::default(),
         }
     }
 
-    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
-        virtio::read_config_bytes(self.config.as_bytes(), offset, dst);
-        virtio::ConfigRevision::FIXED
+    fn config_revision(&self) -> ConfigRevision {
+        let last_valid = self.config.lock().capacity;
+        ConfigRevision::new(current_capacity(&self.disk, last_valid))
+    }
+
+    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> ConfigRevision {
+        let mut config = self.config.lock().clone();
+        // Reads must not consume a pending capacity notification.
+        config.capacity = current_capacity(&self.disk, config.capacity);
+        virtio::read_config_bytes(config.as_bytes(), offset, dst);
+        ConfigRevision::new(config.capacity)
     }
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {
         // Config space is read-only for virtio-blk.
+    }
+
+    fn start_device(&mut self) {
+        self.resize.start();
+    }
+
+    async fn stop_device(&mut self) {
+        self.resize.stop().await;
     }
 
     async fn start_queue(
