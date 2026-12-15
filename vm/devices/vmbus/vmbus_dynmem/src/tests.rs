@@ -35,6 +35,8 @@ struct Backing {
     calls: Mutex<Vec<(&'static str, MemoryRange)>>,
     #[inspect(skip)]
     busy: Mutex<Vec<MemoryRange>>,
+    #[inspect(skip)]
+    plug_busy: Mutex<Vec<MemoryRange>>,
 }
 
 #[async_trait]
@@ -42,6 +44,9 @@ impl RamRangeControl for Backing {
     async fn plug(&self, address: u64, len: u64) -> Result<(), RamError> {
         let range = MemoryRange::new(address..address + len);
         self.calls.lock().push(("plug", range));
+        if self.plug_busy.lock().contains(&range) {
+            return Err(RamError::Busy);
+        }
         let mut unplugged = self.unplugged.lock();
         *unplugged = unplugged
             .iter()
@@ -78,18 +83,40 @@ fn node(id: u32, boot: u64, growth: u64) -> RamNode {
         node: id,
         startup_size: 4 * LARGE_PAGE,
         maximum_size: 8 * LARGE_PAGE,
+        block_size: LARGE_PAGE,
         boot_ranges: vec![MemoryRange::new(boot..boot + 4 * LARGE_PAGE)],
         growth_range: Some(MemoryRange::new(growth..growth + 4 * LARGE_PAGE)),
     }
 }
 
+fn huge_node() -> RamNode {
+    RamNode {
+        node: 0,
+        startup_size: HUGE_PAGE,
+        maximum_size: 3 * HUGE_PAGE,
+        block_size: HUGE_PAGE,
+        boot_ranges: vec![MemoryRange::new(0..HUGE_PAGE)],
+        growth_range: Some(MemoryRange::new(2 * HUGE_PAGE..4 * HUGE_PAGE)),
+    }
+}
+
 fn device(driver: DefaultDriver) -> (Device, Arc<Backing>, mesh::Sender<RamNodeTargetRequest>) {
+    device_with_nodes(
+        driver,
+        vec![node(0, BOOT, GROWTH), node(1, BOOT * 2, GROWTH * 2)],
+    )
+}
+
+fn device_with_nodes(
+    driver: DefaultDriver,
+    nodes: Vec<RamNode>,
+) -> (Device, Arc<Backing>, mesh::Sender<RamNodeTargetRequest>) {
     let backing = Arc::new(Backing::default());
     let (target, receiver) = mesh::channel();
     let device = Device::new(
         &VmTaskDriverSource::new(SingleDriverBackend::new(driver)),
         ResolvedRamGroupControl {
-            nodes: vec![node(0, BOOT, GROWTH), node(1, BOOT * 2, GROWTH * 2)],
+            nodes,
             control: backing.clone(),
             block_size: LARGE_PAGE,
         },
@@ -99,7 +126,179 @@ fn device(driver: DefaultDriver) -> (Device, Arc<Backing>, mesh::Sender<RamNodeT
     (device, backing, target)
 }
 
-async fn negotiate(device: &mut Device, caps: u64) {
+#[async_test]
+async fn backing_granularity_drives_huge_removal_without_restricting_other_nodes(
+    driver: DefaultDriver,
+) {
+    let huge = huge_node();
+    let (mut unsupported, _, _) = device_with_nodes(driver.clone(), vec![huge.clone()]);
+    assert!(!negotiate(&mut unsupported, 0x42).await);
+    let (mut device, backing, target) =
+        device_with_nodes(driver, vec![huge, node(1, 6 * HUGE_PAGE, 8 * HUGE_PAGE)]);
+    assert!(negotiate(&mut device, 0xc2).await);
+    assert!(
+        target
+            .call_failable(RamNodeTargetRequest::Set, (0, HUGE_PAGE + LARGE_PAGE))
+            .await
+            .is_err()
+    );
+    target
+        .call_failable(RamNodeTargetRequest::Set, (0, 2 * HUGE_PAGE))
+        .await
+        .unwrap();
+    target
+        .call_failable(RamNodeTargetRequest::Set, (1, 5 * LARGE_PAGE))
+        .await
+        .unwrap();
+    device.prepare_next().await.unwrap();
+    let (transaction, request) = outbound(&mut device, MessageType::HOT_ADD_REQUEST);
+    assert_eq!(
+        MemoryRange::try_from(read::<HotAddRequest>(&request).range).unwrap(),
+        MemoryRange::new(2 * HUGE_PAGE..3 * HUGE_PAGE)
+    );
+    let calls = backing.calls.lock().len();
+    assert!(
+        device
+            .receive_guest(&added(transaction, LARGE_PAGE, HotAddResult::SUCCESS))
+            .await
+            .is_err()
+    );
+    assert_eq!(backing.calls.lock().len(), calls);
+    device
+        .receive_guest(&added(transaction, HUGE_PAGE, HotAddResult::SUCCESS))
+        .await
+        .unwrap();
+    target
+        .call_failable(RamNodeTargetRequest::Set, (0, HUGE_PAGE))
+        .await
+        .unwrap();
+    device.prepare_next().await.unwrap();
+    let (transaction, request) = outbound(&mut device, MessageType::REMOVE_REQUEST);
+    let request = read::<RemoveRequest>(&request);
+    assert!(request.qos.huge() && request.qos.local());
+    assert_eq!(u64::from(request.page_count) * PAGE_SIZE, HUGE_PAGE);
+    let calls = backing.calls.lock().len();
+    assert!(
+        device
+            .receive_guest(&removal(
+                transaction,
+                &[MemoryRange::new(0..LARGE_PAGE)],
+                false
+            ))
+            .await
+            .is_err()
+    );
+    assert_eq!(backing.calls.lock().len(), calls);
+    device
+        .receive_guest(&removal(
+            transaction,
+            &[MemoryRange::new(0..HUGE_PAGE)],
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(device.shared.lock().nodes[0].plugged, HUGE_PAGE);
+    assert_eq!(
+        backing.unplugged.lock().as_slice(),
+        &[MemoryRange::new(0..HUGE_PAGE)]
+    );
+
+    // The ordinary node still grows in 2 MiB units in the same VM.
+    device.prepare_next().await.unwrap();
+    let (transaction, request) = outbound(&mut device, MessageType::HOT_ADD_REQUEST);
+    assert_eq!(
+        MemoryRange::try_from(read::<HotAddRequest>(&request).range)
+            .unwrap()
+            .len(),
+        LARGE_PAGE
+    );
+    device
+        .receive_guest(&added(transaction, LARGE_PAGE, HotAddResult::SUCCESS))
+        .await
+        .unwrap();
+    target
+        .call_failable(RamNodeTargetRequest::Set, (0, 2 * HUGE_PAGE))
+        .await
+        .unwrap();
+    device.prepare_next().await.unwrap();
+    let (transaction, request) = outbound(&mut device, MessageType::UNBALLOON_REQUEST);
+    let request = read_ranges::<ReaddRequest>(&request);
+    assert_eq!(
+        MemoryRange::try_from(request.ranges[0]).unwrap(),
+        MemoryRange::new(0..HUGE_PAGE)
+    );
+    device.receive_guest(&readded(transaction)).await.unwrap();
+    assert_eq!(device.shared.lock().nodes[0].plugged, 2 * HUGE_PAGE);
+    assert!(backing.unplugged.lock().is_empty());
+}
+
+#[async_test]
+async fn backing_allocation_pressure_retries_without_failing_the_device(driver: DefaultDriver) {
+    let (mut device, backing, target) = device_with_nodes(
+        driver,
+        vec![huge_node(), node(1, 6 * HUGE_PAGE, 8 * HUGE_PAGE)],
+    );
+    assert!(negotiate(&mut device, 0xc2).await);
+    backing
+        .plug_busy
+        .lock()
+        .push(MemoryRange::new(2 * HUGE_PAGE..3 * HUGE_PAGE));
+    target
+        .call_failable(RamNodeTargetRequest::Set, (0, 2 * HUGE_PAGE))
+        .await
+        .unwrap();
+    target
+        .call_failable(RamNodeTargetRequest::Set, (1, 5 * LARGE_PAGE))
+        .await
+        .unwrap();
+    device.prepare_next().await.unwrap();
+    assert!(device.shared.lock().failed.is_none());
+    assert!(device.shared.lock().outbound.is_empty());
+    let state = target
+        .call_failable(RamNodeTargetRequest::Query, 0)
+        .await
+        .unwrap();
+    assert_eq!(state.requested_size, 2 * HUGE_PAGE);
+    assert_eq!(state.plugged_size, HUGE_PAGE);
+    let deadline = device.shared.lock().next_retry().unwrap();
+    assert!(deadline <= Instant::now());
+    wait_for_retry(&mut device.retry_timer, Some(deadline)).await;
+    device.prepare_next().await.unwrap();
+    let (transaction, request) = outbound(&mut device, MessageType::HOT_ADD_REQUEST);
+    assert_eq!(
+        MemoryRange::try_from(read::<HotAddRequest>(&request).range).unwrap(),
+        MemoryRange::new(8 * HUGE_PAGE..8 * HUGE_PAGE + LARGE_PAGE)
+    );
+    device
+        .receive_guest(&added(transaction, LARGE_PAGE, HotAddResult::SUCCESS))
+        .await
+        .unwrap();
+    backing.plug_busy.lock().clear();
+    let deadline = device.shared.lock().next_retry().unwrap();
+    wait_for_retry(&mut device.retry_timer, Some(deadline)).await;
+    device.prepare_next().await.unwrap();
+    let (transaction, request) = outbound(&mut device, MessageType::HOT_ADD_REQUEST);
+    assert_eq!(
+        MemoryRange::try_from(read::<HotAddRequest>(&request).range)
+            .unwrap()
+            .len(),
+        HUGE_PAGE
+    );
+    device
+        .receive_guest(&added(transaction, HUGE_PAGE, HotAddResult::SUCCESS))
+        .await
+        .unwrap();
+    assert_eq!(
+        target
+            .call_failable(RamNodeTargetRequest::Query, 0)
+            .await
+            .unwrap()
+            .plugged_size,
+        2 * HUGE_PAGE
+    );
+}
+
+async fn negotiate(device: &mut Device, caps: u64) -> bool {
     device
         .receive_guest(
             &VersionRequest {
@@ -129,13 +328,9 @@ async fn negotiate(device: &mut Device, caps: u64) {
         .unwrap();
     let (_, response) = outbound(device, MessageType::CAPABILITIES_RESPONSE);
     let flags = read::<CapabilitiesResponse>(&response).flags;
-    for accepted in [
-        flags.accepted(),
-        flags.hot_remove(),
-        flags.suppress_pressure_reports(),
-    ] {
-        assert_eq!(accepted, caps & 0x42 == 0x42);
-    }
+    assert_eq!(flags.hot_remove(), flags.accepted());
+    assert_eq!(flags.suppress_pressure_reports(), flags.accepted());
+    flags.accepted()
 }
 
 fn outbound(device: &mut Device, kind: MessageType) -> (u32, OutgoingMessage) {
@@ -716,6 +911,7 @@ fn fixed_and_cpu_only_nodes_are_valid_but_overlapping_topology_is_not() {
         node: 1,
         startup_size: 0,
         maximum_size: 0,
+        block_size: LARGE_PAGE,
         boot_ranges: vec![],
         growth_range: None,
     };

@@ -70,9 +70,12 @@ describes the source definitions.
   to control and observe each node. Resizing is cooperative and does not
   guarantee immediate reclamation.
 
-  Hyper-V dynamic memory initially supports Linux hosts with ordinary shared
-  or private backing. Save/restore, isolation/VTL2, device assignment, external
-  memory sharing, hugepages, and guest hibernation are unsupported.
+  Hyper-V dynamic memory initially supports Linux hosts with shared or private
+  backing. Save/restore, isolation/VTL2, device assignment, external
+  memory sharing, and guest hibernation are unsupported. Resize increments
+  follow each node's backing granularity: 2 MiB normally, or 1 GiB for 1 GiB
+  hugepage backing. The latter requires the guest's huge-page allocation
+  capability so hot-remove can request whole backing pages.
 
   Examples:
 

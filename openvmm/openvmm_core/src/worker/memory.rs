@@ -374,12 +374,7 @@ impl<'a> RamPlan<'a> {
             if max_plugged_size == 0 {
                 continue;
             }
-            let block_size = if memory.hugepages {
-                memory.hugepage_size.unwrap_or(RAM_PLUG_GRANULE_2M)
-            } else {
-                RAM_PLUG_GRANULE_2M
-            }
-            .max(RAM_PLUG_GRANULE_2M);
+            let block_size = ram_block_size(&memory);
             anyhow::ensure!(
                 block_size.is_power_of_two(),
                 "node {vnode}: RAM device block size must be a power of two"
@@ -597,6 +592,10 @@ impl RamPlan<'_> {
                             maximum_size: node
                                 .mem
                                 .map_or(0, |memory| memory.max_mem_size.unwrap_or(memory.mem_size)),
+                            block_size: node
+                                .mem
+                                .as_ref()
+                                .map_or(RAM_PLUG_GRANULE_2M, ram_block_size),
                             boot_ranges: layout
                                 .ram()
                                 .iter()
@@ -620,6 +619,15 @@ impl RamPlan<'_> {
             resize,
         })
     }
+}
+
+fn ram_block_size(memory: &MemoryConfig) -> u64 {
+    if memory.hugepages {
+        memory.hugepage_size.unwrap_or(RAM_PLUG_GRANULE_2M)
+    } else {
+        RAM_PLUG_GRANULE_2M
+    }
+    .max(RAM_PLUG_GRANULE_2M)
 }
 
 fn backing_request(
@@ -912,6 +920,10 @@ mod tests {
             .build(GuestMemoryBuilder::new(), &layout, &driver)
             .await
             .unwrap();
+        assert_eq!(
+            built.ram_control.as_ref().unwrap().nodes[1].block_size,
+            page
+        );
         let control = built
             .ram_control
             .as_ref()

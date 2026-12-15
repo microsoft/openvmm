@@ -47,8 +47,9 @@ use vmcore::ram_control::RamTargetState;
 use vmcore::ram_control::ResolvedRamGroupControl;
 use vmcore::vm_task::VmTaskDriverSource;
 
-const REMOVE_RETRY_DELAY: Duration = Duration::from_secs(1);
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 const LARGE_PAGE: u64 = 2 * 1024 * 1024;
+const HUGE_PAGE: u64 = 1024 * 1024 * 1024;
 const BATCH: u64 = 128 * 1024 * 1024;
 const _: () = assert!(BATCH / LARGE_PAGE <= MAX_READD_RANGES as u64);
 
@@ -58,7 +59,7 @@ enum DeviceError {
     UnexpectedMessage,
     #[error("guest returned invalid, overlapping, nonlocal, or excessive memory ranges")]
     InvalidRanges,
-    #[error("guest does not support balloon-free dynamic memory 2.0")]
+    #[error("guest does not support the required dynamic memory capabilities")]
     Unsupported,
 }
 
@@ -97,8 +98,9 @@ impl Node {
         anyhow::ensure!(
             size >= self.topology.startup_size
                 && size <= self.topology.maximum_size
-                && size.is_multiple_of(LARGE_PAGE),
-            "target must be 2 MiB aligned and between startup and maximum total bytes"
+                && (size - self.topology.startup_size).is_multiple_of(self.topology.block_size),
+            "target must be between startup and maximum total bytes, in {} byte increments",
+            self.topology.block_size,
         );
         Ok(())
     }
@@ -169,8 +171,8 @@ struct State {
 impl State {
     fn new(nodes: Vec<RamNode>, block_size: u64) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            block_size == LARGE_PAGE,
-            "dynamic memory requires 2 MiB backing blocks"
+            block_size.is_power_of_two(),
+            "RAM transition granularity must be a power of two"
         );
         anyhow::ensure!(!nodes.is_empty(), "dynamic memory requires a RAM node");
         let mut all_ranges = Vec::new();
@@ -179,9 +181,14 @@ impl State {
             anyhow::ensure!(!ids.contains(&node.node), "duplicate dynamic memory node");
             ids.push(node.node);
             anyhow::ensure!(
+                matches!(node.block_size, LARGE_PAGE | HUGE_PAGE)
+                    && node.block_size.is_multiple_of(block_size),
+                "backing granularity must match the protocol's 2 MiB or 1 GiB removal chunks"
+            );
+            anyhow::ensure!(
                 node.startup_size.is_multiple_of(LARGE_PAGE)
                     && node.maximum_size >= node.startup_size
-                    && node.maximum_size.is_multiple_of(LARGE_PAGE),
+                    && (node.maximum_size - node.startup_size).is_multiple_of(node.block_size),
                 "invalid dynamic memory node limits"
             );
             let mut startup = 0u64;
@@ -323,7 +330,7 @@ impl State {
         self.nodes
             .iter()
             .filter(|node| !node.stalled && node.target != node.plugged)
-            .filter_map(|node| node.retry_at)
+            .map(|node| node.retry_at.unwrap_or_else(Instant::now))
             .min()
     }
 }
@@ -427,7 +434,8 @@ impl Device {
                 let transaction = state.next_transaction();
                 let node = &state.nodes[index];
                 if node.target < node.plugged {
-                    let bytes = (node.plugged - node.target).min(BATCH);
+                    let bytes =
+                        (node.plugged - node.target).min(BATCH.max(node.topology.block_size));
                     let target = node.target;
                     tracing::debug!(
                         node = node.topology.node,
@@ -440,7 +448,10 @@ impl Device {
                     let request = RemoveRequest {
                         virtual_node: node.topology.node,
                         page_count: (bytes / PAGE_SIZE) as u32,
-                        qos: RemoveQos::new().with_large(true).with_local(true),
+                        qos: RemoveQos::new()
+                            .with_large(true)
+                            .with_local(true)
+                            .with_huge(node.topology.block_size == HUGE_PAGE),
                         reserved: 0,
                     }
                     .encode(transaction)?;
@@ -455,7 +466,7 @@ impl Device {
                     state.outbound.push_back(request);
                     return Ok(());
                 }
-                let wanted = (node.target - node.plugged).min(BATCH);
+                let wanted = (node.target - node.plugged).min(BATCH.max(node.topology.block_size));
                 let (range, fresh) = if let Some(&removed) = node.removed.first() {
                     (
                         MemoryRange::new(
@@ -473,8 +484,9 @@ impl Device {
                         continue;
                     };
                     let len = wanted.min(growth.end() - node.fresh_end);
-                    let len = len / state.alignment * state.alignment;
-                    if len == 0 || !node.fresh_end.is_multiple_of(state.alignment) {
+                    let alignment = state.alignment.max(node.topology.block_size);
+                    let len = len / alignment * alignment;
+                    if len == 0 || !node.fresh_end.is_multiple_of(alignment) {
                         state.nodes[index].stalled = true;
                         continue;
                     }
@@ -502,9 +514,23 @@ impl Device {
         let result = self.memory.plug(range.start(), range.len()).await;
         let mut state = self.shared.lock();
         state.transition = false;
-        if let Err(error) = result {
-            state.backing_error(&error);
-            return Err(error.into());
+        match result {
+            Ok(()) => {}
+            Err(RamError::Busy) => {
+                state.check()?;
+                if state.nodes[node].target == target {
+                    state.nodes[node].retry_at = Some(Instant::now().saturating_add(RETRY_DELAY));
+                }
+                tracing::debug!(
+                    transaction,
+                    "backing allocation busy; retaining target for retry"
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                state.backing_error(&error);
+                return Err(error.into());
+            }
         }
         state.operation = Some(if fresh {
             Operation::HotAdd {
@@ -603,7 +629,13 @@ impl Device {
                 if state.negotiation != Negotiation::Capabilities {
                     return Err(DeviceError::UnexpectedMessage.into());
                 }
-                let accepted = caps.hot_add() && caps.hot_remove();
+                let needs_huge = state.nodes.iter().any(|node| {
+                    node.topology.block_size == HUGE_PAGE
+                        && node.topology.maximum_size > node.topology.startup_size
+                });
+                let accepted = caps.hot_add()
+                    && caps.hot_remove()
+                    && (!needs_huge || caps.huge_page_allocations());
                 state.capabilities = caps.into();
                 state.alignment = alignment.max(LARGE_PAGE);
                 state.maximum_page = report.maximum_page_number;
@@ -680,6 +712,8 @@ impl Device {
                     .ok_or(DeviceError::InvalidRanges)?;
                 if total > *requested
                     || !owner.owns(range)
+                    || !range.start().is_multiple_of(owner.topology.block_size)
+                    || !range.len().is_multiple_of(owner.topology.block_size)
                     || owner
                         .removed
                         .iter()
@@ -757,7 +791,7 @@ impl Device {
         state.transition = false;
         state.operation = None;
         if (bytes < requested || !busy.is_empty()) && state.nodes[node].target == target {
-            state.nodes[node].retry_at = Some(Instant::now().saturating_add(REMOVE_RETRY_DELAY));
+            state.nodes[node].retry_at = Some(Instant::now().saturating_add(RETRY_DELAY));
         }
         tracing::debug!(
             node = state.nodes[node].topology.node,
@@ -778,8 +812,8 @@ impl Device {
                 transaction,
                 bytes: busy.iter().map(|range| range.len()).sum(),
             });
-            // A removal batch has at most BATCH / LARGE_PAGE ranges, which
-            // fit in one re-add message even if every range is busy.
+            // Larger backing blocks enlarge the batch, not its range count.
+            // Even an entirely busy batch fits in one re-add message.
             queue_readd(&mut state, transaction, &busy)?;
         }
         Ok(())
@@ -855,7 +889,8 @@ impl Device {
     ) -> anyhow::Result<()> {
         let response = message.read::<HotAddResponse>()?;
         let accepted = u64::from(response.page_count) * PAGE_SIZE;
-        if accepted > range.len() || !accepted.is_multiple_of(LARGE_PAGE) {
+        let block_size = self.shared.lock().nodes[node].topology.block_size;
+        if accepted > range.len() || !accepted.is_multiple_of(block_size) {
             return Err(DeviceError::InvalidRanges.into());
         }
         let mut pinned_tail = None;
@@ -976,6 +1011,7 @@ impl SimpleVmbusDevice for Device {
                             .field("plugged", node.plugged)
                             .field("startup", node.topology.startup_size)
                             .field("maximum", node.topology.maximum_size)
+                            .field("block_size", node.topology.block_size)
                             .field("fresh_end", node.fresh_end)
                             .field("removed_ranges", node.removed.len())
                             .field("retained_ranges", node.retained.len())
@@ -1084,7 +1120,7 @@ impl SimpleVmbusDevice for Device {
                         self.wake.recv().await.is_err()
                     }.fuse() => (None, closed),
                     _ = wait_for_retry(&mut self.retry_timer, retry_at).fuse() => {
-                        tracing::debug!("dynamic memory removal retry deadline reached");
+                        tracing::debug!("dynamic memory retry deadline reached");
                         (None, false)
                     },
                 }

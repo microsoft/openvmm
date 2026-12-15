@@ -132,6 +132,8 @@ pub struct RamNode {
     pub startup_size: u64,
     /// Maximum total plugged bytes.
     pub maximum_size: u64,
+    /// Minimum backing transition granularity, including hugepage alignment.
+    pub block_size: u64,
     /// Firmware-enumerated startup RAM.
     pub boot_ranges: Vec<memory_range::MemoryRange>,
     /// Reserved address space for fresh hot-adds.
@@ -163,7 +165,7 @@ pub struct ResolvedRamGroupControl {
     pub nodes: Vec<RamNode>,
     /// Backing transitions shared with other RAM mechanisms.
     pub control: Arc<dyn RamRangeControl>,
-    /// Required transition alignment in bytes.
+    /// Common transition alignment; individual nodes may require larger blocks.
     pub block_size: u64,
 }
 
