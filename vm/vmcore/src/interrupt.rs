@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use futures::FutureExt;
 use mesh::MeshPayload;
 use mesh::payload::DefaultEncoding;
 use mesh::payload::FieldDecode;
@@ -255,7 +256,8 @@ impl FieldDecode<'_, Arc<InterruptInner>, Resource> for InterruptEncoding {
 /// spawns a task that waits on it and calls [`Interrupt::deliver`]. When
 /// the `EventProxy` is dropped, the task is cancelled.
 pub struct EventProxy {
-    _task: Task<()>,
+    drain: mesh::OneshotSender<()>,
+    task: Task<()>,
 }
 
 impl EventProxy {
@@ -263,18 +265,39 @@ impl EventProxy {
     /// and the [`Event`] that the caller should pass to the consumer.
     pub fn new(driver: &impl SpawnDriver, interrupt: Interrupt) -> std::io::Result<(Self, Event)> {
         let event = Event::new();
-        let wait = PolledWait::new(driver, event.clone())?;
+        let mut wait = PolledWait::new(driver, event.clone())?;
+        let (drain, request) = mesh::oneshot();
         let task = driver.spawn("interrupt-event-proxy", async move {
-            Self::run(wait, interrupt).await;
+            let mut request = request.fuse();
+            loop {
+                futures::select_biased! {
+                    result = request => {
+                        if result.is_err() { return; }
+                        break;
+                    }
+                    result = wait.wait().fuse() => {
+                        result.expect("wait on an event should not fail");
+                        interrupt.deliver();
+                    }
+                }
+            }
+            // The outstanding wait may already have consumed a signal. After
+            // it settles, the event can still hold a later signal.
+            if std::future::poll_fn(|cx| wait.poll_cancel_wait(cx)).await {
+                interrupt.deliver();
+            }
+            if wait.get().try_wait() {
+                interrupt.deliver();
+            }
         });
-        Ok((Self { _task: task }, event))
+        Ok((Self { drain, task }, event))
     }
 
-    async fn run(mut wait: PolledWait<Event>, interrupt: Interrupt) {
-        loop {
-            wait.wait().await.expect("wait should not fail");
-            interrupt.deliver();
-        }
+    /// Once the producer has stopped signaling, forward any pending interrupt
+    /// and wait for delivery to finish before releasing the proxy.
+    pub async fn drain(self) {
+        self.drain.send(());
+        self.task.await;
     }
 }
 
@@ -448,5 +471,61 @@ mod tests {
                 .await;
         }
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test_with_tracing::test]
+    fn draining_proxy_waits_for_pending_delivery() {
+        use futures::FutureExt;
+        use std::pin::pin;
+
+        // Don't run the proxy's executor until the producer has stopped.
+        let mut pool = pal_async::DefaultPool::new();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let count = delivered.clone();
+        let interrupt = Interrupt::from_fn(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let (event, proxy) = interrupt.event_or_proxy(&pool.driver()).unwrap();
+        event.signal();
+        let mut drain = pin!(proxy.unwrap().drain());
+        assert!(drain.as_mut().now_or_never().is_none());
+        pool.run_until(drain);
+        assert_eq!(delivered.load(Ordering::Relaxed), 1);
+    }
+
+    #[async_test]
+    async fn draining_proxy_joins_inflight_delivery(_driver: DefaultDriver) {
+        use futures::FutureExt;
+        use std::pin::pin;
+
+        let (thread, driver) = pal_async::DefaultPool::spawn_on_thread("interrupt-proxy-test");
+        let (entered, started) = std::sync::mpsc::channel();
+        let release = Event::new();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let interrupt = Interrupt::from_fn({
+            let release = release.clone();
+            let delivered = delivered.clone();
+            move || {
+                if delivered.fetch_add(1, Ordering::Relaxed) == 0 {
+                    entered.send(()).unwrap();
+                    release.wait();
+                }
+            }
+        });
+        let (event, proxy) = interrupt.event_or_proxy(&driver).unwrap();
+        event.signal();
+        started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        // A final notification arrives while the first callback is executing.
+        event.signal();
+        let mut drain = pin!(proxy.unwrap().drain());
+        let returned_early = drain.as_mut().now_or_never().is_some();
+        release.signal();
+        assert!(!returned_early);
+        drain.await;
+        assert_eq!(delivered.load(Ordering::Relaxed), 2);
+        drop(driver);
+        thread.join().unwrap();
     }
 }

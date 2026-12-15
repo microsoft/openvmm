@@ -102,7 +102,17 @@ struct FrontendQueueState {
     /// Saved queue params for reading used ring index during stop.
     params: Option<virtio::queue::QueueParams>,
     /// Keeps the interrupt event proxy task alive (if one was needed).
-    _event_proxy: Option<EventProxy>,
+    event_proxy: Option<EventProxy>,
+}
+
+impl FrontendQueueState {
+    async fn finish_stop(&mut self) {
+        if let Some(proxy) = self.event_proxy.take() {
+            proxy.drain().await;
+        }
+        self.params = None;
+        self.started = false;
+    }
 }
 
 enum BackendRequestCommand {
@@ -346,7 +356,7 @@ impl VhostUserFrontend {
             .map(|_| FrontendQueueState {
                 started: false,
                 params: None,
-                _event_proxy: None,
+                event_proxy: None,
             })
             .collect();
 
@@ -638,7 +648,9 @@ impl VirtioDevice for VhostUserFrontend {
         // Transfer an already-signaled fd so activation can be reported in
         // the KICK reply even if the guest hasn't posted any work yet.
         resources.event.signal();
-        self.queues[idx as usize].started = true;
+        let q = &mut self.queues[idx as usize];
+        q.started = true;
+        q.event_proxy = event_proxy;
         send_vring_fd(
             &self.socket,
             &mut self.receiver,
@@ -658,9 +670,7 @@ impl VirtioDevice for VhostUserFrontend {
             .await?;
         }
 
-        let q = &mut self.queues[idx as usize];
         q.params = Some(resources.params);
-        q._event_proxy = event_proxy;
         Ok(())
     }
 
@@ -670,30 +680,8 @@ impl VirtioDevice for VhostUserFrontend {
             return None;
         }
 
-        // Disable the queue before stopping it. QEMU sends
-        // SET_VRING_ENABLE(0) before GET_VRING_BASE to ensure the
-        // backend's data plane stops processing kicks before the
-        // control plane tears down the queue.
-        if self.backend_protocol_features
-            && let Err(e) = send_vring_state(
-                &self.socket,
-                &mut self.receiver,
-                VhostUserRequestCode::SET_VRING_ENABLE,
-                idx,
-                0,
-                self.protocol_features.reply_ack(),
-            )
-            .await
-        {
-            tracelimit::warn_ratelimited!(
-                error = &*e as &dyn std::error::Error,
-                idx,
-                "SET_VRING_ENABLE(0) failed during stop_queue"
-            );
-            self.control.request_reset();
-        }
-
-        // GET_VRING_BASE implicitly stops the queue on the backend.
+        // GET_VRING_BASE stops the queue. Don't disable it first: a started
+        // but disabled net TX ring consumes and discards available packets.
         // For packed ring, the reply packs both avail and used state:
         //   bits 0-15: avail state (index + wrap counter)
         //   bits 16-31: used state (index + wrap counter)
@@ -711,8 +699,6 @@ impl VirtioDevice for VhostUserFrontend {
                 return None;
             }
         };
-        q.started = false;
-
         let (avail_index, used_index) = if self.accepted_features.is_some_and(|f| f.ring_packed()) {
             (vring_base as u16, (vring_base >> 16) as u16)
         } else {
@@ -731,8 +717,7 @@ impl VirtioDevice for VhostUserFrontend {
             (vring_base as u16, used)
         };
 
-        q.params = None;
-        q._event_proxy = None;
+        q.finish_stop().await;
         if !self.queues.iter().any(|q| q.started)
             && let Err(error) = self.drain_backend_requests().await
         {
@@ -753,25 +738,8 @@ impl VirtioDevice for VhostUserFrontend {
         // Stop every ring that may have started, including incomplete setup.
         for idx in 0..self.queues.len() {
             if self.queues[idx].started {
-                if self.backend_protocol_features
-                    && let Err(e) = send_vring_state(
-                        &self.socket,
-                        &mut self.receiver,
-                        VhostUserRequestCode::SET_VRING_ENABLE,
-                        idx as u16,
-                        0,
-                        self.protocol_features.reply_ack(),
-                    )
-                    .await
-                {
-                    failure.get_or_insert_with(|| e.context(format!("disabling queue {idx}")));
-                }
                 match send_get_vring_base(&self.socket, &mut self.receiver, idx as u16).await {
-                    Ok(_) => {
-                        self.queues[idx].started = false;
-                        self.queues[idx].params = None;
-                        self.queues[idx]._event_proxy = None;
-                    }
+                    Ok(_) => self.queues[idx].finish_stop().await,
                     Err(e) => {
                         failure.get_or_insert_with(|| e.context(format!("stopping queue {idx}")));
                     }
@@ -806,9 +774,7 @@ impl VirtioDevice for VhostUserFrontend {
                 failure.get_or_insert_with(|| e.context("RESET_DEVICE failed"));
             } else {
                 for queue in &mut self.queues {
-                    queue.started = false;
-                    queue.params = None;
-                    queue._event_proxy = None;
+                    queue.finish_stop().await;
                 }
             }
         }
@@ -2733,7 +2699,7 @@ mod tests {
             .expect("start_queue failed");
 
         // Event-backed interrupt — no proxy needed.
-        assert!(frontend.queues[0]._event_proxy.is_none());
+        assert!(frontend.queues[0].event_proxy.is_none());
 
         // Stop the queue and verify we get state back.
         let state = frontend.stop_queue(0).await;
@@ -2772,7 +2738,7 @@ mod tests {
             .await
             .expect("start_queue failed");
 
-        // Stop the queue — this drops the InterruptEvent and its proxy task.
+        // Stop the queue, including its proxy task.
         let state = frontend.stop_queue(0).await;
         assert!(state.is_some());
 
@@ -2780,10 +2746,51 @@ mod tests {
         backend_task.await;
     }
 
-    /// Test that the interrupt proxy actually forwards signals.
     #[async_test]
-    async fn interrupt_proxy_delivers(driver: DefaultDriver) {
-        let (mut frontend, guest_memory, backend_task) = setup_frontend_backend(&driver).await;
+    async fn stop_forwards_final_call_without_disabling_ring(driver: DefaultDriver) {
+        #[derive(InspectMut)]
+        #[inspect(skip)]
+        struct Device {
+            call: Option<Interrupt>,
+            disabled_while_running: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl VirtioDevice for Device {
+            fn traits(&self) -> DeviceTraits {
+                MockBackendDevice::new().traits
+            }
+            async fn write_registers_u32(&mut self, _: u16, _: u32) {}
+            fn supports_queue_enable(&self) -> bool {
+                true
+            }
+            async fn set_queue_enabled(&mut self, _: u16, enabled: bool) -> anyhow::Result<()> {
+                if !enabled && self.call.is_some() {
+                    self.disabled_while_running.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            async fn start_queue(
+                &mut self,
+                _: u16,
+                resources: QueueResources,
+                _: &VirtioDeviceFeatures,
+                _: Option<QueueState>,
+            ) -> anyhow::Result<()> {
+                self.call = Some(resources.notify);
+                Ok(())
+            }
+            async fn stop_queue(&mut self, _: u16) -> Option<QueueState> {
+                self.call.take()?.deliver();
+                Some(QueueState::default())
+            }
+        }
+        let disabled_while_running = Arc::default();
+        let device = Device {
+            call: None,
+            disabled_while_running: Arc::clone(&disabled_while_running),
+        };
+        let (mut frontend, guest_memory, backend_task) =
+            setup_frontend_backend_with_device(&driver, device).await;
 
         let features = VirtioDeviceFeatures::new();
         frontend.accept_features(features).await.unwrap();
@@ -2801,19 +2808,20 @@ mod tests {
             .await
             .expect("start_queue failed");
 
-        // The proxy task is waiting on the event we sent via SET_VRING_CALL.
-        // The backend holds a clone of that event. When the backend signals it,
-        // the proxy should call our counter fn.
-        //
-        // We can't directly poke the backend's event from here, but we can
-        // verify the proxy was set up since the interrupt is fn-backed.
-        assert!(frontend.queues[0]._event_proxy.is_some());
+        assert!(frontend.queues[0].event_proxy.is_some());
 
         let state = frontend.stop_queue(0).await;
         assert!(state.is_some());
-
-        // Proxy should be torn down.
-        assert!(frontend.queues[0]._event_proxy.is_none());
+        assert!(
+            !disabled_while_running.load(Ordering::Relaxed),
+            "stop entered TX discard mode"
+        );
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            1,
+            "final CALL was not forwarded before stop returned"
+        );
+        assert!(frontend.queues[0].event_proxy.is_none());
 
         drop(frontend);
         backend_task.await;

@@ -12,9 +12,11 @@ use guestmem::GuestMemory;
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use pal_async::driver::Driver;
-use pal_async::wait::PolledWait;
+use pal_async::driver::PollImpl;
+use pal_async::fd::PollFdReady;
+use pal_async::interest::{InterestSlot, PollEvents};
 use pal_event::Event;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::task::{Context, Poll};
 use virtio::QueueResources;
 use virtio::queue::QueueParams;
@@ -28,8 +30,7 @@ pub struct QueueSetup {
     /// Ring addresses from SET_VRING_ADDR (as GPAs).
     addrs: Option<QueueAddrs>,
     /// Kick eventfd from SET_VRING_KICK.
-    kick: Option<Event>,
-    kick_wait: Option<PolledWait<Event>>,
+    kick: Option<Kick>,
     /// `None` until SET_VRING_CALL; explicit NOFD installs a null interrupt.
     call: Option<Interrupt>,
     /// Raw value from SET_VRING_BASE.
@@ -57,6 +58,12 @@ struct QueueAddrs {
     used_addr: u64,
 }
 
+struct Kick {
+    // Drop the readiness registration before closing its fd.
+    ready: Option<PollImpl<dyn PollFdReady>>,
+    event: Event,
+}
+
 impl QueueSetup {
     /// Create a new queue setup in the initial (inactive) state.
     pub fn new() -> Self {
@@ -64,7 +71,6 @@ impl QueueSetup {
             size: None,
             addrs: None,
             kick: None,
-            kick_wait: None,
             call: None,
             base: 0,
             started: false,
@@ -91,7 +97,7 @@ impl QueueSetup {
 
     /// Start the vring and store its optional kick eventfd (from SET_VRING_KICK).
     pub fn set_kick(&mut self, event: Option<Event>) {
-        self.kick = event;
+        self.kick = event.map(|event| Kick { ready: None, event });
         self.started = true;
     }
 
@@ -107,14 +113,14 @@ impl QueueSetup {
     }
 
     pub fn watch_kick(&mut self, driver: &(impl Driver + ?Sized)) -> std::io::Result<()> {
-        self.kick_wait = None;
-        let Some(event) = &self.kick else {
+        let Some(kick) = &mut self.kick else {
             return Ok(());
         };
+        kick.ready = None;
         // An executor wait need not report an already-ready fd on its first
         // poll. Sample it before acknowledging setup, without consuming the
         // signal that the queue worker can use.
-        let mut fds = [PollFd::new(event.as_fd(), PollFlags::POLLIN)];
+        let mut fds = [PollFd::new(kick.event.as_fd(), PollFlags::POLLIN)];
         loop {
             match poll(&mut fds, PollTimeout::ZERO) {
                 Err(Errno::EINTR) => continue,
@@ -132,7 +138,7 @@ impl QueueSetup {
         }
         self.kicked |= events.contains(PollFlags::POLLIN);
         if !self.kicked {
-            self.kick_wait = Some(PolledWait::new(driver, event.clone())?);
+            kick.ready = Some(driver.new_dyn_fd_ready(kick.event.as_fd().as_raw_fd())?);
         }
         Ok(())
     }
@@ -146,10 +152,21 @@ impl QueueSetup {
             return Poll::Pending;
         }
         if !self.kicked {
-            let Some(wait) = &mut self.kick_wait else {
+            let Some(kick) = &mut self.kick else {
                 return Poll::Pending;
             };
-            std::task::ready!(wait.poll_wait(cx))?;
+            let Some(ready) = &mut kick.ready else {
+                return Poll::Pending;
+            };
+            let events = std::task::ready!(ready.poll_fd_ready(
+                cx,
+                InterestSlot::Read,
+                PollEvents::IN | PollEvents::ERR | PollEvents::HUP
+            ));
+            if events.has_err() || events.has_hup() {
+                return Poll::Ready(Err(std::io::Error::other("invalid kick fd")));
+            }
+            kick.ready = None;
             self.kicked = true;
         }
         if (self.enabled || process_disabled) && self.ready_after_kick() {
@@ -189,7 +206,6 @@ impl QueueSetup {
     pub fn stop(&mut self) {
         self.set_stopped();
         self.set_inactive();
-        self.kick_wait = None;
         self.kick = None;
         self.call = None;
     }
@@ -234,7 +250,7 @@ impl QueueSetup {
     pub fn try_activate(&mut self, guest_memory: GuestMemory) -> Option<(QueueResources, u32)> {
         let size = self.size?;
         let addrs = self.addrs.as_ref()?;
-        let kick = self.kick.as_ref()?.clone();
+        let kick = self.kick.as_ref()?.event.clone();
         let notify = self.call.clone()?;
 
         let resources = QueueResources {
@@ -258,7 +274,6 @@ impl QueueSetup {
         self.size = None;
         self.addrs = None;
         self.kick = None;
-        self.kick_wait = None;
         self.call = None;
         self.base = 0;
         self.started = false;
@@ -323,6 +338,7 @@ mod tests {
 
     #[pal_async::async_test]
     async fn early_kick_waits_for_call_and_delivers_completion(driver: pal_async::DefaultDriver) {
+        use pal_async::wait::PolledWait;
         use std::future::poll_fn;
         use virtio::VirtioQueue;
         use virtio::spec::VirtioDeviceFeatures;
@@ -351,7 +367,11 @@ mod tests {
         })
         .await;
 
-        // The first kick has been consumed. Installing CALL must be enough.
+        assert!(
+            kick.try_wait(),
+            "the setup watcher consumed the worker's kick"
+        );
+        // Even after the signal is cleared, installing CALL must be enough.
         let call = Event::new();
         q.set_call(Interrupt::from_event(call.clone()));
         let mut cx = Context::from_waker(std::task::Waker::noop());

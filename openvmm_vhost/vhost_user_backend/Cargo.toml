@@ -24,7 +24,7 @@ vmcore.workspace = true
 zerocopy.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { workspace = true, features = ["poll"] }
+nix = { workspace = true, features = ["fs", "poll"] }
 
 [dev-dependencies]
 net_backend.workspace = true

@@ -213,14 +213,19 @@ Both split and packed rings use this recovery policy.
 A vhost-user queue stop releases backend ownership before returning ring
 cursors. Stopping RX cancels prefetched buffers and rewinds the RX consumption
 cursor; stopping TX completes its pending descriptors without retransmission.
-This stronger stop is also used when replacing memory mappings. Ordinary
-internal pause must not be used as a substitute for vhost-user suspension,
-which forbids guest-memory writes.
+This stronger stop is also used when replacing memory mappings. If a ring
+cannot restart on the new mappings, the backend reports the error and keeps
+its stopped cursor available through `GET_VRING_BASE`. Ordinary internal pause
+must not be used as a substitute for vhost-user suspension, which forbids
+guest-memory writes.
 
 Vhost-user ring enable state is independent of start/stop. A first kick starts
 a configured ring, and `GET_VRING_BASE` stops it. If the kick arrives before
 `SET_VRING_CALL`, OpenVMM remembers it and waits for the frontend to supply a
-completion event or explicitly select `NOFD` (no interrupt). For virtio-net,
+completion event or explicitly select `NOFD` (no interrupt). The OpenVMM
+backend expects Linux eventfds for kick and call notifications. It checks them
+through `/proc/self/fd` and sets them to nonblocking mode; leave them
+nonblocking while in use. For virtio-net,
 disabling a started TX ring consumes and discards packets; disabling RX
 prevents packet delivery. The RX and TX rings can start and stop independently.
 If stopping or disabling RX releases the shared backend, TX packets that it
