@@ -21,10 +21,9 @@ pub fn vm_worker() -> Builder {
         "/etc/ld.so.cache",
         "/etc/nsswitch.conf",
         "/etc/resolv.conf",
-        "/run/systemd/resolve/stub-resolv.conf",
         "/sys/bus/pci/devices",
+        "/sys/dev/block",
         "/sys/devices",
-        "/usr/share/kata-containers/kata-containers.img",
     ] {
         let path = std::path::Path::new(path);
         if path.exists() {
