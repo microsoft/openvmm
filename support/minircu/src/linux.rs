@@ -31,7 +31,10 @@ pub fn membarrier() {
 }
 
 fn membarrier_syscall(cmd: libc::c_int) -> std::io::Result<()> {
-    // SAFETY: no special requirements for the syscall.
+    // SAFETY: membarrier(cmd, flags, cpu_id) takes only integer arguments and
+    // accesses no caller memory, so it cannot violate memory safety for any
+    // `cmd`. Zero `flags` and `cpu_id` are passed as `int`-sized variadic
+    // arguments, matching the kernel ABI.
     let r = unsafe { syscall(SYS_membarrier, cmd, 0, 0) };
     if r < 0 {
         return Err(std::io::Error::last_os_error());
