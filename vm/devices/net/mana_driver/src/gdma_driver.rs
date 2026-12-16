@@ -869,6 +869,31 @@ impl<T: DeviceBacking> GdmaDriver<T> {
         dev_id: GdmaDevId,
         req: Req,
     ) -> anyhow::Result<(Resp, u32)> {
+        let mut resp = Resp::new_zeroed();
+        let activity_id = self
+            .request_version_bytes(
+                req_msg_type,
+                req_msg_version,
+                resp_msg_type,
+                resp_msg_version,
+                dev_id,
+                req.as_bytes(),
+                resp.as_mut_bytes(),
+            )
+            .await?;
+        Ok((resp, activity_id))
+    }
+
+    async fn request_version_bytes(
+        &mut self,
+        req_msg_type: u32,
+        req_msg_version: u16,
+        resp_msg_type: u32,
+        resp_msg_version: u16,
+        dev_id: GdmaDevId,
+        req: &[u8],
+        resp: &mut [u8],
+    ) -> anyhow::Result<u32> {
         if self.reset_request_pending.is_some() {
             anyhow::bail!("HWC reset request pending");
         }
@@ -880,12 +905,12 @@ impl<T: DeviceBacking> GdmaDriver<T> {
             msg_type: req_msg_type,
             msg_version: req_msg_version,
             hwc_msg_id: 0,
-            msg_size: (size_of::<GdmaReqHdr>() + size_of_val(&req)) as u32,
+            msg_size: (size_of::<GdmaReqHdr>() + req.len()) as u32,
         };
         let expected_resp_hdr = GdmaMsgHdr {
             msg_type: resp_msg_type,
             msg_version: resp_msg_version,
-            msg_size: (size_of::<GdmaRespHdr>() + size_of::<Resp>()) as u32,
+            msg_size: (size_of::<GdmaRespHdr>() + resp.len()) as u32,
             ..req_hdr
         };
         self.hwc_activity_id = self.hwc_activity_id.wrapping_add(1);
@@ -905,7 +930,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
         // the request. This ensures that fields added in newer response versions
         // read as zero when talking to an older socmana that does not populate
         // them, rather than containing stale data.
-        let expected_resp_size = size_of::<GdmaRespHdr>() + size_of::<Resp>();
+        let expected_resp_size = size_of::<GdmaRespHdr>() + resp.len();
         assert!(
             expected_resp_size <= PAGE_SIZE,
             "response size {expected_resp_size} exceeds {PAGE_SIZE}"
@@ -915,7 +940,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
 
         self.dma_buffer.write_obj(REQUEST_PAGE * PAGE_SIZE, &hdr);
         self.dma_buffer
-            .write_obj(REQUEST_PAGE * PAGE_SIZE + size_of_val(&hdr), &req);
+            .write_at(REQUEST_PAGE * PAGE_SIZE + size_of_val(&hdr), req);
 
         let oob = HwcTxOob {
             flags3: HwcTxOobFlags3::new().with_vscq_id(self.cq.id()),
@@ -931,7 +956,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
                     [Sge {
                         address: self.dma_buffer.pfns()[REQUEST_PAGE] * PAGE_SIZE64,
                         mem_key: self.gpa_mkey,
-                        size: (size_of_val(&hdr) + size_of_val(&req)) as u32,
+                        size: (size_of_val(&hdr) + req.len()) as u32,
                     }],
                 )
                 .expect("send queue should not be full");
@@ -947,7 +972,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
                     hdr.activity_id,
                     sgl_phys_addr,
                     req_phys_addr,
-                    size_of_val(&hdr) + size_of_val(&req),
+                    size_of_val(&hdr) + req.len(),
                     mem_key,
                 )
             };
@@ -975,9 +1000,8 @@ impl<T: DeviceBacking> GdmaDriver<T> {
             let resp_hdr = self
                 .dma_buffer
                 .read_obj::<GdmaRespHdr>(RESPONSE_PAGE * PAGE_SIZE);
-            let resp = self
-                .dma_buffer
-                .read_obj::<Resp>(RESPONSE_PAGE * PAGE_SIZE + size_of_val(&resp_hdr));
+            self.dma_buffer
+                .read_at(RESPONSE_PAGE * PAGE_SIZE + size_of_val(&resp_hdr), resp);
             self.push_rqe();
 
             if let Err(err) = validate_response(&hdr, &resp_hdr, received_size) {
@@ -998,10 +1022,10 @@ impl<T: DeviceBacking> GdmaDriver<T> {
                 return Err(err.into());
             }
 
-            Ok(resp)
+            Ok(())
         };
-        let resp = match hw_access.await {
-            Ok(resp) => resp,
+        match hw_access.await {
+            Ok(()) => (),
             Err(err) => {
                 self.hwc_failure = true;
                 return Err(err);
@@ -1013,7 +1037,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
             activity_id = format!("{:#x}", hdr.activity_id),
             "HWC response success",
         );
-        Ok((resp, self.hwc_activity_id))
+        Ok(self.hwc_activity_id)
     }
 
     pub async fn request<
