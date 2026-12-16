@@ -102,6 +102,7 @@ vm_resource::register_static_resolvers! {
     #[cfg(any(windows, target_os = "linux"))]
     virtio_p9::resolver::VirtioPlan9Resolver,
     virtio_net::resolver::VirtioNetResolver,
+    virtio_mem::resolver::VirtioMemResolver,
     virtio_pmem::resolver::VirtioPmemResolver,
     virtio_rng::resolver::VirtioRngResolver,
     virtio_rtc::resolver::VirtioRtcResolver,

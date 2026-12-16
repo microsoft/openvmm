@@ -115,3 +115,10 @@ pub enum NonVolatileStoreKind {}
 impl ResourceKind for NonVolatileStoreKind {
     const NAME: &'static str = "nvstore";
 }
+
+/// A resource kind for controlling a manager-owned dynamic RAM window.
+pub enum RamControlHandleKind {}
+
+impl ResourceKind for RamControlHandleKind {
+    const NAME: &'static str = "ram_control";
+}

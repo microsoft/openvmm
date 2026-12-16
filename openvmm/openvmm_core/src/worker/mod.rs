@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 pub mod dispatch;
+mod memory;
 mod memory_layout;
 mod numa;
 mod rom;
