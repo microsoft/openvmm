@@ -758,6 +758,9 @@ impl VirtioPciDevice {
     /// reads the dword containing the access, so the completed size always
     /// matches the 4-byte buffer the PCI config bus polls deferred reads with.
     fn read_pci_cfg_data(&mut self, value: &mut u32) -> IoResult {
+        if self.core.restore_incomplete() {
+            return IoResult::Err(IoError::NoResponse);
+        }
         let (bar, offset, length) = {
             let state = self.pci.pci_cfg_access.lock();
             (state.bar, state.offset, state.length)
@@ -810,6 +813,9 @@ impl VirtioPciDevice {
 
     /// Service a write of the `VIRTIO_PCI_CAP_PCI_CFG` `pci_cfg_data` window.
     fn write_pci_cfg_data(&mut self, value: u32) -> IoResult {
+        if self.core.restore_incomplete() {
+            return IoResult::Err(IoError::NoResponse);
+        }
         let (bar, offset, length) = {
             let state = self.pci.pci_cfg_access.lock();
             (state.bar, state.offset, state.length)
@@ -1158,6 +1164,9 @@ mod saved_state {
 
 impl MmioIntercept for VirtioPciDevice {
     fn mmio_read(&mut self, address: u64, data: &mut [u8]) -> IoResult {
+        if self.core.restore_incomplete() {
+            return IoResult::Err(IoError::NoResponse);
+        }
         let Some((bar, offset)) = self.pci.config_space.find_bar(address) else {
             return IoResult::Err(IoError::InvalidRegister);
         };
@@ -1184,6 +1193,9 @@ impl MmioIntercept for VirtioPciDevice {
     }
 
     fn mmio_write(&mut self, address: u64, data: &[u8]) -> IoResult {
+        if self.core.restore_incomplete() {
+            return IoResult::Err(IoError::NoResponse);
+        }
         let Some((bar, offset)) = self.pci.config_space.find_bar(address) else {
             return IoResult::Err(IoError::InvalidRegister);
         };

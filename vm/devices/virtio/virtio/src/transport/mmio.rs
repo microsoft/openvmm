@@ -14,6 +14,7 @@ use crate::spec::VIRTIO_MMIO_INTERRUPT_STATUS_CONFIG_CHANGE;
 use crate::spec::VIRTIO_MMIO_INTERRUPT_STATUS_USED_BUFFER;
 use crate::spec::mmio::VirtioMmioRegister;
 use chipset_device::ChipsetDevice;
+use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
 use chipset_device::io::deferred::defer_read;
 use chipset_device::io::deferred::defer_write;
@@ -471,6 +472,9 @@ mod saved_state {
 
 impl MmioIntercept for VirtioMmioDevice {
     fn mmio_read(&mut self, address: u64, data: &mut [u8]) -> IoResult {
+        if self.core.restore_incomplete() {
+            return IoResult::Err(IoError::NoResponse);
+        }
         let offset = (address & 0xfff) as u16;
         if offset >= VirtioMmioRegister::CONFIG.0 {
             return defer_config_read(
@@ -494,6 +498,9 @@ impl MmioIntercept for VirtioMmioDevice {
     }
 
     fn mmio_write(&mut self, address: u64, data: &[u8]) -> IoResult {
+        if self.core.restore_incomplete() {
+            return IoResult::Err(IoError::NoResponse);
+        }
         let offset = (address & 0xfff) as u16;
         if offset >= VirtioMmioRegister::CONFIG.0 {
             return defer_config_write(

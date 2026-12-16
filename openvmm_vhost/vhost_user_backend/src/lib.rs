@@ -66,6 +66,14 @@ pub struct VhostUserDeviceServer {
     region_info: Vec<MemoryRegionInfo>,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum CommittedRemapError {
+    #[error("SET_MEM_TABLE: failed to restart queue {0} on the new mappings")]
+    Restart(usize),
+    #[error("SET_MEM_TABLE: failed to acknowledge the new mappings")]
+    Acknowledge,
+}
+
 impl VhostUserDeviceServer {
     /// Create a server using the same control that was supplied to the device.
     pub fn new(
@@ -119,7 +127,14 @@ impl VhostUserDeviceServer {
         socket: VhostUserSocket,
     ) -> anyhow::Result<()> {
         let result = self.handle_connection(driver, &socket).await;
-        drop(socket);
+        // After a committed remap, EOF is the only indication that the peer
+        // cannot continue. Stop all users of the replacement memory first.
+        if !result
+            .as_ref()
+            .is_err_and(|e| e.is::<CommittedRemapError>())
+        {
+            drop(socket);
+        }
         self.device.stop_device().await;
         self.control.reset();
         self.stop_all_queues().await;
@@ -187,9 +202,11 @@ impl VhostUserDeviceServer {
                     request = ?hdr.code(),
                     "error handling vhost-user message"
                 );
-                // GET_VRING_BASE requires a cursor, not a REPLY_ACK status.
-                // There is no failure payload for it, even with NEED_REPLY.
-                if hdr.code() == VhostUserRequestCode::GET_VRING_BASE {
+                // GET_VRING_BASE has no failure payload. A NACK for a committed
+                // remap would let the peer continue with the wrong memory table.
+                if hdr.code() == VhostUserRequestCode::GET_VRING_BASE
+                    || e.is::<CommittedRemapError>()
+                {
                     return Err(e);
                 }
                 if state.protocol_features.reply_ack() && hdr.need_reply() {
@@ -321,7 +338,9 @@ impl VhostUserDeviceServer {
 
             VhostUserRequestCode::SET_MEM_TABLE => {
                 self.handle_set_mem_table(state, payload, fds).await?;
-                maybe_ack(socket, hdr, state).await?;
+                maybe_ack(socket, hdr, state)
+                    .await
+                    .context(CommittedRemapError::Acknowledge)?;
             }
 
             VhostUserRequestCode::GET_CONFIG => {
@@ -709,12 +728,16 @@ impl VhostUserDeviceServer {
 
         // Do not change mappings while a queue may still own the old memory.
         // In that case restart already-stopped siblings against the old table.
-        if errors.is_empty() {
+        let installed = errors.is_empty();
+        if installed {
             self.guest_memory = new_memory.guest_memory;
             self.region_info = new_memory.regions;
         }
         for idx in stopped {
             if let Err(err) = self.start_configured_queue(state, idx, true).await {
+                if installed {
+                    return Err(err.context(CommittedRemapError::Restart(idx)));
+                }
                 errors.push(format!("restarting queue {idx}: {err:#}"));
             }
         }
@@ -887,6 +910,7 @@ mod tests {
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use pal_async::socket::PolledSocket;
+    use pal_async::wait::PolledWait;
     use std::os::fd::AsFd;
 
     use test_with_tracing::test;
@@ -906,6 +930,7 @@ mod tests {
         stopped_queues: Vec<u16>,
         reject_restart: Option<u16>,
         stop_state: Option<QueueState>,
+        reset_barrier: Option<(Event, PolledWait<Event>)>,
         revision: virtio::ConfigRevision,
     }
 
@@ -923,6 +948,7 @@ mod tests {
                 stopped_queues: Vec::new(),
                 reject_restart: None,
                 stop_state: Some(QueueState::default()),
+                reset_barrier: None,
                 revision: virtio::ConfigRevision::FIXED,
             }
         }
@@ -969,6 +995,10 @@ mod tests {
         }
 
         async fn reset(&mut self) {
+            if let Some((entered, mut release)) = self.reset_barrier.take() {
+                entered.signal();
+                release.wait().await.unwrap();
+            }
             self.started_queues.clear();
             self.stopped_queues.clear();
         }
@@ -1515,16 +1545,17 @@ mod tests {
     }
 
     #[async_test]
-    async fn remap_nacks_failed_restart_and_preserves_base(driver: DefaultDriver) {
+    async fn committed_remap_failure_disconnects_after_cleanup(driver: DefaultDriver) {
         let (a, b) = socket_pair();
         let frontend = VhostUserSocket::new(PolledSocket::new(&driver, a).unwrap());
         let backend = VhostUserSocket::new(PolledSocket::new(&driver, b).unwrap());
+        let entered = Event::new();
+        let release = Event::new();
+        let mut resetting = PolledWait::new(&driver, entered.clone()).unwrap();
         let mut device = MockDevice::new();
-        device.reject_restart = Some(0);
-        device.stop_state = Some(QueueState {
-            avail_index: 7,
-            used_index: 5,
-        });
+        // Queue 0 has already restarted on the new backing when queue 1 fails.
+        device.reject_restart = Some(1);
+        device.reset_barrier = Some((entered, PolledWait::new(&driver, release.clone()).unwrap()));
         let server =
             VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new()).unwrap();
         let client = async {
@@ -1537,38 +1568,38 @@ mod tests {
             for idx in 0..2 {
                 setup_and_enable_queue(&frontend, idx).await;
             }
-            assert_ne!(
-                request_ack(
-                    &frontend,
-                    VhostUserRequestCode::SET_MEM_TABLE,
-                    &mem_table_payload(0, 0x10000, 0x1000_0000),
-                    &[make_memfd(0x10000)]
+            let payload = mem_table_payload(0, 0x10000, 0x1000_0000);
+            frontend
+                .send_message(
+                    &VhostUserMsgHeader {
+                        request: VhostUserRequestCode::SET_MEM_TABLE.0,
+                        flags: VHOST_USER_FLAG_VERSION | VHOST_USER_FLAG_NEED_REPLY,
+                        size: payload.len() as u32,
+                    },
+                    &payload,
+                    &[make_memfd(0x10000)],
                 )
-                .await,
-                0
-            );
-            // Queue 1 must still be active, so changing its base is rejected.
-            assert_ne!(
-                request_ack(
-                    &frontend,
-                    VhostUserRequestCode::SET_VRING_BASE,
-                    VhostUserVringState { index: 1, num: 99 }.as_bytes(),
-                    &[] as &[OwnedFd]
-                )
-                .await,
-                0
-            );
-            let reply = send_and_recv(
-                &frontend,
-                VhostUserRequestCode::GET_VRING_BASE,
-                VhostUserVringState { index: 0, num: 0 }.as_bytes(),
-            )
-            .await;
-            assert_eq!(parse_payload::<VhostUserVringState>(&reply).unwrap().num, 7);
-            drop(frontend);
+                .await
+                .unwrap();
+            let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
+            futures::select_biased! {
+                _ = frontend.recv_message_start(&mut receiver).fuse() => panic!("remap replied or disconnected before cleanup"),
+                result = resetting.wait().fuse() => result.unwrap(),
+            }
+            // Sample the socket itself while reset is held, even if the IO
+            // driver has not dispatched a readiness notification yet.
+            assert!(matches!(
+                frontend.try_recv_message_start(&mut receiver),
+                Ok(None)
+            ));
+            release.signal();
+            assert!(matches!(
+                frontend.recv_message(&mut receiver).await,
+                Err(SocketError::Closed)
+            ));
         };
         let (result, ()) = futures::join!(server.serve_connection(&driver, backend), client);
-        result.unwrap();
+        assert!(format!("{:#}", result.unwrap_err()).contains("rejected restart"));
     }
 
     #[async_test]
@@ -1598,6 +1629,26 @@ mod tests {
                             VhostUserRequestCode::SET_MEM_TABLE,
                             &mem_table_payload(0, 0x10000, 0x2000_0000),
                             &[make_memfd(0x10000)]
+                        )
+                        .await,
+                        0
+                    );
+                    // This rejection preceded the swap: the old address table
+                    // must still work on the same connection.
+                    let addr = VhostUserVringAddr {
+                        index: 1,
+                        flags: 0,
+                        desc_user_addr: 0x1000_4000,
+                        avail_user_addr: 0x1000_5000,
+                        used_user_addr: 0x1000_6000,
+                        log_guest_addr: 0,
+                    };
+                    assert_eq!(
+                        request_ack(
+                            &frontend,
+                            VhostUserRequestCode::SET_VRING_ADDR,
+                            addr.as_bytes(),
+                            &[] as &[OwnedFd]
                         )
                         .await,
                         0
@@ -1709,7 +1760,7 @@ mod tests {
 
         let log = Arc::new(Mutex::new(Vec::new()));
         let started = Event::new();
-        let mut started_wait = pal_async::wait::PolledWait::new(&driver, started.clone()).unwrap();
+        let mut started_wait = PolledWait::new(&driver, started.clone()).unwrap();
         let device = TrackingDevice {
             inner: MockDevice {
                 stop_state: Some(QueueState {
@@ -1829,7 +1880,7 @@ mod tests {
         }
         let log = Arc::new(Mutex::new(Vec::new()));
         let started = Event::new();
-        let mut wait = pal_async::wait::PolledWait::new(&driver, started.clone()).unwrap();
+        let mut wait = PolledWait::new(&driver, started.clone()).unwrap();
         let server = VhostUserDeviceServer::new(
             Box::new(Device {
                 log: log.clone(),

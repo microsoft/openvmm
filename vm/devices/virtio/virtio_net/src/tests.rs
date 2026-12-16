@@ -1154,6 +1154,9 @@ async fn transport_restore_rejects_missing_cursors_and_bad_tx_synchronously(driv
 
 #[async_test]
 async fn failed_tx_restore_blocks_save_and_activation(driver: DefaultDriver) {
+    use chipset_device::io::{IoError, IoResult};
+    use chipset_device::mmio::MmioIntercept;
+    use virtio::spec::mmio::VirtioMmioRegister as Register;
     use vmcore::device_state::ChangeDeviceState;
     use vmcore::line_interrupt::LineInterrupt;
     use vmcore::save_restore::{AsyncSaveRestore, SavedStateBlob};
@@ -1194,6 +1197,17 @@ async fn failed_tx_restore_blocks_save_and_activation(driver: DefaultDriver) {
     assert!(format!("{:#}", anyhow::Error::new(error)).contains("no longer available"));
     assert!(transport.save().await.is_err());
     transport.start();
+    let config = u64::from(Register::CONFIG.0);
+    for result in [
+        transport.mmio_read(config, &mut [0; 4]),
+        transport.mmio_write(config, &[0; 4]),
+        transport.mmio_write(u64::from(Register::STATUS.0), &0u32.to_le_bytes()),
+    ] {
+        assert!(
+            matches!(result, IoResult::Err(IoError::NoResponse)),
+            "{result:?}"
+        );
+    }
     transport.stop().await;
     assert!(harness.queue_handle_rx.try_recv().is_err());
     assert!(transport.save().await.is_err());
@@ -1207,6 +1221,12 @@ async fn failed_tx_restore_blocks_save_and_activation(driver: DefaultDriver) {
         .await
         .unwrap()
         .unwrap();
+    let mut mac_prefix = [0; 4];
+    let IoResult::Defer(read) = transport.mmio_read(config, &mut mac_prefix) else {
+        panic!("successful restore must re-enable device config access");
+    };
+    read.read_future(&mut mac_prefix).await.unwrap();
+    assert_eq!(mac_prefix, [0x00, 0x15, 0x5d, 0xaa]);
     assert!(transport.save().await.is_err());
     transport.stop().await;
     transport.reset().await;

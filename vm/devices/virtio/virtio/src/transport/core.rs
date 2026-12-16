@@ -224,6 +224,18 @@ impl VirtioTransportCore {
         self.control.snapshot(self.device_status).0
     }
 
+    /// An incomplete restore leaves the command processor parked. Guest I/O
+    /// must not observe partial device state or enqueue work that cannot run.
+    pub(super) fn restore_incomplete(&self) -> bool {
+        !self.device_task.is_running()
+            && self
+                .device_task
+                .state()
+                .expect("device state exists")
+                .activation_ready()
+                .is_err()
+    }
+
     fn process_config_change(&mut self, ops: &mut dyn TransportOps) {
         if self.control.take_notification() {
             ops.signal_config_change();

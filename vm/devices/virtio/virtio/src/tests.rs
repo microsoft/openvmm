@@ -6258,6 +6258,53 @@ async fn pci_save_restore_incompatible_features(driver: DefaultDriver) {
         result.is_err(),
         "restore should fail with incompatible features"
     );
+    dev2.start();
+    // Both direct BAR0 access and the PCI config-data window reach the
+    // same device registers. Ordinary PCI config space remains available.
+    const BAR0: u64 = 0x10000000000;
+    const DEVICE_CONFIG: u32 = 64;
+    let config_window = |dev: &mut VirtioPciDevice| {
+        let cap = find_pci_cfg_cap_offset(dev);
+        dev.pci_cfg_write(
+            cap + 8,
+            ByteEnabledDwordWrite::with_all_bytes_enabled(DEVICE_CONFIG),
+        )
+        .unwrap();
+        dev.pci_cfg_write(cap + 12, ByteEnabledDwordWrite::with_all_bytes_enabled(4))
+            .unwrap();
+        cap + 16
+    };
+    let window = config_window(&mut dev2);
+    let mut value = 0;
+    for result in [
+        dev2.mmio_read(BAR0 + u64::from(DEVICE_CONFIG), &mut [0; 4]),
+        dev2.mmio_write(BAR0 + u64::from(DEVICE_CONFIG), &[0; 4]),
+        dev2.mmio_write(BAR0 + 20, &[0]),
+        dev2.pci_cfg_read(
+            window,
+            ByteEnabledDwordRead::with_all_bytes_enabled(&mut value),
+        ),
+        dev2.pci_cfg_write(window, ByteEnabledDwordWrite::with_all_bytes_enabled(0)),
+    ] {
+        assert!(
+            matches!(result, IoResult::Err(IoError::NoResponse)),
+            "{result:?}"
+        );
+    }
+    dev2.stop().await;
+    dev2.reset().await;
+    dev2.start();
+    let window = config_window(&mut dev2);
+    let IoResult::Defer(read) = dev2.pci_cfg_read(
+        window,
+        ByteEnabledDwordRead::with_all_bytes_enabled(&mut value),
+    ) else {
+        panic!("host reset must re-enable device config access");
+    };
+    let mut bytes = [0; 4];
+    read.read_future(&mut bytes).await.unwrap();
+    assert_eq!(bytes, [0, 1, 2, 3]);
+    dev2.stop().await;
 }
 
 #[async_test]
