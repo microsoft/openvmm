@@ -360,8 +360,8 @@ impl WhpProcessor<'_> {
     /// so that nothing is taken before the VP has suspended: an interrupt taken
     /// first would return to the instruction, and the VP would suspend again
     /// with nothing left to wake it, where it would have resumed after the
-    /// instruction. The restore of an LAPIC timer that expired during the
-    /// downtime queues such an interrupt. The shadow ends with the instruction.
+    /// instruction. The restore of an LAPIC timer that expired before the
+    /// capture queues such an interrupt. The shadow ends with the instruction.
     ///
     /// An NMI that is pending, and not masked, wakes the VP, as it would the one
     /// that was saved suspended, so the VP is left to take it first, and to
@@ -585,15 +585,14 @@ impl WhpProcessor<'_> {
     /// offloaded LAPIC state just written with `set_apic` through WHP's
     /// interrupt path.
     ///
-    /// A snapshot restore writes saved IRR bits this way, and so does the
-    /// restore clock when it queues the vector of a one-shot timer that
-    /// expired during the downtime. The hypervisor does not always deliver
-    /// such a vector to a halted VP: on a bare-metal host, 2 s after every legacy
-    /// 8-VP restore, a VP was still halted with the timer vector pending, and
-    /// its timers stalled until some other interrupt woke it. Asserting a
-    /// vector that is already pending is idempotent, and wakes the VP when
-    /// the vector is deliverable: the hypervisor still applies the PPR and IF
-    /// rules.
+    /// A snapshot restore writes saved IRR bits this way, among them the
+    /// vector of a one-shot timer that expired before the capture. The
+    /// hypervisor does not always deliver such a vector to a halted VP: on a
+    /// bare-metal host, 2 s after every legacy 8-VP restore, a VP was still
+    /// halted with the timer vector pending, and its timers stalled until
+    /// some other interrupt woke it. Asserting a vector that is already
+    /// pending is idempotent, and wakes the VP when the vector is
+    /// deliverable: the hypervisor still applies the PPR and IF rules.
     fn assert_pending_interrupt(&self, vtl: Vtl, apic: &vp::ApicRegisters) -> Result<(), Error> {
         let Some(vector) = highest_pending_edge_vector(apic) else {
             return Ok(());

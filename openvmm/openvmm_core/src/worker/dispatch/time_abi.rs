@@ -322,11 +322,10 @@ impl LoadedVm {
     /// each TSC from its value at the capture anchor; that restart is the
     /// restore anchor, at which the downtime is measured, with no bound. On a
     /// backend whose time runs (KVM), every LAPIC timer, which the restore
-    /// took out undated, is then set again from its count at the capture
-    /// anchor, counted down by the time since the restart; one whose time
-    /// stood still restored them while it was frozen. VM time and the RTC do
-    /// not advance. The restore packet carries `max(D, 0)`, and no rate
-    /// deviation.
+    /// took out, is then set again from its count at the capture anchor,
+    /// counted down by the time since the restart; one whose time stood still
+    /// restored them while it was frozen. VM time and the RTC do not advance.
+    /// The restore packet carries `max(D, 0)`, and no rate deviation.
     pub(super) async fn time_abi_restore(&mut self, input: RestoreTimeInput) -> anyhow::Result<()> {
         let state = self
             .inner
@@ -369,11 +368,8 @@ impl LoadedVm {
             self.inner
                 .partition_unit
                 .advance_lapic_timers(virt::x86::vp::LapicRestoreClock {
-                    capture_tsc: contract.capture_tsc,
-                    declared_tsc_hz: resumed.tsc_hz,
                     restore_tsc: resumed.tsc,
-                    native_tsc_hz: resumed.tsc_hz,
-                    downtime_ns: 0,
+                    tsc_hz: resumed.tsc_hz,
                     apic_hz,
                 })
                 .await?;
@@ -454,11 +450,8 @@ impl LoadedVm {
                 .partition_unit
                 .restore_anchored_lapics(
                     virt::x86::vp::LapicRestoreClock {
-                        capture_tsc: taken.anchor.tsc,
-                        declared_tsc_hz: resumed.tsc_hz,
                         restore_tsc: resumed.tsc,
-                        native_tsc_hz: resumed.tsc_hz,
-                        downtime_ns: 0,
+                        tsc_hz: resumed.tsc_hz,
                         apic_hz,
                     },
                     lapics,

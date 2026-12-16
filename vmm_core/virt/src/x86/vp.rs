@@ -2770,8 +2770,8 @@ state_trait! {
     (8, "pat", pat, set_pat, Pat),
     (9, "msrs", virtual_msrs, set_virtual_msrs, VirtualMsrs),
     (10, "drs", debug_regs, set_debug_regs, DebugRegisters),
-    // Saved after the APIC state, whose LAPIC timer count a time ABI restore
-    // dates with the saved TSC.
+    // Saved after the APIC state, whose LAPIC timer count a time ABI capture
+    // counts down to its anchor from the saved TSC.
     (11, "tsc", tsc, set_tsc, Tsc),
     (12, "cet", cet, set_cet, Cet),
     (13, "cet_ss", cet_ss, set_cet_ss, CetSs),
@@ -2827,15 +2827,13 @@ impl VpSavedState {
     }
 
     /// Takes the LAPIC timer out of the saved APIC state of a time ABI
-    /// snapshot, which holds the timer as of the capture anchor, so it is
-    /// undated, and restoring this state runs no timer until
-    /// [`Apic::restore_one_shot_timer`] sets it: [`Apic::restore_one_shot_timer`] counts it
-    /// down by nothing more than the time that has run since the restore
-    /// anchor. Returns `None` if the state holds no APIC state.
+    /// snapshot, which holds the timer as of the capture anchor, so that
+    /// restoring this state runs no timer until
+    /// [`Apic::restore_one_shot_timer`] sets it, counting it down by nothing
+    /// more than the time that has run since the restore anchor. Returns
+    /// `None` if the state holds no APIC state.
     pub fn take_anchored_timer(&mut self) -> Option<SavedOneShotTimer> {
-        self.apic
-            .as_mut()
-            .map(|apic| apic.take_one_shot_timer(None))
+        self.apic.as_mut().map(Apic::take_one_shot_timer)
     }
 
     /// Counts the LAPIC timer of the saved APIC state down to the capture
@@ -4047,7 +4045,7 @@ mod tests {
     }
 
     #[test]
-    fn take_anchored_timer_leaves_the_count_undated() {
+    fn take_anchored_timer_takes_the_timer_out() {
         let registers = ApicRegisters {
             lvt_timer: 0x40,
             timer_icr: 1_000,
@@ -4064,7 +4062,6 @@ mod tests {
             Some(SavedOneShotTimer {
                 initial_count: 1_000,
                 current_count: 400,
-                saved_tsc: None,
             })
         );
         let apic = state.apic.as_ref().unwrap().registers();

@@ -1553,6 +1553,7 @@ mod kvm_tests {
     use test_with_tracing::test;
     use virt::x86::vp::Apic;
     use virt::x86::vp::ApicRegisters;
+    use virt::x86::vp::LapicAnchorClock;
     use virt::x86::vp::LapicRestoreClock;
 
     const TIMER_VECTOR: u8 = 0x40;
@@ -1704,55 +1705,60 @@ mod kvm_tests {
         apic.registers().irr[vector / 32] & (1 << (vector % 32)) != 0
     }
 
-    /// A capture: the guest TSC at its anchor, and the VP's saved APIC state
-    /// and, read after it as a save does, its TSC.
+    /// A reference-time capture: the VP's saved APIC state, counted down to
+    /// the capture anchor, and the guest TSC at that anchor.
     struct Capture {
-        capture_tsc: u64,
+        anchor_tsc: u64,
         apic: Apic,
-        saved_tsc: u64,
     }
 
     impl Capture {
-        fn take(vp: &Processor<'_>, anchor_to_save: Duration) -> Self {
-            let capture_tsc = guest_tsc(vp);
-            std::thread::sleep(anchor_to_save);
-            let apic = get_apic(vp);
-            Self {
-                capture_tsc,
-                apic,
-                saved_tsc: guest_tsc(vp),
-            }
+        /// Saves the VP's APIC state and then, as a save does, its TSC, and
+        /// takes the capture anchor `save_to_anchor` later, as KVM's capture
+        /// does once every processor's state is saved.
+        fn take(vp: &Processor<'_>, save_to_anchor: Duration) -> Self {
+            let tsc_hz = vp.tsc_frequency().unwrap().unwrap();
+            let mut apic = get_apic(vp);
+            let saved_tsc = guest_tsc(vp);
+            std::thread::sleep(save_to_anchor);
+            let anchor_tsc = guest_tsc(vp);
+            apic.count_down_to_anchor(
+                saved_tsc,
+                &LapicAnchorClock {
+                    anchor_tsc,
+                    tsc_hz,
+                    apic_hz: APIC_HZ,
+                },
+            )
+            .unwrap();
+            Self { anchor_tsc, apic }
         }
     }
 
-    /// Restores `capture` into the VP after a downtime of `downtime_ns`, as
-    /// [`LapicRestoreClock`] describes, with `before_anchor` between the
-    /// processor restore and the restore anchor, where the VP's TSC resumes
-    /// from the capture anchor's, advanced by the downtime.
-    fn restore(vp: &Processor<'_>, capture: &Capture, downtime_ns: u64, before_anchor: Duration) {
+    /// Restores `capture` into the VP as a reference-time restore does, after
+    /// a downtime of `downtime`, with `before_anchor` between the processor
+    /// restore and the restore anchor, where the VP's TSC resumes from the
+    /// capture anchor's.
+    fn restore(vp: &Processor<'_>, capture: &Capture, downtime: Duration, before_anchor: Duration) {
         let tsc_hz = vp.tsc_frequency().unwrap().unwrap();
+        std::thread::sleep(downtime);
         // The processor restore, which takes the timer out of the saved state.
         let mut restored = capture.apic.clone();
-        let timer = restored.take_one_shot_timer(Some(capture.saved_tsc));
+        let timer = restored.take_one_shot_timer();
         vp.set_lapic(&kvm_lapic_page(restored.registers())).unwrap();
         std::thread::sleep(before_anchor);
         // The restore anchor.
-        let downtime_cycles =
-            u128::from(downtime_ns) * u128::from(tsc_hz) / u128::from(1_000_000_000_u64);
-        let restore_tsc = capture.capture_tsc + u64::try_from(downtime_cycles).unwrap();
-        vp.set_tsc_offset(restore_tsc.wrapping_sub(safe_intrinsics::rdtsc()))
+        vp.set_tsc_offset(capture.anchor_tsc.wrapping_sub(safe_intrinsics::rdtsc()))
             .unwrap();
-        // The LAPIC advance.
+        let restore_tsc = guest_tsc(vp);
+        // The LAPIC timer's restore.
         let mut apic = get_apic(vp);
         let now = guest_tsc(vp);
         apic.restore_one_shot_timer(
             timer,
             &LapicRestoreClock {
-                capture_tsc: capture.capture_tsc,
-                declared_tsc_hz: tsc_hz,
                 restore_tsc,
-                native_tsc_hz: tsc_hz,
-                downtime_ns,
+                tsc_hz,
                 apic_hz: APIC_HZ,
             },
             now,
@@ -1790,17 +1796,18 @@ mod kvm_tests {
 
     #[test]
     #[ignore = "requires /dev/kvm"]
-    fn a_timer_that_expires_in_the_downtime_fires_once() {
+    fn a_timer_that_expires_before_the_capture_anchor_fires_once() {
         let partition = partition();
         let ram = GuestRam::new(&partition, 0x10000);
-        let mut guest = ArmedGuest::new(&partition, &ram, 1_000 * MS as u32);
+        let mut guest = ArmedGuest::new(&partition, &ram, 10 * MS as u32);
         let vp = partition.vp(0);
-        let capture = Capture::take(&vp, Duration::ZERO);
-        assert_ne!(capture.apic.registers().timer_ccr, 0);
-        // The downtime expires the timer, which queues its interrupt, and
-        // KVM must not fire the timer again for a VP that runs with
-        // interrupts enabled.
-        restore(&vp, &capture, 2_000 * MS, Duration::ZERO);
+        // The count-down to a capture anchor 50 ms after the save expires the
+        // timer, which queues its interrupt, and KVM must not fire the timer
+        // again for a VP that runs with interrupts enabled.
+        let capture = Capture::take(&vp, Duration::from_millis(50));
+        assert_eq!(capture.apic.registers().timer_ccr, 0);
+        assert!(timer_pending(&capture.apic));
+        restore(&vp, &capture, Duration::ZERO, Duration::ZERO);
         assert!(timer_pending(&get_apic(&vp)));
         assert_eq!(guest.run(None, Duration::from_millis(100)), (1, false));
     }
@@ -1822,7 +1829,7 @@ mod kvm_tests {
         assert_eq!((saved.timer_icr, saved.timer_ccr), (2 * MS as u32, 0));
         assert!(!timer_pending(&capture.apic));
         assert_eq!(saved.isr[vector / 32] & (1 << (vector % 32)), 0);
-        restore(&vp, &capture, 10 * MS, Duration::ZERO);
+        restore(&vp, &capture, Duration::ZERO, Duration::ZERO);
         assert_eq!(guest.run(None, Duration::from_millis(100)), (1, false));
     }
 
@@ -1832,26 +1839,35 @@ mod kvm_tests {
         let partition = partition();
         let ram = GuestRam::new(&partition, 0x10000);
         let tsc_hz = partition.vp(0).tsc_frequency().unwrap().unwrap();
-        // Armed for 100 ms, captured 20 ms later with 20 ms from the capture
-        // anchor to the save, and restored after a downtime of 50 ms with 20
-        // ms from the processor restore to the restore anchor: the timer
-        // must fire 100 ms after it was armed in guest TSC time.
-        let mut guest = ArmedGuest::new(&partition, &ram, 100 * MS as u32);
+        // Armed for 200 ms, saved 20 ms later with 50 ms from the save to the
+        // capture anchor, and restored after a downtime of 50 ms with 20 ms
+        // from the processor restore to the restore anchor: the timer must
+        // fire 200 ms after it was armed in guest TSC time, which does not run
+        // from the capture anchor to the restore anchor.
+        let mut guest = ArmedGuest::new(&partition, &ram, 200 * MS as u32);
         let vp = partition.vp(0);
         std::thread::sleep(Duration::from_millis(20));
-        let capture = Capture::take(&vp, Duration::from_millis(20));
-        restore(&vp, &capture, 50 * MS, Duration::from_millis(20));
+        let capture = Capture::take(&vp, Duration::from_millis(50));
+        restore(
+            &vp,
+            &capture,
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+        );
         assert_eq!(
             guest.run(Some(TIMER_PORT), Duration::from_secs(5)),
             (1, true)
         );
         let cycles = ram.read_u64(FIRE_TSC_GPA) - ram.read_u64(ARM_TSC_GPA);
         let elapsed_ns = (u128::from(cycles) * 1_000_000_000 / u128::from(tsc_hz)) as i64;
-        let late_ns = elapsed_ns - (100 * MS) as i64;
+        let late_ns = elapsed_ns - (200 * MS) as i64;
         tracing::info!(late_ns, "restored timer");
         // KVM's timer runs on host monotonic time, which the host may slew
-        // against its TSC by up to 500 ppm, 50 us over the 100 ms. A timer
-        // that ignored the downtime would be 50 ms late.
+        // against its TSC by up to 500 ppm, 75 us over the 150 ms that KVM
+        // times: the 20 ms before the save and the 130 ms that the restored
+        // timer runs. A timer that counted the downtime would fire 50 ms
+        // early, and one that the capture did not count down to its anchor,
+        // 50 ms late.
         assert!(
             (-100_000..20 * MS as i64).contains(&late_ns),
             "{late_ns} ns late"

@@ -88,7 +88,7 @@ itself stays suspended, so the cases run the VP, and they restore into the VP
 that was saved and into a VP of a new partition. Each registers by hand, since
 it builds a second partition, and the wake-up, an NMI or a fixed interrupt, also
 reaches the restored VP before it first runs, as the vector of a LAPIC timer
-that expired during a snapshot's downtime does.
+that expired before a snapshot's capture does.
 WHP's user-mode APIC cannot hold the Hyper-V idle state, which only the
 hypervisor's APIC gives a VP, so `user_mode_apic_refuses_an_idle_vp_hv1`
 checks that a restore of an idle activity into a partition with the user-mode

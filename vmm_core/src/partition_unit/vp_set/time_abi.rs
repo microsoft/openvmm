@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! LAPIC timer checks and advancement for an NVX time ABI snapshot.
+//! LAPIC timer checks and restore for an NVX time ABI snapshot.
 
 use super::StateEvent;
 use super::VpEvent;
@@ -44,9 +44,10 @@ impl LapicAdvance {
     /// Sets the one-shot LAPIC timer that the restore took out of the stopped
     /// VP `vp` again, to run as the VP's TSC does, and sets the VP's LAPIC
     /// state again, even when no timer is armed: KVM derives its timer
-    /// deadline from the guest TSC when the LAPIC state is set. The timer of a
-    /// VP whose saved state held none advances by the downtime. With a base
-    /// state, the VP's LAPIC state becomes the base, with the timer set in it.
+    /// deadline from the guest TSC when the LAPIC state is set. A VP whose
+    /// saved state held no timer keeps its LAPIC state, once
+    /// [`Apic::check_one_shot_timer`] accepts it. With a base state, the VP's
+    /// LAPIC state becomes the base, with the timer set in it.
     pub(super) fn apply(self, vp: &mut impl Processor) -> anyhow::Result<()> {
         let mut access = vp.access_state(Vtl::Vtl0);
         let mut apic = match self.base {
@@ -60,7 +61,7 @@ impl LapicAdvance {
                 let now = access.tsc().context("failed to read the restored TSC")?;
                 apic.restore_one_shot_timer(timer, &self.clock, now.value)?;
             }
-            None => apic.advance_one_shot_timer(self.clock.downtime_ns, self.clock.apic_hz)?,
+            None => apic.check_one_shot_timer()?,
         }
         access
             .set_apic(&apic)
@@ -165,7 +166,7 @@ impl VpSet {
                 let advance = match base {
                     Some(mut base) => LapicAdvance {
                         clock,
-                        timer: Some(base.take_one_shot_timer(None)),
+                        timer: Some(base.take_one_shot_timer()),
                         base: Some(Box::new(base)),
                     },
                     None => LapicAdvance {

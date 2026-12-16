@@ -158,7 +158,7 @@ enum When {
     /// After the VP ran, and has suspended itself again.
     AfterRun,
     /// Before the VP runs, so that it is pending when the VP first runs, as
-    /// the vector of a LAPIC timer that expired during the downtime is.
+    /// the vector of a LAPIC timer that expired before the capture is.
     BeforeRun,
 }
 
@@ -532,7 +532,7 @@ fn whp_test(name: &'static str, hv1: bool, case: Case) -> petri::TestCase {
 // something wakes it, and then resume after its suspending instruction. That
 // holds when the wake-up is already pending as the VP first runs too. An NMI
 // wakes the VP at once. An interrupt, as the vector of a LAPIC timer that
-// expired during the downtime is, must not be taken before the `hlt`, which it
+// expired before the capture is, must not be taken before the `hlt`, which it
 // would return to, leaving the VP suspended with nothing to wake it. The cases
 // register for WHP alone; KVM and MSHV have none yet. One
 // case runs the guest in 64-bit mode with paging, as Linux does, so that

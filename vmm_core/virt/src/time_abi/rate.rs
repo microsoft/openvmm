@@ -59,25 +59,11 @@ pub fn check_lapic_hz(
     Ok(())
 }
 
-/// Returns the LAPIC ticks of a counting-mode one-shot timer over
-/// `downtime_ns`: `floor(D * L / 1_000_000_000 / divide)`.
-///
-/// `divide` is the divide-configuration value, a power of two from 1 to
-/// [`MAX_LAPIC_DIVIDE`]; other values return `None`.
-pub fn lapic_ticks(downtime_ns: u64, apic_hz: u64, divide: u32) -> Option<u64> {
-    if !divide.is_power_of_two() || divide > MAX_LAPIC_DIVIDE {
-        return None;
-    }
-    let ticks =
-        u128::from(downtime_ns) * u128::from(apic_hz) / (1_000_000_000 * u128::from(divide));
-    u64::try_from(ticks).ok()
-}
-
 /// Returns the LAPIC ticks of a counting-mode one-shot timer over `cycles`
 /// of a TSC at `tsc_hz`: `floor(cycles * L / tsc_hz / divide)`.
 ///
-/// `divide` is checked as in [`lapic_ticks`]; a zero `tsc_hz` also returns
-/// `None`.
+/// `divide` is the divide-configuration value, a power of two from 1 to
+/// [`MAX_LAPIC_DIVIDE`]; other values, and a zero `tsc_hz`, return `None`.
 pub fn lapic_ticks_in_tsc(cycles: u64, tsc_hz: u64, apic_hz: u64, divide: u32) -> Option<u64> {
     if !divide.is_power_of_two() || divide > MAX_LAPIC_DIVIDE || tsc_hz == 0 {
         return None;
@@ -90,9 +76,6 @@ pub fn lapic_ticks_in_tsc(cycles: u64, tsc_hz: u64, apic_hz: u64, divide: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 365 days, the fixed duration of 31,536,000 seconds.
-    const YEAR_NS: u64 = 31_536_000 * 1_000_000_000;
 
     #[test]
     fn lapic_rates() {
@@ -115,33 +98,6 @@ mod tests {
                 .code,
             TimeAbiCode::LapicRateMismatch
         );
-    }
-
-    #[test]
-    fn lapic_tick_rule() {
-        // One second at 200 MHz with divide 1 and 16.
-        assert_eq!(
-            lapic_ticks(1_000_000_000, LAPIC_HZ_HYPERV, 1),
-            Some(200_000_000)
-        );
-        assert_eq!(
-            lapic_ticks(1_000_000_000, LAPIC_HZ_HYPERV, 16),
-            Some(12_500_000)
-        );
-        // Floors partial ticks.
-        assert_eq!(lapic_ticks(4, LAPIC_HZ_HYPERV, 1), Some(0));
-        assert_eq!(lapic_ticks(5, LAPIC_HZ_HYPERV, 1), Some(1));
-        assert_eq!(lapic_ticks(1_999, LAPIC_HZ_KVM, 2), Some(999));
-        // A year at both backend rates: 1 GHz counts one tick per
-        // nanosecond, about 0.17% of the range of a u64.
-        assert_eq!(lapic_ticks(YEAR_NS, LAPIC_HZ_KVM, 1), Some(YEAR_NS));
-        assert_eq!(
-            lapic_ticks(YEAR_NS, LAPIC_HZ_HYPERV, MAX_LAPIC_DIVIDE),
-            Some(YEAR_NS / 5 / u64::from(MAX_LAPIC_DIVIDE))
-        );
-        assert_eq!(lapic_ticks(1, LAPIC_HZ_KVM, 3), None);
-        assert_eq!(lapic_ticks(1, LAPIC_HZ_KVM, 256), None);
-        assert_eq!(lapic_ticks(1, LAPIC_HZ_KVM, 0), None);
     }
 
     #[test]
@@ -172,6 +128,11 @@ mod tests {
             Some(thirty_days_s * 1_000_000_000)
         );
         assert_eq!(lapic_ticks_in_tsc(1, 2_000_000_000, LAPIC_HZ_KVM, 3), None);
+        assert_eq!(
+            lapic_ticks_in_tsc(1, 2_000_000_000, LAPIC_HZ_KVM, 256),
+            None
+        );
+        assert_eq!(lapic_ticks_in_tsc(1, 2_000_000_000, LAPIC_HZ_KVM, 0), None);
         assert_eq!(lapic_ticks_in_tsc(1, 0, LAPIC_HZ_KVM, 1), None);
     }
 }

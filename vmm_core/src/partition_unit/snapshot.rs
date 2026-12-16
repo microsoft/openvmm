@@ -44,8 +44,8 @@ pub(super) type RestoredTimers = Vec<(virt::VpIndex, virt::x86::vp::SavedOneShot
 
 /// Returns `data`, a VP's saved state, prepared for a time ABI restore on a
 /// backend whose time runs (KVM): without its saved TSC, which the restart of
-/// reference time supersedes, and with its LAPIC timer taken out undated,
-/// which this returns, since the snapshot holds it as of the capture anchor.
+/// reference time supersedes, and with its LAPIC timer taken out, which this
+/// returns: the snapshot holds the timer as of the capture anchor.
 #[cfg(guest_arch = "x86_64")]
 pub(super) fn for_time_abi_restore(
     data: vmcore::save_restore::SavedStateBlob,

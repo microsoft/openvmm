@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! VP state for snapshot restore under the NVX time ABI: LAPIC timer checks
-//! and advancement from the restore anchor, and the count-down of saved
-//! timers to the capture anchor.
+//! VP state for snapshot restore under the NVX time ABI: LAPIC timer checks,
+//! the count-down of saved timers to the capture anchor, and their restore
+//! from the restore anchor.
 
 use super::Apic;
 use super::ApicRegisters;
@@ -21,33 +21,21 @@ pub struct SavedOneShotTimer {
     pub initial_count: u32,
     /// The saved current count.
     pub current_count: u32,
-    /// The VP's saved TSC, if its saved state holds one. A save reads it
-    /// after the APIC state, so it dates the saved current count.
-    pub saved_tsc: Option<u64>,
 }
 
 /// The clocks of a time ABI restore that restored one-shot LAPIC timers
 /// follow.
 ///
 /// A restored timer holds its count at the capture anchor, and runs from the
-/// restore anchor: the restore takes the timers out undated, so that they do
-/// not count past `capture_tsc`, and has no downtime. A timer dated by a
-/// saved TSC after `capture_tsc`, or a downtime, counts down further.
+/// restore anchor with the guest TSC, so that the time between the anchors
+/// is a pause for it.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct LapicRestoreClock {
-    /// The guest TSC at the capture anchor, `T_c`.
-    pub capture_tsc: u64,
-    /// The declared TSC rate `F_s`, in Hz, the best known rate of the TSC
-    /// that the capture read.
-    pub declared_tsc_hz: u64,
     /// The guest TSC from which every VP's TSC runs once the restore resumed
     /// it: VP 0's TSC read right after reference time restarted.
     pub restore_tsc: u64,
-    /// The destination's native TSC rate `F_d`, in Hz, at which the TSC runs
-    /// from `restore_tsc`.
-    pub native_tsc_hz: u64,
-    /// The downtime `D`, in nanoseconds: 0 for a time ABI restore.
-    pub downtime_ns: u64,
+    /// The rate, in Hz, at which the guest TSC runs from `restore_tsc`.
+    pub tsc_hz: u64,
     /// The LAPIC timer rate `L`, in Hz.
     pub apic_hz: u64,
 }
@@ -142,27 +130,6 @@ impl Apic {
         }
     }
 
-    /// Advances a counting-mode one-shot LAPIC timer over a downtime of
-    /// `downtime_ns` at `apic_hz`, by the time ABI's tick rule: if the ticks
-    /// reach the current count, the count becomes 0 and the timer interrupt
-    /// is queued unless the LVT is masked; otherwise the count decreases by
-    /// the ticks. Fails like [`Self::check_one_shot_timer`].
-    pub fn advance_one_shot_timer(
-        &mut self,
-        downtime_ns: u64,
-        apic_hz: u64,
-    ) -> Result<(), TimeAbiError> {
-        self.check_one_shot_timer()?;
-        let registers = ApicRegisters::from_array(self.registers);
-        if registers.timer_ccr == 0 {
-            return Ok(());
-        }
-        let ticks = rate::lapic_ticks(downtime_ns, apic_hz, timer_divide(&registers))
-            .expect("the divide configuration is a power of two up to 128");
-        self.count_down_one_shot_timer(registers.timer_ccr.into(), ticks);
-        Ok(())
-    }
-
     /// Counts the one-shot LAPIC timer of this saved APIC state, whose count
     /// the VP's saved TSC `saved_tsc` dates, down to the capture anchor of
     /// `clock`, by the time ABI's tick rule, so that the state holds the
@@ -193,16 +160,15 @@ impl Apic {
         Ok(())
     }
 
-    /// Takes the LAPIC timer out of this saved APIC state, whose VP saved
-    /// `saved_tsc` as its TSC, for a time ABI restore: sets the initial and
-    /// current counts to 0, so that a backend that sets this state runs no
-    /// timer, and returns them for [`Self::restore_one_shot_timer`].
-    pub fn take_one_shot_timer(&mut self, saved_tsc: Option<u64>) -> SavedOneShotTimer {
+    /// Takes the LAPIC timer out of this saved APIC state for a time ABI
+    /// restore: sets the initial and current counts to 0, so that a backend
+    /// that sets this state runs no timer, and returns them for
+    /// [`Self::restore_one_shot_timer`].
+    pub fn take_one_shot_timer(&mut self) -> SavedOneShotTimer {
         let mut registers = ApicRegisters::from_array(self.registers);
         let timer = SavedOneShotTimer {
             initial_count: registers.timer_icr,
             current_count: registers.timer_ccr,
-            saved_tsc,
         };
         registers.timer_icr = 0;
         registers.timer_ccr = 0;
@@ -215,14 +181,10 @@ impl Apic {
     /// `clock.restore_tsc`, with the VP's TSC at `now_tsc`, and fails like
     /// [`Self::check_one_shot_timer`].
     ///
-    /// A counting timer gets the count that it had at the capture anchor: its
-    /// saved count plus the ticks of the saved TSC past `T_c`, if a saved TSC
-    /// dates it, at the declared rate and at most its initial count, since the
-    /// save read the count after the anchor and the TSC after the count. That
-    /// count advances by the downtime as [`Self::advance_one_shot_timer`]
-    /// does, and by the ticks of the TSC past `clock.restore_tsc`, at the
-    /// native rate, so that the timer runs with the guest TSC. A timer with no
-    /// initial or current count keeps its saved counts.
+    /// A counting timer gets its saved count, its count at the capture anchor,
+    /// counted down by the ticks of the TSC past `clock.restore_tsc`, by the
+    /// time ABI's tick rule, so that the timer runs with the guest TSC. A
+    /// timer with no initial or current count keeps its saved counts.
     pub fn restore_one_shot_timer(
         &mut self,
         timer: SavedOneShotTimer,
@@ -237,27 +199,15 @@ impl Apic {
         if timer.initial_count == 0 || timer.current_count == 0 {
             return Ok(());
         }
-        let divide = timer_divide(&registers);
         // Only an overflow, from a TSC interval of decades, returns `None`.
-        let ticks_after = |later: u64, earlier: u64, tsc_hz: u64| {
-            rate::lapic_ticks_in_tsc(
-                tsc_cycles_after(later, earlier),
-                tsc_hz,
-                clock.apic_hz,
-                divide,
-            )
-            .unwrap_or(u64::MAX)
-        };
-        let past_capture = timer.saved_tsc.map_or(0, |tsc| {
-            ticks_after(tsc, clock.capture_tsc, clock.declared_tsc_hz)
-        });
-        let count = u64::from(timer.current_count)
-            .saturating_add(past_capture)
-            .min(timer.initial_count.into());
-        let ticks = rate::lapic_ticks(clock.downtime_ns, clock.apic_hz, divide)
-            .expect("the divide configuration is a power of two up to 128")
-            .saturating_add(ticks_after(now_tsc, clock.restore_tsc, clock.native_tsc_hz));
-        self.count_down_one_shot_timer(count, ticks);
+        let ticks = rate::lapic_ticks_in_tsc(
+            tsc_cycles_after(now_tsc, clock.restore_tsc),
+            clock.tsc_hz,
+            clock.apic_hz,
+            timer_divide(&registers),
+        )
+        .unwrap_or(u64::MAX);
+        self.count_down_one_shot_timer(timer.current_count.into(), ticks);
         Ok(())
     }
 }
@@ -303,71 +253,10 @@ mod tests {
     }
 
     #[test]
-    fn time_abi_one_shot_timer_counts_down_by_the_tick_rule() {
-        // D = 1 ms at L = 200 MHz is 200,000 ticks before division.
-        for (dcr, divide) in [
-            (0xb, 1),
-            (0, 2),
-            (1, 4),
-            (2, 8),
-            (3, 16),
-            (8, 32),
-            (9, 64),
-            (0xa, 128),
-        ] {
-            let mut timer = with_divide(apic(TIMER_VECTOR, 1_000_000, 1_000_000), dcr);
-            timer
-                .advance_one_shot_timer(1_000_000, 200_000_000)
-                .unwrap();
-            assert_eq!(timer.registers().timer_ccr, 1_000_000 - 200_000 / divide);
-            assert!(!timer_pending(&timer));
-        }
-
-        // floor(999 ns * 1 GHz / 1e9) = 999 ticks.
-        let mut timer = apic(TIMER_VECTOR, 1_000, 1_000);
-        timer.advance_one_shot_timer(999, 1_000_000_000).unwrap();
-        assert_eq!(timer.registers().timer_ccr, 1);
-        assert!(!timer_pending(&timer));
-    }
-
-    #[test]
-    fn time_abi_one_shot_timer_expires_once() {
-        let mut timer = apic(TIMER_VECTOR, 100, 50);
-        timer.advance_one_shot_timer(50, 1_000_000_000).unwrap();
-        assert_eq!(timer.registers().timer_ccr, 0);
-        assert!(timer_pending(&timer));
-        // An expired timer stays expired; nothing else is queued.
-        timer
-            .advance_one_shot_timer(1_000_000_000, 1_000_000_000)
-            .unwrap();
-        assert_eq!(timer.registers().timer_ccr, 0);
-
-        let mut masked = apic(TIMER_VECTOR | TIMER_MASKED, 100, 50);
-        masked
-            .advance_one_shot_timer(1_000_000_000, 200_000_000)
-            .unwrap();
-        assert_eq!(masked.registers().timer_ccr, 0);
-        assert!(!timer_pending(&masked));
-
-        let mut idle = apic(TIMER_VECTOR, 0, 0);
-        idle.advance_one_shot_timer(1_000_000_000, 200_000_000)
-            .unwrap();
-        assert!(!timer_pending(&idle));
-    }
-
-    #[test]
     fn time_abi_rejects_periodic_and_deadline_timers() {
         let periodic = apic(TIMER_VECTOR | TIMER_PERIODIC, 100, 25);
         assert_eq!(
             periodic.check_one_shot_timer().unwrap_err().code,
-            TimeAbiCode::LapicPeriodic
-        );
-        let mut advanced = apic(TIMER_VECTOR | TIMER_PERIODIC, 100, 25);
-        assert_eq!(
-            advanced
-                .advance_one_shot_timer(1_000, 200_000_000)
-                .unwrap_err()
-                .code,
             TimeAbiCode::LapicPeriodic
         );
         // A periodic LVT with no initial count is not armed.
@@ -387,27 +276,21 @@ mod tests {
     }
 
     /// A 2 GHz TSC and a 1 GHz LAPIC timer: one TSC cycle is half a tick.
-    fn clock(downtime_ns: u64) -> LapicRestoreClock {
-        LapicRestoreClock {
-            capture_tsc: 1_000_000,
-            declared_tsc_hz: 2_000_000_000,
-            restore_tsc: 9_000_000,
-            native_tsc_hz: 2_000_000_000,
-            downtime_ns,
-            apic_hz: 1_000_000_000,
-        }
-    }
+    const CLOCK: LapicRestoreClock = LapicRestoreClock {
+        restore_tsc: 9_000_000,
+        tsc_hz: 2_000_000_000,
+        apic_hz: 1_000_000_000,
+    };
 
-    /// Takes the timer out of `saved`, saved with `saved_tsc` as its TSC, and
-    /// restores it with `clock` at `now_tsc`.
+    /// Takes the timer out of `saved`, and restores it with `clock` at
+    /// `now_tsc`.
     fn restore(
         saved: &Apic,
-        saved_tsc: Option<u64>,
         clock: &LapicRestoreClock,
         now_tsc: u64,
     ) -> Result<Apic, TimeAbiError> {
         let mut restored = saved.clone();
-        let timer = restored.take_one_shot_timer(saved_tsc);
+        let timer = restored.take_one_shot_timer();
         restored.restore_one_shot_timer(timer, clock, now_tsc)?;
         Ok(restored)
     }
@@ -415,13 +298,12 @@ mod tests {
     #[test]
     fn time_abi_restore_takes_the_timer_out_of_the_restored_state() {
         let mut saved = apic(TIMER_VECTOR, 1_000, 400);
-        let timer = saved.take_one_shot_timer(Some(7));
+        let timer = saved.take_one_shot_timer();
         assert_eq!(
             timer,
             SavedOneShotTimer {
                 initial_count: 1_000,
                 current_count: 400,
-                saved_tsc: Some(7),
             }
         );
         let registers = saved.registers();
@@ -431,127 +313,89 @@ mod tests {
     }
 
     #[test]
-    fn time_abi_restore_counts_the_timer_from_the_anchors() {
-        let clock = clock(1_000);
-        let saved = apic(TIMER_VECTOR, 100_000, 50_000);
-
-        // Saved at the capture anchor and set at the restore anchor, the
-        // timer advances by the downtime alone, as the tick rule says.
-        let mut advanced = saved.clone();
-        advanced
-            .advance_one_shot_timer(1_000, 1_000_000_000)
-            .unwrap();
-        let restored = restore(&saved, Some(clock.capture_tsc), &clock, clock.restore_tsc).unwrap();
-        assert_eq!(restored, advanced);
-        assert_eq!(restored.registers().timer_ccr, 49_000);
-        assert_eq!(restored.registers().timer_icr, 100_000);
-
-        // Saved 4,000 cycles (2,000 ticks) after the capture anchor and set
-        // 6,000 cycles (3,000 ticks) after the restore anchor: the count is
-        // the one at the capture anchor, less the downtime and the ticks that
-        // already ran from the restore anchor.
-        let restored = restore(
-            &saved,
-            Some(clock.capture_tsc + 4_000),
-            &clock,
-            clock.restore_tsc + 6_000,
-        )
-        .unwrap();
-        assert_eq!(
-            restored.registers().timer_ccr,
-            50_000 + 2_000 - 1_000 - 3_000
-        );
-        assert!(!timer_pending(&restored));
-
-        // Without a saved TSC, or with one before the anchor, the saved count
-        // is the count at the anchor.
-        for saved_tsc in [None, Some(clock.capture_tsc - 1)] {
-            let restored = restore(&saved, saved_tsc, &clock, clock.restore_tsc).unwrap();
-            assert_eq!(restored.registers().timer_ccr, 49_000);
+    fn time_abi_restore_counts_down_by_the_tick_rule() {
+        // 400,000 cycles of the TSC are 200,000 ticks before division.
+        for (dcr, divide) in [
+            (0xb, 1),
+            (0, 2),
+            (1, 4),
+            (2, 8),
+            (3, 16),
+            (8, 32),
+            (9, 64),
+            (0xa, 128),
+        ] {
+            let saved = with_divide(apic(TIMER_VECTOR, 1_000_000, 1_000_000), dcr);
+            let restored = restore(&saved, &CLOCK, CLOCK.restore_tsc + 400_000).unwrap();
+            assert_eq!(restored.registers().timer_ccr, 1_000_000 - 200_000 / divide);
+            assert!(!timer_pending(&restored));
         }
 
-        // The count at the capture anchor is at most the initial count.
-        let restored = restore(
-            &saved,
-            Some(clock.capture_tsc + 1_000_000),
-            &clock,
-            clock.restore_tsc,
-        )
-        .unwrap();
-        assert_eq!(restored.registers().timer_ccr, 100_000 - 1_000);
+        // floor(1,999 cycles / 2) = 999 ticks.
+        let saved = apic(TIMER_VECTOR, 1_000, 1_000);
+        let restored = restore(&saved, &CLOCK, CLOCK.restore_tsc + 1_999).unwrap();
+        assert_eq!(restored.registers().timer_ccr, 1);
+        assert!(!timer_pending(&restored));
+    }
 
-        // The divide configuration divides the ticks of both TSC intervals.
+    #[test]
+    fn time_abi_restore_counts_the_timer_from_the_restore_anchor() {
+        let saved = apic(TIMER_VECTOR, 100_000, 50_000);
+
+        // Set at the restore anchor, the timer keeps its saved count, its count
+        // at the capture anchor, whatever the time between the anchors.
+        let restored = restore(&saved, &CLOCK, CLOCK.restore_tsc).unwrap();
+        assert_eq!(restored, saved);
+
+        // Set 6,000 cycles (3,000 ticks) after the restore anchor, it loses the
+        // ticks that already ran from the anchor.
+        let restored = restore(&saved, &CLOCK, CLOCK.restore_tsc + 6_000).unwrap();
+        assert_eq!(restored.registers().timer_ccr, 50_000 - 3_000);
+        assert_eq!(restored.registers().timer_icr, 100_000);
+        assert!(!timer_pending(&restored));
+
+        // The divide configuration divides the ticks.
         let restored = restore(
             &with_divide(saved.clone(), 0),
-            Some(clock.capture_tsc + 4_000),
-            &clock,
-            clock.restore_tsc + 6_000,
+            &CLOCK,
+            CLOCK.restore_tsc + 6_000,
         )
         .unwrap();
-        assert_eq!(restored.registers().timer_ccr, 50_000 + 1_000 - 500 - 1_500);
+        assert_eq!(restored.registers().timer_ccr, 50_000 - 1_500);
 
-        // The capture's TSC counts at the declared rate, and the restored TSC
-        // at the destination's native rate: here 4 GHz, a cycle a quarter
+        // The TSC counts at the clock's rate: here 4 GHz, a cycle a quarter
         // tick.
         let faster = LapicRestoreClock {
-            native_tsc_hz: 4_000_000_000,
-            ..clock
+            tsc_hz: 4_000_000_000,
+            ..CLOCK
         };
-        let restored = restore(
-            &saved,
-            Some(clock.capture_tsc + 4_000),
-            &faster,
-            clock.restore_tsc + 6_000,
-        )
-        .unwrap();
-        assert_eq!(
-            restored.registers().timer_ccr,
-            50_000 + 2_000 - 1_000 - 1_500
-        );
+        let restored = restore(&saved, &faster, CLOCK.restore_tsc + 8_000).unwrap();
+        assert_eq!(restored.registers().timer_ccr, 50_000 - 2_000);
 
-        // A restored TSC behind the anchor, as a VP's can be by the skew
-        // between VPs, counts nothing, and one that wrapped past 2^64 counts
-        // the cycles since the anchor.
-        let restored = restore(
-            &saved,
-            Some(clock.capture_tsc),
-            &clock,
-            clock.restore_tsc - 1,
-        )
-        .unwrap();
-        assert_eq!(restored.registers().timer_ccr, 49_000);
+        // A TSC behind the restore anchor, as a VP's can be by the skew between
+        // VPs, counts nothing, and one that wrapped past 2^64 counts the cycles
+        // since the anchor.
+        let restored = restore(&saved, &CLOCK, CLOCK.restore_tsc - 1).unwrap();
+        assert_eq!(restored, saved);
         let wrapping = LapicRestoreClock {
             restore_tsc: u64::MAX - 999,
-            ..clock
+            ..CLOCK
         };
-        let restored = restore(&saved, Some(clock.capture_tsc), &wrapping, 5_000).unwrap();
-        assert_eq!(restored.registers().timer_ccr, 49_000 - 3_000);
+        let restored = restore(&saved, &wrapping, 5_000).unwrap();
+        assert_eq!(restored.registers().timer_ccr, 50_000 - 3_000);
     }
 
     #[test]
     fn time_abi_restore_expires_the_timer_once() {
-        let clock = clock(1_000);
-        // The downtime expires it.
-        let saved = apic(TIMER_VECTOR, 100_000, 1_000);
-        let restored = restore(&saved, Some(clock.capture_tsc), &clock, clock.restore_tsc).unwrap();
-        assert_eq!(restored.registers().timer_ccr, 0);
-        assert!(timer_pending(&restored));
-
-        // So does the time from the restore anchor until it is set.
+        // The time from the restore anchor until the timer is set expires it.
         let saved = apic(TIMER_VECTOR, 100_000, 2_000);
-        let restored = restore(
-            &saved,
-            Some(clock.capture_tsc),
-            &clock,
-            clock.restore_tsc + 2_000,
-        )
-        .unwrap();
+        let restored = restore(&saved, &CLOCK, CLOCK.restore_tsc + 4_000).unwrap();
         assert_eq!(restored.registers().timer_ccr, 0);
         assert!(timer_pending(&restored));
 
         // A masked timer expires without an interrupt.
-        let saved = apic(TIMER_VECTOR | TIMER_MASKED, 100_000, 1_000);
-        let restored = restore(&saved, Some(clock.capture_tsc), &clock, clock.restore_tsc).unwrap();
+        let saved = apic(TIMER_VECTOR | TIMER_MASKED, 100_000, 2_000);
+        let restored = restore(&saved, &CLOCK, CLOCK.restore_tsc + 4_000).unwrap();
         assert_eq!(restored.registers().timer_ccr, 0);
         assert!(!timer_pending(&restored));
 
@@ -560,31 +404,24 @@ mod tests {
         // idle timer stays idle.
         for (initial, current) in [(100_000, 0), (0, 0)] {
             let saved = apic(TIMER_VECTOR, initial, current);
-            let restored = restore(
-                &saved,
-                Some(clock.capture_tsc + 1_000),
-                &clock,
-                clock.restore_tsc + 1_000_000,
-            )
-            .unwrap();
+            let restored = restore(&saved, &CLOCK, CLOCK.restore_tsc + 1_000_000).unwrap();
             assert_eq!(restored, saved);
         }
     }
 
     #[test]
     fn time_abi_restore_rejects_periodic_and_deadline_timers() {
-        let clock = clock(1_000);
         // The checks see the saved counts, not the taken ones.
         let periodic = apic(TIMER_VECTOR | TIMER_PERIODIC, 100, 25);
         assert_eq!(
-            restore(&periodic, None, &clock, clock.restore_tsc)
+            restore(&periodic, &CLOCK, CLOCK.restore_tsc)
                 .unwrap_err()
                 .code,
             TimeAbiCode::LapicPeriodic
         );
         let deadline = apic(TIMER_VECTOR | TIMER_TSC_DEADLINE, 0, 0);
         assert_eq!(
-            restore(&deadline, None, &clock, clock.restore_tsc)
+            restore(&deadline, &CLOCK, CLOCK.restore_tsc)
                 .unwrap_err()
                 .code,
             TimeAbiCode::LapicTscDeadline
@@ -651,9 +488,9 @@ mod tests {
     }
 
     // Test: Restore timers that a reference-time snapshot holds as of its
-    //       capture anchor, taken out undated, with no downtime, setting
-    //       them 6,000 cycles, 3,000 ticks, after the restore anchor: a
-    //       counting timer, and one whose deadline passes during the restore.
+    //       capture anchor, setting them 6,000 cycles, 3,000 ticks, after the
+    //       restore anchor: a timer counted down to the capture anchor, and
+    //       one whose deadline passes during the restore.
     // Expected: Each loses only the ticks since the restore anchor, so a
     //       restore at any downtime resumes it with its count at the capture
     //       anchor; the one whose deadline passed expires, with its
@@ -661,12 +498,9 @@ mod tests {
     #[test]
     fn reference_time_restore_counts_only_the_time_since_the_restore_anchor() {
         let clock = LapicRestoreClock {
-            capture_tsc: ANCHOR.anchor_tsc,
-            declared_tsc_hz: ANCHOR.tsc_hz,
-            restore_tsc: 9_000_000,
-            native_tsc_hz: 2_000_000_000,
-            downtime_ns: 0,
+            tsc_hz: ANCHOR.tsc_hz,
             apic_hz: ANCHOR.apic_hz,
+            ..CLOCK
         };
         let now_tsc = clock.restore_tsc + 6_000;
         let anchored = at_anchor(
@@ -674,12 +508,12 @@ mod tests {
             ANCHOR.anchor_tsc - 4_000,
         )
         .unwrap();
-        let restored = restore(&anchored, None, &clock, now_tsc).unwrap();
+        let restored = restore(&anchored, &clock, now_tsc).unwrap();
         assert_eq!(restored.registers().timer_ccr, 48_000 - 3_000);
         assert!(!timer_pending(&restored));
 
         let passing = apic(TIMER_VECTOR, 100_000, 2_000);
-        let restored = restore(&passing, None, &clock, now_tsc).unwrap();
+        let restored = restore(&passing, &clock, now_tsc).unwrap();
         assert_eq!(restored.registers().timer_ccr, 0);
         assert!(timer_pending(&restored));
     }
