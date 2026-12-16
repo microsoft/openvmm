@@ -10,6 +10,7 @@
 extern crate self as vmcore;
 
 pub mod apic;
+pub mod balloon_control;
 pub mod device_state;
 pub mod interrupt;
 pub mod irqfd;
