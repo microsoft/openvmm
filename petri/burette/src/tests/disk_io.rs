@@ -861,11 +861,93 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
 
+    #[pal_async::async_test]
+    async fn vhdx_preparation_uses_virtual_size_and_reuse_preserves_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.vhdx");
+        let size = 8 * 1024 * 1024;
+        prepare_data_disk(&path, size, false).await.unwrap();
+        let physical = std::fs::metadata(&path).unwrap().len();
+        assert!(physical < size);
+        prepare_data_disk(&path, size, true).await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), physical);
+        assert!(prepare_data_disk(&path, size + 512, true).await.is_err());
+        assert!(
+            prepare_data_disk(&dir.path().join("absent.vhdx"), size, true)
+                .await
+                .is_err()
+        );
+        assert!(is_vhdx(&path).unwrap());
+        assert!(!is_vhdx(&dir.path().join("data.raw")).unwrap());
+    }
+
+    #[pal_async::async_test]
+    async fn vhdx_magic_prevents_raw_treatment_with_a_wrong_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("data.vhdx");
+        let size = 8 * 1024 * 1024;
+        prepare_data_disk(&original, size, false).await.unwrap();
+        let contents = std::fs::read(&original).unwrap();
+        for name in ["data.raw", "data"] {
+            let path = dir.path().join(name);
+            std::fs::rename(&original, &path).unwrap();
+            assert!(is_vhdx(&path).unwrap());
+            for reuse in [true, false] {
+                let error = prepare_data_disk(&path, size, reuse).await.unwrap_err();
+                assert!(error.to_string().contains("VHDX signature"));
+                assert_eq!(std::fs::read(&path).unwrap(), contents);
+            }
+            std::fs::rename(&path, &original).unwrap();
+        }
+        prepare_data_disk(&original, size, true).await.unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn raw_preparation_reuses_exact_physical_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.raw");
+        prepare_data_disk(&path, 4096, false).await.unwrap();
+        std::fs::write(&path, [1, 2]).unwrap();
+        assert!(prepare_data_disk(&path, 4096, true).await.is_err());
+        prepare_data_disk(&path, 2, true).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn explicit_openvmm_registers_guest_artifacts_without_default_binary() {
+        let mut requirements = petri::TestArtifactRequirements::new();
+        register_openvmm_guest_artifacts(&petri::ArtifactResolver::collector(&mut requirements));
+        let artifacts: Vec<_> = requirements.required_artifacts().collect();
+        assert!(!artifacts.contains(&petri_artifacts_vmm_test::artifacts::OPENVMM_NATIVE.erase()));
+        if MachineArch::host() == MachineArch::X86_64 {
+            use petri_artifacts_vmm_test::artifacts::loadable::*;
+            assert!(artifacts.contains(&LINUX_DIRECT_TEST_KERNEL_X64.erase()));
+            assert!(!artifacts.contains(&LINUX_DIRECT_TEST_BZIMAGE_X64.erase()));
+        }
+        let tools = match MachineArch::host() {
+            MachineArch::X86_64 => {
+                petri_artifacts_vmm_test::artifacts::petritools::PETRITOOLS_EROFS_X64.erase()
+            }
+            MachineArch::Aarch64 => {
+                petri_artifacts_vmm_test::artifacts::petritools::PETRITOOLS_EROFS_AARCH64.erase()
+            }
+        };
+        assert!(artifacts.contains(&tools));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn qemu_registers_guest_artifacts_without_a_vmm_executable() {
         let mut requirements = petri::TestArtifactRequirements::new();
         register_qemu_artifacts(&petri::ArtifactResolver::collector(&mut requirements));
+        if MachineArch::host() == MachineArch::X86_64 {
+            use petri_artifacts_vmm_test::artifacts::loadable::*;
+            assert!(
+                requirements
+                    .required_artifacts()
+                    .any(|a| a == LINUX_DIRECT_TEST_BZIMAGE_X64.erase())
+            );
+        }
         let pipette = match MachineArch::host() {
             MachineArch::X86_64 => {
                 petri_artifacts_common::artifacts::PIPETTE_LINUX_X64_MUSL.erase()
