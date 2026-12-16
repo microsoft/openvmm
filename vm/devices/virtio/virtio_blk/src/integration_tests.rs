@@ -904,6 +904,78 @@ async fn configured_depth_backpressures_and_resumes_queue(driver: DefaultDriver)
     harness.device.stop_queue(0).await.unwrap();
 }
 
+#[async_test]
+async fn completion_burst_refills_all_available_slots(driver: DefaultDriver) {
+    let (started, started_recv) = async_channel::unbounded();
+    let (release, release_recv) = async_channel::unbounded();
+    let disk = HookDisk::new(64 * 1024, 512)
+        .with_async_hook(move |_| {
+            let started = started.clone();
+            let release = release_recv.clone();
+            async move {
+                started.send(()).await.unwrap();
+                release.recv().await.unwrap();
+                Ok(())
+            }
+        })
+        .into_disk();
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let mut harness = TestHarness::new(&driver, disk.clone(), false);
+    harness.device = VirtioBlkDevice::with_options(
+        &source,
+        disk,
+        false,
+        None,
+        VirtioBlkOptions {
+            io_depth: 2,
+            ..Default::default()
+        },
+        virtio::VirtioDeviceControl::new(),
+    )
+    .unwrap();
+    harness.enable().await;
+    for head in [0, 2, 4, 6] {
+        harness.post_read_request(head, 0, 512);
+    }
+    for _ in 0..2 {
+        with_timeout(
+            &driver,
+            Duration::from_secs(5),
+            "queue did not fill configured depth",
+            started_recv.recv(),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(started_recv.try_recv().is_err());
+
+    release.send(()).await.unwrap();
+    release.send(()).await.unwrap();
+    for _ in 0..2 {
+        with_timeout(
+            &driver,
+            Duration::from_secs(5),
+            "completion burst did not refill every available slot",
+            started_recv.recv(),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(started_recv.try_recv().is_err());
+    release.send(()).await.unwrap();
+    release.send(()).await.unwrap();
+
+    let mut completed = Vec::new();
+    for _ in 0..4 {
+        let (head, len) = harness.wait_for_used().await;
+        assert_eq!(len, 513);
+        completed.push(head);
+    }
+    completed.sort();
+    assert_eq!(completed, [0, 2, 4, 6]);
+    harness.device.stop_queue(0).await.unwrap();
+}
+
 fn ram_disk(size: u64, read_only: bool) -> Disk {
     HookDisk::new(size, 512)
         .with_read_only(read_only)
