@@ -17,42 +17,29 @@ use x86defs::snp::GhcbMsr;
 use x86defs::snp::GhcbPageStateChangeData;
 use x86defs::snp::GhcbPageStateOperation;
 
-#[cfg(feature = "cvm_boot_log")]
-use super::address_space::PAGE_TABLE_ENTRY_COUNT;
-#[cfg(feature = "cvm_boot_log")]
-use super::address_space::X64_PAGE_SHIFT;
-#[cfg(feature = "cvm_boot_log")]
-use crate::arch::x86_64::address_space::X64_PTE_CONFIDENTIAL;
-#[cfg(feature = "cvm_boot_log")]
-use crate::single_threaded::SingleThreaded;
-#[cfg(feature = "cvm_boot_log")]
-use bitfield_struct::bitfield;
-#[cfg(feature = "cvm_boot_log")]
-use core::cell::Cell;
-#[cfg(feature = "cvm_boot_log")]
-use core::cell::UnsafeCell;
-#[cfg(feature = "cvm_boot_log")]
-use core::sync::atomic::compiler_fence;
-#[cfg(feature = "cvm_boot_log")]
-use hvdef::HvRegisterValue;
-#[cfg(feature = "cvm_boot_log")]
-use hvdef::HvX64RegisterName;
-#[cfg(feature = "cvm_boot_log")]
-use hvdef::hypercall::HvInputVtl;
-#[cfg(feature = "cvm_boot_log")]
-use hvdef::hypercall::HypercallOutput;
-#[cfg(feature = "cvm_boot_log")]
-use x86defs::Pte;
-#[cfg(feature = "cvm_boot_log")]
-use x86defs::snp::GhcbProtocolVersion;
-#[cfg(feature = "cvm_boot_log")]
-use x86defs::snp::GhcbUsage;
-#[cfg(feature = "cvm_boot_log")]
-use x86defs::snp::SevExitCode;
-#[cfg(feature = "cvm_boot_log")]
-use x86defs::snp::SevIoAccessInfo;
-#[cfg(feature = "cvm_boot_log")]
-use zerocopy::IntoBytes;
+cfg_select! {
+    feature = "cvm_boot_log" => {
+        use super::address_space::PAGE_TABLE_ENTRY_COUNT;
+        use super::address_space::X64_PAGE_SHIFT;
+        use crate::arch::x86_64::address_space::X64_PTE_CONFIDENTIAL;
+        use crate::single_threaded::SingleThreaded;
+        use bitfield_struct::bitfield;
+        use core::cell::Cell;
+        use core::cell::UnsafeCell;
+        use core::sync::atomic::compiler_fence;
+        use hvdef::HvRegisterValue;
+        use hvdef::HvX64RegisterName;
+        use hvdef::hypercall::HvInputVtl;
+        use hvdef::hypercall::HypercallOutput;
+        use x86defs::Pte;
+        use x86defs::snp::GhcbProtocolVersion;
+        use x86defs::snp::GhcbUsage;
+        use x86defs::snp::SevExitCode;
+        use x86defs::snp::SevIoAccessInfo;
+        use zerocopy::IntoBytes;
+    }
+    _ => {}
+}
 
 /// Flush all cache lines covering a single page-sized region starting at the
 /// given virtual address.
