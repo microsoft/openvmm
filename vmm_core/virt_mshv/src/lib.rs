@@ -865,6 +865,9 @@ impl virt::Processor for MshvProcessor<'_> {
                 let pending_sints = vpinner.message_queues.pending_sints();
                 if pending_sints != 0 {
                     self.flush_messages(pending_sints);
+                    // A yield signal can arrive during the posting ioctls.
+                    // Recheck stop and yield before blocking in RUN_VP.
+                    continue;
                 }
             }
 
