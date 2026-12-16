@@ -566,7 +566,6 @@ impl VirtioTestGuest {
         dev: &mut VirtioMmioDevice,
         driver_features: VirtioDeviceFeatures,
     ) {
-        ChangeDeviceState::start(dev);
         dev.write_u32(112, VIRTIO_ACKNOWLEDGE);
         dev.write_u32(112, VIRTIO_DRIVER);
         dev.write_u32(36, 0);
@@ -604,7 +603,6 @@ impl VirtioTestGuest {
         dev: &mut VirtioPciTestDevice,
         driver_features: VirtioDeviceFeatures,
     ) {
-        ChangeDeviceState::start(&mut dev.pci_device);
         let bar_address1: u64 = 0x10000000000;
         dev.pci_device
             .pci_cfg_write(
@@ -1777,6 +1775,13 @@ fn mmio_config_test_device(
     .unwrap();
     device.start();
     (device, control)
+}
+
+#[async_test]
+#[should_panic(expected = "virtio device already running")]
+async fn double_start_panics(driver: DefaultDriver) {
+    let (mut device, _) = mmio_config_test_device(&driver, |_| {});
+    device.start();
 }
 
 #[async_test]
@@ -3994,6 +3999,7 @@ async fn verify_device_queue_simple_inner(
     )
     .unwrap();
 
+    dev.start();
     guest.setup_chipset_device(&mut dev, features).await;
 
     guest.add_to_avail_queue(0);
@@ -4079,6 +4085,7 @@ async fn verify_device_multi_queue_inner(
         1,
     )
     .unwrap();
+    dev.start();
     guest.setup_chipset_device(&mut dev, features).await;
 
     for i in 0..num_queues {
@@ -4274,6 +4281,7 @@ async fn pci_msix_vectors_unmapped_on_reset(driver: DefaultDriver) {
     dev.pci_device.stop().await;
     assert_unmapped(&mut dev.pci_device);
 
+    dev.pci_device.start();
     guest
         .setup_pci_device(&mut dev, guest.queue_features())
         .await;
@@ -4395,6 +4403,7 @@ async fn verify_pci_queue_msix_lifecycle(driver: DefaultDriver, vector: u16) {
     assert_eq!(dev.pci_device.read_u32(24) >> 16, 0xffff);
     assert_eq!(dev.pci_device.read_u32(16) as u16, 0xffff);
     let mut guest = VirtioTestGuest::new_split(&driver, &test_mem, 1, 4, true);
+    dev.pci_device.start();
     guest
         .setup_pci_device(&mut dev, guest.queue_features())
         .await;
@@ -4542,6 +4551,7 @@ async fn pci_queue_msix_stable_event(driver: DefaultDriver) {
     dev.pci_device.reset().await;
     assert_eq!(*backend.mapping.lock(), None);
     event.signal();
+    dev.pci_device.start();
     guest
         .setup_pci_device(&mut dev, guest.queue_features())
         .await;
@@ -6200,6 +6210,7 @@ async fn mmio_save_restore_round_trip(driver: DefaultDriver) {
     };
 
     let (mut dev, config) = make_device();
+    dev.start();
     guest
         .setup_chipset_device(&mut dev, guest.queue_features())
         .await;
@@ -6635,6 +6646,7 @@ async fn mmio_restore_reinstalls_doorbells(driver: DefaultDriver) {
     )
     .unwrap();
 
+    dev.start();
     guest
         .setup_chipset_device(&mut dev, guest.queue_features())
         .await;

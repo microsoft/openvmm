@@ -197,6 +197,12 @@ The transport saves queue cursors while the workers are parked. If an enabled
 queue has no cursor while `DRIVER_OK` is set, the save fails rather than
 producing a snapshot that cannot be restored.
 
+For both split and packed rings, a snapshot can contain outstanding
+descriptors (`avail_index != used_index`). Virtio-net has consumed these
+descriptors but has not yet published their completions to the guest.
+For example, it may hold RX buffers while waiting for packets. A destination
+that requires fully drained queues cannot restore such a snapshot.
+
 Restoring a snapshot is different from resuming retained execution. With the
 device parked, a synchronous restore hook validates queue state, rewinds
 outstanding RX buffers to the saved used cursor, and completes outstanding TX

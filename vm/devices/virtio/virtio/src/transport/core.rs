@@ -457,10 +457,13 @@ impl VirtioTransportCore {
     }
 
     /// `ChangeDeviceState::start()` implementation.
+    ///
+    /// Panics if the device is already running.
     pub fn start(&mut self, ops: &mut dyn TransportOps) {
-        if self.device_task.is_running() {
-            return;
-        }
+        assert!(
+            !self.device_task.is_running(),
+            "virtio device already running"
+        );
         if let Err(err) = self
             .device_task
             .state()
