@@ -2,26 +2,25 @@
 // Licensed under the MIT License.
 
 //! The UTC clock source of the RTC: a fallible clock abstraction, calendar
-//! invalidation when no representable time is available, advancing the
-//! guest-visible time, and holding it while the RTC is stopped.
+//! invalidation when no representable time is available, and holding the
+//! guest-visible time while the RTC is stopped.
 //!
 //! While the RTC is stopped, it holds the guest-visible time rather than
 //! reading its clock source, which runs with the host's clock: the held time
 //! runs with VM time from the moment that the RTC stopped. VM time stops after
 //! the RTC and starts before it, so a saved state records the time at the
 //! snapshot's cut, and a restore sets the clock source only as the RTC starts,
-//! to the restored time plus the downtime that the restore adds and the VM
-//! time that has run since. Neither the time that the host takes to save or
-//! restore, nor the host's time between the restore and the start, reaches
-//! the guest. A pause that no restore, advance, or write follows leaves the
-//! clock source alone, so that the guest's time catches up with the pause.
+//! to the restored time plus the VM time that has run since. None of the
+//! host's time from the cut to the start reaches the guest: neither the
+//! downtime, nor the time that the host takes to save or restore. A pause that
+//! no restore or write follows leaves the clock source alone, so that the
+//! guest's time catches up with the pause.
 
 use super::Rtc;
 use super::RtcMode;
 use super::RtcState;
 use super::spec::CmosReg;
 use super::spec::StatusRegA;
-use anyhow::Context;
 use inspect::Inspect;
 use local_clock::InspectableLocalClock;
 use local_clock::LocalClockTime;
@@ -33,9 +32,9 @@ use vmcore::vmtime::VmTimeSource;
 use vmcore::vmtime::VmTimerPeriodic;
 
 /// The guest-visible UTC times, in milliseconds from the Unix epoch, that a
-/// restore or an advance sets: the times that the guest can write to the
-/// calendar registers, from 0000-01-01T00:00:00Z to 9999-12-30T22:00:00Z, the
-/// last whole second that jiff represents in UTC, widened on both sides by the
+/// restore sets: the times that the guest can write to the calendar
+/// registers, from 0000-01-01T00:00:00Z to 9999-12-30T22:00:00Z, the last
+/// whole second that jiff represents in UTC, widened on both sides by the
 /// range of the Linux host clock, `KTIME_SEC_MAX` seconds, over which the
 /// guest's time runs with the host's. A clock source that keeps the
 /// guest-visible time as an offset from the host's time cannot overflow that
@@ -82,7 +81,7 @@ pub(super) struct HeldClock {
     /// The VM time from which the held time runs.
     vmtime: VmTime,
     /// Whether starting the RTC sets its clock source to the held time,
-    /// which a restore, an advance, or a write of the time requires.
+    /// which a restore or a write of the time requires.
     set_on_start: bool,
 }
 
@@ -181,7 +180,7 @@ impl Rtc {
     }
 
     /// Releases the held time as the RTC starts, setting the clock source to
-    /// it if a restore, an advance, or a write changed it.
+    /// it if a restore or a write changed it.
     pub(super) fn release_clock(&mut self) {
         let Some(held) = self.held.take() else {
             return;
@@ -206,42 +205,6 @@ impl Rtc {
         if let Some(held) = &mut self.held {
             held.vmtime = now;
         }
-    }
-
-    /// Advances the guest-visible UTC time by `duration`, failing without
-    /// changing it if the advanced time is outside [`CLOCK_TIME_MILLIS`].
-    pub(super) fn advance_clock(&mut self, duration: Duration) -> anyhow::Result<()> {
-        let delta = i64::try_from(duration.as_millis())
-            .context("RTC downtime does not fit in milliseconds")?;
-        let current = match self.held {
-            Some(held) => held.utc,
-            None => self
-                .real_time_source
-                .get_time()
-                .context("failed to sample RTC UTC clock")?,
-        };
-        let advanced = LocalClockTime::from_millis_since_unix_epoch(
-            current
-                .as_millis_since_unix_epoch()
-                .checked_add(delta)
-                .filter(|advanced| CLOCK_TIME_MILLIS.contains(advanced))
-                .context("RTC time out of range after applying snapshot downtime")?,
-        );
-        match &mut self.held {
-            // VM time advances by the same downtime before the RTC does, so
-            // the held time keeps running from the same point of VM time.
-            Some(held) => {
-                *held = HeldClock {
-                    utc: advanced,
-                    vmtime: held.vmtime.wrapping_add(duration),
-                    set_on_start: true,
-                }
-            }
-            None => self.real_time_source.set_time(advanced),
-        }
-        self.update_timers();
-        self.sync_interrupt_line_level();
-        Ok(())
     }
 
     /// Samples the UTC clock, invalidating the calendar if no sample is

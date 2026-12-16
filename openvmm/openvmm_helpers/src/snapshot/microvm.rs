@@ -31,8 +31,6 @@ pub const MICROVM_MEMORY_BLOCK_SIZE_BYTES: u64 =
     openvmm_defs::microvm::MICROVM_MEMORY_BLOCK_SIZE_BYTES;
 /// Snapshot contract name for shared-status edge interrupts.
 pub const MICROVM_SHARED_STATUS_INTERRUPT_MODE: &str = "edge-shared-status";
-/// Clock policy applied when a snapshot is restored.
-pub const ADVANCE_BY_HOST_DOWNTIME: &str = "advance_by_host_downtime";
 /// Identity of a bound sandbox block: the caller-authenticated immutable
 /// storage generation that every bound block of a snapshot shares.
 pub const SNAPSHOT_BLOCK_IDENTITY_GENERATION: &str = "generation";

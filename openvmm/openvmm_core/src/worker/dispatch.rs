@@ -2062,7 +2062,6 @@ impl InitializedVm {
 
         let vmtime = state_units
             .add(VMTIME_UNIT_NAME)
-            .advances_time()
             .spawn(driver_source.simple(), {
                 |recv| {
                     let mut vmtime = vmtime_keeper;

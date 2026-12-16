@@ -38,10 +38,9 @@ impl StateUnits {
     /// start, or its task does not answer its start or confirmation request,
     /// the units that did start, the failed unit among them, are stopped
     /// again. A unit whose task does not answer is left in a terminal state:
-    /// while it is in that state, later starts, resets, saves, restores, and
-    /// time advances fail, and a stop stops it, since it may be running, but
-    /// leaves it in that state. A unit that failed to confirm its start can
-    /// start again.
+    /// while it is in that state, later starts, resets, saves, and restores
+    /// fail, and a stop stops it, since it may be running, but leaves it in
+    /// that state. A unit that failed to confirm its start can start again.
     ///
     /// The units that did start are stopped again in reverse dependency order.
     /// A started unit that a unit that is not stopped depends on, such as a

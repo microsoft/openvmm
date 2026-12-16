@@ -55,11 +55,8 @@ offsets and scales cannot be inferred from the counters' numeric values.
 stopped at zero. While running, its value is the VM time at the last start
 plus elapsed host monotonic time. Stopping captures a fixed value;
 starting again establishes a new host-time anchor without adding the
-stopped interval. A snapshot restore that advances the stopped time across
-its downtime instead names the host instant at which the guest's other
-clocks resumed, and the next start runs VM time from that instant. Reset
-sets it to zero, and restore installs a saved VM time rather than an old
-host timestamp.
+stopped interval. Reset sets it to zero, and restore installs a saved VM
+time rather than an old host timestamp.
 This measures elapsed time, not scheduled VP runtime: it advances while
 guest CPUs are idle or descheduled unless the keeper is stopped.
 
@@ -166,16 +163,15 @@ machinery is stopped. Periodic interrupt rates do not define wall time.
 
 A snapshot instead keeps the RTC's time at its VM-time cut. While stopped,
 the RTC holds the time that it read as it stopped and runs it with
-`VmTime`, so a save records the time at the cut; a restore, and the
-downtime that it advances, set the clock as the RTC starts, and a plain
-pause sets nothing. The saved state also keeps the alarm, periodic, and
-update deadlines in `VmTime` and the time of the last update cycle, so a
-restore keeps each interrupt's phase and the update-in-progress window.
-A restore rejects a deadline more than its timer's period after the
-restored VM time; a saved state without deadlines arms the enabled
-timers a period after the restore. A restore, or the downtime that it
-advances, also rejects a time beyond the calendar's years 0 to 9999 by
-more than the Linux host clock's range of about 292 years, so that the
+`VmTime`, so a save records the time at the cut; a restore sets the clock
+as the RTC starts, and a plain pause sets nothing. The saved state also
+keeps the alarm, periodic, and update deadlines in `VmTime` and the time
+of the last update cycle, so a restore keeps each interrupt's phase and
+the update-in-progress window. A restore rejects a deadline more than its
+timer's period after the restored VM time; a saved state without
+deadlines arms the enabled timers a period after the restore. A restore
+also rejects a time beyond the calendar's years 0 to 9999 by more than
+the Linux host clock's range of about 292 years, so that the
 `SystemTimeClock` offset cannot overflow.
 
 On Arm, the UEFI time service exposes the supplied local clock through

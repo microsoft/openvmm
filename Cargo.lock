@@ -706,7 +706,6 @@ dependencies = [
 name = "chipset_legacy"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "chipset",
  "chipset_device",

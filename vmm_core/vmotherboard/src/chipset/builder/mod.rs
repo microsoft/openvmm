@@ -140,12 +140,8 @@ impl ChipsetDevices {
         )
         .await?;
         let device = arc_builder.build(CloseableMutex::new(device));
-        let advances_time = device.lock().advances_time();
         let device_unit = ArcMutexChipsetDeviceUnit::new(device.clone(), false);
-        let mut builder = units.add(name).dependency_of(self.chipset_unit());
-        if advances_time {
-            builder = builder.advances_time();
-        }
+        let builder = units.add(name).dependency_of(self.chipset_unit());
         let driver = driver_source.simple();
         let unit = builder
             .spawn(driver.clone(), |recv| device_unit.run(recv))

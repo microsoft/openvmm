@@ -11,7 +11,6 @@
 use super::KeeperRequest;
 use super::NewKeeperRequest;
 use super::SavedState;
-use super::StoppedTime;
 use super::Timestamp;
 use super::VmTime;
 use super::VmTimeKeeper;
@@ -23,10 +22,7 @@ use mesh::rpc::Rpc;
 use mesh::rpc::RpcSend;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
-use pal_async::timer::Instant;
-use pal_async::timer::PolledTimer;
 use std::pin::pin;
-use std::time::Duration;
 use test_with_tracing::test;
 
 /// A stop time that the manual keeper reports: an hour after the start, which
@@ -35,21 +31,6 @@ const AHEAD: VmTime = VmTime(36_000_000_000);
 
 /// A restored VM time.
 const RESTORED: VmTime = VmTime(1_234_567);
-
-/// The time that an advance adds to VM time.
-const ADVANCE: Duration = Duration::from_secs(5);
-
-/// The reading of the stop clock that [`VmTimeKeeper::with_stop_clock`] takes
-/// when VM time stops.
-const STOP_HOST_TIME: u64 = 7;
-
-/// The reply of a keeper that stopped at `vmtime`.
-fn stopped(vmtime: VmTime) -> StoppedTime {
-    StoppedTime {
-        vmtime,
-        host_time: None,
-    }
-}
 
 /// Creates a keeper, stopped at 0, with a manual keeper.
 async fn new_keeper(driver: &DefaultDriver) -> (VmTimeKeeper, ManualKeeper) {
@@ -97,7 +78,7 @@ impl ManualKeeper {
     }
 
     /// Receives a stop request, without answering it.
-    async fn hold_stop(&mut self) -> Rpc<(), StoppedTime> {
+    async fn hold_stop(&mut self) -> Rpc<(), VmTime> {
         match self.next().await {
             KeeperRequest::Stop(rpc) => rpc,
             req => panic!("expected a stop request, got a {} request", name(&req)),
@@ -112,22 +93,17 @@ impl ManualKeeper {
         }
     }
 
-    /// Answers a start request, returning the timestamp that it starts from.
-    async fn answer_start_at(&mut self) -> Timestamp {
-        let rpc = self.hold_start().await;
-        let timestamp = *rpc.input();
-        rpc.complete(());
-        timestamp
-    }
-
     /// Answers a start request, returning the VM time that it starts from.
     async fn answer_start(&mut self) -> VmTime {
-        self.answer_start_at().await.vmtime
+        let rpc = self.hold_start().await;
+        let vmtime = rpc.input().vmtime;
+        rpc.complete(());
+        vmtime
     }
 
     /// Answers a stop request as if this keeper stopped at `vmtime`.
     async fn answer_stop(&mut self, vmtime: VmTime) {
-        self.hold_stop().await.complete(stopped(vmtime));
+        self.hold_stop().await.complete(vmtime);
     }
 
     /// Answers a reset request, returning the VM time that it resets to.
@@ -166,7 +142,7 @@ async fn dropped_stop_is_finished_by_stop(driver: DefaultDriver) {
 
     let stop = drop_when(keeper.stop(), manual.hold_stop()).await;
     assert!(keeper.stop().now_or_never().is_none());
-    stop.complete(stopped(AHEAD));
+    stop.complete(AHEAD);
     assert_eq!(manual.answer_reset().await, AHEAD);
 
     manual.quietly(keeper.stop()).await;
@@ -228,7 +204,7 @@ async fn dropped_stop_is_finished_by_reset_and_restore(driver: DefaultDriver) {
 
     let stop = drop_when(keeper.stop(), manual.hold_stop()).await;
     assert!(keeper.reset().now_or_never().is_none());
-    stop.complete(stopped(AHEAD));
+    stop.complete(AHEAD);
     assert_eq!(manual.answer_reset().await, AHEAD);
 
     let ((), reset) = futures::join!(
@@ -240,48 +216,6 @@ async fn dropped_stop_is_finished_by_reset_and_restore(driver: DefaultDriver) {
     assert_eq!(access.now(), RESTORED);
 }
 
-/// An advance finishes a stop whose future was dropped, then advances VM time
-/// from the stop time, so that a start runs from the advance's instant.
-#[async_test]
-async fn dropped_stop_is_finished_by_advance(driver: DefaultDriver) {
-    let (mut keeper, mut manual) = new_keeper(&driver).await;
-    futures::join!(keeper.start(), manual.answer_start());
-    let resumed = Instant::now();
-
-    let stop = drop_when(keeper.stop(), manual.hold_stop()).await;
-    assert!(keeper.advance(ADVANCE, resumed).now_or_never().is_none());
-    stop.complete(stopped(AHEAD));
-    assert_eq!(manual.answer_reset().await, AHEAD);
-
-    let advanced = AHEAD.wrapping_add(ADVANCE);
-    let ((), reset) = futures::join!(keeper.advance(ADVANCE, resumed), manual.answer_reset());
-    assert_eq!(reset, advanced);
-    assert_eq!(keeper.save().vmtime, advanced);
-
-    let ((), start) = futures::join!(keeper.start(), manual.answer_start_at());
-    assert_eq!(start.vmtime, advanced);
-    assert_eq!(start.os_time(), resumed);
-}
-
-/// A stop whose future is dropped keeps the reading of the stop clock that
-/// the keepers took when they stopped, for the save that follows the stop's
-/// completion.
-#[async_test]
-async fn dropped_stop_keeps_the_stop_clock_reading(driver: DefaultDriver) {
-    let mut keeper =
-        VmTimeKeeper::with_stop_clock(&driver, VmTime::from_100ns(0), || Some(STOP_HOST_TIME));
-    let mut manual = ManualKeeper::new(&keeper).await;
-    futures::join!(keeper.start(), manual.answer_start());
-
-    let stop = drop_when(keeper.stop(), manual.hold_stop()).await;
-    stop.complete(stopped(AHEAD));
-    assert_eq!(manual.answer_reset().await, AHEAD);
-
-    manual.quietly(keeper.stop()).await;
-    assert_eq!(keeper.save().vmtime, AHEAD);
-    assert_eq!(keeper.save().stop_host_time(), Some(STOP_HOST_TIME));
-}
-
 /// Saving cannot wait for a stop whose future was dropped, so it panics
 /// rather than save a time that the stop has not reconciled.
 #[async_test]
@@ -291,7 +225,7 @@ async fn save_panics_while_a_dropped_stop_is_pending(driver: DefaultDriver) {
     futures::join!(keeper.start(), manual.answer_start());
 
     let stop = drop_when(keeper.stop(), manual.hold_stop()).await;
-    stop.complete(stopped(AHEAD));
+    stop.complete(AHEAD);
     manual.answer_reset().await;
     keeper.save();
 }
@@ -330,29 +264,4 @@ async fn dropped_restore_still_restores(driver: DefaultDriver) {
         manual.answer_start().await
     });
     assert_eq!(start, RESTORED);
-}
-
-/// An advance whose future is dropped while the keepers reset still advances
-/// VM time, and keeps the instant that it runs from, so that a start queued
-/// behind it runs from that instant.
-#[async_test]
-async fn dropped_advance_still_advances(driver: DefaultDriver) {
-    let (mut keeper, mut manual) = new_keeper(&driver).await;
-    let resumed = Instant::now();
-    let advanced = VmTime::from_100ns(0).wrapping_add(ADVANCE);
-
-    let reset = drop_when(keeper.advance(ADVANCE, resumed), manual.hold_reset()).await;
-    assert_eq!(*reset.input(), advanced);
-    assert_eq!(keeper.save().vmtime, advanced);
-
-    // The start must run from the advance's instant rather than from now.
-    PolledTimer::new(&driver)
-        .sleep(Duration::from_millis(10))
-        .await;
-    let ((), start) = futures::join!(keeper.start(), async {
-        reset.complete(());
-        manual.answer_start_at().await
-    });
-    assert_eq!(start.vmtime, advanced);
-    assert_eq!(start.os_time(), resumed);
 }

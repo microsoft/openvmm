@@ -103,7 +103,6 @@ trait DynDevice: InspectMut + Send {
     fn quiesce_input(&mut self) -> InputGateWait;
     fn resume_input(&mut self) -> InputGateWait;
     async fn reset(&mut self);
-    async fn advance_time(&mut self, duration: std::time::Duration) -> anyhow::Result<()>;
     fn poll_device(&mut self, cx: &mut Context<'_>);
     async fn save(&mut self) -> Result<SavedStateBlob, SaveError>;
     async fn restore(&mut self, state: SavedStateBlob) -> Result<(), RestoreError>;
@@ -131,10 +130,6 @@ impl<T: VmmChipsetDevice> DynDevice for T {
 
     async fn reset(&mut self) {
         self.reset().await
-    }
-
-    async fn advance_time(&mut self, duration: std::time::Duration) -> anyhow::Result<()> {
-        self.advance_time(duration).await
     }
 
     fn poll_device(&mut self, cx: &mut Context<'_>) {
@@ -293,17 +288,6 @@ impl StateUnit for ArcMutexChipsetDeviceUnit {
     async fn reset(&mut self) -> anyhow::Result<()> {
         self.device.clone().close().reset().await;
         Ok(())
-    }
-
-    // The devices that keep guest-visible time of their own, such as the
-    // RTC's calendar, hold it while they are stopped and set it as they
-    // start, so only the duration applies to them.
-    async fn advance_time(
-        &mut self,
-        duration: std::time::Duration,
-        _resumed: pal_async::timer::Instant,
-    ) -> anyhow::Result<()> {
-        self.device.clone().close().advance_time(duration).await
     }
 
     async fn save(&mut self) -> Result<Option<SavedStateBlob>, SaveError> {

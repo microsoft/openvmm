@@ -30,7 +30,6 @@
 
 #![forbid(unsafe_code)]
 
-mod advance_time;
 mod inventory;
 mod quiesce;
 mod start;
@@ -110,22 +109,8 @@ pub enum StateRequest {
     /// Restore state of a stopped, newly constructed or reset unit.
     Restore(FailableRpc<SavedStateBlob, ()>),
 
-    /// Advance guest-visible time while stopped after snapshot restore.
-    AdvanceTime(FailableRpc<TimeAdvance, ()>),
-
     /// Inspect state.
     Inspect(inspect::Deferred),
-}
-
-/// The downtime by which [`StateRequest::AdvanceTime`] advances a stopped
-/// unit's guest-visible time.
-#[derive(Debug, Copy, Clone, MeshPayload)]
-pub struct TimeAdvance {
-    /// The time that passed while the unit was stopped, until `resumed_ns`.
-    pub duration: std::time::Duration,
-    /// The host instant at which the guest's time resumed, as
-    /// [`pal_async::timer::Instant`] nanoseconds.
-    pub resumed_ns: u64,
 }
 
 /// Trait implemented by an object that can act as a state unit.
@@ -179,20 +164,6 @@ pub trait StateUnit: InspectMut {
     /// reset. Starting or restoring consumes this eligibility; another restore
     /// requires a reset even if the previous restore failed.
     async fn restore(&mut self, buffer: SavedStateBlob) -> Result<(), RestoreError>;
-
-    /// Advance guest-visible time after restore, by `duration`, the time
-    /// that passed while the unit was stopped until the host instant
-    /// `resumed`, at which the guest's time resumed. A unit whose time stays
-    /// stopped until it starts runs it from `resumed`. Most units derive their
-    /// deadlines from VM time and need no direct adjustment; only units added
-    /// with [`UnitBuilder::advances_time`] receive this request.
-    async fn advance_time(
-        &mut self,
-        _duration: std::time::Duration,
-        _resumed: pal_async::timer::Instant,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
 }
 
 /// Runs a simple unit that only needs to respond to state requests.
@@ -245,7 +216,6 @@ impl StateRequest {
             | StateRequest::Stop(_)
             | StateRequest::QuiesceInput(_)
             | StateRequest::ResumeInput(_)
-            | StateRequest::AdvanceTime(_)
             | StateRequest::Reset(_)
             | StateRequest::Save(_)
             | StateRequest::Restore(_) => {
@@ -292,16 +262,6 @@ impl StateRequest {
                 rpc.handle_failable(async |buffer| unit.restore(buffer).await)
                     .await
             }
-            StateRequest::AdvanceTime(rpc) => {
-                rpc.handle_failable(async |advance: TimeAdvance| {
-                    unit.advance_time(
-                        advance.duration,
-                        pal_async::timer::Instant::from_nanos(advance.resumed_ns),
-                    )
-                    .await
-                })
-                .await
-            }
             StateRequest::Inspect(req) => req.inspect(unit),
         }
     }
@@ -327,13 +287,11 @@ enum State {
     Resetting,
     Saving,
     Restoring,
-    AdvancingTime,
     StartUncertain,
     StopUncertain,
     ResetUncertain,
     SaveUncertain,
     RestoreUncertain,
-    AdvanceTimeUncertain,
 }
 
 impl State {
@@ -347,7 +305,6 @@ impl State {
                 | State::ResetUncertain
                 | State::SaveUncertain
                 | State::RestoreUncertain
-                | State::AdvanceTimeUncertain
         )
     }
 }
@@ -367,7 +324,6 @@ struct Unit {
     dependents: BTreeSet<u64>,
     state: State,
     inspect_sensitivity: inspect::SensitivityLevel,
-    advances_time: bool,
 }
 
 /// An error returned when a state unit cannot be added to a set.
@@ -628,7 +584,6 @@ impl StateUnits {
             dependencies: BTreeMap::new(),
             dependents: BTreeMap::new(),
             inspect_sensitivity: inspect::SensitivityLevel::Unspecified,
-            advances_time: false,
         }
     }
 
@@ -1162,18 +1117,9 @@ pub struct UnitBuilder<'a> {
     dependencies: BTreeMap<u64, Arc<str>>,
     dependents: BTreeMap<u64, Arc<str>>,
     inspect_sensitivity: inspect::SensitivityLevel,
-    advances_time: bool,
 }
 
 impl UnitBuilder<'_> {
-    /// Marks this new unit as one whose [`StateUnit::advance_time`] does
-    /// work, so that [`StateUnits::advance_time`] sends it the request.
-    /// Other units derive their deadlines from VM time and are not contacted.
-    pub fn advances_time(mut self) -> Self {
-        self.advances_time = true;
-        self
-    }
-
     /// Adds `handle` as a dependency of this new unit.
     ///
     /// Operations will be ordered to ensure that a dependency will stop after
@@ -1249,7 +1195,6 @@ impl UnitBuilder<'_> {
                     dependents: self.dependents.into_keys().collect(),
                     state: State::Stopped,
                     inspect_sensitivity: self.inspect_sensitivity,
-                    advances_time: self.advances_time,
                 },
             );
             let unit_id = UnitId {
@@ -1360,8 +1305,6 @@ mod tests {
     use mesh::payload::Protobuf;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
-    use pal_async::timer::Instant;
-    use parking_lot::Mutex;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
@@ -1575,72 +1518,6 @@ mod tests {
         let state = units.save().await.unwrap();
         units.restore(state).await.unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 2);
-    }
-
-    /// A unit that records the time advance that it was asked for.
-    struct TimeUnit(Arc<Mutex<Option<(Duration, Instant)>>>);
-
-    impl StateUnit for TimeUnit {
-        async fn start(&mut self) {}
-
-        async fn stop(&mut self) {}
-
-        async fn reset(&mut self) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        async fn save(&mut self) -> Result<Option<SavedStateBlob>, SaveError> {
-            Ok(None)
-        }
-
-        async fn restore(&mut self, _state: SavedStateBlob) -> Result<(), RestoreError> {
-            Ok(())
-        }
-
-        async fn advance_time(
-            &mut self,
-            duration: Duration,
-            resumed: Instant,
-        ) -> anyhow::Result<()> {
-            *self.0.lock() = Some((duration, resumed));
-            Ok(())
-        }
-    }
-
-    impl InspectMut for TimeUnit {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.respond();
-        }
-    }
-
-    #[async_test]
-    async fn advance_time_reaches_only_units_that_advance_time(driver: DefaultDriver) {
-        let mut units = StateUnits::new();
-        let flagged = Arc::new(Mutex::new(None));
-        let unflagged = Arc::new(Mutex::new(None));
-        let a = units
-            .add("flagged")
-            .advances_time()
-            .spawn(&driver, |recv| run_unit(TimeUnit(flagged.clone()), recv))
-            .unwrap();
-        let _b = units
-            .add("unflagged")
-            .depends_on(a.handle())
-            .spawn(&driver, |recv| run_unit(TimeUnit(unflagged.clone()), recv))
-            .unwrap();
-
-        // The unit receives the downtime and the instant at which it ended.
-        let resumed = Instant::now();
-        units
-            .advance_time(Duration::from_secs(1), resumed)
-            .await
-            .unwrap();
-        assert_eq!(*flagged.lock(), Some((Duration::from_secs(1), resumed)));
-        assert_eq!(*unflagged.lock(), None);
-
-        // Both units are stopped again and can start.
-        units.start().await.unwrap();
-        units.stop().await.unwrap();
     }
 
     #[async_test]

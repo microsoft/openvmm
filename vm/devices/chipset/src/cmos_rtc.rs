@@ -250,14 +250,6 @@ impl ChangeDeviceState for Rtc {
         self.update_timers();
         self.sync_interrupt_line_level();
     }
-
-    async fn advance_time(&mut self, duration: Duration) -> anyhow::Result<()> {
-        self.advance_clock(duration)
-    }
-
-    fn advances_time(&self) -> bool {
-        true
-    }
 }
 
 impl ChipsetDevice for Rtc {

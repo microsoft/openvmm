@@ -385,11 +385,10 @@ impl TimerState {
 /// Once a method has asked the time keeping tasks to start, stop, or reset VM
 /// time, that change happens even if the method's future is dropped before it
 /// completes. A stop whose future is dropped stays pending until the next call
-/// to [`stop`](Self::stop), [`start`](Self::start), [`reset`](Self::reset),
-/// [`restore`](Self::restore), or [`advance`](Self::advance), which finishes it
-/// first; `stop` then returns without stopping VM time again.
-/// [`save`](Self::save) cannot wait for a pending stop, so await `stop` again
-/// before saving.
+/// to [`stop`](Self::stop), [`start`](Self::start), [`reset`](Self::reset), or
+/// [`restore`](Self::restore), which finishes it first; `stop` then returns
+/// without stopping VM time again. [`save`](Self::save) cannot wait for a
+/// pending stop, so await `stop` again before saving.
 #[derive(Debug, InspectMut)]
 pub struct VmTimeKeeper {
     #[inspect(skip)]
@@ -400,17 +399,11 @@ pub struct VmTimeKeeper {
     builder: VmTimeSourceBuilder,
     #[inspect(skip)]
     time: TimeState,
-    #[inspect(skip)]
-    stop_host_time: Option<u64>,
-    /// The host instant from which VM time runs once it next starts, when an
-    /// advance set one.
-    #[inspect(skip)]
-    resumed: Option<Instant>,
     /// The result of a stop that the primary keeper has not yet returned,
     /// kept here rather than in the stop's future so that dropping that
     /// future does not lose it. `time` stays started until it arrives.
     #[inspect(skip)]
-    stopping: Option<PendingRpc<StoppedTime>>,
+    stopping: Option<PendingRpc<VmTime>>,
 }
 
 // UNSAFETY: Needed to derive SavedStateRoot in the same crate it is declared
@@ -424,33 +417,14 @@ mod saved_state {
     pub struct SavedState {
         #[mesh(1)]
         pub(super) vmtime: VmTime,
-        #[mesh(2)]
-        pub(super) stop_host_time: Option<u64>,
     }
 
     impl SavedState {
         /// Create a new instance of `SavedState` from an existing `VmTime`.
         pub fn from_vmtime(vmtime: VmTime) -> Self {
-            SavedState {
-                vmtime,
-                stop_host_time: None,
-            }
-        }
-
-        /// Returns the reading of the keeper's stop clock at the instant VM
-        /// time stopped, if the keeper has a stop clock.
-        pub fn stop_host_time(&self) -> Option<u64> {
-            self.stop_host_time
+            SavedState { vmtime }
         }
     }
-}
-
-/// The time at which the keepers stopped.
-#[derive(Debug, MeshPayload, Copy, Clone)]
-struct StoppedTime {
-    vmtime: VmTime,
-    /// The primary keeper's stop clock reading at the stop.
-    host_time: Option<u64>,
 }
 
 #[derive(Debug, MeshPayload, Copy, Clone)]
@@ -531,26 +505,6 @@ impl TimeState {
 impl VmTimeKeeper {
     /// Creates a new time keeper with the specified current guest time.
     pub fn new(driver: &impl SpawnDriver, uptime: VmTime) -> Self {
-        Self::new_inner(driver, uptime, None)
-    }
-
-    /// Creates a new time keeper with the specified current guest time whose
-    /// stops read `stop_clock`, a host clock that returns `None` when it
-    /// cannot be read, at the instant VM time stops, so that saved state
-    /// records when VM time stopped on that clock.
-    pub fn with_stop_clock(
-        driver: &impl SpawnDriver,
-        uptime: VmTime,
-        stop_clock: fn() -> Option<u64>,
-    ) -> Self {
-        Self::new_inner(driver, uptime, Some(stop_clock))
-    }
-
-    fn new_inner(
-        driver: &impl SpawnDriver,
-        uptime: VmTime,
-        stop_clock: Option<fn() -> Option<u64>>,
-    ) -> Self {
         let (new_send, new_recv) = mesh::mpsc_channel();
         let (req_send, req_recv) = mesh::channel();
         let time = TimeState::Stopped(uptime);
@@ -561,14 +515,11 @@ impl VmTimeKeeper {
                 keepers: Vec::new(),
                 next_id: 0,
                 time,
-                stop_clock,
             };
             primary.run().await;
         });
         Self {
             time,
-            stop_host_time: None,
-            resumed: None,
             stopping: None,
             req_send,
             builder: VmTimeSourceBuilder { new_send },
@@ -589,41 +540,18 @@ impl VmTimeKeeper {
         );
         SavedState {
             vmtime: self.time.stop_time().expect("should be stopped"),
-            stop_host_time: self.stop_host_time,
         }
     }
 
     /// Restores the time state.
     pub async fn restore(&mut self, state: SavedState) {
-        let SavedState {
-            vmtime,
-            stop_host_time: _,
-        } = state;
-        self.reset_to(vmtime, None).await
+        let SavedState { vmtime } = state;
+        self.reset_to(vmtime).await
     }
 
-    /// Advances stopped VM time by `duration`, the time that passed while it
-    /// was stopped until the host instant `resumed`, from which the guest's
-    /// other clocks run again. Unless a restore or reset comes first, VM time
-    /// then runs from `resumed` once it starts, rather than from the start,
-    /// so that it keeps in step with those clocks.
-    pub async fn advance(&mut self, duration: Duration, resumed: Instant) {
-        self.finish_stop().await;
-        let vmtime = self
-            .time
-            .stop_time()
-            .expect("VM time must be stopped before advancing")
-            .wrapping_add(duration);
-        self.reset_to(vmtime, Some(resumed)).await;
-    }
-
-    /// Resets VM time to `vmtime`, which runs from `resumed`, if any, once it
-    /// starts.
-    async fn reset_to(&mut self, vmtime: VmTime, resumed: Option<Instant>) {
+    async fn reset_to(&mut self, vmtime: VmTime) {
         self.finish_stop().await;
         assert!(!self.time.is_started(), "should be stopped");
-        self.stop_host_time = None;
-        self.resumed = resumed;
         self.time = TimeState::Stopped(vmtime);
         self.req_send
             .call(KeeperRequest::Reset, vmtime)
@@ -633,20 +561,14 @@ impl VmTimeKeeper {
 
     /// Reset the VM time to 0.
     pub async fn reset(&mut self) {
-        self.reset_to(VmTime::from_100ns(0), None).await
+        self.reset_to(VmTime::from_100ns(0)).await
     }
 
-    /// Starts the timer, so that the current time will increase: from the
-    /// instant that a preceding [`Self::advance`] named, and otherwise from
-    /// now.
+    /// Starts the timer, so that the current time will increase.
     pub async fn start(&mut self) {
         self.finish_stop().await;
         let vmtime = self.time.stop_time().expect("should be stopped");
-        self.stop_host_time = None;
-        let now = Instant::now();
-        // An instant later than now would hold VM time still while it runs.
-        let start = self.resumed.take().map_or(now, |resumed| resumed.min(now));
-        let timestamp = Timestamp::new(vmtime, start);
+        let timestamp = Timestamp::new(vmtime, Instant::now());
         self.time = TimeState::Started(timestamp);
         self.req_send
             .call(KeeperRequest::Start, timestamp)
@@ -667,16 +589,15 @@ impl VmTimeKeeper {
     }
 
     /// Finishes a pending stop, if any, by adopting the VM time at which the
-    /// primary keeper stopped VM time and its stop clock's reading then.
+    /// primary keeper stopped VM time.
     ///
     /// The stop's result stays in `self.stopping` until it arrives, so that
     /// dropping this future leaves the stop pending instead of losing it.
     async fn finish_stop(&mut self) {
         if let Some(stopping) = &mut self.stopping {
-            let stopped = stopping.await.unwrap();
+            let stop_time = stopping.await.unwrap();
             self.stopping = None;
-            self.time = TimeState::Stopped(stopped.vmtime);
-            self.stop_host_time = stopped.host_time;
+            self.time = TimeState::Stopped(stop_time);
         }
     }
 
@@ -762,14 +683,12 @@ struct PrimaryKeeper {
     #[inspect(skip)]
     next_id: u64,
     time: TimeState,
-    #[inspect(skip)]
-    stop_clock: Option<fn() -> Option<u64>>,
 }
 
 #[derive(MeshPayload)]
 enum KeeperRequest {
     Start(Rpc<Timestamp, ()>),
-    Stop(Rpc<(), StoppedTime>),
+    Stop(Rpc<(), VmTime>),
     Reset(Rpc<VmTime, ()>),
     Inspect(inspect::Deferred),
 }
@@ -827,10 +746,6 @@ impl PrimaryKeeper {
                                 .await;
 
                                 let start_time = self.time.start_time().expect("should be running");
-                                // Read the stop clock beside the instant that
-                                // stops VM time, so that both describe the
-                                // same cut.
-                                let host_time = self.stop_clock.and_then(|clock| clock());
                                 let now = start_time
                                     .vmtime
                                     .wrapping_add(Instant::now() - start_time.os_time());
@@ -841,7 +756,6 @@ impl PrimaryKeeper {
                                 let stop_time = results
                                     .into_iter()
                                     .filter_map(|r| r.ok())
-                                    .map(|stopped| stopped.vmtime)
                                     .fold(now, |a, b| a.max(b));
 
                                 self.time = TimeState::Stopped(stop_time);
@@ -853,10 +767,7 @@ impl PrimaryKeeper {
                                 }))
                                 .await;
 
-                                StoppedTime {
-                                    vmtime: stop_time,
-                                    host_time,
-                                }
+                                stop_time
                             })
                             .await
                         }
@@ -920,10 +831,7 @@ impl SecondaryKeeper {
                     }),
                     KeeperRequest::Stop(rpc) => rpc.handle_sync(|()| {
                         let mut state = self.state.write();
-                        StoppedTime {
-                            vmtime: state.stop(Instant::now()),
-                            host_time: None,
-                        }
+                        state.stop(Instant::now())
                     }),
                     KeeperRequest::Inspect(deferred) => deferred.inspect(&mut *self),
                 },
@@ -1166,8 +1074,9 @@ impl VmTimerPeriodic {
     /// Returns `Poll::Ready(now)` when the timer is past-due, returning
     /// `Poll::Pending` otherwise. A ready poll accounts at once for every
     /// deadline up to `now`, however many periods VM time skipped, as it does
-    /// across a downtime, and the timer then waits for the first deadline
-    /// after `now`, a whole number of periods after the timer started.
+    /// when a restore installs a later VM time, and the timer then waits for
+    /// the first deadline after `now`, a whole number of periods after the
+    /// timer started.
     pub fn poll_timeout(&mut self, cx: &mut Context<'_>) -> Poll<VmTime> {
         match self.inner {
             VmTimerPeriodicInner::Stopped => {
@@ -1311,8 +1220,8 @@ mod tests {
                 // time truncates to 1220 units of 100 ns.
                 timer.start(Duration::from_nanos(122_070));
                 let period = 1220;
-                // VM time moves 30 days ahead, as it does across a downtime,
-                // which leaves some 21 billion periods behind.
+                // A restore moves VM time 30 days ahead, which leaves some 21
+                // billion periods behind.
                 let now = VmTime::from_100ns(30 * 24 * 60 * 60 * 10_000_000);
                 keeper.restore(SavedState::from_vmtime(now)).await;
                 assert_eq!(
@@ -1593,7 +1502,7 @@ mod tests {
 
     #[async_test]
     async fn test_multi_vmtime(driver: DefaultDriver) {
-        let mut keeper = VmTimeKeeper::with_stop_clock(&driver, VmTime::from_100ns(0), || Some(7));
+        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
         let src1 = keeper.builder().build(&driver).await.unwrap();
         keeper.start().await;
         let src2 = src1.builder().build(&driver).await.unwrap();
@@ -1612,69 +1521,12 @@ mod tests {
         let t2 = acc2.now();
         assert!(!t1.is_before(now));
         assert_eq!(t1, t2);
-        assert_eq!(keeper.save().stop_host_time(), Some(7));
         let zero = VmTime::from_100ns(0);
         // Even on very fast machines, at least _some_ time will have advanced.
         assert_ne!(t1, zero);
         keeper.reset().await;
-        assert_eq!(keeper.save().stop_host_time(), None);
         assert_eq!(acc1.now(), zero);
         assert_eq!(acc2.now(), zero);
-    }
-
-    #[async_test]
-    async fn test_advance_runs_from_the_resumed_instant(driver: DefaultDriver) {
-        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
-        let access = keeper
-            .builder()
-            .build(&driver)
-            .await
-            .unwrap()
-            .access("test");
-        let mut timer = PolledTimer::new(&driver);
-        let advanced = VmTime::from_100ns(10_000_000);
-
-        // Time advanced across a downtime that ended before the start runs
-        // from the end of the downtime, not from the start.
-        let resumed = Instant::now();
-        keeper.advance(Duration::from_secs(1), resumed).await;
-        assert_eq!(access.now(), advanced);
-        timer.sleep(Duration::from_millis(10)).await;
-        keeper.start().await;
-        assert_eq!(access.host_time(advanced), Some(resumed));
-        assert!(
-            !access
-                .now()
-                .is_before(advanced.wrapping_add(Duration::from_millis(10)))
-        );
-        keeper.stop().await;
-
-        // The next start runs from itself again.
-        let stopped = access.now();
-        let before = Instant::now();
-        keeper.start().await;
-        assert!(access.host_time(stopped).unwrap() >= before);
-        keeper.stop().await;
-
-        // A restore discards the instant of an earlier advance.
-        keeper.advance(Duration::from_secs(1), Instant::now()).await;
-        keeper
-            .restore(SavedState::from_vmtime(VmTime::from_100ns(0)))
-            .await;
-        timer.sleep(Duration::from_millis(10)).await;
-        let before = Instant::now();
-        keeper.start().await;
-        assert!(access.host_time(VmTime::from_100ns(0)).unwrap() >= before);
-        keeper.stop().await;
-
-        // VM time never runs from a later instant than its start.
-        let stopped = access.now();
-        keeper
-            .advance(Duration::ZERO, Instant::now() + Duration::from_secs(3600))
-            .await;
-        keeper.start().await;
-        assert!(access.host_time(stopped).unwrap() <= Instant::now());
-        keeper.stop().await;
     }
 
     /// Checks that `access`, waiting for a timeout that the host clock cannot
