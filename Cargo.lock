@@ -1575,6 +1575,7 @@ dependencies = [
  "blocking",
  "disk_backend",
  "disk_backend_resources",
+ "disk_file_io",
  "event-listener",
  "fs-err",
  "futures",
@@ -1662,6 +1663,19 @@ dependencies = [
  "test_with_tracing",
  "thiserror 2.0.16",
  "vm_resource",
+]
+
+[[package]]
+name = "disk_file_io"
+version = "0.0.0"
+dependencies = [
+ "guestmem",
+ "io-uring",
+ "libc",
+ "pal_async",
+ "scsi_buffers",
+ "tempfile",
+ "thiserror 2.0.16",
 ]
 
 [[package]]
