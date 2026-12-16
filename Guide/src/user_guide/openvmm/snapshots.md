@@ -107,12 +107,12 @@ validation error and refuse to start.
 
 A snapshot captures the guest kernel's random number generator state, so
 every VM restored from the same snapshot would otherwise produce the same
-random numbers until its next periodic reseed. To prevent this, a VM created
-with `--restore-snapshot` starts a new *VM generation*: OpenVMM installs a new
-VM Generation ID and notifies the guest, and the guest's `vmgenid` driver
-reseeds the kernel RNG immediately. UEFI guests get the VM Generation ID
-device from the firmware; Linux direct-boot guests that use ACPI get it from
-OpenVMM.
+random numbers until its next periodic reseed. When a VM is created with
+`--restore-snapshot`, OpenVMM starts a new *VM generation* by installing a new
+VM Generation ID and notifying the guest. The guest's `vmgenid` driver reseeds
+the kernel RNG when it handles the notification, not necessarily before other
+guest code resumes. UEFI guests get the VM Generation ID device from the
+firmware; Linux direct-boot guests that use ACPI get it from OpenVMM.
 
 This protection has limits:
 

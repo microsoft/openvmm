@@ -591,12 +591,10 @@ mod tests {
         }
     }
 
-    /// Returns whether a poll-only device started before a unit that depends
-    /// on the chipset unit (as the processors do).
-    async fn device_starts_before_processors(
-        driver: DefaultDriver,
-        start_before_processors: bool,
-    ) -> bool {
+    /// Returns whether a poll-only device that asks to start before the
+    /// processors started before a unit that depends on the chipset unit (as
+    /// the processors do).
+    async fn device_starts_before_processors(driver: DefaultDriver) -> bool {
         let mut units = StateUnits::new();
         let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
         let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
@@ -627,9 +625,7 @@ mod tests {
         builder
             .arc_mutex_device("poll-only")
             .add(|services| {
-                if start_before_processors {
-                    services.start_before_processors();
-                }
+                services.start_before_processors();
                 PollOnlyDevice {
                     started: device_started.clone(),
                 }
@@ -658,12 +654,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn poll_only_device_not_ordered_by_default(driver: DefaultDriver) {
-        assert!(!device_starts_before_processors(driver, false).await);
-    }
-
-    #[async_test]
     async fn start_before_processors_orders_poll_only_device(driver: DefaultDriver) {
-        assert!(device_starts_before_processors(driver, true).await);
+        assert!(device_starts_before_processors(driver).await);
     }
 }

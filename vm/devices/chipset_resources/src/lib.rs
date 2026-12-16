@@ -257,18 +257,40 @@ pub mod generation_id {
     const _: () = {
         const START: u64 = DIRECT_BOOT_GENERATION_ID_GPA as u64;
         const END: u64 = START + GENERATION_ID_PAGE_SIZE as u64;
-        const fn overlaps(base: u64, len: u64) -> bool {
-            START < base + len && base < END
+        const fn overlaps(start: u64, end: u64, base: u64, len: u64) -> bool {
+            start < base + len && base < end
         }
         assert!(START.is_multiple_of(GENERATION_ID_PAGE_SIZE as u64));
         assert!(START >= 0xfe00_0000 && END <= 0x1_0000_0000);
-        assert!(!overlaps(0xfeb0_0000, 0x1000)); // PSP
-        assert!(!overlaps(0xfec0_0000, 0x1000)); // IOAPIC
-        assert!(!overlaps(0xfed0_0000, 0x1000)); // HPET
-        assert!(!overlaps(0xfed3_f000, 0x1000)); // battery
-        assert!(!overlaps(0xfed4_0000, 0x5000)); // TPM
-        assert!(!overlaps(0xfee0_0000, 0x10_0000)); // LAPIC
-        assert!(!overlaps(0xffff_0000, 0x1_0000)); // AArch64 GIC distributor
+        assert!(!overlaps(START, END, 0xfeb0_0000, 0x1000)); // PSP
+        assert!(!overlaps(START, END, 0xfec0_0000, 0x1000)); // IOAPIC
+        assert!(!overlaps(START, END, 0xfed0_0000, 0x1000)); // HPET
+        assert!(!overlaps(START, END, 0xfed3_f000, 0x1000)); // battery
+        assert!(!overlaps(START, END, 0xfed4_0000, 0x5000)); // TPM
+        assert!(!overlaps(START, END, 0xfee0_0000, 0x10_0000)); // LAPIC
+        assert!(!overlaps(START, END, 0xffff_0000, 0x1_0000)); // AArch64 GIC distributor
+
+        // The platform maps the whole host page, up to 64 KiB on AArch64.
+        const HOST_PAGE_START: u64 = START & !0xffff;
+        const HOST_PAGE_END: u64 = HOST_PAGE_START + 0x1_0000;
+        assert!(!overlaps(
+            HOST_PAGE_START,
+            HOST_PAGE_END,
+            0xfed4_0000,
+            0x5000
+        )); // TPM
+        assert!(!overlaps(
+            HOST_PAGE_START,
+            HOST_PAGE_END,
+            0xfed8_0000,
+            0x1000
+        )); // power button
+        assert!(!overlaps(
+            HOST_PAGE_START,
+            HOST_PAGE_END,
+            0xffff_0000,
+            0x1_0000
+        )); // GIC distributor
     };
 
     /// How the standalone generation ID device notifies the guest.

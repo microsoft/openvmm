@@ -4829,9 +4829,9 @@ struct GenerationIdPage {
     buffer: GuestMemory,
 }
 
-/// Maps a dedicated host page at `gpa` for the standalone generation ID
-/// buffer; the device writes the ID through a separate host mapping of the
-/// same memory. The guest mapping is writable because MSHV does not honor a
+/// Maps the host page that contains the standalone generation ID buffer at
+/// `gpa`; the device writes the ID through a separate host mapping of the same
+/// memory. The guest mapping is writable because MSHV does not honor a
 /// read-only mapping here.
 fn map_generation_id_page(
     mapper: &membacking::DeviceMemoryMapper,
@@ -4839,7 +4839,8 @@ fn map_generation_id_page(
 ) -> anyhow::Result<GenerationIdPage> {
     use guestmem::MemoryMapper;
 
-    let len = GENERATION_ID_PAGE_SIZE as usize;
+    let len = sparse_mmap::SparseMapping::page_size().max(GENERATION_ID_PAGE_SIZE as usize);
+    let base = u64::from(gpa) & !(len as u64 - 1);
     let backing = sparse_mmap::alloc_shared_memory(len, "generation-id")
         .context("failed to allocate generation ID page")?;
 
@@ -4856,12 +4857,15 @@ fn map_generation_id_page(
         .map(0, &backing, 0, len, true)
         .context("failed to map generation ID page")?;
     guest_mapping
-        .map_to_guest(gpa.into(), true)
+        .map_to_guest(base, true)
         .context("failed to map generation ID page into the guest")?;
 
+    let buffer = GuestMemory::new("generation-id", host_mapping)
+        .subrange(u64::from(gpa) - base, GENERATION_ID_PAGE_SIZE.into(), false)
+        .context("failed to create generation ID buffer")?;
     Ok(GenerationIdPage {
         _guest_mapping: guest_mapping,
-        buffer: GuestMemory::new("generation-id", host_mapping),
+        buffer,
     })
 }
 

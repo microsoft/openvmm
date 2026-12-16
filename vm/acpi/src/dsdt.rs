@@ -500,7 +500,7 @@ impl Dsdt {
     /// Device(\_SB.GNED)
     /// {
     ///     Name(_HID, "ACPI0013")
-    ///     Name(_UID, 2)
+    ///     Name(_UID, "VMGENID")
     ///     Name(_CRS, ResourceTemplate()
     ///     {
     ///         Interrupt(ResourceConsumer, Edge, ActiveHigh, Exclusive) { <gsi> }
@@ -565,7 +565,8 @@ impl Dsdt {
             GenerationIdNotification::Ged(gsi) => {
                 let mut ged = Device::new(b"\\_SB.GNED");
                 ged.add_object(&NamedString::new(b"_HID", b"ACPI0013"));
-                ged.add_object(&NamedInteger::new(b"_UID", 2));
+                // A string, unlike the other GEDs' numeric UIDs.
+                ged.add_object(&NamedString::new(b"_UID", b"VMGENID"));
                 let mut interrupt = Interrupt::new(gsi);
                 interrupt.is_edge_triggered = true;
                 let mut crs = CurrentResourceSettings::new();
@@ -704,7 +705,8 @@ mod tests {
         let hid = b"\x08_HID\x0dACPI0013\x00";
         assert!(body.windows(hid.len()).any(|w| w == hid));
         let ged = [
-            0x08, b'_', b'U', b'I', b'D', 0x0a, 0x02, // Name(_UID, 2)
+            0x08, b'_', b'U', b'I', b'D', 0x0d, b'V', b'M', b'G', b'E', b'N', b'I', b'D',
+            0x00, // Name(_UID, "VMGENID")
             0x08, b'_', b'C', b'R', b'S', 0x11, 0x0e, 0x0a, 0x0b, // Name(_CRS, Buffer(11)
             0x89, 0x06, 0x00, 0x03, 0x01, 0x23, 0x00, 0x00, 0x00, // Interrupt(Edge) {35}
             0x79, 0x00, // EndTag

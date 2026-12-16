@@ -111,7 +111,7 @@ impl GenerationId {
         while let Poll::Ready(val) = self.rt.generation_id_recv.poll_recv(cx) {
             match val {
                 Ok(val) => {
-                    tracing::info!("new VM generation ID from host");
+                    tracelimit::info_ratelimited!("new VM generation ID from host");
                     self.set_and_update_generation_id(val)
                 }
                 Err(RecvError::Closed) => break,

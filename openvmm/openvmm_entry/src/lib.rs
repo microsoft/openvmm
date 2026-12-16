@@ -1415,9 +1415,8 @@ async fn vm_config_from_command_line(
     let ged_smbios = (*smbios).clone();
 
     // The VM worker sends a new generation ID on this channel when the VM is
-    // created from a snapshot. The chipset chosen for the boot (including the
-    // IGVM personality) decides which device receives it. Device-tree Linux
-    // has no description of the device, so it is excluded.
+    // created from a snapshot. Device-tree Linux has no description of the
+    // device, so it is excluded.
     let generation_id_send = if !opt.device_tree {
         let (send, recv) = mesh::channel();
         chipset = chipset.with_generation_id(recv);
