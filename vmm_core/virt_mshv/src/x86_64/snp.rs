@@ -1114,14 +1114,17 @@ impl MshvPartitionInner {
 struct SnpGuestRequest {
     request_gpa: u64,
     response_gpa: u64,
+    data_gpa: Option<u64>,
 }
 
 #[derive(Debug, Error, Copy, Clone, Eq, PartialEq)]
 enum SnpGuestRequestError {
-    #[error("response address bit is not set in the GHCB valid bitmap")]
-    ResponseAddressValidBitNotSet,
+    #[error("required bit is not set in the GHCB valid bitmap")]
+    MissingValidBitmapBit,
     #[error("request and response addresses are identical")]
     SameRequestAndResponseAddress,
+    #[error("data pages overlap the request or response page")]
+    OverlappingDataPages,
     #[error("page at {0:#x} is the active GHCB")]
     AddressMatchesGhcb(u64),
     #[error("address {0:#x} is not page-aligned")]
@@ -1130,15 +1133,18 @@ enum SnpGuestRequestError {
     AddressOverflow(u64),
     #[error("page at {0:#x} is not fully within guest RAM")]
     PageOutsideGuestRam(u64),
+    #[error("cannot read SNP guest message header")]
+    UnreadableMessageHeader,
 }
 
 fn parse_snp_guest_request(
     ghcb: &x86defs::snp::GhcbPage,
     ghcb_gpa: u64,
     mem_layout: &vm_topology::memory::MemoryLayout,
+    gm: &GuestMemory,
 ) -> Result<SnpGuestRequest, SnpGuestRequestError> {
     if !ghcb_exit_info2_is_valid(ghcb) {
-        return Err(SnpGuestRequestError::ResponseAddressValidBitNotSet);
+        return Err(SnpGuestRequestError::MissingValidBitmapBit);
     }
     let request_gpa = ghcb.save.sw_exit_info1;
     let response_gpa = ghcb.save.sw_exit_info2;
@@ -1146,27 +1152,52 @@ fn parse_snp_guest_request(
         return Err(SnpGuestRequestError::SameRequestAndResponseAddress);
     }
     // GHCB specification 56421, section 4.1.7, requires distinct, page-aligned pages.
-    for gpa in [request_gpa, response_gpa] {
+    let validate_range = |gpa: u64, pages: u64| {
         if !gpa.is_multiple_of(hvdef::HV_PAGE_SIZE) {
             return Err(SnpGuestRequestError::UnalignedAddress(gpa));
         }
-        if gpa == ghcb_gpa {
-            return Err(SnpGuestRequestError::AddressMatchesGhcb(gpa));
-        }
-        let end = gpa
-            .checked_add(hvdef::HV_PAGE_SIZE)
+        let end = pages
+            .checked_mul(hvdef::HV_PAGE_SIZE)
+            .and_then(|len| gpa.checked_add(len))
             .ok_or(SnpGuestRequestError::AddressOverflow(gpa))?;
-        if !mem_layout
-            .ram()
-            .iter()
-            .any(|range| range.range.contains(&MemoryRange::new(gpa..end)))
-        {
+        let range = MemoryRange::new(gpa..end);
+        if range.contains_addr(ghcb_gpa) {
+            return Err(SnpGuestRequestError::AddressMatchesGhcb(ghcb_gpa));
+        }
+        let mut ram = memory_range::flatten_ranges(mem_layout.ram().iter().map(|ram| ram.range));
+        if !ram.any(|r| r.contains(&range)) {
             return Err(SnpGuestRequestError::PageOutsideGuestRam(gpa));
+        }
+        Ok(range)
+    };
+    validate_range(request_gpa, 1)?;
+    validate_range(response_gpa, 1)?;
+    let mut data_gpa = None;
+    // GHCB spec 4.1.8: Extended guest requests behave like regular guest requests,
+    // except MSG_REPORT_REQ which uses data page/s to return certificates.
+    if ghcb.save.sw_exit_code
+        == u64::from(mshv_bindings::snp::SVM_EXITCODE_SNP_EXTENDED_GUEST_REQUEST)
+        && gm
+            .read_plain::<x86defs::snp::SnpGuestMessageHeader>(request_gpa)
+            .map_err(|_| SnpGuestRequestError::UnreadableMessageHeader)?
+            .msg_type
+            == x86defs::snp::SnpGuestMessageType::REPORT_REQ
+    {
+        if !ghcb_rax_is_valid(ghcb) || ghcb.save.valid_bitmap1 & GHCB_RBX_VALID_BIT == 0 {
+            return Err(SnpGuestRequestError::MissingValidBitmapBit);
+        }
+        if ghcb.save.rbx != 0 {
+            let data = validate_range(ghcb.save.rax, ghcb.save.rbx)?;
+            if data.contains_addr(request_gpa) || data.contains_addr(response_gpa) {
+                return Err(SnpGuestRequestError::OverlappingDataPages);
+            }
+            data_gpa = Some(ghcb.save.rax);
         }
     }
     Ok(SnpGuestRequest {
         request_gpa,
         response_gpa,
+        data_gpa,
     })
 }
 
@@ -1907,7 +1938,10 @@ impl MshvProcessor<'_> {
             exit_code if exit_code == u64::from(SVM_EXITCODE_SNP_AP_CREATION) => {
                 self.handle_snp_ap_create(info, ghcb_gpa)?;
             }
-            exit_code if exit_code == u64::from(SVM_EXITCODE_SNP_GUEST_REQUEST) => {
+            exit_code
+                if exit_code == u64::from(SVM_EXITCODE_SNP_GUEST_REQUEST)
+                    || exit_code == u64::from(SVM_EXITCODE_SNP_EXTENDED_GUEST_REQUEST) =>
+            {
                 self.handle_snp_guest_request(info, ghcb_gpa)?;
             }
             exit_code => {
@@ -1945,7 +1979,9 @@ impl MshvProcessor<'_> {
                 );
                 return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
             }
-            match parse_snp_guest_request(ghcb, ghcb_gpa, &self.partition.mem_layout) {
+            let gm = &self.partition.gm;
+            let layout = &self.partition.mem_layout;
+            let request = match parse_snp_guest_request(ghcb, ghcb_gpa, layout, gm) {
                 Ok(request) => request,
                 Err(error) => {
                     tracelimit::warn_ratelimited!(
@@ -1957,7 +1993,7 @@ impl MshvProcessor<'_> {
                     // AMD GHCB specification 56421, revision 2.04, section 4.1, Table 8 (p. 49):
                     // https://docs.amd.com/api/khub/documents/oJly8EPzLO1Bt7ncrkCytw/content
                     let reason = match error {
-                        SnpGuestRequestError::ResponseAddressValidBitNotSet => {
+                        SnpGuestRequestError::MissingValidBitmapBit => {
                             GHCB_ERROR_MISSING_VALID_BITMAP_BIT
                         }
                         _ => GHCB_ERROR_INVALID_INPUT,
@@ -1965,7 +2001,22 @@ impl MshvProcessor<'_> {
                     set_ghcb_error(ghcb, reason);
                     return Ok(());
                 }
+            };
+            // Per GHCB spec 4.1.8.1: hypervisor is not required to return the certificates,
+            // so for now let's write an empty table by zeroing the first cert_table entry
+            // (16-byte GUID, 4-byte offset, 4-byte length).
+            if let Some(gpa) = request.data_gpa
+                && let Err(error) = gm.write_at(gpa, &[0; 24])
+            {
+                tracelimit::warn_ratelimited!(
+                    error = &error as &dyn std::error::Error,
+                    data_gpa = gpa,
+                    "failed to write empty SNP certificate table"
+                );
+                set_ghcb_error(ghcb, GHCB_ERROR_INVALID_INPUT);
+                return Ok(());
             }
+            request
         };
         let request = mshv_bindings::mshv_issue_psp_guest_request {
             req_gpa: request.request_gpa,
@@ -2552,18 +2603,72 @@ mod tests {
     }
 
     #[test]
+    fn validates_snp_certificate_buffer() {
+        use SnpGuestRequestError::*;
+
+        let layout = vm_topology::memory::MemoryLayout::new_with_numa(
+            &[0x5000, 0x3000],
+            &[MemoryRange::new(0x6000..0x7000)],
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
+        let gm = GuestMemory::allocate(0x9000);
+        let mut ghcb = x86defs::snp::GhcbPage::new_zeroed();
+        ghcb.save.sw_exit_code =
+            u64::from(mshv_bindings::snp::SVM_EXITCODE_SNP_EXTENDED_GUEST_REQUEST);
+        ghcb.save.sw_exit_info1 = 0x2000;
+        ghcb.save.sw_exit_info2 = 0x3000;
+        ghcb.save.valid_bitmap1 = GHCB_SW_EXIT_INFO2_VALID_BIT;
+        let check = |ghcb: &x86defs::snp::GhcbPage| {
+            parse_snp_guest_request(ghcb, 0x1000, &layout, &gm).map(|r| r.data_gpa)
+        };
+        let mut header = x86defs::snp::SnpGuestMessageHeader::new_zeroed();
+        header.msg_type = x86defs::snp::SnpGuestMessageType::KEY_REQ;
+        gm.write_plain(0x2000, &header).unwrap();
+        assert_eq!(check(&ghcb), Ok(None));
+
+        header.msg_type = x86defs::snp::SnpGuestMessageType::REPORT_REQ;
+        gm.write_plain(0x2000, &header).unwrap();
+        ghcb.save.valid_bitmap1 |= GHCB_RBX_VALID_BIT;
+        assert_eq!(check(&ghcb), Err(MissingValidBitmapBit));
+        ghcb.save.valid_bitmap0 |= GHCB_RAX_VALID_BIT;
+        ghcb.save.valid_bitmap1 &= !GHCB_RBX_VALID_BIT;
+        assert_eq!(check(&ghcb), Err(MissingValidBitmapBit));
+        ghcb.save.valid_bitmap1 |= GHCB_RBX_VALID_BIT;
+
+        for (gpa, pages, expected) in [
+            (0, 0, Ok(None)),
+            (0x4000, 2, Ok(Some(0x4000))), // Adjacent NUMA nodes.
+            (0x5000, 3, Err(PageOutsideGuestRam(0x5000))), // MMIO gap.
+            (0x1000, 1, Err(AddressMatchesGhcb(0x1000))),
+            (0x2000, 1, Err(OverlappingDataPages)),
+            (0x3000, 1, Err(OverlappingDataPages)),
+            (0x8000, 2, Err(PageOutsideGuestRam(0x8000))),
+            (0x7000, u64::MAX, Err(AddressOverflow(0x7000))),
+        ] {
+            ghcb.save.rax = gpa;
+            ghcb.save.rbx = pages;
+            assert_eq!(check(&ghcb), expected, "gpa={gpa:#x}, pages={pages}");
+        }
+    }
+
+    #[test]
     fn validates_snp_guest_request_pages() {
         let layout = vm_topology::memory::MemoryLayout::new(0x4000, &[], &[], &[], None).unwrap();
+        let gm = GuestMemory::allocate(0x4000);
         let mut ghcb = x86defs::snp::GhcbPage::new_zeroed();
         ghcb.save.valid_bitmap1 |= GHCB_SW_EXIT_INFO2_VALID_BIT;
         for (request_gpa, response_gpa) in [(0, 0x3000), (0x1000, 0x2000)] {
             ghcb.save.sw_exit_info1 = request_gpa;
             ghcb.save.sw_exit_info2 = response_gpa;
             assert_eq!(
-                parse_snp_guest_request(&ghcb, 0x8000, &layout),
+                parse_snp_guest_request(&ghcb, 0x8000, &layout, &gm),
                 Ok(SnpGuestRequest {
                     request_gpa,
                     response_gpa,
+                    data_gpa: None,
                 })
             );
         }
@@ -2608,26 +2713,31 @@ mod tests {
         ] {
             ghcb.save.sw_exit_info1 = request_gpa;
             ghcb.save.sw_exit_info2 = response_gpa;
-            assert_eq!(parse_snp_guest_request(&ghcb, 0x8000, &layout), Err(error));
+            assert_eq!(
+                parse_snp_guest_request(&ghcb, 0x8000, &layout, &gm),
+                Err(error)
+            );
         }
     }
 
     #[test]
     fn requires_snp_guest_request_response_valid_bit() {
         let layout = vm_topology::memory::MemoryLayout::new(0x4000, &[], &[], &[], None).unwrap();
+        let gm = GuestMemory::allocate(0x4000);
         let mut ghcb = x86defs::snp::GhcbPage::new_zeroed();
         ghcb.save.sw_exit_info1 = 0x1000;
         ghcb.save.sw_exit_info2 = 0x2000;
         assert_eq!(
-            parse_snp_guest_request(&ghcb, 0x8000, &layout),
-            Err(SnpGuestRequestError::ResponseAddressValidBitNotSet)
+            parse_snp_guest_request(&ghcb, 0x8000, &layout, &gm),
+            Err(SnpGuestRequestError::MissingValidBitmapBit)
         );
         ghcb.save.valid_bitmap1 |= GHCB_SW_EXIT_INFO2_VALID_BIT;
         assert_eq!(
-            parse_snp_guest_request(&ghcb, 0x8000, &layout),
+            parse_snp_guest_request(&ghcb, 0x8000, &layout, &gm),
             Ok(SnpGuestRequest {
                 request_gpa: 0x1000,
                 response_gpa: 0x2000,
+                data_gpa: None,
             })
         );
     }
