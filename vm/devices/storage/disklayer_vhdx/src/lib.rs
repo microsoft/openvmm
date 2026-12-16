@@ -39,12 +39,13 @@ use vhdx::WriteRange;
 #[derive(Inspect)]
 pub struct VhdxLayer {
     #[inspect(skip)]
-    vhdx: VhdxFile<BlockingFile>,
+    vhdx: Option<VhdxFile<BlockingFile>>,
     #[inspect(skip)]
     file: BlockingFile,
     sector_size: u32,
     physical_sector_size: u32,
     sector_count: u64,
+    disk_id: [u8; 16],
     block_size: u32,
     has_parent: bool,
     read_only: bool,
@@ -63,17 +64,30 @@ impl VhdxLayer {
         let sector_count = vhdx.disk_size() / sector_size as u64;
         let block_size = vhdx.block_size();
         let has_parent = vhdx.has_parent();
+        let disk_id = vhdx.page_83_data().into();
         Self {
-            vhdx,
+            vhdx: Some(vhdx),
             file,
             sector_size,
             physical_sector_size,
             sector_count,
+            disk_id,
             block_size,
             has_parent,
             read_only,
         }
     }
+
+    fn vhdx(&self) -> Result<&VhdxFile<BlockingFile>, DiskError> {
+        self.vhdx.as_ref().ok_or_else(closed_error)
+    }
+}
+
+fn closed_error() -> DiskError {
+    DiskError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotConnected,
+        "VHDX layer has been closed",
+    ))
 }
 
 /// Convert a [`vhdx::VhdxIoError`] to a [`DiskError`].
@@ -87,6 +101,15 @@ fn vhdx_to_disk_error(e: vhdx::VhdxIoError) -> DiskError {
 }
 
 impl LayerIo for VhdxLayer {
+    async fn close(&mut self) -> Result<(), DiskError> {
+        self.vhdx
+            .take()
+            .ok_or_else(closed_error)?
+            .close()
+            .await
+            .map_err(vhdx_to_disk_error)
+    }
+
     fn layer_type(&self) -> &str {
         "vhdx"
     }
@@ -100,7 +123,7 @@ impl LayerIo for VhdxLayer {
     }
 
     fn disk_id(&self) -> Option<[u8; 16]> {
-        Some(self.vhdx.page_83_data().into())
+        Some(self.disk_id)
     }
 
     fn physical_sector_size(&self) -> u32 {
@@ -128,7 +151,7 @@ impl LayerIo for VhdxLayer {
     }
 
     async fn sync_cache(&self) -> Result<(), DiskError> {
-        self.vhdx.flush().await.map_err(vhdx_to_disk_error)
+        self.vhdx()?.flush().await.map_err(vhdx_to_disk_error)
     }
 
     async fn read(
@@ -143,7 +166,7 @@ impl LayerIo for VhdxLayer {
         // Resolve the read into file-level ranges.
         let mut ranges = Vec::new();
         let guard = self
-            .vhdx
+            .vhdx()?
             .resolve_read(offset, len, &mut ranges)
             .await
             .map_err(vhdx_to_disk_error)?;
@@ -219,7 +242,7 @@ impl LayerIo for VhdxLayer {
         // Resolve the write into file-level ranges.
         let mut ranges = Vec::new();
         let guard = self
-            .vhdx
+            .vhdx()?
             .resolve_write(offset, len, &mut ranges)
             .await
             .map_err(vhdx_to_disk_error)?;
@@ -266,7 +289,7 @@ impl LayerIo for VhdxLayer {
 
         // If FUA, flush to stable storage.
         if fua {
-            self.vhdx.flush().await.map_err(vhdx_to_disk_error)?;
+            self.vhdx()?.flush().await.map_err(vhdx_to_disk_error)?;
         }
 
         Ok(())
@@ -290,7 +313,7 @@ impl LayerIo for VhdxLayer {
             vhdx::TrimMode::Zero
         };
 
-        self.vhdx
+        self.vhdx()?
             .trim(vhdx::TrimRequest::new(mode, offset, length))
             .await
             .map_err(vhdx_to_disk_error)

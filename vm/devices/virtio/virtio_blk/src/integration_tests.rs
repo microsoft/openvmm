@@ -67,6 +67,11 @@ use vmcore::vm_task::VmTaskDriverSource;
 use vmcore::vm_task::thread::ThreadDriverBackend;
 use zerocopy::IntoBytes;
 
+vm_resource::register_static_resolvers! {
+    disk_layered::resolver::LayeredDiskResolver,
+    disklayer_vhdx::resolver::VhdxDiskLayerResolver,
+}
+
 // --- Constants ---
 
 const QUEUE_SIZE: u16 = 32;
@@ -970,6 +975,133 @@ async fn teardown_releases_disk_backend(driver: DefaultDriver) {
         backend_released.upgrade().is_none(),
         "teardown returned before the disk backend was released"
     );
+}
+
+#[async_test]
+async fn teardown_closes_vhdx_without_guest_flush(driver: DefaultDriver) {
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let resolver = vm_resource::ResourceResolver::new();
+
+    for block_size in [2 * 1024 * 1024u32, 32 * 1024 * 1024] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        vhdx::create(
+            &disklayer_vhdx::io::BlockingFile::new(file.reopen().unwrap()),
+            &mut vhdx::CreateParams {
+                disk_size: u64::from(block_size) * 4,
+                block_size,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let disk = resolver
+            .resolve(
+                disklayer_vhdx::chain::open_vhdx_single(file.path(), false).unwrap(),
+                disk_backend::resolve::ResolveDiskParameters {
+                    read_only: false,
+                    driver_source: &driver_source,
+                },
+            )
+            .await
+            .unwrap()
+            .0;
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let recorded = operations.clone();
+        let disk = HookDisk::wrap(disk)
+            .with_sync_hook(move |operation| {
+                recorded.lock().push(operation);
+                Ok(())
+            })
+            .into_disk();
+        let mut harness = TestHarness::new(&driver, disk, false);
+        harness
+            .enable_with_features(
+                VirtioDeviceFeatures::new().with_device_specific_low(
+                    BlkFeatures::new()
+                        .with_flush(true)
+                        .with_discard(true)
+                        .into_bits(),
+                ),
+            )
+            .await;
+
+        let sectors_per_block = u64::from(block_size) / 512;
+        for (sector, value) in [(0, 0x11), (sectors_per_block, 0x22)] {
+            let status = harness.post_write_request(0, sector, &[value; 512]);
+            assert_eq!(harness.wait_for_used().await, (0, 1));
+            assert_eq!(harness.read_status(status), VIRTIO_BLK_S_OK);
+        }
+        let status = harness.post_flush_request(0);
+        assert_eq!(harness.wait_for_used().await, (0, 1));
+        assert_eq!(harness.read_status(status), VIRTIO_BLK_S_OK);
+        operations.lock().clear();
+
+        let status = harness.post_write_request(0, sectors_per_block * 2, &[0x33; 512]);
+        assert_eq!(harness.wait_for_used().await, (0, 1));
+        assert_eq!(harness.read_status(status), VIRTIO_BLK_S_OK);
+        let status =
+            harness.post_discard_request(0, sectors_per_block, sectors_per_block as u32, 0);
+        assert_eq!(harness.wait_for_used().await, (0, 1));
+        assert_eq!(harness.read_status(status), VIRTIO_BLK_S_OK);
+
+        let state = harness.device.stop_queue(0).await.unwrap();
+        harness.start_with_state(Some(state)).await;
+        let data = harness.post_read_request(0, sectors_per_block * 2, 512);
+        assert_eq!(harness.wait_for_used().await, (0, 513));
+        assert_eq!(harness.read_status(data + 512), VIRTIO_BLK_S_OK);
+        let mut contents = [0; 512];
+        harness.mem.read_at(data, &mut contents).unwrap();
+        assert_eq!(contents, [0x33; 512]);
+        harness.device.stop_queue(0).await.unwrap();
+        assert!(operations.lock().iter().all(|operation| !matches!(
+            operation,
+            DiskOperation::SyncCache | DiskOperation::Write { fua: true, .. }
+        )));
+
+        let msi = MsiConnection::new();
+        let mut transport = VirtioPciDevice::new(
+            Box::new(harness.device),
+            virtio::VirtioDeviceControl::new(),
+            &driver,
+            GuestMemory::empty(),
+            PciInterruptModel::Msix(&msi.target()),
+            None,
+            &mut ExternallyManagedMmioIntercepts,
+            None,
+        )
+        .unwrap();
+        transport.start();
+        transport.stop().await;
+        transport.teardown().await;
+        assert_eq!(operations.lock().last(), Some(&DiskOperation::Close));
+
+        // A read-only reopen cannot replay the log or repair dirty metadata.
+        let reopened = resolver
+            .resolve(
+                disklayer_vhdx::chain::open_vhdx_single(file.path(), true).unwrap(),
+                disk_backend::resolve::ResolveDiskParameters {
+                    read_only: true,
+                    driver_source: &driver_source,
+                },
+            )
+            .await
+            .unwrap()
+            .0;
+        let memory = GuestMemory::allocate(512);
+        for (sector, value) in [
+            (0, 0x11),
+            (sectors_per_block, 0),
+            (sectors_per_block * 2, 0x33),
+        ] {
+            let buffers = scsi_buffers::OwnedRequestBuffers::linear(0, 512, true);
+            reopened
+                .read_vectored(&buffers.buffer(&memory), sector)
+                .await
+                .unwrap();
+            memory.read_at(0, &mut contents).unwrap();
+            assert_eq!(contents, [value; 512]);
+        }
+    }
 }
 
 #[async_test]

@@ -46,8 +46,8 @@ pub enum DeviceCommand {
     Start(FailableRpc<StartParams, ()>),
     /// ChangeDeviceState::reset() — stop queues, reset device.
     Reset(Rpc<(), ()>),
-    /// Drop the stopped backend and exit, acknowledging after destruction.
-    Teardown(Rpc<(), ()>),
+    /// Finalize and drop the stopped backend before acknowledging destruction.
+    Teardown(FailableRpc<(), ()>),
     /// Config register read at byte offset with byte length.
     ReadConfig {
         offset: u16,
@@ -364,8 +364,9 @@ async fn run_device_commands(
                 rpc.handle(async |()| task.reset().await).await;
             }
             DeviceCommand::Teardown(rpc) => {
+                let result = task.device.teardown().await;
                 drop(task);
-                rpc.complete(());
+                rpc.handle_failable(async |()| result).await;
                 return;
             }
             DeviceCommand::MapInterrupt {

@@ -276,6 +276,23 @@ impl StripedDisk {
 }
 
 impl DiskIo for StripedDisk {
+    async fn close(&mut self) -> Result<(), DiskError> {
+        let mut result = Ok(());
+        for (disk_index, disk) in self.block_devices.iter_mut().enumerate() {
+            if let Err(error) = disk.close().await {
+                tracing::error!(
+                    disk_index,
+                    error = &error as &dyn std::error::Error,
+                    "failed to close striped disk member"
+                );
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
+        }
+        result
+    }
+
     fn disk_type(&self) -> &str {
         "striped"
     }

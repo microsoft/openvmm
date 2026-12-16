@@ -252,6 +252,14 @@ pub(crate) struct AtapiDrive {
 }
 
 impl AtapiDrive {
+    pub async fn teardown(mut self) -> anyhow::Result<()> {
+        while let Some(Io(io)) = self.io.take() {
+            let result = io.await;
+            self.process_atapi_command_result(result);
+        }
+        self.scsi_disk.close().await
+    }
+
     pub fn reset(&mut self) {
         tracing::debug!(path = ?self.disk_path, "drive reset");
         self.state = AtapiDriveState::new();

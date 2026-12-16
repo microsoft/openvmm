@@ -862,6 +862,19 @@ impl Channel {
 }
 
 impl ChangeDeviceState for IdeDevice {
+    async fn teardown(mut self) {
+        for channel in &mut self.channels {
+            for drive in channel.drives.iter_mut().filter_map(Option::take) {
+                if let Err(error) = drive.teardown().await {
+                    tracing::error!(
+                        error = error.as_ref() as &dyn std::error::Error,
+                        "failed to close IDE drive"
+                    );
+                }
+            }
+        }
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}

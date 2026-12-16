@@ -48,6 +48,14 @@ pub fn read_config_bytes(image: &[u8], offset: u16, dst: &mut [u8]) {
 /// Devices implement this trait. The blanket impl converts any
 /// `VirtioDevice` into a `DynVirtioDevice` for use behind `Box<dyn>`.
 pub trait VirtioDevice: InspectMut + Send {
+    /// Finalizes the device after every queue has been stopped.
+    ///
+    /// Unlike reset, this is terminal. Transport teardown must await it before
+    /// dropping the backend or acknowledging removal.
+    fn teardown(&mut self) -> impl Future<Output = anyhow::Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Accept the driver's final feature selection before FEATURES_OK is
     /// acknowledged, independently of queue startup. On rejection leave the
     /// device in its pre-negotiation state. Reset clears accepted features.
@@ -189,6 +197,9 @@ pub trait VirtioDevice: InspectMut + Send {
 ///
 /// The device task, backend server, and resolver hold `Box<dyn DynVirtioDevice>`.
 pub trait DynVirtioDevice: InspectMut + Send {
+    /// Finalizes the stopped device.
+    fn teardown(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>>;
+
     fn accept_features(
         &mut self,
         features: VirtioDeviceFeatures,
@@ -244,6 +255,10 @@ pub trait DynVirtioDevice: InspectMut + Send {
 }
 
 impl<T: VirtioDevice> DynVirtioDevice for T {
+    fn teardown(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+        Box::pin(VirtioDevice::teardown(self))
+    }
+
     fn accept_features(
         &mut self,
         features: VirtioDeviceFeatures,
