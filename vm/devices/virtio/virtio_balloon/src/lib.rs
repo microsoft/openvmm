@@ -132,6 +132,17 @@ pub struct Device {
     _management: Task<()>,
 }
 
+/// Boot-time balloon policy.
+#[derive(Clone, Copy, Default)]
+pub struct BalloonOptions {
+    /// Initial occupied bytes.
+    pub initial_size: u64,
+    /// Permit guest OOM deflation.
+    pub deflate_on_oom: bool,
+    /// Offer transient free-page reporting.
+    pub free_page_reporting: bool,
+}
+
 impl InspectMut for Device {
     fn inspect_mut(&mut self, req: inspect::Request<'_>) {
         req.respond()
@@ -146,11 +157,14 @@ impl Device {
         source: &VmTaskDriverSource,
         control: VirtioDeviceControl,
         memory: ResolvedBalloonMemory,
-        initial_size: u64,
-        deflate_on_oom: bool,
-        free_page_reporting: bool,
+        options: BalloonOptions,
         mut receiver: mesh::Receiver<BalloonRequest>,
     ) -> anyhow::Result<Self> {
+        let BalloonOptions {
+            initial_size,
+            deflate_on_oom,
+            free_page_reporting,
+        } = options;
         validate_target(initial_size, memory.usable_size)?;
         anyhow::ensure!(
             memory.memory.page_size().is_power_of_two() && memory.memory.page_size() >= PAGE,

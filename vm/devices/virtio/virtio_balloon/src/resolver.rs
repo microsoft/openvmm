@@ -40,9 +40,11 @@ impl AsyncResolveResource<VirtioDeviceHandle, VirtioBalloonHandle> for VirtioBal
             input.driver_source,
             input.control.clone(),
             memory,
-            resource.initial_size,
-            resource.deflate_on_oom,
-            resource.free_page_reporting,
+            crate::BalloonOptions {
+                initial_size: resource.initial_size,
+                deflate_on_oom: resource.deflate_on_oom,
+                free_page_reporting: resource.free_page_reporting,
+            },
             receiver,
         )
         .await?
