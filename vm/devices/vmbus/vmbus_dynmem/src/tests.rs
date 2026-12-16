@@ -493,6 +493,87 @@ async fn blocked_node_does_not_prevent_other_nodes_from_growing(driver: DefaultD
 }
 
 #[async_test]
+async fn removal_and_readd_can_span_adjacent_boot_and_added_ram(driver: DefaultDriver) {
+    let mut ram = node(0, BOOT, BOOT + 5 * LARGE_PAGE);
+    ram.boot_ranges = vec![
+        MemoryRange::new(BOOT + 3 * LARGE_PAGE..BOOT + 5 * LARGE_PAGE),
+        MemoryRange::new(BOOT..BOOT + 2 * LARGE_PAGE),
+    ];
+    let mut neighbour = node(1, BOOT - 4 * LARGE_PAGE, GROWTH);
+    neighbour.maximum_size = neighbour.startup_size;
+    neighbour.growth_range = None;
+    let (mut device, backing, target) = device_with_nodes(driver.clone(), vec![ram, neighbour]);
+    assert!(negotiate(&mut device, 0x42).await);
+    grow(&mut device, &target, 6 * LARGE_PAGE).await;
+    target
+        .call_failable(RamNodeTargetRequest::Set, (0, 4 * LARGE_PAGE))
+        .await
+        .unwrap();
+    device.prepare_next().await.unwrap();
+    let (transaction, _) = outbound(&mut device, MessageType::REMOVE_REQUEST);
+    let calls = backing.calls.lock().len();
+    for invalid in [
+        MemoryRange::new(BOOT + LARGE_PAGE..BOOT + 3 * LARGE_PAGE),
+        MemoryRange::new(BOOT + 6 * LARGE_PAGE..BOOT + 8 * LARGE_PAGE),
+        MemoryRange::new(BOOT - LARGE_PAGE..BOOT + LARGE_PAGE),
+    ] {
+        assert!(
+            device
+                .receive_guest(&removal(transaction, &[invalid], false))
+                .await
+                .is_err()
+        );
+        assert_eq!(backing.calls.lock().len(), calls);
+    }
+    let range = MemoryRange::new(BOOT + 4 * LARGE_PAGE..BOOT + 6 * LARGE_PAGE);
+    device
+        .receive_guest(&removal(transaction, &[range], false))
+        .await
+        .unwrap();
+    assert_eq!(backing.unplugged.lock().as_slice(), &[range]);
+    assert_eq!(
+        target
+            .call_failable(RamNodeTargetRequest::Query, 0)
+            .await
+            .unwrap()
+            .plugged_size,
+        4 * LARGE_PAGE
+    );
+    target
+        .call_failable(RamNodeTargetRequest::Set, (0, 6 * LARGE_PAGE))
+        .await
+        .unwrap();
+    device.prepare_next().await.unwrap();
+    let (mut device, target) = checkpoint(device, driver, true);
+    let (transaction, packet) = outbound(&mut device, MessageType::UNBALLOON_REQUEST);
+    assert_eq!(
+        MemoryRange::try_from(read_ranges::<ReaddRequest>(&packet).ranges[0]).unwrap(),
+        range
+    );
+    device.receive_guest(&readded(transaction)).await.unwrap();
+    assert_eq!(
+        target
+            .call_failable(RamNodeTargetRequest::Query, 0)
+            .await
+            .unwrap()
+            .plugged_size,
+        6 * LARGE_PAGE
+    );
+    assert!(backing.unplugged.lock().is_empty());
+}
+
+#[test]
+fn ownership_can_span_multiple_adjacent_boot_extents_in_any_order() {
+    let mut ram = node(0, BOOT, BOOT + 4 * LARGE_PAGE);
+    ram.boot_ranges = vec![
+        MemoryRange::new(BOOT + 2 * LARGE_PAGE..BOOT + 4 * LARGE_PAGE),
+        MemoryRange::new(BOOT..BOOT + 2 * LARGE_PAGE),
+    ];
+    let state = State::new(vec![ram], LARGE_PAGE).unwrap();
+    assert!(state.nodes[0].owns(MemoryRange::new(BOOT + LARGE_PAGE..BOOT + 3 * LARGE_PAGE)));
+}
+
+#[async_test]
 async fn boot_memory_shrink_then_regrow_uses_readd(driver: DefaultDriver) {
     let (mut device, backing, target) = device(driver);
     negotiate(&mut device, 0x42).await;

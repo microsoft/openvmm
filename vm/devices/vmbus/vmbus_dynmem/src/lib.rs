@@ -84,13 +84,16 @@ struct Node {
 
 impl Node {
     fn owns(&self, range: MemoryRange) -> bool {
-        self.topology
-            .boot_ranges
-            .iter()
-            .any(|boot| boot.contains(&range))
-            || self.topology.growth_range.is_some_and(|growth| {
-                growth.start() <= range.start() && range.end() <= self.fresh_end
-            })
+        let mut owned = self.topology.boot_ranges.clone();
+        if let Some(growth) = self.topology.growth_range
+            && self.fresh_end > growth.start()
+        {
+            owned.push(MemoryRange::new(growth.start()..self.fresh_end));
+        }
+        owned.sort_unstable_by_key(MemoryRange::start);
+        memory_range::subtract_ranges([range], owned)
+            .next()
+            .is_none()
     }
 
     fn validate_target(&self, size: u64) -> anyhow::Result<()> {
