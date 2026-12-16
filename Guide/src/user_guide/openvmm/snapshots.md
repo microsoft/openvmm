@@ -116,8 +116,9 @@ OpenVMM.
 
 This protection has limits:
 
-- It is not provided for IGVM (including OpenHCL), PCAT, isolated (e.g. SNP)
-  direct-boot, or ARM64 `--device-tree` direct-boot VMs.
+- It is not provided for OpenHCL, PCAT, isolated (e.g. SNP), or ARM64
+  `--device-tree` direct-boot VMs. Linux guests booted from an IGVM file have
+  the device but no description of it, so they cannot use it yet.
 - The guest must have an active VM Generation ID driver (Linux 5.18+ with
   `CONFIG_VMGENID`).
 - For direct boot, the snapshot must have been saved by a version of OpenVMM
