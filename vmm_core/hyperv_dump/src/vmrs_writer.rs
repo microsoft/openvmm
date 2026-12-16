@@ -18,9 +18,9 @@ use crate::defs::VM_VERSION;
 use hvs_file::writer::HvsFileWriter;
 use memory_range::MemoryRange;
 use std::fmt::Write as _;
+use std::io;
 use std::io::Seek;
 use std::io::Write;
-use std::io::{self};
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 

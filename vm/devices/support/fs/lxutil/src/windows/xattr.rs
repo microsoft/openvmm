@@ -2,8 +2,6 @@
 // Licensed under the MIT License.
 
 use crate::windows::util;
-use std::mem::size_of;
-use std::mem::size_of_val;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::OwnedHandle;
 use windows::Wdk::Storage::FileSystem;

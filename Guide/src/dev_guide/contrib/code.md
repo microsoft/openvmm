@@ -26,6 +26,14 @@ tool can't preserve comments or attributes.
 
 All lines must end with LF, not CRLF.
 
+```admonish note
+Some of these conventions were introduced late in OpenVMM's development,
+so parts of the codebase may not follow them.
+
+If you're working in a file and notice that it isn't following a certain
+convention, please take a moment to fix it!
+```
+
 Assuming you've followed the [suggested dev env setup](../getting_started/suggested_dev_env.md)
 and set up `rust-analyzer` to format-on-save, you should rarely have to think
 about formatting in `.rs` files.
