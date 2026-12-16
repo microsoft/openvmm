@@ -83,6 +83,18 @@ impl Worker {
         Ok(self.rpc.call_failable(VmRpc::QueryMemory, ()).await?)
     }
 
+    pub(crate) async fn set_balloon(&self, size: u64) -> anyhow::Result<()> {
+        self.rpc.call_failable(VmRpc::SetBalloon, size).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn query_balloon(
+        &self,
+        refresh: bool,
+    ) -> anyhow::Result<vmcore::balloon_control::BalloonState> {
+        Ok(self.rpc.call_failable(VmRpc::QueryBalloon, refresh).await?)
+    }
+
     pub(crate) async fn dump_state(&self, path: &std::path::Path) -> anyhow::Result<()> {
         let parent = path
             .parent()
