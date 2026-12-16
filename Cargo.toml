@@ -405,6 +405,7 @@ vga_proxy = { path = "vm/devices/vga_proxy" }
 virtio = { path = "vm/devices/virtio/virtio" }
 virtio_spec = { path = "vm/devices/virtio/virtio_spec" }
 virtio_blk = { path = "vm/devices/virtio/virtio_blk" }
+virtio_balloon = { path = "vm/devices/virtio/virtio_balloon" }
 virtio_console = { path = "vm/devices/virtio/virtio_console" }
 virtio_p9 = { path = "vm/devices/virtio/virtio_p9" }
 virtio_net = { path = "vm/devices/virtio/virtio_net" }
