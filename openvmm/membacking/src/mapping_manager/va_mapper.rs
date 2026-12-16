@@ -58,9 +58,10 @@ use super::manager::MappingParams;
 use super::manager::MappingRequest;
 use super::manager::MemoryPolicy;
 use super::ram_plug_state::RamPlugState;
-#[cfg(windows)]
 use crate::RamError;
 use crate::RemoteProcess;
+#[cfg(windows)]
+use anyhow::Context as _;
 use futures::FutureExt;
 use futures::executor::block_on;
 use futures::future::LocalBoxFuture;
@@ -153,11 +154,13 @@ pub(crate) struct VaMapperConfig {
 /// static snapshot of the RAM layout.
 #[derive(Debug)]
 struct MappingProps {
-    /// Backed by memory private to this mapper — anonymous memory (committed
-    /// up front) or a copy-on-write file view — rather than a shared
+    /// Backed by memory private to this mapper — anonymous memory or a
+    /// copy-on-write file view — rather than a shared
     /// file/section mapping. This is not SNP guest page visibility.
     private: bool,
     writable: bool,
+    #[cfg(windows)]
+    numa_node: Option<u32>,
     hugetlb: bool,
     ram: Option<Box<RamPlugState>>,
     /// General per-mapping fault counters, always present. See [`FaultStats`].
@@ -688,57 +691,11 @@ impl MapperTask {
                         .decommit(range.start() as usize, range.len() as usize)?;
                     Ok::<_, anyhow::Error>(())
                 }),
-                #[cfg(windows)]
-                MapperRequest::CommitPrivateRam(rpc) => rpc.handle_sync(|(range, node)| {
-                    if pending.is_some() || range.is_empty() {
-                        return Err(RamError::failed(
-                            "private RAM view is not ready for commitment",
-                        ));
+                MapperRequest::PreparePrivateRam(rpc) => rpc.handle_sync(|range| {
+                    if pending.is_some() {
+                        return Err(RamError::failed("private RAM is being retired"));
                     }
-                    let index = self.inner.mappings.read();
-                    let Some((view, props)) = index.view(range.start()) else {
-                        return Err(RamError::failed("private RAM view is missing"));
-                    };
-                    if !view.contains(&range)
-                        || !props.private
-                        || props
-                            .ram
-                            .as_ref()
-                            .is_none_or(|ram| ram.bits(range.start(), range.end()).any())
-                    {
-                        return Err(RamError::failed(
-                            "private RAM commitment requires an unplugged view",
-                        ));
-                    }
-                    let deferred = props.soft_lp.as_ref().is_some_and(SoftLp::deferred_protect);
-                    if let Err(error) = self.inner.commit_private(range, node, deferred) {
-                        self.inner
-                            .mapping
-                            .decommit(range.start() as usize, range.len() as usize)
-                            .map_err(|cleanup| {
-                                RamError::failed(anyhow::Error::new(cleanup).context(format!(
-                                    "failed to roll back commitment of {range} after {error}"
-                                )))
-                            })?;
-                        use windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT;
-                        use windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY;
-                        use windows_sys::Win32::Foundation::ERROR_OUTOFMEMORY;
-                        if matches!(
-                            error.raw_os_error().map(|e| e as u32),
-                            Some(
-                                ERROR_COMMITMENT_LIMIT
-                                    | ERROR_NOT_ENOUGH_MEMORY
-                                    | ERROR_OUTOFMEMORY
-                            )
-                        ) {
-                            return Err(RamError::Busy);
-                        }
-                        return Err(RamError::failed(error));
-                    }
-                    if let Some(soft_lp) = &props.soft_lp {
-                        soft_lp.reset(range, view.start());
-                    }
-                    Ok(())
+                    self.inner.prepare_private_ram(range)
                 }),
                 MapperRequest::Unmap(rpc) => {
                     assert!(
@@ -933,6 +890,8 @@ impl MapperTask {
             MappingProps {
                 private,
                 writable: params.writable,
+                #[cfg(windows)]
+                numa_node: params.policy.numa_node,
                 hugetlb: matches!(params.backing, MappingBacking::Hugetlb { .. }),
                 ram: params.ram.map(Box::new),
                 stats: FaultStats::default(),
@@ -1225,6 +1184,58 @@ pub enum VaMapperError {
 pub struct NoMapping(MemoryRange);
 
 impl MapperInner {
+    fn prepare_private_ram(&self, range: MemoryRange) -> Result<bool, RamError> {
+        #[cfg(not(windows))]
+        {
+            // Discard leaves the anonymous view accessible on Linux.
+            let _ = range;
+            Ok(false)
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT;
+            use windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY;
+            use windows_sys::Win32::Foundation::ERROR_OUTOFMEMORY;
+
+            let index = self.mappings.read();
+            let (view, props) = index
+                .view(range.start())
+                .ok_or_else(|| RamError::failed("private RAM view is missing"))?;
+            if range.is_empty()
+                || !view.contains(&range)
+                || !props.private
+                || props
+                    .ram
+                    .as_ref()
+                    .is_none_or(|ram| ram.bits(range.start(), range.end()).any())
+            {
+                return Err(RamError::failed(
+                    "private RAM preparation requires an unplugged view",
+                ));
+            }
+
+            let deferred = props.soft_lp.as_ref().is_some_and(SoftLp::deferred_protect);
+            if let Err(error) = self.commit_private(range, props.numa_node, deferred) {
+                self.mapping
+                    .decommit(range.start() as usize, range.len() as usize)
+                    .with_context(|| {
+                        format!("failed to roll back commitment of {range} after {error}")
+                    })
+                    .map_err(RamError::failed)?;
+                return Err(match error.raw_os_error().map(|e| e as u32) {
+                    Some(ERROR_COMMITMENT_LIMIT | ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY) => {
+                        RamError::Busy
+                    }
+                    _ => RamError::failed(error),
+                });
+            }
+            if let Some(soft_lp) = &props.soft_lp {
+                soft_lp.reset(range, view.start());
+            }
+            Ok(true)
+        }
+    }
+
     #[cfg(windows)]
     fn commit_private(
         &self,
@@ -1924,6 +1935,8 @@ mod tests {
             MappingProps {
                 private: false,
                 writable,
+                #[cfg(windows)]
+                numa_node: None,
                 hugetlb: false,
                 ram: None,
                 stats: FaultStats::default(),
@@ -1945,6 +1958,8 @@ mod tests {
             MappingProps {
                 private: false,
                 writable: true,
+                #[cfg(windows)]
+                numa_node: None,
                 hugetlb: true,
                 ram: Some(Box::new(ram)),
                 stats: FaultStats::default(),

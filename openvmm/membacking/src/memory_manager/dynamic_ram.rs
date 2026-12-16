@@ -288,23 +288,25 @@ impl DynamicRam {
                 continue;
             }
             let result = match part.backing {
-                MappingBacking::Hugetlb { .. } => part.prepare_hugetlb(overlap).await,
-                #[cfg(windows)]
-                MappingBacking::Private => {
-                    mappings.commit_private_ram(overlap, part.numa_node).await
+                MappingBacking::Hugetlb { .. } => {
+                    part.prepare_hugetlb(overlap).await.map(|()| true)
                 }
+                MappingBacking::Private => mappings.prepare_private_ram(overlap).await,
                 _ => continue,
             };
-            if let Err(error) = result {
-                for (part, range) in prepared {
-                    part.discard(mappings, range)
-                        .await
-                        .with_context(|| format!("failed to roll back {range} after {error}"))
-                        .map_err(RamError::failed)?;
+            match result {
+                Ok(true) => prepared.push((part, overlap)),
+                Ok(false) => {}
+                Err(error) => {
+                    for (part, range) in prepared {
+                        part.discard(mappings, range)
+                            .await
+                            .with_context(|| format!("failed to roll back {range} after {error}"))
+                            .map_err(RamError::failed)?;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
             }
-            prepared.push((part, overlap));
         }
         Ok(())
     }
@@ -423,7 +425,11 @@ mod windows_tests {
         let vm = GuestMemoryBuilder::new()
             .ram_reclaim(BLOCK, vec![MemoryRange::new(BLOCK..3 * BLOCK)])
             .add_backing(
-                RamBackingRequest::new(vec![MemoryRange::new(0..3 * BLOCK)]).private_memory(true),
+                RamBackingRequest::new(vec![MemoryRange::new(0..2 * BLOCK)]).private_memory(true),
+            )
+            .add_backing(
+                RamBackingRequest::new(vec![MemoryRange::new(2 * BLOCK..3 * BLOCK)])
+                    .private_memory(true),
             )
             .build(3 * BLOCK)
             .await
