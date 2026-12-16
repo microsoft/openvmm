@@ -212,8 +212,6 @@ impl SevGuestDevice {
             rsvd: [0u8; 28],
         };
 
-        // The kernel writes the response through `resp_data`, so it must be
-        // derived from a mutable borrow.
         let mut resp = SnpReportIoctlResp::new_zeroed();
 
         #[cfg(not(feature = "dev_snp_tio_guest_ioctl_abi"))]
