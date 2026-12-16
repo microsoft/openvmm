@@ -20,6 +20,7 @@ use loader::uefi::config;
 use loader_defs::paravisor::PageRegionDescriptor;
 use memory_range::MemoryRange;
 use std::ffi::CString;
+use std::mem::replace;
 use thiserror::Error;
 use tpm_resources::TpmVersion;
 use vm_topology::memory::MemoryLayout;
@@ -532,18 +533,15 @@ pub fn write_uefi_config(
         for table in &platform_config.acpi_tables {
             let (header, _) = acpi_spec::Header::read_from_prefix(table)
                 .map_err(|_| Error::InvalidAcpiTableLength)?;
-            let provided = match &header.signature {
-                b"APIC" => Some(&mut get_provided_madt),
-                b"SRAT" => Some(&mut get_provided_srat),
-                b"SLIT" => Some(&mut get_provided_slit),
-                b"PPTT" => Some(&mut get_provided_pptt),
-                _ => None,
+            let duplicate = match &header.signature {
+                b"APIC" => replace(&mut get_provided_madt, true),
+                b"SRAT" => replace(&mut get_provided_srat, true),
+                b"SLIT" => replace(&mut get_provided_slit, true),
+                b"PPTT" => replace(&mut get_provided_pptt, true),
+                _ => false,
             };
-            if let Some(provided) = provided {
-                if *provided {
-                    return Err(Error::DuplicateAcpiTable(header.signature));
-                }
-                *provided = true;
+            if duplicate {
+                return Err(Error::DuplicateAcpiTable(header.signature));
             }
             cfg.add_raw(config::BlobStructureType::AcpiTable, table);
         }
