@@ -905,9 +905,10 @@ async fn inspect_control_resizes_a_running_queue_and_reports_owner_state(driver:
     .unwrap();
     let mut guest = QueueGuest::new(memory);
     device
-        .start_queue(0, guest.resources(), &split_features(&device), None)
+        .configure_queue(0, guest.resources(), &split_features(&device), None)
         .await
         .unwrap();
+    device.start_queue(0).await;
     guest.submit(&request(0, BASE, 2), 24, 10);
     assert_eq!(guest.completion(&driver).await, (ACK, 10));
     inspect::update("worker/requested_size", &BLOCK.to_string(), &mut device)
@@ -1127,14 +1128,15 @@ async fn descriptor_validation_and_queue_restart(driver: DefaultDriver) {
     let features = split_features(&device);
     assert!(
         device
-            .start_queue(0, guest.resources(), &VirtioDeviceFeatures::new(), None)
+            .configure_queue(0, guest.resources(), &VirtioDeviceFeatures::new(), None)
             .await
             .is_err()
     );
     device
-        .start_queue(0, guest.resources(), &features, None)
+        .configure_queue(0, guest.resources(), &features, None)
         .await
         .unwrap();
+    device.start_queue(0).await;
     guest.submit(&request(0, BASE, 1), 8, 10);
     assert_eq!(guest.completion(&driver).await, (ERROR, 10));
     assert_eq!(device.memory.plugged_size().await.unwrap(), 0);
@@ -1143,12 +1145,18 @@ async fn descriptor_validation_and_queue_restart(driver: DefaultDriver) {
     assert_eq!(device.memory.plugged_size().await.unwrap(), 0);
     let state = device.stop_queue(0).await;
     device
-        .start_queue(0, guest.resources(), &features, state)
+        .configure_queue(0, guest.resources(), &features, state)
         .await
         .unwrap();
+    device.start_queue(0).await;
     guest.submit(&request(0, BASE, 1), 24, 10);
     assert_eq!(guest.completion(&driver).await, (ACK, 10));
     assert_eq!(device.memory.plugged_size().await.unwrap(), BLOCK);
+    device.pause_queues().await;
+    guest.submit(&request(1, BASE, 1), 24, 10);
+    device.start_queue(0).await;
+    assert_eq!(guest.completion(&driver).await, (ACK, 10));
+    assert_eq!(device.memory.plugged_size().await.unwrap(), 0);
     device.stop_queue(0).await;
 }
 
@@ -1178,9 +1186,10 @@ async fn queue_stop_finishes_an_accepted_unplug(driver: DefaultDriver) {
     entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
     let mut guest = QueueGuest::new(memory.clone());
     device
-        .start_queue(0, guest.resources(), &split_features(&device), None)
+        .configure_queue(0, guest.resources(), &split_features(&device), None)
         .await
         .unwrap();
+    device.start_queue(0).await;
     guest.submit(&request(1, BASE, 1), 24, 10);
     let mut timer = PolledTimer::new(&driver);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

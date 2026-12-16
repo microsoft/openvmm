@@ -929,9 +929,10 @@ async fn disk_resize_updates_guest_capacity(driver: DefaultDriver) {
             let harness = TestHarness::new(&driver, disk.clone(), false);
             let features = device.traits().device_features;
             device
-                .start_queue(0, harness.resources(), &features, None)
+                .configure_queue(0, harness.resources(), &features, None)
                 .await
                 .unwrap();
+            device.start_queue(0).await;
         }
         let mut config = ConfigInterrupt::new(&driver, device, control).await;
 
@@ -976,9 +977,10 @@ async fn config_capacity_tracks_resize_across_queue_lifecycle(driver: DefaultDri
         if !stopped {
             for (index, (queue, state)) in queues.iter().zip(&mut states).enumerate() {
                 device
-                    .start_queue(index as u16, queue.resources(), &features, state.take())
+                    .configure_queue(index as u16, queue.resources(), &features, state.take())
                     .await
                     .unwrap();
+                device.start_queue(index as u16).await;
             }
         }
         inspect::update(

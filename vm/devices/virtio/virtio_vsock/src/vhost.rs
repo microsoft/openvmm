@@ -422,7 +422,7 @@ impl VhostMemory {
 
 struct QueueRuntime {
     params: QueueParams,
-    _kick: Option<Event>,
+    kick: Option<Event>,
     _call: Option<Event>,
     _proxy: Option<EventProxy>,
 }
@@ -431,7 +431,7 @@ impl QueueRuntime {
     fn event_queue(params: QueueParams) -> Self {
         Self {
             params,
-            _kick: None,
+            kick: None,
             _call: None,
             _proxy: None,
         }
@@ -576,7 +576,7 @@ impl VhostVsockDevice {
 
         Ok(QueueRuntime {
             params,
-            _kick: Some(kick),
+            kick: Some(kick),
             _call: Some(call),
             _proxy: proxy,
         })
@@ -665,6 +665,12 @@ impl VirtioDevice for VhostVsockDevice {
                 return;
             }
             self.running = true;
+            // A kick handled while stopped returns without processing TX.
+            self.queues[TX_QUEUE as usize]
+                .as_ref()
+                .and_then(|queue| queue.kick.as_ref())
+                .expect("enabled TX queue has a kick event")
+                .signal();
         }
     }
 
@@ -843,6 +849,103 @@ mod tests {
         assert!(validate_guest_cid(3).is_ok());
         assert!(validate_guest_cid(u32::MAX - 1).is_ok());
         assert!(validate_guest_cid(u32::MAX).is_err());
+    }
+
+    #[async_test]
+    #[ignore = "requires access to /dev/vhost-vsock"]
+    async fn retained_tx_kick_is_replayed_after_resume(driver: pal_async::DefaultDriver) {
+        use virtio::spec::queue::DescriptorFlags;
+        use virtio::test_helpers::{
+            init_avail_ring, init_used_ring, make_available, wait_for_used, write_descriptor,
+        };
+
+        let fd = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/vhost-vsock")
+            .unwrap();
+        let cid = 0x1000_0000 + std::process::id();
+        let source =
+            VmTaskDriverSource::new(vmcore::vm_task::SingleDriverBackend::new(driver.clone()));
+        let mut device =
+            VhostVsockDevice::new(&source, fd.into(), cid, virtio::VirtioDeviceControl::new())
+                .unwrap();
+        let memory = GuestMemory::new("vhost-vsock-resume", ShareableGuestMemory::new(0x10000));
+        let kicks = [Event::new(), Event::new()];
+        let calls = [Event::new(), Event::new()];
+        let features = VirtioDeviceFeatures::new().with_version_1(true);
+        for index in 0..2 {
+            let base = u64::from(index) * 0x3000;
+            init_avail_ring(&memory, base + 0x1000);
+            init_used_ring(&memory, base + 0x2000);
+            device
+                .configure_queue(
+                    index,
+                    QueueResources {
+                        params: QueueParams {
+                            size: 8,
+                            enable: true,
+                            desc_addr: base,
+                            avail_addr: base + 0x1000,
+                            used_addr: base + 0x2000,
+                        },
+                        event: kicks[usize::from(index)].clone(),
+                        notify: vmcore::interrupt::Interrupt::from_event(
+                            calls[usize::from(index)].clone(),
+                        ),
+                        guest_memory: memory.clone(),
+                    },
+                    &features,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        device.start_queue(0).await;
+        device.start_queue(1).await;
+        let mut avail = 0;
+        let mut used = 0;
+        for index in 0..2 {
+            device.stop_queue(0).await.unwrap();
+            device.stop_queue(1).await.unwrap();
+            let header = crate::spec::VsockHeader {
+                src_cid: u64::from(cid).to_le(),
+                dst_cid: 2u64.to_le(),
+                src_port: 1024u32.to_le(),
+                dst_port: 1024u32.to_le(),
+                len: 0,
+                socket_type: 1u16.to_le(),
+                op: 3u16.to_le(),
+                flags: 0,
+                buf_alloc: 0,
+                fwd_cnt: 0,
+            };
+            memory.write_at(0x9000, header.as_bytes()).unwrap();
+            write_descriptor(
+                &memory,
+                0x3000,
+                index,
+                0x9000,
+                size_of::<crate::spec::VsockHeader>() as u32,
+                DescriptorFlags::new(),
+                0,
+            );
+            make_available(&memory, 0x4000, 8, index, &mut avail);
+            kicks[1].signal();
+            pal_async::timer::PolledTimer::new(&driver)
+                .sleep(std::time::Duration::from_millis(100))
+                .await;
+            assert_eq!(virtio::test_helpers::read_used_idx(&memory, 0x5000), used);
+            device.start_queue(0).await;
+            device.start_queue(1).await;
+            assert_eq!(
+                wait_for_used(&driver, &calls[1], &memory, 0x5000, 8, &mut used).await,
+                (index, 0)
+            );
+        }
+        device.stop_queue(0).await;
+        device.stop_queue(1).await;
+        device.reset().await;
     }
 
     #[async_test]

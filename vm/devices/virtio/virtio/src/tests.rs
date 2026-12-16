@@ -5568,12 +5568,21 @@ impl MmioTestTransport {
         driver: &DefaultDriver,
         num_queues: u16,
     ) -> Self {
+        Self::new_with_control(device, driver, num_queues, VirtioDeviceControl::new()).await
+    }
+
+    async fn new_with_control(
+        device: Box<dyn DynVirtioDevice>,
+        driver: &DefaultDriver,
+        num_queues: u16,
+        control: VirtioDeviceControl,
+    ) -> Self {
         let test_mem = VirtioTestMemoryAccess::new();
         let doorbell_registration: Arc<dyn DoorbellRegistration> = test_mem;
         let interrupt = LineInterrupt::detached();
         let mut dev = VirtioMmioDevice::new(
             device,
-            VirtioDeviceControl::new(),
+            control,
             driver,
             GuestMemory::empty(),
             interrupt,
@@ -5642,13 +5651,22 @@ impl PciTestTransport {
         driver: &DefaultDriver,
         num_queues: u16,
     ) -> Self {
+        Self::new_with_control(device, driver, num_queues, VirtioDeviceControl::new()).await
+    }
+
+    async fn new_with_control(
+        device: Box<dyn DynVirtioDevice>,
+        driver: &DefaultDriver,
+        num_queues: u16,
+        control: VirtioDeviceControl,
+    ) -> Self {
         let test_mem = VirtioTestMemoryAccess::new();
         let doorbell_registration: Arc<dyn DoorbellRegistration> = test_mem;
         let msi_conn = MsiConnection::new();
 
         let mut dev = VirtioPciDevice::new(
             device,
-            VirtioDeviceControl::new(),
+            control,
             driver,
             GuestMemory::empty(),
             PciInterruptModel::Msix(&msi_conn.target()),

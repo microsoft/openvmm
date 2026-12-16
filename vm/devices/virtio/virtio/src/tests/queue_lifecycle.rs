@@ -13,6 +13,7 @@ struct Probe {
     starts: Arc<AtomicUsize>,
     progress: Arc<Mutex<[u16; 2]>>,
     fail_at: Arc<Mutex<Option<u16>>>,
+    reset_on_start: Arc<Mutex<Option<VirtioDeviceControl>>>,
 }
 
 #[derive(InspectMut)]
@@ -60,6 +61,9 @@ impl VirtioDevice for Device {
         self.running[idx] = true;
         self.probe.progress.lock()[idx] += 1;
         self.probe.starts.fetch_add(1, Ordering::Relaxed);
+        if let Some(control) = self.probe.reset_on_start.lock().as_ref() {
+            control.request_reset();
+        }
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
@@ -131,6 +135,39 @@ async fn pause_resume(transport: &mut impl TestTransport, probe: &Probe) {
     assert_eq!(probe.configurations.load(Ordering::Relaxed), 2);
     assert_eq!(probe.starts.load(Ordering::Relaxed), 6);
     assert_eq!(transport.read_status() & VIRTIO_DEVICE_NEEDS_RESET, 0);
+}
+
+#[async_test]
+async fn activation_reset_notifies_after_driver_ok_mmio(driver: DefaultDriver) {
+    let control = VirtioDeviceControl::new();
+    let (device, probe) = device();
+    *probe.reset_on_start.lock() = Some(control.clone());
+    let mut transport = MmioTestTransport::new_with_control(device, &driver, 2, control).await;
+    assert_eq!(transport.dev.read_u32(96), 0);
+    transport.write_driver_ok();
+    yield_and_poll(&mut transport).await;
+    assert_ne!(transport.read_status() & VIRTIO_DEVICE_NEEDS_RESET, 0);
+    assert_eq!(transport.dev.read_u32(96) & 2, 2);
+    transport.dev.write_u32(100, 2);
+    yield_and_poll(&mut transport).await;
+    assert_eq!(transport.dev.read_u32(96) & 2, 0);
+    transport.teardown().await;
+}
+
+#[async_test]
+async fn activation_reset_notifies_after_driver_ok_pci(driver: DefaultDriver) {
+    let control = VirtioDeviceControl::new();
+    let (device, probe) = device();
+    *probe.reset_on_start.lock() = Some(control.clone());
+    let mut transport = PciTestTransport::new_with_control(device, &driver, 2, control).await;
+    assert_eq!(transport.dev.read_u32(60) & 2, 0);
+    transport.write_driver_ok();
+    yield_and_poll(&mut transport).await;
+    assert_ne!(transport.read_status() & VIRTIO_DEVICE_NEEDS_RESET, 0);
+    assert_eq!(transport.dev.read_u32(60) & 2, 2);
+    yield_and_poll(&mut transport).await;
+    assert_eq!(transport.dev.read_u32(60) & 2, 0);
+    transport.teardown().await;
 }
 
 #[async_test]

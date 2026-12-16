@@ -1028,7 +1028,9 @@ async fn replacement_releases_pending_work_and_waits_for_both_enables(driver: De
             .unwrap();
         harness.device.start_queue(idx).await;
         if idx == 0 {
-            assert!(!harness.device.coordinator.is_running());
+            harness.device.stop_device().await;
+            let coordinator = harness.device.coordinator.state_mut().unwrap();
+            assert!(!coordinator.workers[0].is_running());
         }
     }
     // Both configurations prepare a backend; only the last one is activated.
@@ -1917,6 +1919,92 @@ async fn rx_offload_policy_survives_queue_recreation(driver: DefaultDriver) {
     assert!(recreated.checksum);
     assert!(recreated.tcpv4_gso);
     assert!(!recreated.tcpv6_gso);
+}
+
+#[async_test]
+async fn renegotiated_features_replace_retained_worker_policy(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let offloads = VirtioDeviceFeatures::new()
+        .with_bank(
+            0,
+            NetworkFeaturesBank0::new()
+                .with_guest_csum(true)
+                .with_guest_tso4(true)
+                .with_csum(true)
+                .into_bits(),
+        )
+        .with_bank(
+            1,
+            NetworkFeaturesBank1::new().with_host_uso(true).into_bits(),
+        );
+    let _initial = harness.enable_and_get_handle_with_features(offloads).await;
+    assert!(harness.wait_for_queue_config().await.checksum);
+    for selected in [VirtioDeviceFeatures::new(), offloads] {
+        harness.device.stop_device().await;
+        let rx = harness.device.stop_queue(0).await.unwrap();
+        let tx = harness.device.stop_queue(1).await.unwrap();
+        harness.device.accept_features(selected).await.unwrap();
+        // SET_FEATURES starts device-wide link monitoring before ring setup.
+        harness.device.start_device();
+        for (index, state) in [(0, rx), (1, tx)] {
+            harness
+                .device
+                .configure_queue(
+                    index,
+                    harness.queue_resources(index),
+                    &selected,
+                    Some(state),
+                )
+                .await
+                .unwrap();
+            let config = harness.wait_for_queue_config().await;
+            assert_eq!(
+                config.checksum,
+                selected.into_bits() == offloads.into_bits()
+            );
+            assert_eq!(
+                config.tcpv4_gso,
+                selected.into_bits() == offloads.into_bits()
+            );
+        }
+        harness.device.start_queue(0).await;
+        harness.device.start_queue(1).await;
+        let _ = harness.wait_for_recreated_queue().await;
+        let queue = harness.wait_for_recreated_queue().await;
+        let header = make_virtio_header(true, VirtioNetHeaderGsoProtocol::UDP_L4, 42, 32, 34, 6);
+        let header_gpa = harness.alloc_data(NET_HEADER_SIZE);
+        let data_gpa = harness.alloc_data(100);
+        harness
+            .mem
+            .write_at(header_gpa, &header.as_bytes()[..NET_HEADER_SIZE as usize])
+            .unwrap();
+        let mut data = [0; 100];
+        data[..14].copy_from_slice(&make_eth_header(ETHERTYPE_IPV4));
+        harness.mem.write_at(data_gpa, &data).unwrap();
+        let index = harness.tx_avail_idx * 2;
+        post_tx_packet(
+            &harness.mem,
+            index,
+            header_gpa,
+            NET_HEADER_SIZE,
+            &[(data_gpa, 100)],
+        );
+        make_available(
+            &harness.mem,
+            TX_AVAIL_ADDR,
+            QUEUE_SIZE,
+            index,
+            &mut harness.tx_avail_idx,
+        );
+        harness.tx_event.signal();
+        harness.wait_for_used().await;
+        let log = queue.take_tx_avail_log();
+        let metadata = log[0][0].metadata.as_ref().unwrap();
+        let enabled = selected.into_bits() == offloads.into_bits();
+        assert_eq!(metadata.flags.offload_udp_checksum(), enabled);
+        assert_eq!(metadata.flags.offload_udp_segmentation(), enabled);
+    }
+    harness.disable().await;
 }
 
 #[async_test]

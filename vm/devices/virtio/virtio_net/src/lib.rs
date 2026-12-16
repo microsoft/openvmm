@@ -345,10 +345,8 @@ impl VirtioDevice for Device {
         let is_rx = idx.is_multiple_of(2);
 
         if matches!(self.pairs.get(pair_idx), Some(QueuePairState::Configured)) {
-            anyhow::ensure!(
-                !self.coordinator.is_running(),
-                "cannot reconfigure a running queue pair"
-            );
+            let was_running = self.coordinator.stop().await;
+            self.coordinator.state_mut().unwrap().stop_workers().await;
             let (coordinator_state, coordinator) = self.coordinator.get_mut();
             let coordinator = coordinator.expect("configured coordinator");
             let worker = coordinator.workers[pair_idx].state_mut().unwrap();
@@ -382,9 +380,16 @@ impl VirtioDevice for Device {
                 worker.virtio_state.rx_queue_size,
                 worker.virtio_state.tx_queue_size,
             );
+            worker.negotiated_features = NetworkFeaturesBank0::from(features.bank(0));
+            worker.negotiated_features_bank1 = NetworkFeaturesBank1::from(features.bank(1));
+            coordinator.enabled_rx_offloads =
+                negotiated_rx_offload_support(worker.negotiated_features);
             coordinator.restart_queues(coordinator_state).await?;
             coordinator.restart = false;
             coordinator.workers[pair_idx].rearm();
+            if was_running {
+                self.coordinator.start();
+            }
             return Ok(());
         }
         match &self.pairs[pair_idx] {
@@ -547,11 +552,13 @@ impl VirtioDevice for Device {
         let pair_idx = usize::from(idx / 2);
         match &mut self.pairs[pair_idx] {
             QueuePairState::HalfOpen { enabled, .. } => *enabled = true,
-            QueuePairState::Configured if !self.coordinator.is_running() => {
+            QueuePairState::Configured => {
+                let was_running = self.coordinator.stop().await;
                 let coordinator = self.coordinator.state_mut().unwrap();
+                coordinator.stop_workers().await;
                 let worker = coordinator.workers[pair_idx].state_mut().unwrap();
                 worker.virtio_state.enabled[usize::from(idx % 2)] = true;
-                if worker.virtio_state.enabled.iter().all(|enabled| *enabled) {
+                if was_running || worker.virtio_state.enabled.iter().all(|enabled| *enabled) {
                     self.coordinator.start();
                 }
             }
@@ -588,18 +595,22 @@ impl VirtioDevice for Device {
                 *enabled = false;
                 return Some(queue.queue_state());
             } else if matches!(self.pairs[pair_idx], QueuePairState::Configured) {
-                self.coordinator.stop().await;
+                let was_running = self.coordinator.stop().await;
                 let (state, coordinator) = self.coordinator.get_mut();
                 let coordinator = coordinator.unwrap();
                 coordinator.stop_workers().await;
                 coordinator.release_queues(state).await;
                 let worker = coordinator.workers[pair_idx].state_mut().unwrap();
                 worker.virtio_state.enabled[usize::from(idx % 2)] = false;
-                return Some(if idx.is_multiple_of(2) {
+                let progress = if idx.is_multiple_of(2) {
                     worker.virtio_state.rx_queue.queue_state()
                 } else {
                     worker.virtio_state.tx_queue.queue_state()
-                });
+                };
+                if was_running {
+                    self.coordinator.start();
+                }
+                return Some(progress);
             }
         }
 
@@ -1021,7 +1032,13 @@ impl Coordinator {
 
     fn start_workers(&mut self) {
         for worker in &mut self.workers {
-            worker.start();
+            if !worker.is_running()
+                && worker
+                    .state()
+                    .is_some_and(|state| state.virtio_state.enabled.iter().all(|enabled| *enabled))
+            {
+                worker.start();
+            }
         }
     }
 }

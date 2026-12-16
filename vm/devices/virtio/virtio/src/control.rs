@@ -92,7 +92,17 @@ impl RemoteDeviceControl {
 
 impl VirtioDeviceControl {
     pub(crate) fn set_driver_ok(&self) {
-        self.0.state.lock().driver_ok = true;
+        let mut state = self.0.state.lock();
+        if state.driver_ok {
+            return;
+        }
+        state.driver_ok = true;
+        state.notify_pending |= state.needs_reset;
+        let wake = state.notify_pending;
+        drop(state);
+        if wake {
+            self.0.waker.wake();
+        }
     }
 
     pub(crate) fn reset(&self) {

@@ -508,7 +508,7 @@ mod tests {
 
         async fn write_registers_u32(&mut self, _: u16, _: u32) {}
 
-        async fn start_queue(
+        async fn configure_queue(
             &mut self,
             _: u16,
             _: QueueResources,
