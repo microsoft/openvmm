@@ -13,7 +13,8 @@ use windows::Win32::Security::Cryptography::BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS
 
 static XTS_AES_256: LazyLock<Result<AlgHandle, XtsAes256Error>> = LazyLock::new(|| {
     let mut handle = BCRYPT_ALG_HANDLE::default();
-    // SAFETY: no safety requirements
+    // SAFETY: `handle` is a valid out pointer, and BCRYPT_XTS_AES_ALGORITHM
+    // and MS_PRIMITIVE_PROVIDER are static NUL-terminated wide strings.
     unsafe {
         windows::Win32::Security::Cryptography::BCryptOpenAlgorithmProvider(
             &mut handle,

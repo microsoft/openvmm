@@ -3,9 +3,6 @@
 
 //! RSA implementation using macOS Security.framework SecKey APIs.
 
-// UNSAFETY: calling Security.framework and CoreFoundation C APIs via FFI.
-#![expect(unsafe_code)]
-
 use super::RsaError;
 use crate::HashAlgorithm;
 use crate::mac::*;
@@ -81,8 +78,16 @@ fn rsa_cf_number(value: i32, op: &'static str) -> Result<CfHandle, RsaError> {
 }
 
 /// Wrap `crate::mac::cf_dict` with the RSA error type.
-fn rsa_cf_dict(pairs: &[(CFTypeRef, CFTypeRef)], op: &'static str) -> Result<CfHandle, RsaError> {
-    cf_dict(pairs, op).map_err(RsaError)
+///
+/// # Safety
+///
+/// Same as `crate::mac::cf_dict`.
+unsafe fn rsa_cf_dict(
+    pairs: &[(CFTypeRef, CFTypeRef)],
+    op: &'static str,
+) -> Result<CfHandle, RsaError> {
+    // SAFETY: per the caller's contract.
+    unsafe { cf_dict(pairs, op) }.map_err(RsaError)
 }
 
 /// Wrap `crate::mac::sec_err` with the RSA error type.
@@ -254,7 +259,7 @@ impl RsaKeyPairInner {
             return Err(unsafe { rsa_sec_err(error, "exporting the RSA private key") });
         }
         let data = CfHandle(data);
-        // SAFETY: data.0 is a valid CFDataRef.
+        // SAFETY: `data` owns a valid CFDataRef that nothing else mutates.
         Ok(unsafe { cf_data_to_vec(data.0) })
     }
 
@@ -279,7 +284,7 @@ impl RsaKeyPairInner {
             return Err(unsafe { rsa_sec_err(error, "decrypting with RSA-OAEP") });
         }
         let pt = CfHandle(pt);
-        // SAFETY: pt.0 is valid.
+        // SAFETY: `pt` owns a valid CFDataRef that nothing else mutates.
         Ok(unsafe { cf_data_to_vec(pt.0) })
     }
 
@@ -317,7 +322,7 @@ fn sign(key: &CfHandle, alg: CFStringRef, data: &[u8]) -> Result<Vec<u8>, RsaErr
         return Err(unsafe { rsa_sec_err(error, "computing the RSA signature") });
     }
     let sig = CfHandle(sig);
-    // SAFETY: sig.0 valid.
+    // SAFETY: `sig` owns a valid CFDataRef that nothing else mutates.
     Ok(unsafe { cf_data_to_vec(sig.0) })
 }
 
@@ -340,10 +345,8 @@ fn verify(
         // Null error or errSecVerifyFailed both mean "bad signature" rather
         // than an infrastructure failure.
         None | Some(ERR_SEC_VERIFY_FAILED) => {
-            if !error.is_null() {
-                // SAFETY: error is a valid CFErrorRef we own.
-                unsafe { CFRelease(error) };
-            }
+            // Release the owned error, if any.
+            drop(CfHandle(error));
             Ok(false)
         }
         // SAFETY: error is a valid CFErrorRef (sec_err takes ownership).
@@ -368,7 +371,7 @@ impl RsaPublicKeyInner {
             return Err(unsafe { rsa_sec_err(error, "exporting the RSA public key") });
         }
         let data = CfHandle(data);
-        // SAFETY: data.0 is valid.
+        // SAFETY: `data` owns a valid CFDataRef that nothing else mutates.
         Ok(unsafe { cf_data_to_vec(data.0) })
     }
 
@@ -399,7 +402,7 @@ impl RsaPublicKeyInner {
             return Err(unsafe { rsa_sec_err(error, "encrypting with RSA-OAEP") });
         }
         let ct = CfHandle(ct);
-        // SAFETY: ct.0 valid.
+        // SAFETY: `ct` owns a valid CFDataRef that nothing else mutates.
         Ok(unsafe { cf_data_to_vec(ct.0) })
     }
 
