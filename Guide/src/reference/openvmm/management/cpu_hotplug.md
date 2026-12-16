@@ -9,12 +9,14 @@ CPU hotplug adds and removes CPUs from a running x86-64 Linux VM on KVM or MSHV.
   is not yet supported.
 - On MSHV, a host driver with partition scrub (`MSHV_SCRUB_PARTITION`) support.
 - On KVM with Hyper-V enlightenments, host support for direct synthetic timers.
-- Guest CPU-hotplug support.
+- Guest CPU-hotplug support. Linux 6.9 and later only use hot-added CPUs when
+  they detect a hypervisor, so enable Hyper-V enlightenments with VMBus off.
 
 ## Usage
 
-Enable it with `--processors 2 --max-processors 8` to start with two CPUs and allow
-up to eight. Without `--max-processors`, the CPU count stays fixed.
+Enable it with `--hv --no-vmbus --processors 2 --max-processors 8` to start with
+two CPUs and allow up to eight. Without `--max-processors`, the CPU count stays
+fixed.
 
 Use the [interactive console](interactive_console.md) or [gRPC/ttrpc](grpc.md)
 to select specific CPUs:
