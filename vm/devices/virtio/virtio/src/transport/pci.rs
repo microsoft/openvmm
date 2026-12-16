@@ -31,6 +31,7 @@ use chipset_device::mmio::MmioIntercept;
 use chipset_device::mmio::RegisterMmioIntercept;
 use chipset_device::pci::ByteEnabledDwordRead;
 use chipset_device::pci::ByteEnabledDwordWrite;
+use chipset_device::pci::PciConfigByteEnable;
 use chipset_device::pci::PciConfigSpace;
 use chipset_device::poll_device::PollDevice;
 use device_emulators::ReadWriteRequestType;
@@ -1237,6 +1238,15 @@ impl PciConfigSpace for VirtioPciDevice {
     fn pci_cfg_write(&mut self, offset: u16, value: ByteEnabledDwordWrite) -> IoResult {
         if offset == self.pci.pci_cfg_data_offset {
             return self.write_pci_cfg_data(value.merge(0));
+        }
+        // MSI-X is the first capability when present. Its control word can
+        // replay a pending interrupt restored before queue reconstruction failed.
+        if offset == COMMON_HEADER_END
+            && value.valid_mask() & PciConfigByteEnable::HIGH_WORD.mask() != 0
+            && matches!(self.pci.interrupt_kind, InterruptKind::Msix(_))
+            && self.core.restore_incomplete()
+        {
+            return IoResult::Err(IoError::NoResponse);
         }
         self.update_config_space(|config| config.write_byte_enabled(offset, value))
     }

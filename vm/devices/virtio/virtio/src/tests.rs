@@ -6308,6 +6308,53 @@ async fn pci_save_restore_incompatible_features(driver: DefaultDriver) {
 }
 
 #[async_test]
+async fn pci_incomplete_restore_blocks_msix_reenable(driver: DefaultDriver) {
+    use vmcore::save_restore::AsyncSaveRestore;
+
+    let memory = VirtioTestMemoryAccess::new();
+    let guest = VirtioTestGuest::new_split(&driver, &memory, 1, 4, true);
+    let mut dev = VirtioPciTestDevice::new(&driver, 1, &memory, None);
+    guest
+        .setup_pci_device(&mut dev, guest.queue_features())
+        .await;
+
+    // Leave vector 1 unmasked but globally disabled, with a pending interrupt.
+    let msix = pci_core::spec::caps::COMMON_HEADER_END;
+    let enable = ByteEnabledDwordWrite::new(1 << 31, PciConfigByteEnable::BYTE3);
+    dev.pci_device
+        .pci_cfg_write(msix, ByteEnabledDwordWrite::with_all_bytes_enabled(0))
+        .unwrap();
+    dev.pci_device.queue_interrupt(0).deliver();
+    dev.pci_device.stop().await;
+    let good = dev.pci_device.save().await.unwrap();
+    let mut bad = dev.pci_device.save().await.unwrap();
+    bad.queues[0].common.queue_state = None;
+
+    dev.pci_device.reset().await;
+    assert!(dev.pci_device.restore(bad).await.is_err());
+    dev.pci_device.start();
+    let mut header = 0;
+    dev.pci_device
+        .pci_cfg_read(
+            msix,
+            ByteEnabledDwordRead::with_all_bytes_enabled(&mut header),
+        )
+        .unwrap();
+    assert_eq!(header as u8, CapabilityId::MSIX.0);
+    let result = dev.pci_device.pci_cfg_write(msix, enable);
+    assert_eq!(dev.test_intc.get_next_interrupt(), None);
+    assert!(matches!(result, IoResult::Err(IoError::NoResponse)));
+
+    dev.pci_device.reset().await;
+    dev.pci_device.restore(good).await.unwrap();
+    dev.pci_device.start();
+    dev.pci_device.pci_cfg_write(msix, enable).unwrap();
+    assert_eq!(dev.test_intc.get_next_interrupt(), Some((1, 0)));
+    assert_eq!(dev.test_intc.get_next_interrupt(), None);
+    dev.pci_device.stop().await;
+}
+
+#[async_test]
 async fn pci_config_restore_failure_blocks_save_until_reset(driver: DefaultDriver) {
     use vmcore::save_restore::{AsyncSaveRestore, SavedStateBlob};
 

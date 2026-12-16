@@ -404,6 +404,7 @@ struct MockEndpoint {
     queue_tx: mesh::Sender<MockQueueHandle>,
     queue_config_tx: mesh::Sender<RxOffloadSupport>,
     endpoint_action_rx: mesh::Receiver<EndpointAction>,
+    fail_queue_creation: Event,
     is_ordered: bool,
 }
 
@@ -420,6 +421,10 @@ impl Endpoint for MockEndpoint {
         queues: &mut Vec<Box<dyn net_backend::Queue>>,
     ) -> anyhow::Result<()> {
         assert_eq!(config.len(), 1);
+        anyhow::ensure!(
+            !self.fail_queue_creation.try_wait(),
+            "queue creation failed"
+        );
         self.queue_config_tx.send(config[0].enabled_rx_offloads);
         let (queue, handle) = new_mock_queue();
         self.queue_tx.send(handle);
@@ -503,6 +508,7 @@ struct TestHarness {
     queue_handle_rx: mesh::Receiver<MockQueueHandle>,
     queue_config_rx: mesh::Receiver<RxOffloadSupport>,
     endpoint_action_tx: mesh::Sender<EndpointAction>,
+    fail_queue_creation: Event,
     rx_event: Event,
     rx_interrupt_event: Event,
     tx_event: Event,
@@ -593,10 +599,12 @@ impl TestHarness {
         let (queue_tx, queue_handle_rx) = mesh::channel();
         let (queue_config_tx, queue_config_rx) = mesh::channel();
         let (endpoint_action_tx, endpoint_action_rx) = mesh::channel();
+        let fail_queue_creation = Event::new();
         let endpoint = MockEndpoint {
             queue_tx,
             queue_config_tx,
             endpoint_action_rx,
+            fail_queue_creation: fail_queue_creation.clone(),
             is_ordered: true,
         };
 
@@ -621,6 +629,7 @@ impl TestHarness {
             queue_handle_rx,
             queue_config_rx,
             endpoint_action_tx,
+            fail_queue_creation,
             rx_event,
             rx_interrupt_event,
             tx_event,
@@ -1343,6 +1352,39 @@ async fn strong_stop_rewinds_rx_and_completes_tx_in_either_order(driver: Default
 }
 
 #[async_test]
+async fn ring_restart_reports_endpoint_failure_and_allows_retry(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let features = VirtioDeviceFeatures::new();
+    harness
+        .device
+        .start_queue(1, harness.resources(1), &features, None)
+        .await
+        .unwrap();
+    let _initial_queue = harness.wait_for_recreated_queue().await;
+    let state = harness.device.stop_queue(1).await.unwrap();
+
+    harness.fail_queue_creation.signal();
+    let err = harness
+        .device
+        .start_queue(1, harness.resources(1), &features, Some(state))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("queue creation failed"));
+    assert_eq!(harness.device.stop_queue(1).await, None);
+
+    harness
+        .device
+        .start_queue(1, harness.resources(1), &features, Some(state))
+        .await
+        .unwrap();
+    let mut backend = harness.wait_for_recreated_queue().await;
+    harness.post_tx_and_signal(0, 64);
+    backend.wait_for_tx_avail().await;
+    assert_eq!(harness.wait_for_used().await, (0, 0));
+    harness.device.reset().await;
+}
+
+#[async_test]
 async fn disabling_unstarted_rx_keeps_tx_backend(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
     harness
@@ -1942,6 +1984,7 @@ async fn unordered_backend_rejected(driver: DefaultDriver) {
         queue_tx,
         queue_config_tx,
         endpoint_action_rx,
+        fail_queue_creation: Event::new(),
         is_ordered: false,
     };
 

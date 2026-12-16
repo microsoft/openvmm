@@ -67,9 +67,14 @@ pub struct VhostUserDeviceServer {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum CommittedRemapError {
+enum FatalRemapError {
     #[error("SET_MEM_TABLE: failed to restart queue {0} on the new mappings")]
     Restart(usize),
+    #[error("{stop_error:#}; failed to restart queue {queue} on the old mappings")]
+    Rollback {
+        queue: usize,
+        stop_error: anyhow::Error,
+    },
     #[error("SET_MEM_TABLE: failed to acknowledge the new mappings")]
     Acknowledge,
 }
@@ -127,18 +132,13 @@ impl VhostUserDeviceServer {
         socket: VhostUserSocket,
     ) -> anyhow::Result<()> {
         let result = self.handle_connection(driver, &socket).await;
-        // After a committed remap, EOF is the only indication that the peer
-        // cannot continue. Stop all users of the replacement memory first.
-        if !result
-            .as_ref()
-            .is_err_and(|e| e.is::<CommittedRemapError>())
-        {
-            drop(socket);
-        }
+        // EOF can be the only reply to a failed stop or remap. Keep the socket
+        // open until no worker can access memory the frontend may reuse.
         self.device.stop_device().await;
         self.control.reset();
         self.stop_all_queues().await;
         self.device.reset().await;
+        drop(socket);
         result
     }
 
@@ -202,11 +202,9 @@ impl VhostUserDeviceServer {
                     request = ?hdr.code(),
                     "error handling vhost-user message"
                 );
-                // GET_VRING_BASE has no failure payload. A NACK for a committed
-                // remap would let the peer continue with the wrong memory table.
-                if hdr.code() == VhostUserRequestCode::GET_VRING_BASE
-                    || e.is::<CommittedRemapError>()
-                {
+                // GET_VRING_BASE has no failure payload. A remap NACK promises
+                // that the old mappings and their active rings are still usable.
+                if hdr.code() == VhostUserRequestCode::GET_VRING_BASE || e.is::<FatalRemapError>() {
                     return Err(e);
                 }
                 if state.protocol_features.reply_ack() && hdr.need_reply() {
@@ -340,7 +338,7 @@ impl VhostUserDeviceServer {
                 self.handle_set_mem_table(state, payload, fds).await?;
                 maybe_ack(socket, hdr, state)
                     .await
-                    .context(CommittedRemapError::Acknowledge)?;
+                    .context(FatalRemapError::Acknowledge)?;
             }
 
             VhostUserRequestCode::GET_CONFIG => {
@@ -714,13 +712,13 @@ impl VhostUserDeviceServer {
         let new_memory = build_guest_memory(regions)?;
 
         let mut stopped = Vec::new();
-        let mut errors = Vec::new();
+        let mut stop_result = Ok(());
         for idx in 0..state.queues.len() {
             match self.stop_active_queue(state, idx).await {
                 Ok(true) => stopped.push(idx),
                 Ok(false) => {}
                 Err(err) => {
-                    errors.push(format!("stopping queue {idx}: {err:#}"));
+                    stop_result = Err(err.context(format!("SET_MEM_TABLE: stopping queue {idx}")));
                     break;
                 }
             }
@@ -728,21 +726,22 @@ impl VhostUserDeviceServer {
 
         // Do not change mappings while a queue may still own the old memory.
         // In that case restart already-stopped siblings against the old table.
-        let installed = errors.is_empty();
-        if installed {
+        if stop_result.is_ok() {
             self.guest_memory = new_memory.guest_memory;
             self.region_info = new_memory.regions;
         }
         for idx in stopped {
             if let Err(err) = self.start_configured_queue(state, idx, true).await {
-                if installed {
-                    return Err(err.context(CommittedRemapError::Restart(idx)));
-                }
-                errors.push(format!("restarting queue {idx}: {err:#}"));
+                return Err(err.context(match stop_result {
+                    Ok(()) => FatalRemapError::Restart(idx),
+                    Err(stop_error) => FatalRemapError::Rollback {
+                        queue: idx,
+                        stop_error,
+                    },
+                }));
             }
         }
-        anyhow::ensure!(errors.is_empty(), "SET_MEM_TABLE: {}", errors.join("; "));
-        Ok(())
+        stop_result
     }
 
     /// Stop all active queues (cleanup).
@@ -929,7 +928,7 @@ mod tests {
         started_queues: Vec<u16>,
         stopped_queues: Vec<u16>,
         reject_restart: Option<u16>,
-        stop_state: Option<QueueState>,
+        stop_state: [Option<QueueState>; 2],
         reset_barrier: Option<(Event, PolledWait<Event>)>,
         revision: virtio::ConfigRevision,
     }
@@ -947,10 +946,20 @@ mod tests {
                 started_queues: Vec::new(),
                 stopped_queues: Vec::new(),
                 reject_restart: None,
-                stop_state: Some(QueueState::default()),
+                stop_state: [Some(QueueState::default()); 2],
                 reset_barrier: None,
                 revision: virtio::ConfigRevision::FIXED,
             }
+        }
+
+        fn block_reset(&mut self, driver: &DefaultDriver) -> (PolledWait<Event>, Event) {
+            let entered = Event::new();
+            let release = Event::new();
+            self.reset_barrier = Some((
+                entered.clone(),
+                PolledWait::new(driver, release.clone()).unwrap(),
+            ));
+            (PolledWait::new(driver, entered).unwrap(), release)
         }
     }
 
@@ -991,7 +1000,7 @@ mod tests {
 
         async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
             self.stopped_queues.push(idx);
-            self.stop_state
+            self.stop_state[idx as usize]
         }
 
         async fn reset(&mut self) {
@@ -1544,18 +1553,38 @@ mod tests {
         .await;
     }
 
-    #[async_test]
-    async fn committed_remap_failure_disconnects_after_cleanup(driver: DefaultDriver) {
+    async fn expect_disconnect_after_cleanup(
+        driver: &DefaultDriver,
+        frontend: &VhostUserSocket,
+        mut resetting: PolledWait<Event>,
+        release: Event,
+    ) {
+        let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
+        let mut timer = pal_async::timer::PolledTimer::new(driver);
+        let mut timeout = pin!(timer.sleep(std::time::Duration::from_secs(5)).fuse());
+        futures::select_biased! {
+            _ = frontend.recv_message_start(&mut receiver).fuse() => panic!("reply or disconnect before cleanup"),
+            result = resetting.wait().fuse() => result.unwrap(),
+            _ = timeout => panic!("cleanup did not reach reset"),
+        }
+        // Sample the socket itself while reset is held, even if the IO
+        // driver has not dispatched a readiness notification yet.
+        assert!(matches!(
+            frontend.try_recv_message_start(&mut receiver),
+            Ok(None)
+        ));
+        release.signal();
+        futures::select! {
+            reply = frontend.recv_message(&mut receiver).fuse() => assert!(matches!(reply, Err(SocketError::Closed))),
+            _ = timeout => panic!("missing disconnect after cleanup"),
+        }
+    }
+
+    async fn check_fatal_remap(driver: DefaultDriver, mut device: MockDevice) {
         let (a, b) = socket_pair();
         let frontend = VhostUserSocket::new(PolledSocket::new(&driver, a).unwrap());
         let backend = VhostUserSocket::new(PolledSocket::new(&driver, b).unwrap());
-        let entered = Event::new();
-        let release = Event::new();
-        let mut resetting = PolledWait::new(&driver, entered.clone()).unwrap();
-        let mut device = MockDevice::new();
-        // Queue 0 has already restarted on the new backing when queue 1 fails.
-        device.reject_restart = Some(1);
-        device.reset_barrier = Some((entered, PolledWait::new(&driver, release.clone()).unwrap()));
+        let (resetting, release) = device.block_reset(&driver);
         let server =
             VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new()).unwrap();
         let client = async {
@@ -1581,25 +1610,27 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
-            futures::select_biased! {
-                _ = frontend.recv_message_start(&mut receiver).fuse() => panic!("remap replied or disconnected before cleanup"),
-                result = resetting.wait().fuse() => result.unwrap(),
-            }
-            // Sample the socket itself while reset is held, even if the IO
-            // driver has not dispatched a readiness notification yet.
-            assert!(matches!(
-                frontend.try_recv_message_start(&mut receiver),
-                Ok(None)
-            ));
-            release.signal();
-            assert!(matches!(
-                frontend.recv_message(&mut receiver).await,
-                Err(SocketError::Closed)
-            ));
+            expect_disconnect_after_cleanup(&driver, &frontend, resetting, release).await;
         };
         let (result, ()) = futures::join!(server.serve_connection(&driver, backend), client);
         assert!(format!("{:#}", result.unwrap_err()).contains("rejected restart"));
+    }
+
+    #[async_test]
+    async fn committed_remap_failure_disconnects_after_cleanup(driver: DefaultDriver) {
+        let mut device = MockDevice::new();
+        // Queue 0 has already restarted on the new backing when queue 1 fails.
+        device.reject_restart = Some(1);
+        check_fatal_remap(driver, device).await;
+    }
+
+    #[async_test]
+    async fn failed_remap_rollback_disconnects_after_cleanup(driver: DefaultDriver) {
+        let mut device = MockDevice::new();
+        // Queue 1 cannot stop, and queue 0 cannot restart on the old backing.
+        device.stop_state[1] = None;
+        device.reject_restart = Some(0);
+        check_fatal_remap(driver, device).await;
     }
 
     #[async_test]
@@ -1609,7 +1640,8 @@ mod tests {
             let frontend = VhostUserSocket::new(PolledSocket::new(&driver, a).unwrap());
             let backend = VhostUserSocket::new(PolledSocket::new(&driver, b).unwrap());
             let mut device = MockDevice::new();
-            device.stop_state = None;
+            device.stop_state[0] = None;
+            let (resetting, release) = device.block_reset(&driver);
             let server =
                 VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new()).unwrap();
             let client = async {
@@ -1672,12 +1704,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
-                let mut timer = pal_async::timer::PolledTimer::new(&driver);
-                futures::select! {
-                    reply = frontend.recv_message(&mut receiver).fuse() => assert!(matches!(reply, Err(SocketError::Closed))),
-                    _ = timer.sleep(std::time::Duration::from_secs(5)).fuse() => panic!("missing stop reply or disconnect"),
-                }
+                expect_disconnect_after_cleanup(&driver, &frontend, resetting, release).await;
             };
             let (result, ()) = futures::join!(server.serve_connection(&driver, backend), client);
             assert!(result.unwrap_err().to_string().contains("stop state"));
@@ -1737,7 +1764,7 @@ mod tests {
             ) -> anyhow::Result<()> {
                 if self.inner.stopped_queues.contains(&idx) {
                     assert_eq!(
-                        initial_state, self.inner.stop_state,
+                        initial_state, self.inner.stop_state[idx as usize],
                         "restart lost the stopped cursor"
                     );
                 }
@@ -1763,10 +1790,10 @@ mod tests {
         let mut started_wait = PolledWait::new(&driver, started.clone()).unwrap();
         let device = TrackingDevice {
             inner: MockDevice {
-                stop_state: Some(QueueState {
+                stop_state: [Some(QueueState {
                     avail_index: 7,
                     used_index: 5,
-                }),
+                }); 2],
                 ..MockDevice::new()
             },
             log: log.clone(),

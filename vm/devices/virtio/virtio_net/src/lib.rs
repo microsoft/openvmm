@@ -384,9 +384,23 @@ impl VirtioDevice for Device {
                 driver,
             );
         }
-        let worker = self.coordinator.state_mut().unwrap().workers[pair_idx]
-            .state_mut()
-            .unwrap();
+        // A successful start lets vhost-user acknowledge a memory remap. Wait
+        // for the shared endpoint queue before handing the ring to its worker.
+        let (state, coordinator) = self.coordinator.get_mut();
+        let coordinator = coordinator.unwrap();
+        if coordinator.restart || coordinator.workers[pair_idx].task().state.is_none() {
+            if let Err(err) = coordinator.restart_queues(state).await {
+                state.endpoint.stop().await;
+                self.remove_empty_worker(pair_idx);
+                if was_running {
+                    self.start_device();
+                }
+                return Err(err.into());
+            }
+            coordinator.restart = false;
+        }
+
+        let worker = coordinator.workers[pair_idx].state_mut().unwrap();
         if is_rx {
             worker.virtio_state.rx_queue = Some(queue);
             worker.virtio_state.rx_queue_size = queue_size;
@@ -425,12 +439,7 @@ impl VirtioDevice for Device {
         }
         .unwrap();
         let state = queue.queue_state();
-        if worker.virtio_state.rx_queue.is_none() && worker.virtio_state.tx_queue.is_none() {
-            let _ = coordinator.workers[pair_idx].remove();
-        }
-        if coordinator.workers.iter().all(|w| !w.has_state()) {
-            let _ = self.coordinator.remove();
-        }
+        self.remove_empty_worker(pair_idx);
         if was_running {
             self.start_device();
         }
@@ -784,6 +793,18 @@ impl Device {
         let discard_tx = (!idx.is_multiple_of(2)).then_some(usize::from(idx / 2));
         coordinator.release_backend(state, discard_tx).await;
         coordinator.restart = true;
+    }
+
+    fn remove_empty_worker(&mut self, pair_idx: usize) {
+        let coordinator = self.coordinator.state_mut().unwrap();
+        let worker = &mut coordinator.workers[pair_idx];
+        let queues = &worker.state().unwrap().virtio_state;
+        if queues.rx_queue.is_none() && queues.tx_queue.is_none() {
+            worker.remove();
+            if coordinator.workers.iter().all(|w| !w.has_state()) {
+                self.coordinator.remove();
+            }
+        }
     }
 
     /// Create a builder with the transport control for this attachment.
