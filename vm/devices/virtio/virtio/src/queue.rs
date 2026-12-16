@@ -195,6 +195,49 @@ pub struct QueueParams {
     pub used_addr: u64,
 }
 
+/// Byte lengths of the three memory areas mapped by a virtqueue.
+pub struct QueueRegionSizes {
+    pub desc: u64,
+    pub avail: u64,
+    pub used: u64,
+}
+
+impl QueueRegionSizes {
+    /// Validate the negotiated layout before mapping any queue memory.
+    pub fn new(size: u16, features: VirtioDeviceFeatures) -> Result<Self, QueueError> {
+        // Both layouts cap queue size at 2^15. Only split queues require a
+        // power of two (virtio spec sections 2.7.1 and 2.8.10.1).
+        if size == 0 || size > 1 << 15 || (!features.ring_packed() && !size.is_power_of_two()) {
+            return Err(QueueError::InvalidQueueSize(size));
+        }
+        Ok(if features.ring_packed() {
+            Self::packed(size)
+        } else {
+            Self::split(size)
+        })
+    }
+
+    fn split(size: u16) -> Self {
+        Self {
+            desc: descriptor_offset(size),
+            avail: spec::AVAIL_OFFSET_RING
+                + spec::AVAIL_ELEMENT_SIZE * u64::from(size)
+                + size_of::<u16>() as u64,
+            used: spec::USED_OFFSET_RING
+                + spec::USED_ELEMENT_SIZE * u64::from(size)
+                + size_of::<u16>() as u64,
+        }
+    }
+
+    fn packed(size: u16) -> Self {
+        Self {
+            desc: descriptor_offset(size),
+            avail: size_of::<spec::PackedEventSuppression>() as u64,
+            used: size_of::<spec::PackedEventSuppression>() as u64,
+        }
+    }
+}
+
 #[derive(Debug, Inspect)]
 pub(crate) struct QueueCoreGetWork {
     queue_desc: GuestMemory,
@@ -253,18 +296,10 @@ impl QueueCoreGetWork {
         params: QueueParams,
         initial_state: Option<QueueState>,
     ) -> Result<Self, QueueError> {
-        // Both ring layouts cap queue size at 2^15 (spec §2.7.1, §2.8.1).
-        if params.size == 0 || params.size > 1 << 15 {
-            return Err(QueueError::InvalidQueueSize(params.size));
-        }
+        let sizes = QueueRegionSizes::new(params.size, features)?;
         let initial_avail = initial_state.map(|s| s.avail_index);
-        // Split queues require power-of-2 sizes (virtio spec §2.7.1).
-        // Packed queues do not (§2.8.10.1).
-        if !features.ring_packed() && !params.size.is_power_of_two() {
-            return Err(QueueError::InvalidQueueSize(params.size));
-        }
         let queue_desc = mem
-            .subrange(params.desc_addr, descriptor_offset(params.size), true)
+            .subrange(params.desc_addr, sizes.desc, true)
             .map_err(QueueError::Memory)?;
         let inner = if features.ring_packed() {
             let (index, wrap) = match initial_avail {

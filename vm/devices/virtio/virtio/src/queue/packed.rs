@@ -6,6 +6,7 @@
 use crate::queue::QueueDescriptor;
 use crate::queue::QueueError;
 use crate::queue::QueueParams;
+use crate::queue::QueueRegionSizes;
 use crate::queue::descriptor_offset;
 use crate::spec::VirtioDeviceFeatures;
 use crate::spec::queue as spec;
@@ -68,15 +69,12 @@ impl PackedQueueGetWork {
         initial_index: u16,
         initial_wrap: bool,
     ) -> Result<Self, QueueError> {
+        let sizes = QueueRegionSizes::packed(params.size);
         let queue_desc = mem
-            .subrange(params.desc_addr, descriptor_offset(params.size), true)
+            .subrange(params.desc_addr, sizes.desc, true)
             .map_err(QueueError::Memory)?;
         let device_event = mem
-            .subrange(
-                params.used_addr,
-                size_of::<PackedEventSuppression>() as u64,
-                true,
-            )
+            .subrange(params.used_addr, sizes.used, true)
             .map_err(QueueError::Memory)?;
         Ok(Self {
             queue_desc,
@@ -214,15 +212,12 @@ impl PackedQueueCompleteWork {
         initial_index: u16,
         initial_wrap: bool,
     ) -> Result<Self, QueueError> {
+        let sizes = QueueRegionSizes::packed(params.size);
         let queue_desc = mem
-            .subrange(params.desc_addr, descriptor_offset(params.size), true)
+            .subrange(params.desc_addr, sizes.desc, true)
             .map_err(QueueError::Memory)?;
         let driver_event = mem
-            .subrange(
-                params.avail_addr,
-                size_of::<PackedEventSuppression>() as u64,
-                true,
-            )
+            .subrange(params.avail_addr, sizes.avail, true)
             .map_err(QueueError::Memory)?;
         Ok(Self {
             queue_desc,

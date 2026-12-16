@@ -125,19 +125,79 @@ pub fn build_guest_memory(
 }
 
 #[derive(Debug, Error)]
-#[error("VA {va:#x} not in any SET_MEM_TABLE region")]
+#[error("VA range {va:#x} + {len:#x} is not mapped to contiguous guest memory")]
 pub struct UnmappedVa {
     va: u64,
+    len: u64,
 }
 
 /// Translate a frontend userspace virtual address to a guest physical address
 /// using the region metadata.
 pub fn va_to_gpa(regions: &[MemoryRegionInfo], va: u64) -> Result<u64, UnmappedVa> {
-    for r in regions {
-        let offset = va.wrapping_sub(r.userspace_addr);
-        if offset < r.size {
-            return Ok(r.guest_phys_addr + offset);
+    va_range_to_gpa(regions, va, 1)
+}
+
+/// A queue area can cross region boundaries only if both the frontend and
+/// guest addresses are contiguous. The memory table is sorted by GPA.
+pub(super) fn va_range_to_gpa(
+    regions: &[MemoryRegionInfo],
+    va: u64,
+    len: u64,
+) -> Result<u64, UnmappedVa> {
+    let invalid = || UnmappedVa { va, len };
+    let end = va.checked_add(len).ok_or_else(invalid)?;
+    let mut regions = regions.iter().filter(|r| r.size != 0);
+    let mut region = regions
+        .find(|r| va >= r.userspace_addr && va - r.userspace_addr < r.size)
+        .ok_or_else(invalid)?;
+    let gpa = region
+        .guest_phys_addr
+        .checked_add(va - region.userspace_addr)
+        .ok_or_else(invalid)?;
+    loop {
+        let va_end = region
+            .userspace_addr
+            .checked_add(region.size)
+            .ok_or_else(invalid)?;
+        if end <= va_end {
+            return Ok(gpa);
         }
+        let next = regions.next().ok_or_else(invalid)?;
+        if next.userspace_addr != va_end
+            || region.guest_phys_addr.checked_add(region.size) != Some(next.guest_phys_addr)
+        {
+            return Err(invalid());
+        }
+        region = next;
     }
-    Err(UnmappedVa { va })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    #[test]
+    fn ring_range_requires_continuous_translation() {
+        let mut regions = [
+            MemoryRegionInfo {
+                guest_phys_addr: 0,
+                size: 0x1000,
+                userspace_addr: 0x4000,
+            },
+            MemoryRegionInfo {
+                guest_phys_addr: 0x1000,
+                size: 0x1000,
+                userspace_addr: 0x5000,
+            },
+        ];
+        assert_eq!(va_range_to_gpa(&regions, 0x4800, 0x1800).unwrap(), 0x800);
+        regions[1].guest_phys_addr = 0x2000;
+        assert!(va_range_to_gpa(&regions, 0x4800, 0x1800).is_err());
+        regions[1].guest_phys_addr = 0x1000;
+        regions[1].userspace_addr = 0x6000;
+        assert!(va_range_to_gpa(&regions, 0x4800, 0x2000).is_err());
+        regions[1].userspace_addr = u64::MAX - 0x7ff;
+        assert!(va_range_to_gpa(&regions, u64::MAX - 15, 32).is_err());
+    }
 }

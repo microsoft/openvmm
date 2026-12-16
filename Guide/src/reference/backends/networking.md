@@ -217,16 +217,21 @@ Both split and packed rings use this recovery policy.
 A vhost-user queue stop releases backend ownership before returning ring
 cursors. Stopping RX cancels prefetched buffers and rewinds the RX consumption
 cursor; stopping TX completes its pending descriptors without retransmission.
-This stronger stop is also used when replacing memory mappings. Before
-stopping any ring, the backend checks that the new table maps all configured
-ring addresses, including those waiting for a first kick. Each ring uses the
-new translation when it starts. The backend acknowledges the update only
-after the active rings and their endpoint queues restart.
-If a ring fails to stop, the backend can reject the update only if
-the stopped rings restart on the old mappings. If restart fails on either
-table, the backend tears down the device before closing the connection.
 Ordinary internal pause must not be used as a substitute for vhost-user
 suspension, which forbids guest-memory writes.
+
+Before replacing the memory table, the backend checks that each configured
+ring area maps to a contiguous guest memory range, including rings waiting
+for their first kick. If the frontend requested an acknowledgement, the
+backend can reject an invalid mapping without stopping any active queues.
+After `GET_VRING_BASE` stops a ring, the frontend can replace the table
+without preserving that ring's old addresses. If they no longer map, supply
+fresh addresses with `SET_VRING_ADDR` before restarting the ring.
+
+The backend acknowledges the replacement only after all active rings have
+stopped, returned their cursors, and restarted with the new mappings and
+endpoint queues. If an active ring returns no cursor or a restart fails, the
+backend tears down the device before closing the connection.
 
 Vhost-user ring enable state is independent of start/stop. A first kick starts
 a configured ring, and `GET_VRING_BASE` stops it. If the kick arrives before

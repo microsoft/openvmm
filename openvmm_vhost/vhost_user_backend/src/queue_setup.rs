@@ -9,7 +9,7 @@
 //! are present.
 
 use crate::memory::VhostUserMemory;
-use crate::memory::va_to_gpa;
+use crate::memory::va_range_to_gpa;
 use crate::protocol::VhostUserVringAddr;
 use anyhow::Context as _;
 use nix::errno::Errno;
@@ -23,8 +23,19 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::task::{Context, Poll};
 use virtio::QueueResources;
 use virtio::queue::QueueParams;
+use virtio::queue::QueueRegionSizes;
 use virtio::queue::QueueState;
+use virtio::spec::VirtioDeviceFeatures;
 use vmcore::interrupt::Interrupt;
+
+#[derive(PartialEq, Eq)]
+enum VringState {
+    /// Any addresses retained after GET_VRING_BASE are optional on remap.
+    Stopped,
+    /// SET_VRING_ADDR supplied addresses for the next start.
+    Configured,
+    Started,
+}
 
 /// Accumulated vring setup state for a single queue.
 pub struct QueueSetup {
@@ -42,8 +53,8 @@ pub struct QueueSetup {
     /// For packed ring: bits 0-15 = avail state (index + wrap),
     ///                  bits 16-31 = used state (index + wrap).
     base: u32,
-    /// Protocol started state, independent of SET_VRING_ENABLE.
-    started: bool,
+    /// Protocol state, independent of SET_VRING_ENABLE and worker activity.
+    state: VringState,
     /// Whether the device's queue worker is currently active.
     active: bool,
     pub enabled: bool,
@@ -62,13 +73,27 @@ struct RingGpas {
 }
 
 impl RingGpas {
-    fn translate(addr: &VhostUserVringAddr, memory: &VhostUserMemory) -> anyhow::Result<Self> {
+    fn translate(
+        addr: &VhostUserVringAddr,
+        memory: &VhostUserMemory,
+        layout: Option<(u16, VirtioDeviceFeatures)>,
+    ) -> anyhow::Result<Self> {
+        // Addresses can arrive before size or features. Check the bases now;
+        // activation always supplies the complete layout.
+        let sizes = match layout {
+            Some((size, features)) => QueueRegionSizes::new(size, features)?,
+            None => QueueRegionSizes {
+                desc: 1,
+                avail: 1,
+                used: 1,
+            },
+        };
         Ok(Self {
-            desc_addr: va_to_gpa(&memory.regions, addr.desc_user_addr)
+            desc_addr: va_range_to_gpa(&memory.regions, addr.desc_user_addr, sizes.desc)
                 .context("SET_VRING_ADDR desc")?,
-            avail_addr: va_to_gpa(&memory.regions, addr.avail_user_addr)
+            avail_addr: va_range_to_gpa(&memory.regions, addr.avail_user_addr, sizes.avail)
                 .context("SET_VRING_ADDR avail")?,
-            used_addr: va_to_gpa(&memory.regions, addr.used_user_addr)
+            used_addr: va_range_to_gpa(&memory.regions, addr.used_user_addr, sizes.used)
                 .context("SET_VRING_ADDR used")?,
         })
     }
@@ -89,7 +114,7 @@ impl QueueSetup {
             kick: None,
             call: None,
             base: 0,
-            started: false,
+            state: VringState::Stopped,
             active: false,
             enabled: false,
             kicked: false,
@@ -107,33 +132,57 @@ impl QueueSetup {
         &mut self,
         addr: VhostUserVringAddr,
         memory: &VhostUserMemory,
+        features: Option<VirtioDeviceFeatures>,
     ) -> anyhow::Result<()> {
-        RingGpas::translate(&addr, memory)?;
+        RingGpas::translate(&addr, memory, self.size.zip(features))?;
         self.addrs = Some(addr);
+        if self.state == VringState::Stopped {
+            self.state = VringState::Configured;
+        }
         Ok(())
     }
 
-    pub(super) fn validate_memory(&self, memory: &VhostUserMemory) -> anyhow::Result<()> {
-        if let Some(addr) = &self.addrs {
-            RingGpas::translate(addr, memory)?;
+    pub(super) fn validate_memory(
+        &self,
+        memory: &VhostUserMemory,
+        features: Option<VirtioDeviceFeatures>,
+    ) -> anyhow::Result<()> {
+        if self.state != VringState::Stopped
+            && let Some(addr) = &self.addrs
+        {
+            RingGpas::translate(addr, memory, self.size.zip(features))?;
         }
         Ok(())
+    }
+
+    /// Only discard retained addresses once the replacement table is committed.
+    pub(super) fn discard_stale_addresses(
+        &mut self,
+        memory: &VhostUserMemory,
+        features: Option<VirtioDeviceFeatures>,
+    ) {
+        if self.state == VringState::Stopped
+            && let Some(addr) = &self.addrs
+            && RingGpas::translate(addr, memory, self.size.zip(features)).is_err()
+        {
+            self.addrs = None;
+        }
     }
 
     /// Start the vring and store its optional kick eventfd (from SET_VRING_KICK).
     pub fn set_kick(&mut self, event: Option<Event>) {
         self.kick = event.map(|event| Kick { ready: None, event });
-        self.started = true;
+        self.state = VringState::Started;
     }
 
     /// Whether SET_VRING_KICK has started this vring without a later GET_VRING_BASE.
     pub fn is_started(&self) -> bool {
-        self.started
+        self.state == VringState::Started
     }
 
     /// Stop the protocol vring (from GET_VRING_BASE).
     pub fn set_stopped(&mut self) {
-        self.started = false;
+        self.state = VringState::Stopped;
         self.kicked = false;
     }
 
@@ -270,10 +319,14 @@ impl QueueSetup {
     ///
     /// Resolve the ring addresses against the same table that backs the worker.
     /// SET_MEM_TABLE may have changed the GPAs since SET_VRING_ADDR.
-    pub fn try_activate(&self, memory: &VhostUserMemory) -> anyhow::Result<(QueueResources, u32)> {
+    pub fn try_activate(
+        &self,
+        memory: &VhostUserMemory,
+        features: VirtioDeviceFeatures,
+    ) -> anyhow::Result<(QueueResources, u32)> {
         let size = self.size.context("missing SET_VRING_NUM")?;
         let addr = self.addrs.as_ref().context("missing SET_VRING_ADDR")?;
-        let addrs = RingGpas::translate(addr, memory)?;
+        let addrs = RingGpas::translate(addr, memory, Some((size, features)))?;
         let kick = self.kick.as_ref().context("missing SET_VRING_KICK")?;
         let notify = self.call.clone().context("missing SET_VRING_CALL")?;
 
@@ -300,7 +353,7 @@ impl QueueSetup {
         self.kick = None;
         self.call = None;
         self.base = 0;
-        self.started = false;
+        self.state = VringState::Stopped;
         self.active = false;
         self.enabled = false;
         self.kicked = false;
@@ -330,28 +383,32 @@ mod tests {
     #[test]
     fn incomplete_queue_cannot_activate() {
         let memory = test_mem();
+        let features = VirtioDeviceFeatures::new();
         let mut q = QueueSetup::new();
-        assert!(q.try_activate(&memory).is_err());
+        assert!(q.try_activate(&memory, features).is_err());
 
         q.set_num(256);
-        assert!(q.try_activate(&memory).is_err());
+        assert!(q.try_activate(&memory, features).is_err());
 
-        q.set_addr(ring_addr(0, 0x1000), &memory).unwrap();
+        q.set_addr(ring_addr(0, 0x1000), &memory, Some(features))
+            .unwrap();
         // Still missing kick.
-        assert!(q.try_activate(&memory).is_err());
+        assert!(q.try_activate(&memory, features).is_err());
     }
 
     #[test]
     fn complete_queue_activates() {
         let memory = test_mem();
+        let features = VirtioDeviceFeatures::new();
         let mut q = QueueSetup::new();
         q.set_num(256);
-        q.set_addr(ring_addr(0, 0x1000), &memory).unwrap();
+        q.set_addr(ring_addr(0, 0x1000), &memory, Some(features))
+            .unwrap();
         q.set_kick(Some(Event::new()));
         q.set_call(Interrupt::from_event(Event::new()));
         q.set_base(42);
 
-        let (resources, raw_base) = q.try_activate(&memory).unwrap();
+        let (resources, raw_base) = q.try_activate(&memory, features).unwrap();
         assert_eq!(resources.params.size, 256);
         assert_eq!(resources.params.desc_addr, 0x1000);
         assert_eq!(resources.params.avail_addr, 0x2000);
@@ -361,16 +418,64 @@ mod tests {
     }
 
     #[test]
+    fn remap_checks_whole_split_and_packed_areas() {
+        let memory = test_mem();
+        let base = ring_addr(0, 0);
+        // Split rings include both trailing event indices; packed queues
+        // use two four-byte event structures instead of index arrays.
+        for (packed, size, desc, avail, used) in [(false, 8, 128, 22, 70), (true, 7, 112, 4, 4)] {
+            let features = VirtioDeviceFeatures::new().with_ring_packed(packed);
+            for (addr, bytes) in [
+                (
+                    VhostUserVringAddr {
+                        desc_user_addr: 0x3000,
+                        ..base
+                    },
+                    desc,
+                ),
+                (
+                    VhostUserVringAddr {
+                        avail_user_addr: 0x3000,
+                        ..base
+                    },
+                    avail,
+                ),
+                (
+                    VhostUserVringAddr {
+                        used_user_addr: 0x3000,
+                        ..base
+                    },
+                    used,
+                ),
+            ] {
+                let mut q = QueueSetup::new();
+                q.set_addr(addr, &memory, None).unwrap();
+                q.set_num(size);
+                let mut candidate = test_mem();
+                candidate.regions[0].size = 0x3000 + bytes;
+                q.validate_memory(&candidate, Some(features)).unwrap();
+                candidate.regions[0].size -= 1;
+                assert!(q.validate_memory(&candidate, Some(features)).is_err());
+                q.set_kick(Some(Event::new()));
+                q.set_call(Interrupt::null());
+                assert!(q.try_activate(&candidate, features).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn activation_distinguishes_missing_call_from_explicit_nofd() {
         let memory = test_mem();
+        let features = VirtioDeviceFeatures::new();
         let mut q = QueueSetup::new();
         q.set_num(128);
-        q.set_addr(ring_addr(0, 0x1000), &memory).unwrap();
+        q.set_addr(ring_addr(0, 0x1000), &memory, Some(features))
+            .unwrap();
         q.set_kick(Some(Event::new()));
 
-        assert!(q.try_activate(&memory).is_err());
+        assert!(q.try_activate(&memory, features).is_err());
         q.set_call(Interrupt::null());
-        assert!(q.try_activate(&memory).is_ok());
+        assert!(q.try_activate(&memory, features).is_ok());
     }
 
     #[pal_async::async_test]
@@ -378,15 +483,16 @@ mod tests {
         use pal_async::wait::PolledWait;
         use std::future::poll_fn;
         use virtio::VirtioQueue;
-        use virtio::spec::VirtioDeviceFeatures;
         use virtio::spec::queue::DescriptorFlags;
         use virtio::test_helpers::{make_available, read_used, write_descriptor};
 
         let memory = test_mem();
         let mem = memory.guest_memory.clone();
+        let features = VirtioDeviceFeatures::new();
         let mut q = QueueSetup::new();
         q.set_num(8);
-        q.set_addr(ring_addr(0, 0), &memory).unwrap();
+        q.set_addr(ring_addr(0, 0), &memory, Some(features))
+            .unwrap();
         q.enabled = true;
         write_descriptor(&mem, 0, 3, 0x3000, 16, DescriptorFlags::new(), 0);
         make_available(&mem, 0x1000, 8, 3, &mut 0);
@@ -414,9 +520,9 @@ mod tests {
         q.set_call(Interrupt::from_event(call.clone()));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(matches!(q.poll_start(&mut cx, false), Poll::Ready(Ok(()))));
-        let (resources, _) = q.try_activate(&memory).unwrap();
+        let (resources, _) = q.try_activate(&memory, features).unwrap();
         let mut queue = VirtioQueue::new(
-            VirtioDeviceFeatures::new(),
+            features,
             resources.params,
             resources.guest_memory,
             resources.notify,
@@ -436,9 +542,11 @@ mod tests {
     #[test]
     fn reset_clears_state() {
         let memory = test_mem();
+        let features = VirtioDeviceFeatures::new();
         let mut q = QueueSetup::new();
         q.set_num(256);
-        q.set_addr(ring_addr(0, 0x1000), &memory).unwrap();
+        q.set_addr(ring_addr(0, 0x1000), &memory, Some(features))
+            .unwrap();
         q.set_kick(Some(Event::new()));
         q.set_base(10);
         q.set_active();
@@ -448,22 +556,24 @@ mod tests {
         q.reset();
         assert!(!q.is_active());
         assert!(!q.is_started());
-        assert!(q.try_activate(&memory).is_err());
+        assert!(q.try_activate(&memory, features).is_err());
     }
 
     #[test]
     fn try_activate_retains_kick_and_call() {
         let memory = test_mem();
+        let features = VirtioDeviceFeatures::new();
         let mut q = QueueSetup::new();
         q.set_num(64);
-        q.set_addr(ring_addr(0, 0x1000), &memory).unwrap();
+        q.set_addr(ring_addr(0, 0x1000), &memory, Some(features))
+            .unwrap();
         q.set_kick(Some(Event::new()));
         q.set_call(Interrupt::from_event(Event::new()));
 
         // First activation succeeds.
-        assert!(q.try_activate(&memory).is_ok());
+        assert!(q.try_activate(&memory, features).is_ok());
         // Second activation also succeeds — kick/call are cloned, not consumed.
-        assert!(q.try_activate(&memory).is_ok());
+        assert!(q.try_activate(&memory, features).is_ok());
     }
 
     #[test]
