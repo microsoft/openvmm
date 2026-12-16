@@ -141,7 +141,10 @@ impl Xtask for Fmt {
             }
         }
 
-        if results.iter().any(|res| res.is_err()) && !self.fix {
+        if results.iter().all(Result::is_ok) {
+            return Ok(());
+        }
+        if !self.fix {
             log::error!(
                 "run `cargo xtask fmt{}{} --fix`",
                 if self.only_diffed {
@@ -159,9 +162,7 @@ impl Xtask for Fmt {
                     "".into()
                 }
             );
-            Err(anyhow::anyhow!("found formatting errors"))
-        } else {
-            Ok(())
         }
+        anyhow::bail!("found formatting errors")
     }
 }
