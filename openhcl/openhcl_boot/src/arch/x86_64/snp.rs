@@ -46,7 +46,9 @@ pub(super) fn cache_lines_flush_page(addr: u64) {
     fence(Ordering::SeqCst);
 
     for addr in (start..end).step_by(FLUSH_SIZE as usize) {
-        // SAFETY: No concurrency issues.
+        // SAFETY: `clflush` writes back and evicts a cache line without
+        // changing the memory contents observed by the program. If the address
+        // is not mapped, it faults rather than continuing.
         unsafe {
             asm!("clflush [{0}]", in(reg) addr, options(nostack));
         }
@@ -183,15 +185,25 @@ mod ghcb_page_mapping {
     pub fn flush_tlb() {
         fence(Ordering::SeqCst);
         // NOTE: no flush for the global pages.
-        // SAFETY: No concurrency issues.
+        // SAFETY: Reloading CR3 with its current value keeps the same page
+        // tables and only flushes non-global TLB entries.
         unsafe {
             asm!("mov cr3, {0}", in(reg) get_cr3(), options(nostack));
         }
         compiler_fence(Ordering::SeqCst);
     }
 
-    pub fn page_table(pfn: u64) -> &'static mut [u64] {
-        // SAFETY: The next page address must be set, identical mapping.
+    /// Returns the entries of the page table at page frame number `pfn`.
+    ///
+    /// # Safety
+    ///
+    /// `pfn` must be the identity-mapped page frame of a page table that is
+    /// not otherwise referenced while the returned reference is live.
+    pub(super) unsafe fn page_table(pfn: u64) -> &'static mut [u64] {
+        // SAFETY: The caller guarantees that the page table is identity mapped
+        // and not otherwise referenced. A page is suitably aligned and large
+        // enough for `PAGE_TABLE_ENTRY_COUNT` entries, and any bits are a
+        // valid `u64`.
         unsafe {
             core::slice::from_raw_parts_mut(
                 (pfn << X64_PAGE_SHIFT) as *mut u64,
@@ -257,14 +269,18 @@ mod ghcb_access {
 
     /// # Safety
     ///
-    /// The caller must ensure that the GHCB page is properly mapped.
-    /// The host may concurrently modify the shared GHCB page.
-    unsafe fn ghcb_data<T>() -> &'static mut [T] {
-        // SAFETY: The GHCB page is statically allocated and initialized.
-        // It is either mapped by the time of access, or the code won't
-        // be executed at all due to the hardware fault.
+    /// The caller must ensure that the GHCB page is properly mapped, and that
+    /// `T` is an atomic integer type, since the host may concurrently modify
+    /// the shared GHCB page.
+    unsafe fn ghcb_data<T>() -> &'static [T] {
+        // SAFETY: `GHCB_GVA` is a page-aligned mapping of the statically
+        // allocated GHCB page, which is otherwise never accessed. It is either
+        // mapped by the time of access, or the code won't be executed at all
+        // due to the hardware fault. The caller guarantees that `T` is an
+        // atomic integer type, which is valid for any bit pattern and allows
+        // concurrent modification by the host through a shared reference.
         unsafe {
-            core::slice::from_raw_parts_mut(
+            core::slice::from_raw_parts(
                 GHCB_GVA.into_bits() as *mut T,
                 size_of::<GhcbPage>() / size_of::<T>(),
             )
@@ -405,15 +421,12 @@ mod ghcb_access {
     /// # Safety
     ///
     /// The caller must ensure that the GHCB page is properly mapped
-    /// (via `Ghcb::initialize`) and there are no concurrent accesses
-    /// from this VP. The host may concurrently modify the shared page,
-    /// which is why all field accesses use atomic operations.
-    unsafe fn ghcb_hv_hypercall<T>() -> &'static mut [T] {
-        // SAFETY: The GHCB page is statically allocated and initialized.
-        // It is either mapped by the time of access, or the code won't
-        // be executed at all due to the hardware fault.
+    /// (via `Ghcb::initialize`), and that `T` is an atomic integer type,
+    /// since the host may concurrently modify the shared page.
+    unsafe fn ghcb_hv_hypercall<T>() -> &'static [T] {
+        // SAFETY: Same as `ghcb_data` above.
         unsafe {
-            core::slice::from_raw_parts_mut(
+            core::slice::from_raw_parts(
                 GHCB_GVA.into_bits() as *mut T,
                 size_of::<GhcbPageHvHypercall>() / size_of::<T>(),
             )
@@ -545,7 +558,9 @@ impl Ghcb {
         // Map the GHCB page in the guest as non-confidential.
 
         let page_root = get_cr3() & !(X64_PAGE_SIZE - 1);
-        let pml4table = page_table(page_root >> X64_PAGE_SHIFT);
+        // SAFETY: CR3 points to the identity-mapped, loader-built PML4, which no
+        // Rust code references while this is live.
+        let pml4table = unsafe { page_table(page_root >> X64_PAGE_SHIFT) };
         assert!(!Pte::from_bits(pml4table[PML4_INDEX]).present());
 
         // Running in identical mapping.
@@ -554,9 +569,14 @@ impl Ghcb {
         let page_table_pfn = (PAGE_TABLE.get() as u64) >> X64_PAGE_SHIFT;
         let page_number = ghcb_access::page_number();
 
-        let pdp_table = page_table(pdp_table_pfn);
-        let pd_table = page_table(pd_table_pfn);
-        let page_table = page_table(page_table_pfn);
+        // SAFETY: These are the distinct, identity-mapped, page-aligned GHCB
+        // page table statics, which are only accessed through this function
+        // (and `uninitialize`, which is not called while these are live).
+        let pdp_table = unsafe { page_table(pdp_table_pfn) };
+        // SAFETY: As above.
+        let pd_table = unsafe { page_table(pd_table_pfn) };
+        // SAFETY: As above.
+        let page_table = unsafe { page_table(page_table_pfn) };
 
         pml4table[PML4_INDEX] = pte_for_pfn(pdp_table_pfn, true);
         pdp_table[PDP_INDEX] = pte_for_pfn(pd_table_pfn, true);
@@ -617,7 +637,7 @@ impl Ghcb {
         Self::set_register(HvX64RegisterName::GuestOsId, guest_os_id.into_bits().into())
             .expect("failed to set guest OS ID");
 
-        // SAFETY: Always safe to read the GHCB MSR, no concurrency issues.
+        // SAFETY: Reading the GHCB MSR has no side effects.
         GHCB_PREVIOUS.replace(unsafe { read_msr(X86X_AMD_MSR_GHCB) });
     }
 
@@ -669,7 +689,9 @@ impl Ghcb {
         // Update the page table entry to make it confidential.
         // Running in identical mapping.
         let page_table_pfn = (PAGE_TABLE.get() as u64) >> X64_PAGE_SHIFT;
-        let page_table = page_table(page_table_pfn);
+        // SAFETY: This is the identity-mapped, page-aligned GHCB page table
+        // static, which is only accessed through `initialize` and here.
+        let page_table = unsafe { page_table(page_table_pfn) };
         let page_number = ghcb_access::page_number();
 
         page_table[PT_INDEX] |= X64_PTE_CONFIDENTIAL;
@@ -693,7 +715,9 @@ impl Ghcb {
 
         ghcb_access::zero_page();
 
-        // SAFETY: Always safe to write the GHCB MSR, no concurrency issues.
+        // SAFETY: This restores the GHCB MSR value saved in `initialize`. The GHCB
+        // MSR only passes requests to the hypervisor on VMGEXIT, so writing it
+        // does not affect memory or processor state Rust code relies on.
         unsafe { write_msr(X86X_AMD_MSR_GHCB, GHCB_PREVIOUS.get()) };
     }
 
@@ -849,7 +873,11 @@ fn pvalidate(
     let mut error_code: u32;
     let mut carry_flag: u32 = 0;
 
-    // SAFETY: Issuing pvalidate according to specification.
+    // SAFETY: Issuing pvalidate according to specification, with the operands
+    // in RAX, ECX, and EDX, and the result in EAX and the carry flag. Callers
+    // only change the validation state of pages that are not in use by Rust
+    // code (accepting new memory, or the GHCB page, which is only accessed
+    // through its dedicated mapping).
     unsafe {
         asm!(r#"
         pvalidate
@@ -895,12 +923,16 @@ pub fn set_page_acceptance(
         // Attempt to validate a large page.
         // Even when pvalidating a large page, the processor only does a 1 byte read. As a result
         // mapping a single page is sufficient.
-        let mapping = local_map.map_pages(
-            MemoryRange::from_4k_gpn_range(page_base..page_base + 1),
-            true,
-        );
+        // SAFETY: The pages whose acceptance is being changed are not in use
+        // by Rust code, and the mapping is only used for its address.
+        let mapping = unsafe {
+            local_map.map_pages(
+                MemoryRange::from_4k_gpn_range(page_base..page_base + 1),
+                true,
+            )
+        };
         if page_base.is_multiple_of(pages_per_large_page) && page_count >= pages_per_large_page {
-            let res = pvalidate(page_base, mapping.data.as_ptr() as u64, true, validate)?;
+            let res = pvalidate(page_base, mapping.data().as_ptr() as u64, true, validate)?;
             match res {
                 AcceptGpaStatus::Success => {
                     page_count -= pages_per_large_page;
@@ -912,7 +944,7 @@ pub fn set_page_acceptance(
         }
 
         // Attempt to validate a regular sized page.
-        let res = pvalidate(page_base, mapping.data.as_ptr() as u64, false, validate)?;
+        let res = pvalidate(page_base, mapping.data().as_ptr() as u64, false, validate)?;
         match res {
             AcceptGpaStatus::Success => {
                 page_count -= 1;
