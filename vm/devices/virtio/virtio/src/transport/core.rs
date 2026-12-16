@@ -590,6 +590,15 @@ impl VirtioTransportCore {
             .activation_ready()
             .map_err(|err| SaveError::Other(err.into()))?;
         let (status, config_notify_pending) = self.control.snapshot(self.device_status);
+        for (i, queue) in self.queues.iter().enumerate() {
+            super::saved_state::validate_queue_progress(
+                status,
+                i,
+                queue.params.enable,
+                queue.saved_state,
+            )
+            .map_err(|err| SaveError::Other(err.into()))?;
+        }
         let cursor = self.config_cursor.lock();
         Ok(super::saved_state::state::CommonSavedState {
             device_status: status.into(),

@@ -24,6 +24,7 @@ pub use vhost_user_protocol::socket;
 use crate::memory::VhostUserMemory;
 use crate::memory::build_guest_memory;
 use crate::protocol::*;
+use crate::queue_setup::PreviousEvent;
 use crate::queue_setup::QueueSetup;
 use crate::socket::SocketError;
 use crate::socket::VhostUserSocket;
@@ -64,13 +65,18 @@ pub struct VhostUserDeviceServer {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum FatalRemapError {
-    #[error("SET_MEM_TABLE: failed to stop queue {0}")]
+enum FatalQueueError {
+    #[error("active queue did not return stop state (queue {0})")]
     Stop(usize),
     #[error("SET_MEM_TABLE: failed to restart queue {0} on the new mappings")]
     Restart(usize),
-    #[error("SET_MEM_TABLE: failed to acknowledge the new mappings")]
-    Acknowledge,
+    #[error("failed to restore queue {index} after event replacement failed: {update_error:#}")]
+    Rollback {
+        index: usize,
+        update_error: anyhow::Error,
+    },
+    #[error("failed to acknowledge {0:?}")]
+    Acknowledge(VhostUserRequestCode),
 }
 
 impl VhostUserDeviceServer {
@@ -195,9 +201,9 @@ impl VhostUserDeviceServer {
                     request = ?hdr.code(),
                     "error handling vhost-user message"
                 );
-                // GET_VRING_BASE has no failure payload. A remap NACK promises
-                // that the old mappings and their active rings are still usable.
-                if hdr.code() == VhostUserRequestCode::GET_VRING_BASE || e.is::<FatalRemapError>() {
+                // GET_VRING_BASE has no failure payload. A queue setup NACK
+                // promises that the previously acknowledged setup is usable.
+                if hdr.code() == VhostUserRequestCode::GET_VRING_BASE || e.is::<FatalQueueError>() {
                     return Err(e);
                 }
                 if state.protocol_features.reply_ack() && hdr.need_reply() {
@@ -211,6 +217,7 @@ impl VhostUserDeviceServer {
                         | VhostUserRequestCode::SET_MEM_TABLE
                         | VhostUserRequestCode::SET_VRING_NUM
                         | VhostUserRequestCode::SET_VRING_ADDR
+                        | VhostUserRequestCode::SET_VRING_BASE
                         | VhostUserRequestCode::SET_VRING_ENABLE
                         | VhostUserRequestCode::SET_VRING_CALL
                         | VhostUserRequestCode::SET_VRING_KICK
@@ -333,7 +340,7 @@ impl VhostUserDeviceServer {
                 self.handle_set_mem_table(state, payload, fds).await?;
                 maybe_ack(socket, hdr, state)
                     .await
-                    .context(FatalRemapError::Acknowledge)?;
+                    .context(FatalQueueError::Acknowledge(code))?;
             }
 
             VhostUserRequestCode::GET_CONFIG => {
@@ -403,11 +410,11 @@ impl VhostUserDeviceServer {
             VhostUserRequestCode::SET_VRING_NUM => {
                 let msg = parse_payload::<VhostUserVringState>(payload)?;
                 let idx = msg.index as usize;
-                if let Some(q) = state.queues.get_mut(idx) {
-                    q.set_num(u16::try_from(msg.num).context("SET_VRING_NUM: size out of range")?);
-                } else {
-                    tracelimit::warn_ratelimited!(idx, "SET_VRING_NUM: invalid queue index");
-                }
+                let q = state
+                    .queues
+                    .get_mut(idx)
+                    .context("SET_VRING_NUM: invalid queue index")?;
+                q.set_num(u16::try_from(msg.num).context("SET_VRING_NUM: size out of range")?)?;
                 maybe_ack(socket, hdr, state).await?;
             }
 
@@ -421,11 +428,11 @@ impl VhostUserDeviceServer {
                     used = %format!("0x{:x}", msg.used_user_addr),
                     "SET_VRING_ADDR",
                 );
-                if let Some(q) = state.queues.get_mut(idx) {
-                    q.set_addr(msg, &self.memory, state.negotiated_features)?;
-                } else {
-                    tracelimit::warn_ratelimited!(idx, "SET_VRING_ADDR: invalid queue index");
-                }
+                let q = state
+                    .queues
+                    .get_mut(idx)
+                    .context("SET_VRING_ADDR: invalid queue index")?;
+                q.set_addr(msg, &self.memory, state.negotiated_features)?;
                 maybe_ack(socket, hdr, state).await?;
             }
 
@@ -433,12 +440,12 @@ impl VhostUserDeviceServer {
                 let msg = parse_payload::<VhostUserVringState>(payload)?;
                 let idx = msg.index as usize;
                 tracing::trace!(idx, base = %format!("0x{:x}", msg.num), "SET_VRING_BASE");
-                if let Some(q) = state.queues.get_mut(idx) {
-                    anyhow::ensure!(!q.is_active(), "cannot change base of active queue {idx}");
-                    q.set_base(msg.num);
-                } else {
-                    tracelimit::warn_ratelimited!(idx, "SET_VRING_BASE: invalid queue index");
-                }
+                let q = state
+                    .queues
+                    .get_mut(idx)
+                    .context("SET_VRING_BASE: invalid queue index")?;
+                anyhow::ensure!(!q.is_active(), "cannot change base of active queue {idx}");
+                q.set_base(msg.num);
                 maybe_ack(socket, hdr, state).await?;
             }
 
@@ -489,12 +496,15 @@ impl VhostUserDeviceServer {
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("SET_VRING_KICK requires one fd"))?;
                 let event = event_from_fd(fd).context("SET_VRING_KICK")?;
-                let restart = self.stop_active_queue(state, idx).await?;
-                let q = &mut state.queues[idx];
-                q.set_kick(Some(event));
-                q.watch_kick(driver).inspect_err(|_| q.stop())?;
-                self.start_configured_queue(state, idx, restart).await?;
-                maybe_ack(socket, hdr, state).await?;
+                let q = state
+                    .queues
+                    .get_mut(idx)
+                    .context("SET_VRING_KICK: invalid queue index")?;
+                let previous = q.replace_kick(driver, event)?;
+                self.apply_event_update(state, idx, previous).await?;
+                maybe_ack(socket, hdr, state)
+                    .await
+                    .context(FatalQueueError::Acknowledge(code))?;
             }
 
             VhostUserRequestCode::SET_VRING_CALL => {
@@ -511,10 +521,15 @@ impl VhostUserDeviceServer {
                         .map_err(|_| anyhow::anyhow!("SET_VRING_CALL requires one fd"))?;
                     Interrupt::from_event(event_from_fd(fd).context("SET_VRING_CALL")?)
                 };
-                let restart = self.stop_active_queue(state, idx).await?;
-                state.queues[idx].set_call(call);
-                self.start_configured_queue(state, idx, restart).await?;
-                maybe_ack(socket, hdr, state).await?;
+                let q = state
+                    .queues
+                    .get_mut(idx)
+                    .context("SET_VRING_CALL: invalid queue index")?;
+                let previous = PreviousEvent::Call(q.set_call(call));
+                self.apply_event_update(state, idx, previous).await?;
+                maybe_ack(socket, hdr, state)
+                    .await
+                    .context(FatalQueueError::Acknowledge(code))?;
             }
 
             VhostUserRequestCode::SET_VRING_ERR => {
@@ -564,20 +579,31 @@ impl VhostUserDeviceServer {
         Ok(())
     }
 
-    async fn start_configured_queue(
+    async fn apply_event_update(
         &mut self,
         state: &mut ConnectionState,
         idx: usize,
-        restart: bool,
+        previous: PreviousEvent,
     ) -> anyhow::Result<()> {
+        // The running worker owns its own copies of the old events. Stop it
+        // only after the incoming event and its watcher have been validated.
+        let restart = self.stop_active_queue(state, idx).await?;
         let q = &state.queues[idx];
         let enabled = q.enabled;
-        if restart || ((enabled || self.device.supports_queue_enable()) && q.ready_after_kick()) {
-            // Don't retry a rejected start from the asynchronous kick path and
-            // disconnect the healthy rings after we've sent the NACK.
-            self.start_queue(state, idx, enabled)
-                .await
-                .inspect_err(|_| state.queues[idx].stop())?;
+        let ready = (enabled || self.device.supports_queue_enable()) && q.ready_after_kick();
+        if !restart && !ready {
+            return Ok(());
+        }
+        if let Err(update_error) = self.start_queue(state, idx, enabled).await {
+            // Restore only the changed event, not the pre-stop cursor.
+            state.queues[idx].restore_event(previous);
+            if restart && let Err(err) = self.start_queue(state, idx, enabled).await {
+                return Err(err.context(FatalQueueError::Rollback {
+                    index: idx,
+                    update_error,
+                }));
+            }
+            return Err(update_error);
         }
         Ok(())
     }
@@ -639,7 +665,7 @@ impl VhostUserDeviceServer {
             .device
             .stop_queue(idx as u16)
             .await
-            .context("active queue did not return stop state")?;
+            .context(FatalQueueError::Stop(idx))?;
         q.set_inactive_with_state(saved);
         Ok(true)
     }
@@ -711,11 +737,7 @@ impl VhostUserDeviceServer {
         for idx in 0..state.queues.len() {
             // A missing cursor means the old ring can no longer be assumed
             // operational, even if every sibling could be restarted.
-            if self
-                .stop_active_queue(state, idx)
-                .await
-                .context(FatalRemapError::Stop(idx))?
-            {
+            if self.stop_active_queue(state, idx).await? {
                 stopped.push(idx);
             }
         }
@@ -725,9 +747,10 @@ impl VhostUserDeviceServer {
             queue.discard_stale_addresses(&self.memory, state.negotiated_features);
         }
         for idx in stopped {
-            self.start_configured_queue(state, idx, true)
+            let enabled = state.queues[idx].enabled;
+            self.start_queue(state, idx, enabled)
                 .await
-                .context(FatalRemapError::Restart(idx))?;
+                .context(FatalQueueError::Restart(idx))?;
         }
         Ok(())
     }
@@ -898,7 +921,9 @@ mod tests {
     use pal_async::async_test;
     use pal_async::socket::PolledSocket;
     use pal_async::wait::PolledWait;
+    use parking_lot::Mutex;
     use std::os::fd::AsFd;
+    use std::sync::Arc;
 
     use test_with_tracing::test;
     use unix_socket::UnixStream;
@@ -906,16 +931,24 @@ mod tests {
     use virtio::DeviceTraitsSharedMemory;
     use virtio::QueueResources;
     use virtio::VirtioDevice;
+    use virtio::queue::QueueParams;
     use virtio::queue::QueueState;
     use virtio::spec::VirtioDeviceFeatures;
     use zerocopy::IntoBytes;
 
+    struct QueueStart {
+        params: QueueParams,
+        kick: Event,
+        call: Interrupt,
+        progress: Option<QueueState>,
+    }
+
     /// A mock VirtioDevice for testing the protocol adapter.
     struct MockDevice {
         traits: DeviceTraits,
-        started_queues: Vec<u16>,
+        last_start: Arc<Mutex<Option<QueueStart>>>,
         stopped_queues: Vec<u16>,
-        reject_restart: Option<u16>,
+        reject_restarts: [usize; 2],
         stop_state: [Option<QueueState>; 2],
         reset_barrier: Option<(Event, PolledWait<Event>)>,
         revision: virtio::ConfigRevision,
@@ -931,9 +964,9 @@ mod tests {
                     device_register_length: 0,
                     shared_memory: DeviceTraitsSharedMemory::default(),
                 },
-                started_queues: Vec::new(),
+                last_start: Default::default(),
                 stopped_queues: Vec::new(),
-                reject_restart: None,
+                reject_restarts: [0; 2],
                 stop_state: [Some(QueueState::default()); 2],
                 reset_barrier: None,
                 revision: virtio::ConfigRevision::FIXED,
@@ -974,15 +1007,21 @@ mod tests {
         async fn start_queue(
             &mut self,
             idx: u16,
-            _resources: QueueResources,
+            resources: QueueResources,
             _features: &VirtioDeviceFeatures,
-            _initial_state: Option<QueueState>,
+            initial_state: Option<QueueState>,
         ) -> anyhow::Result<()> {
-            anyhow::ensure!(
-                self.reject_restart != Some(idx) || !self.stopped_queues.contains(&idx),
-                "rejected restart"
-            );
-            self.started_queues.push(idx);
+            let remaining = &mut self.reject_restarts[idx as usize];
+            if *remaining != 0 && self.stopped_queues.contains(&idx) {
+                *remaining -= 1;
+                anyhow::bail!("rejected restart");
+            }
+            *self.last_start.lock() = Some(QueueStart {
+                params: resources.params,
+                kick: resources.event,
+                call: resources.notify,
+                progress: initial_state,
+            });
             Ok(())
         }
 
@@ -996,7 +1035,7 @@ mod tests {
                 entered.signal();
                 release.wait().await.unwrap();
             }
-            self.started_queues.clear();
+            *self.last_start.lock() = None;
             self.stopped_queues.clear();
         }
     }
@@ -1078,6 +1117,20 @@ mod tests {
         payload: &[u8],
         fds: &[impl AsFd],
     ) -> u64 {
+        send_request_with_reply(socket, code, payload, fds).await;
+        let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
+        let (hdr, reply, _) = socket.recv_message(&mut receiver).await.unwrap();
+        assert!(hdr.is_reply());
+        assert_eq!(hdr.code(), code);
+        parse_payload::<VhostUserU64Msg>(&reply).unwrap().value
+    }
+
+    async fn send_request_with_reply(
+        socket: &VhostUserSocket,
+        code: VhostUserRequestCode,
+        payload: &[u8],
+        fds: &[impl AsFd],
+    ) {
         socket
             .send_message(
                 &VhostUserMsgHeader {
@@ -1090,11 +1143,6 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
-        let (hdr, reply, _) = socket.recv_message(&mut receiver).await.unwrap();
-        assert!(hdr.is_reply());
-        assert_eq!(hdr.code(), code);
-        parse_payload::<VhostUserU64Msg>(&reply).unwrap().value
     }
 
     #[async_test]
@@ -1593,7 +1641,11 @@ mod tests {
         }
     }
 
-    async fn check_fatal_remap(driver: DefaultDriver, mut device: MockDevice) -> anyhow::Error {
+    async fn check_fatal_queue_update(
+        driver: DefaultDriver,
+        mut device: MockDevice,
+        update: impl AsyncFnOnce(&VhostUserSocket),
+    ) -> anyhow::Error {
         let (a, b) = socket_pair();
         let frontend = VhostUserSocket::new(PolledSocket::new(&driver, a).unwrap());
         let backend = VhostUserSocket::new(PolledSocket::new(&driver, b).unwrap());
@@ -1610,31 +1662,29 @@ mod tests {
             for idx in 0..2 {
                 setup_and_enable_queue(&frontend, idx).await;
             }
-            let payload = mem_table_payload(0, 0x10000, 0x1000_0000);
-            frontend
-                .send_message(
-                    &VhostUserMsgHeader {
-                        request: VhostUserRequestCode::SET_MEM_TABLE.0,
-                        flags: VHOST_USER_FLAG_VERSION | VHOST_USER_FLAG_NEED_REPLY,
-                        size: payload.len() as u32,
-                    },
-                    &payload,
-                    &[make_memfd(0x10000)],
-                )
-                .await
-                .unwrap();
+            update(&frontend).await;
             expect_disconnect_after_cleanup(&driver, &frontend, resetting, release).await;
         };
         let (result, ()) = futures::join!(server.serve_connection(&driver, backend), client);
         result.unwrap_err()
     }
 
+    async fn request_remap(frontend: &VhostUserSocket) {
+        send_request_with_reply(
+            frontend,
+            VhostUserRequestCode::SET_MEM_TABLE,
+            &mem_table_payload(0, 0x10000, 0x1000_0000),
+            &[make_memfd(0x10000)],
+        )
+        .await;
+    }
+
     #[async_test]
     async fn committed_remap_failure_disconnects_after_cleanup(driver: DefaultDriver) {
         let mut device = MockDevice::new();
         // Queue 0 has already restarted on the new backing when queue 1 fails.
-        device.reject_restart = Some(1);
-        let err = check_fatal_remap(driver, device).await;
+        device.reject_restarts[1] = 1;
+        let err = check_fatal_queue_update(driver, device, request_remap).await;
         assert!(format!("{err:#}").contains("rejected restart"));
     }
 
@@ -1644,9 +1694,201 @@ mod tests {
             let mut device = MockDevice::new();
             // A missing cursor is fatal even if every sibling could restart.
             device.stop_state[idx] = None;
-            let err = check_fatal_remap(driver.clone(), device).await;
+            let err = check_fatal_queue_update(driver.clone(), device, request_remap).await;
             assert!(format!("{err:#}").contains("active queue did not return stop state"));
         }
+    }
+
+    #[async_test]
+    async fn active_ring_rejects_layout_changes_but_allows_replay(driver: DefaultDriver) {
+        let (a, b) = socket_pair();
+        let frontend = VhostUserSocket::new(PolledSocket::new(&driver, a).unwrap());
+        let backend = VhostUserSocket::new(PolledSocket::new(&driver, b).unwrap());
+        let device = MockDevice::new();
+        let last_start = device.last_start.clone();
+        let server =
+            VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new()).unwrap();
+        let client = async {
+            do_handshake_with(
+                &frontend,
+                VhostUserProtocolFeatures::new().with_reply_ack(true),
+            )
+            .await;
+            send_mem_table(&frontend, 0x10000).await;
+            setup_and_enable_queue(&frontend, 0).await;
+            let set_size = async |num| {
+                request_ack(
+                    &frontend,
+                    VhostUserRequestCode::SET_VRING_NUM,
+                    VhostUserVringState { index: 0, num }.as_bytes(),
+                    &[] as &[OwnedFd],
+                )
+                .await
+            };
+            assert_eq!(set_size(256).await, 0);
+            assert_ne!(set_size(128).await, 0);
+            let original = ring_addr(0, 0x1000_0000);
+            configure_ring_addr(&frontend, original).await;
+            configure_ring_addr(
+                &frontend,
+                VhostUserVringAddr {
+                    log_guest_addr: 0x7000,
+                    ..original
+                },
+            )
+            .await;
+            for addr in [
+                VhostUserVringAddr {
+                    desc_user_addr: 0x1000_4000,
+                    ..original
+                },
+                VhostUserVringAddr {
+                    avail_user_addr: 0x1000_5000,
+                    ..original
+                },
+                VhostUserVringAddr {
+                    used_user_addr: 0x1000_6000,
+                    ..original
+                },
+            ] {
+                assert_ne!(
+                    request_ack(
+                        &frontend,
+                        VhostUserRequestCode::SET_VRING_ADDR,
+                        addr.as_bytes(),
+                        &[] as &[OwnedFd],
+                    )
+                    .await,
+                    0
+                );
+            }
+            last_start.lock().take().unwrap();
+            assert_eq!(
+                request_ack(
+                    &frontend,
+                    VhostUserRequestCode::SET_MEM_TABLE,
+                    &mem_table_payload(0, 0x10000, 0x1000_0000),
+                    &[make_memfd(0x10000)],
+                )
+                .await,
+                0
+            );
+            let params = last_start.lock().take().unwrap().params;
+            assert_eq!(params.size, 256);
+            assert_eq!(
+                (params.desc_addr, params.avail_addr, params.used_addr),
+                (0, 0x1000, 0x2000)
+            );
+            drop(frontend);
+        };
+        let (result, ()) = futures::join!(server.serve_connection(&driver, backend), client);
+        result.unwrap();
+    }
+
+    #[async_test]
+    async fn rejected_base_without_reply_disconnects_after_cleanup(driver: DefaultDriver) {
+        let err = check_fatal_queue_update(driver, MockDevice::new(), async |frontend| {
+            send_msg(
+                frontend,
+                VhostUserRequestCode::SET_VRING_BASE,
+                VhostUserVringState { index: 0, num: 21 }.as_bytes(),
+                &[] as &[OwnedFd],
+            )
+            .await;
+        })
+        .await;
+        assert!(err.to_string().contains("base of active queue"));
+    }
+
+    #[async_test]
+    async fn rejected_event_replacement_restores_worker_before_retry(driver: DefaultDriver) {
+        for code in [
+            VhostUserRequestCode::SET_VRING_KICK,
+            VhostUserRequestCode::SET_VRING_CALL,
+        ] {
+            let (a, b) = socket_pair();
+            let frontend = VhostUserSocket::new(PolledSocket::new(&driver, a).unwrap());
+            let backend = VhostUserSocket::new(PolledSocket::new(&driver, b).unwrap());
+            let mut device = MockDevice::new();
+            let last_start = device.last_start.clone();
+            let progress = QueueState {
+                avail_index: 7,
+                used_index: 5,
+            };
+            device.stop_state[0] = Some(progress);
+            device.reject_restarts[0] = 1;
+            let server =
+                VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new()).unwrap();
+            let client = async {
+                do_handshake_with(
+                    &frontend,
+                    VhostUserProtocolFeatures::new().with_reply_ack(true),
+                )
+                .await;
+                send_mem_table(&frontend, 0x10000).await;
+                setup_and_enable_queue(&frontend, 0).await;
+                send_and_recv(&frontend, VhostUserRequestCode::GET_FEATURES, &[]).await;
+                let original = last_start.lock().take().unwrap();
+                assert!(original.kick.try_wait());
+                let replacement = Event::new();
+                let replace = async || {
+                    request_ack(
+                        &frontend,
+                        code,
+                        VhostUserU64Msg { value: 0 }.as_bytes(),
+                        &[OwnedFd::from(replacement.clone())],
+                    )
+                    .await
+                };
+                assert_ne!(replace().await, 0);
+                let recovered = last_start.lock().take().expect("no rollback before NACK");
+                assert_eq!(recovered.progress, Some(progress));
+                original.kick.signal();
+                assert!(recovered.kick.try_wait());
+                recovered.call.deliver();
+                assert!(original.call.event().unwrap().try_wait());
+                assert!(!replacement.try_wait());
+
+                assert_eq!(replace().await, 0);
+                let restarted = last_start
+                    .lock()
+                    .take()
+                    .expect("retry did not start a worker");
+                assert_eq!(restarted.progress, Some(progress));
+                let (kick, call) = if code == VhostUserRequestCode::SET_VRING_KICK {
+                    (&replacement, original.call.event().unwrap())
+                } else {
+                    (&original.kick, &replacement)
+                };
+                kick.signal();
+                assert!(restarted.kick.try_wait());
+                restarted.call.deliver();
+                assert!(call.try_wait());
+                drop(frontend);
+            };
+            let (result, ()) = futures::join!(server.serve_connection(&driver, backend), client);
+            result.unwrap();
+        }
+    }
+
+    #[async_test]
+    async fn failed_event_rollback_disconnects_after_cleanup(driver: DefaultDriver) {
+        let mut device = MockDevice::new();
+        device.reject_restarts[0] = 2;
+        let err = check_fatal_queue_update(driver, device, async |frontend| {
+            send_request_with_reply(
+                frontend,
+                VhostUserRequestCode::SET_VRING_CALL,
+                VhostUserU64Msg {
+                    value: VHOST_USER_VRING_NOFD_MASK,
+                }
+                .as_bytes(),
+                &[] as &[OwnedFd],
+            )
+            .await;
+        })
+        .await;
+        assert!(format!("{err:#}").contains("rejected restart"));
     }
 
     #[async_test]
@@ -1697,10 +1939,6 @@ mod tests {
     /// the backend to stop and restart the queue (not leave it stopped).
     #[async_test]
     async fn test_set_mem_table_restarts_active_queues(driver: DefaultDriver) {
-        use std::sync::Arc;
-
-        use parking_lot::Mutex;
-
         /// A mock that records start/stop calls behind a shared lock so
         /// we can inspect them after the server task completes.
         struct TrackingDevice {
@@ -1858,7 +2096,7 @@ mod tests {
         let backend = VhostUserSocket::new(PolledSocket::new(&driver, b).unwrap());
         let mut device = MockDevice::new();
         // Any attempt to stop and restart queue 0 would break the connection.
-        device.reject_restart = Some(0);
+        device.reject_restarts[0] = 1;
         let server =
             VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new()).unwrap();
         let client = async {
@@ -1992,9 +2230,6 @@ mod tests {
 
     #[async_test]
     async fn enable_is_not_start_or_stop_and_get_base_is_repeatable(driver: DefaultDriver) {
-        use parking_lot::Mutex;
-        use std::sync::Arc;
-
         struct Device {
             log: Arc<Mutex<Vec<&'static str>>>,
             started: Event,

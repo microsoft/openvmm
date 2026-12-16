@@ -2000,17 +2000,17 @@ mod tests {
         u32::from_le_bytes(data)
     }
 
-    #[async_test]
-    async fn stop_save_waits_for_backend_notifications(driver: DefaultDriver) {
-        let (mut frontend, memory, source_backend) = setup_frontend_backend(&driver).await;
-        let (mut reached, release, requests) =
-            delay_backend_request_receiver(&mut frontend, &driver).await;
+    async fn start_mmio_frontend(
+        driver: &DefaultDriver,
+        frontend: VhostUserFrontend,
+        memory: GuestMemory,
+    ) -> VirtioMmioDevice {
         let control = frontend.control.clone();
         let mut source = VirtioMmioDevice::new(
             Box::new(frontend),
             control,
-            &driver,
-            memory.clone(),
+            driver,
+            memory,
             LineInterrupt::detached(),
             None,
             0,
@@ -2040,6 +2040,37 @@ mod tests {
         ] {
             mmio_write(&mut source, register, value).await;
         }
+        source
+    }
+
+    #[async_test]
+    async fn save_rejects_missing_progress_after_backend_disconnect(driver: DefaultDriver) {
+        use virtio::spec::VirtioDeviceStatus;
+
+        let (frontend, memory, backend) = setup_frontend_backend(&driver).await;
+        let mut source = start_mmio_frontend(&driver, frontend, memory).await;
+        let status = mmio_read(&mut source, VirtioMmioRegister::STATUS);
+        assert!(VirtioDeviceStatus::from(status as u8).driver_ok());
+        backend.cancel().await;
+        source.stop().await;
+        let Err(error) = source.save().await else {
+            panic!("saved an unrestorable queue");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("active queue 0 has no saved progress")
+        );
+        source.teardown().await;
+    }
+
+    #[async_test]
+    async fn stop_save_waits_for_backend_notifications(driver: DefaultDriver) {
+        use VirtioMmioRegister as Register;
+        let (mut frontend, memory, source_backend) = setup_frontend_backend(&driver).await;
+        let (mut reached, release, requests) =
+            delay_backend_request_receiver(&mut frontend, &driver).await;
+        let mut source = start_mmio_frontend(&driver, frontend, memory.clone()).await;
         requests
             .send_message(
                 &VhostUserMsgHeader {

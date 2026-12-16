@@ -947,10 +947,11 @@ impl Coordinator {
                 // The queue restart operation is not restartable, so do not
                 // poll on `stop` here.
                 if let Err(err) = self.restart_queues(state).await {
-                    tracing::error!(
+                    tracelimit::error_ratelimited!(
                         error = &err as &dyn std::error::Error,
                         "failed to restart queues"
                     );
+                    state.control.request_reset();
                 }
                 self.restart = false;
             }

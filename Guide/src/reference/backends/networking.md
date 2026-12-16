@@ -193,7 +193,9 @@ original descriptor order.
 An internal VM pause parks virtio-net's coordinator and workers without
 destroying backend queues. Pending buffers, completion ordering, and backend
 state survive; resuming the same VM does not repost buffers or recreate queues.
-The transport saves queue cursors while the workers are parked.
+The transport saves queue cursors while the workers are parked. If an enabled
+queue has no cursor while `DRIVER_OK` is set, the save fails rather than
+producing a snapshot that cannot be restored.
 
 Restoring a snapshot is different from resuming retained execution. With the
 device parked, a synchronous restore hook validates queue state, rewinds
@@ -228,10 +230,17 @@ After `GET_VRING_BASE` stops a ring, the frontend can replace the table
 without preserving that ring's old addresses. If they no longer map, supply
 fresh addresses with `SET_VRING_ADDR` before restarting the ring.
 
-The backend acknowledges the replacement only after all active rings have
+The backend acknowledges a new memory table only after all active rings have
 stopped, returned their cursors, and restarted with the new mappings and
 endpoint queues. If an active ring returns no cursor or a restart fails, the
 backend tears down the device before closing the connection.
+
+Stop the ring before changing its size, addresses, or cursor. Repeating the
+same size or ring addresses is allowed. If a `CALL` or `KICK` replacement
+fails, the backend restores the previous notification setup and resumes any
+active worker before reporting failure. If recovery fails or a rejected
+queue update cannot be reported to the frontend, the backend closes the
+connection after cleanup.
 
 Vhost-user ring enable state is independent of start/stop. A first kick starts
 a configured ring, and `GET_VRING_BASE` stops it. If the kick arrives before
@@ -244,7 +253,8 @@ disabling a started TX ring consumes and discards packets; disabling RX
 prevents packet delivery. The RX and TX rings can start and stop independently.
 If stopping or disabling RX releases the shared backend, TX packets that it
 already accepted are not resent. An enabled TX ring retries packets the old
-backend did not accept.
+backend did not accept. If the shared backend cannot be recreated, virtio-net
+requests a device reset. For vhost-user this closes the connection.
 
 These operations recover device descriptors, not host network sessions.
 Restoring onto a fresh Consomme backend, for example, does not serialize its

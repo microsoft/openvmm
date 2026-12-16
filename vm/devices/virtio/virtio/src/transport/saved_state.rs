@@ -58,7 +58,9 @@ pub mod state {
     }
 }
 
+use crate::queue::QueueState;
 use crate::spec::VirtioDeviceFeatures;
+use crate::spec::VirtioDeviceStatus;
 use vmcore::save_restore::RestoreError;
 
 #[derive(Debug, thiserror::Error)]
@@ -81,6 +83,18 @@ pub(crate) enum VirtioRestoreError {
     QueueSizeTooLarge { index: usize, size: u16, max: u16 },
     #[error("active queue {index} has no saved progress; this snapshot cannot be restored")]
     MissingQueueState { index: usize },
+}
+
+pub(super) fn validate_queue_progress(
+    status: VirtioDeviceStatus,
+    index: usize,
+    enabled: bool,
+    progress: Option<QueueState>,
+) -> Result<(), VirtioRestoreError> {
+    if status.driver_ok() && enabled && progress.is_none() {
+        return Err(VirtioRestoreError::MissingQueueState { index });
+    }
+    Ok(())
 }
 
 /// Validate that saved driver features are a subset of the current device
@@ -133,7 +147,7 @@ pub(crate) fn validate_restore<'a>(
         ));
     }
 
-    // Validate queue sizes.
+    let status = VirtioDeviceStatus::from(common.device_status);
     for (i, queue) in queues {
         let size = queue.size;
         if size > max_queue_size {
@@ -146,14 +160,8 @@ pub(crate) fn validate_restore<'a>(
                 .into(),
             ));
         }
-        if crate::spec::VirtioDeviceStatus::from(common.device_status).driver_ok()
-            && queue.enable
-            && queue.queue_state.is_none()
-        {
-            return Err(RestoreError::InvalidSavedState(
-                VirtioRestoreError::MissingQueueState { index: i }.into(),
-            ));
-        }
+        validate_queue_progress(status, i, queue.enable, queue.queue_state)
+            .map_err(|err| RestoreError::InvalidSavedState(err.into()))?;
     }
 
     Ok(())

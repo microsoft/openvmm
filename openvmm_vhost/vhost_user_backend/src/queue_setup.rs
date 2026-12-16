@@ -28,7 +28,7 @@ use virtio::queue::QueueState;
 use virtio::spec::VirtioDeviceFeatures;
 use vmcore::interrupt::Interrupt;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum VringState {
     /// Any addresses retained after GET_VRING_BASE are optional on remap.
     Stopped,
@@ -105,6 +105,19 @@ struct Kick {
     event: Event,
 }
 
+pub(super) struct PreviousKick {
+    kick: Option<Kick>,
+    state: VringState,
+    kicked: bool,
+}
+
+/// Keep the acknowledged event and any pending readiness registration alive
+/// until the device has accepted the replacement.
+pub(super) enum PreviousEvent {
+    Kick(PreviousKick),
+    Call(Option<Interrupt>),
+}
+
 impl QueueSetup {
     /// Create a new queue setup in the initial (inactive) state.
     pub fn new() -> Self {
@@ -123,8 +136,13 @@ impl QueueSetup {
     }
 
     /// Store the queue size (from SET_VRING_NUM).
-    pub fn set_num(&mut self, size: u16) {
+    pub fn set_num(&mut self, size: u16) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.active || self.size == Some(size),
+            "cannot change size of active queue"
+        );
         self.size = Some(size);
+        Ok(())
     }
 
     /// Validate SET_VRING_ADDR before replacing the previous configuration.
@@ -134,6 +152,17 @@ impl QueueSetup {
         memory: &VhostUserMemory,
         features: Option<VirtioDeviceFeatures>,
     ) -> anyhow::Result<()> {
+        // A frontend may replay the same layout with different logging metadata.
+        anyhow::ensure!(
+            !self.active
+                || self
+                    .addrs
+                    .is_some_and(|old| old.desc_user_addr == addr.desc_user_addr
+                        && old.avail_user_addr == addr.avail_user_addr
+                        && old.used_user_addr == addr.used_user_addr),
+            "cannot change addresses of active queue {}",
+            addr.index
+        );
         RingGpas::translate(&addr, memory, self.size.zip(features))?;
         self.addrs = Some(addr);
         if self.state == VringState::Stopped {
@@ -173,6 +202,35 @@ impl QueueSetup {
     pub fn set_kick(&mut self, event: Option<Event>) {
         self.kick = event.map(|event| Kick { ready: None, event });
         self.state = VringState::Started;
+    }
+
+    pub(super) fn replace_kick(
+        &mut self,
+        driver: &(impl Driver + ?Sized),
+        event: Event,
+    ) -> std::io::Result<PreviousEvent> {
+        let previous = PreviousEvent::Kick(PreviousKick {
+            kick: self.kick.take(),
+            state: self.state,
+            kicked: self.kicked,
+        });
+        self.set_kick(Some(event));
+        if let Err(err) = self.watch_kick(driver) {
+            self.restore_event(previous);
+            return Err(err);
+        }
+        Ok(previous)
+    }
+
+    pub(super) fn restore_event(&mut self, previous: PreviousEvent) {
+        match previous {
+            PreviousEvent::Kick(old) => {
+                self.kick = old.kick;
+                self.state = old.state;
+                self.kicked = old.kicked;
+            }
+            PreviousEvent::Call(call) => self.call = call,
+        }
     }
 
     /// Whether SET_VRING_KICK has started this vring without a later GET_VRING_BASE.
@@ -259,9 +317,9 @@ impl QueueSetup {
             && self.call.is_some()
     }
 
-    /// Store the call interrupt (from SET_VRING_CALL).
-    pub fn set_call(&mut self, interrupt: Interrupt) {
-        self.call = Some(interrupt);
+    /// Install the call interrupt and return the previous one, if configured.
+    pub fn set_call(&mut self, interrupt: Interrupt) -> Option<Interrupt> {
+        self.call.replace(interrupt)
     }
 
     /// Store the raw SET_VRING_BASE value.
@@ -387,7 +445,7 @@ mod tests {
         let mut q = QueueSetup::new();
         assert!(q.try_activate(&memory, features).is_err());
 
-        q.set_num(256);
+        q.set_num(256).unwrap();
         assert!(q.try_activate(&memory, features).is_err());
 
         q.set_addr(ring_addr(0, 0x1000), &memory, Some(features))
@@ -401,7 +459,7 @@ mod tests {
         let memory = test_mem();
         let features = VirtioDeviceFeatures::new();
         let mut q = QueueSetup::new();
-        q.set_num(256);
+        q.set_num(256).unwrap();
         q.set_addr(ring_addr(0, 0x1000), &memory, Some(features))
             .unwrap();
         q.set_kick(Some(Event::new()));
@@ -450,7 +508,7 @@ mod tests {
             ] {
                 let mut q = QueueSetup::new();
                 q.set_addr(addr, &memory, None).unwrap();
-                q.set_num(size);
+                q.set_num(size).unwrap();
                 let mut candidate = test_mem();
                 candidate.regions[0].size = 0x3000 + bytes;
                 q.validate_memory(&candidate, Some(features)).unwrap();
@@ -468,7 +526,7 @@ mod tests {
         let memory = test_mem();
         let features = VirtioDeviceFeatures::new();
         let mut q = QueueSetup::new();
-        q.set_num(128);
+        q.set_num(128).unwrap();
         q.set_addr(ring_addr(0, 0x1000), &memory, Some(features))
             .unwrap();
         q.set_kick(Some(Event::new()));
@@ -476,6 +534,33 @@ mod tests {
         assert!(q.try_activate(&memory, features).is_err());
         q.set_call(Interrupt::null());
         assert!(q.try_activate(&memory, features).is_ok());
+    }
+
+    #[pal_async::async_test]
+    async fn kick_rollback_preserves_pending_watcher(driver: pal_async::DefaultDriver) {
+        let mut q = QueueSetup::new();
+        let memory = test_mem();
+        q.set_num(8).unwrap();
+        q.set_addr(ring_addr(0, 0), &memory, Some(VirtioDeviceFeatures::new()))
+            .unwrap();
+        q.enabled = true;
+        q.set_call(Interrupt::null());
+        let old = Event::new();
+        q.replace_kick(&driver, old.clone()).unwrap();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(q.poll_start(&mut cx, false).is_pending());
+
+        let replacement = Event::new();
+        replacement.signal();
+        let previous = q.replace_kick(&driver, replacement).unwrap();
+        assert!(q.ready_after_kick());
+        q.restore_event(previous);
+        assert!(q.poll_start(&mut cx, false).is_pending());
+        old.signal();
+        std::future::poll_fn(|cx| q.poll_start(cx, false))
+            .await
+            .unwrap();
+        assert!(old.try_wait());
     }
 
     #[pal_async::async_test]
@@ -490,7 +575,7 @@ mod tests {
         let mem = memory.guest_memory.clone();
         let features = VirtioDeviceFeatures::new();
         let mut q = QueueSetup::new();
-        q.set_num(8);
+        q.set_num(8).unwrap();
         q.set_addr(ring_addr(0, 0), &memory, Some(features))
             .unwrap();
         q.enabled = true;
@@ -544,7 +629,7 @@ mod tests {
         let memory = test_mem();
         let features = VirtioDeviceFeatures::new();
         let mut q = QueueSetup::new();
-        q.set_num(256);
+        q.set_num(256).unwrap();
         q.set_addr(ring_addr(0, 0x1000), &memory, Some(features))
             .unwrap();
         q.set_kick(Some(Event::new()));
@@ -564,7 +649,7 @@ mod tests {
         let memory = test_mem();
         let features = VirtioDeviceFeatures::new();
         let mut q = QueueSetup::new();
-        q.set_num(64);
+        q.set_num(64).unwrap();
         q.set_addr(ring_addr(0, 0x1000), &memory, Some(features))
             .unwrap();
         q.set_kick(Some(Event::new()));

@@ -1430,6 +1430,28 @@ async fn disabling_unstarted_rx_keeps_tx_backend(driver: DefaultDriver) {
 }
 
 #[async_test]
+async fn rx_shutdown_requests_reset_when_tx_backend_recreation_fails(driver: DefaultDriver) {
+    for stop_rx in [false, true] {
+        let mut harness = TestHarness::new(&driver);
+        let control = RemoteDeviceControl::new(harness.control.clone());
+        let _backend = harness.enable_and_get_handle().await;
+        harness.fail_queue_creation.signal();
+        if stop_rx {
+            assert!(harness.device.stop_queue(0).await.is_some());
+        } else {
+            harness.device.set_queue_enabled(0, false).await.unwrap();
+        }
+        let request = mesh::CancelContext::new()
+            .with_timeout(Duration::from_secs(2))
+            .until_cancelled(poll_fn(|cx| control.poll_request(cx)))
+            .await
+            .expect("backend recreation failed without requesting reset");
+        assert!(matches!(request, DeviceControlRequest::NeedsReset));
+        harness.device.reset().await;
+    }
+}
+
+#[async_test]
 async fn rx_shutdown_retries_only_unaccepted_tx(driver: DefaultDriver) {
     for stop_rx in [false, true] {
         let mut harness = TestHarness::new(&driver);
