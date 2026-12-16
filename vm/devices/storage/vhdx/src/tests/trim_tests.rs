@@ -2,7 +2,8 @@
 // Licensed under the MIT License.
 
 use crate::AsyncFileExt;
-use crate::create::{self, CreateParams};
+use crate::create::CreateParams;
+use crate::create::{self};
 use crate::error::VhdxIoError;
 use crate::error::VhdxIoErrorInner;
 use crate::format;
@@ -12,7 +13,8 @@ use crate::io::ReadRange;
 use crate::io::WriteRange;
 use crate::open::VhdxFile;
 use crate::tests::support::InMemoryFile;
-use crate::trim::{TrimMode, TrimRequest};
+use crate::trim::TrimMode;
+use crate::trim::TrimRequest;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 

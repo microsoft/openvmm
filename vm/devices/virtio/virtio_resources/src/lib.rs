@@ -119,10 +119,10 @@ pub mod pmem {
 /// Memory hotplug over a capability resolved from the RAM owner.
 pub mod mem {
     use mesh::MeshPayload;
-    use vm_resource::{
-        Resource, ResourceId,
-        kind::{RamControlHandleKind, VirtioDeviceHandle},
-    };
+    use vm_resource::Resource;
+    use vm_resource::ResourceId;
+    use vm_resource::kind::RamControlHandleKind;
+    use vm_resource::kind::VirtioDeviceHandle;
 
     /// A dynamic RAM window with an initially zero host target.
     #[derive(MeshPayload)]

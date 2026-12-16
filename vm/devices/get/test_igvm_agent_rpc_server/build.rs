@@ -6,7 +6,9 @@
 use serde_json::Value;
 use std::env;
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 struct CrossConfig {

@@ -18,7 +18,9 @@ use crate::defs::VM_VERSION;
 use hvs_file::writer::HvsFileWriter;
 use memory_range::MemoryRange;
 use std::fmt::Write as _;
-use std::io::{self, Seek, Write};
+use std::io::Seek;
+use std::io::Write;
+use std::io::{self};
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
@@ -136,7 +138,10 @@ impl<W: Write + Seek> VmrsWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PartitionStateBuilder, ProcessorArch, VpState, X64VpState};
+    use crate::PartitionStateBuilder;
+    use crate::ProcessorArch;
+    use crate::VpState;
+    use crate::X64VpState;
     use hvdef::Vtl;
     use hvs_file::reader::HvsFileReader;
     use std::io::Cursor;

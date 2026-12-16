@@ -11,7 +11,10 @@ use crate::defs::*;
 use crate::struct_checksum;
 use core::mem::offset_of;
 use core::mem::size_of;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
+use std::io::{self};
 use zerocopy::IntoBytes;
 
 /// Zero buffer for writing alignment padding without allocating.

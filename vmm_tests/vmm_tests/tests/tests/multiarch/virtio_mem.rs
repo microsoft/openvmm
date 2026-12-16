@@ -2,13 +2,18 @@
 // Licensed under the MIT License.
 
 use anyhow::Context;
-use openvmm_defs::config::{NumaNode, VpAssignment};
-use pal_async::{DefaultDriver, timer::PolledTimer};
+use openvmm_defs::config::NumaNode;
+use openvmm_defs::config::VpAssignment;
+use pal_async::DefaultDriver;
+use pal_async::timer::PolledTimer;
+use petri::MemoryConfig;
+use petri::PetriVm;
+use petri::PetriVmBuilder;
 use petri::openvmm::OpenVmmPetriBackend;
 use petri::pipette::cmd;
-use petri::{MemoryConfig, PetriVm, PetriVmBuilder};
 use petri_artifacts_common::tags::MachineArch;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 use vm_resource::IntoResource;
 use vmm_test_macros::vmm_test_with;
 

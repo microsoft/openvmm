@@ -50,7 +50,8 @@ fn validate_queue_size(queue_index: u16, size: u16) -> io::Result<()> {
     Ok(())
 }
 
-pub use crate::control::{DeviceControlRequest, RemoteDeviceControl};
+pub use crate::control::DeviceControlRequest;
+pub use crate::control::RemoteDeviceControl;
 pub use mmio::VirtioMmioDevice;
 pub use pci::PciInterruptModel;
 pub use pci::VirtioPciDevice;
