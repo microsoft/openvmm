@@ -217,9 +217,12 @@ Both split and packed rings use this recovery policy.
 A vhost-user queue stop releases backend ownership before returning ring
 cursors. Stopping RX cancels prefetched buffers and rewinds the RX consumption
 cursor; stopping TX completes its pending descriptors without retransmission.
-This stronger stop is also used when replacing memory mappings. The backend
-acknowledges the update only after the active rings and their endpoint queues
-restart. If a ring fails to stop, the backend can reject the update only if
+This stronger stop is also used when replacing memory mappings. Before
+stopping any ring, the backend checks that the new table maps all configured
+ring addresses, including those waiting for a first kick. Each ring uses the
+new translation when it starts. The backend acknowledges the update only
+after the active rings and their endpoint queues restart.
+If a ring fails to stop, the backend can reject the update only if
 the stopped rings restart on the old mappings. If restart fails on either
 table, the backend tears down the device before closing the connection.
 Ordinary internal pause must not be used as a substitute for vhost-user

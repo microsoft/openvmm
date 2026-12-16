@@ -21,7 +21,7 @@ pub use vhost_user_protocol::protocol;
 /// Re-export socket types from the shared crate.
 pub use vhost_user_protocol::socket;
 
-use crate::memory::MemoryRegionInfo;
+use crate::memory::VhostUserMemory;
 use crate::memory::build_guest_memory;
 use crate::protocol::*;
 use crate::queue_setup::QueueSetup;
@@ -29,7 +29,6 @@ use crate::socket::SocketError;
 use crate::socket::VhostUserSocket;
 use anyhow::Context as _;
 use futures::FutureExt;
-use guestmem::GuestMemory;
 use pal_async::driver::SpawnDriver;
 use pal_async::socket::PolledSocket;
 use pal_event::Event;
@@ -60,10 +59,8 @@ use zerocopy::IntoBytes;
 pub struct VhostUserDeviceServer {
     device: Box<dyn DynVirtioDevice>,
     control: RemoteDeviceControl,
-    /// The guest memory passed to the device on queue start.
-    guest_memory: GuestMemory,
-    /// Region metadata for VA→GPA translation of vring addresses.
-    region_info: Vec<MemoryRegionInfo>,
+    /// The backing and address translations used together at queue start.
+    memory: VhostUserMemory,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -92,8 +89,7 @@ impl VhostUserDeviceServer {
         Ok(Self {
             device,
             control: RemoteDeviceControl::new(control),
-            guest_memory: GuestMemory::empty(),
-            region_info: Vec::new(),
+            memory: build_guest_memory(Vec::new())?,
         })
     }
 
@@ -427,13 +423,7 @@ impl VhostUserDeviceServer {
                     "SET_VRING_ADDR",
                 );
                 if let Some(q) = state.queues.get_mut(idx) {
-                    let desc_gpa = memory::va_to_gpa(&self.region_info, msg.desc_user_addr)
-                        .context("SET_VRING_ADDR desc")?;
-                    let avail_gpa = memory::va_to_gpa(&self.region_info, msg.avail_user_addr)
-                        .context("SET_VRING_ADDR avail")?;
-                    let used_gpa = memory::va_to_gpa(&self.region_info, msg.used_user_addr)
-                        .context("SET_VRING_ADDR used")?;
-                    q.set_addr(desc_gpa, avail_gpa, used_gpa);
+                    q.set_addr(msg, &self.memory)?;
                 } else {
                     tracelimit::warn_ratelimited!(idx, "SET_VRING_ADDR: invalid queue index");
                 }
@@ -604,7 +594,7 @@ impl VhostUserDeviceServer {
             .context("queue start before successful SET_FEATURES")?;
         let q = &mut state.queues[idx];
         let (resources, base) = q
-            .try_activate(self.guest_memory.clone())
+            .try_activate(&self.memory)
             .context("queue kicked before configuration completed")?;
         let progress = if let Some(saved) = q.saved_state() {
             saved
@@ -612,7 +602,8 @@ impl VhostUserDeviceServer {
             let used_index = if features.ring_packed() {
                 (base >> 16) as u16
             } else {
-                self.guest_memory
+                resources
+                    .guest_memory
                     .read_plain::<virtio::spec::u16_le>(
                         resources
                             .params
@@ -708,8 +699,14 @@ impl VhostUserDeviceServer {
             regions.push((region, fd));
         }
 
-        // Build the new GuestMemory first (non-destructive).
+        // Validate even rings still waiting for their first kick. A rejected
+        // table must leave the old mappings and all running queues intact.
         let new_memory = build_guest_memory(regions)?;
+        for (idx, queue) in state.queues.iter().enumerate() {
+            queue
+                .validate_memory(&new_memory)
+                .with_context(|| format!("SET_MEM_TABLE: translating queue {idx}"))?;
+        }
 
         let mut stopped = Vec::new();
         let mut stop_result = Ok(());
@@ -727,8 +724,7 @@ impl VhostUserDeviceServer {
         // Do not change mappings while a queue may still own the old memory.
         // In that case restart already-stopped siblings against the old table.
         if stop_result.is_ok() {
-            self.guest_memory = new_memory.guest_memory;
-            self.region_info = new_memory.regions;
+            self.memory = new_memory;
         }
         for idx in stopped {
             if let Err(err) = self.start_configured_queue(state, idx, true).await {
@@ -1473,6 +1469,31 @@ mod tests {
         .await;
     }
 
+    pub(super) fn ring_addr(index: u32, base: u64) -> VhostUserVringAddr {
+        VhostUserVringAddr {
+            index,
+            flags: 0,
+            desc_user_addr: base,
+            avail_user_addr: base + 0x1000,
+            used_user_addr: base + 0x2000,
+            log_guest_addr: 0,
+        }
+    }
+
+    async fn configure_ring_addr(frontend: &VhostUserSocket, index: u32) {
+        let base = 0x1000_0000 + u64::from(index) * 0x4000;
+        assert_eq!(
+            request_ack(
+                frontend,
+                VhostUserRequestCode::SET_VRING_ADDR,
+                ring_addr(index, base).as_bytes(),
+                &[] as &[OwnedFd],
+            )
+            .await,
+            0
+        );
+    }
+
     /// Set up a queue with a pending kick so activation finishes during enable.
     async fn setup_and_enable_queue(frontend: &VhostUserSocket, index: u32) {
         // SET_VRING_NUM
@@ -1487,18 +1508,10 @@ mod tests {
 
         // SET_VRING_ADDR — addresses within our mapped region (GPA 0, size 1MB).
         let base = 0x1000_0000 + u64::from(index) * 0x4000;
-        let vring_addr = VhostUserVringAddr {
-            index,
-            flags: 0,
-            desc_user_addr: base,
-            avail_user_addr: base + 0x1000,
-            used_user_addr: base + 0x2000,
-            log_guest_addr: 0,
-        };
         send_msg(
             frontend,
             VhostUserRequestCode::SET_VRING_ADDR,
-            vring_addr.as_bytes(),
+            ring_addr(index, base).as_bytes(),
             &[] as &[OwnedFd],
         )
         .await;
@@ -1653,38 +1666,21 @@ mod tests {
                 send_mem_table(&frontend, 0x10000).await;
                 setup_and_enable_queue(&frontend, 0).await;
                 if need_reply {
-                    // A missing stop cursor must also reject a remap, not
-                    // restart the queue at a fabricated (0, 0).
+                    // The new table covers queue 0, but a missing stop cursor
+                    // must reject the remap rather than restart at (0, 0).
                     assert_ne!(
                         request_ack(
                             &frontend,
                             VhostUserRequestCode::SET_MEM_TABLE,
-                            &mem_table_payload(0, 0x10000, 0x2000_0000),
-                            &[make_memfd(0x10000)]
+                            &mem_table_payload(0, 0x4000, 0x1000_0000),
+                            &[make_memfd(0x4000)]
                         )
                         .await,
                         0
                     );
                     // This rejection preceded the swap: the old address table
                     // must still work on the same connection.
-                    let addr = VhostUserVringAddr {
-                        index: 1,
-                        flags: 0,
-                        desc_user_addr: 0x1000_4000,
-                        avail_user_addr: 0x1000_5000,
-                        used_user_addr: 0x1000_6000,
-                        log_guest_addr: 0,
-                    };
-                    assert_eq!(
-                        request_ack(
-                            &frontend,
-                            VhostUserRequestCode::SET_VRING_ADDR,
-                            addr.as_bytes(),
-                            &[] as &[OwnedFd]
-                        )
-                        .await,
-                        0
-                    );
+                    configure_ring_addr(&frontend, 1).await;
                 }
                 let req = VhostUserVringState { index: 0, num: 0 };
                 frontend
@@ -1767,6 +1763,12 @@ mod tests {
                         initial_state, self.inner.stop_state[idx as usize],
                         "restart lost the stopped cursor"
                     );
+                    let params = resources.params;
+                    assert_eq!(
+                        (params.desc_addr, params.avail_addr, params.used_addr),
+                        (0x4000, 0x5000, 0x6000),
+                        "restart used stale ring addresses"
+                    );
                 }
                 self.log.lock().push("start");
                 self.started.signal();
@@ -1833,10 +1835,15 @@ mod tests {
             )
             .await;
 
-            // 3. Send another SET_MEM_TABLE while queue 0 is active.
-            //    This simulates a runtime memory update (e.g., hotplug/balloon).
-            //    The backend must stop and restart the queue — not leave it dead.
-            send_mem_table(&frontend, 0x10_0000).await;
+            // Keep the old GPAs mapped, but move all three ring addresses
+            // forward by 0x4000 in guest memory without another SET_VRING_ADDR.
+            send_msg(
+                &frontend,
+                VhostUserRequestCode::SET_MEM_TABLE,
+                &mem_table_payload(0, 0x10_0000, 0x1000_0000 - 0x4000),
+                &[make_memfd(0x10_0000)],
+            )
+            .await;
 
             // Sync barrier: GET_FEATURES requires a reply, so receiving
             // the reply guarantees the backend has processed SET_MEM_TABLE.
@@ -1856,6 +1863,45 @@ mod tests {
             &log[..],
             &["accept", "start", "stop", "start", "stop", "stop", "reset"]
         );
+    }
+
+    #[async_test]
+    async fn remap_rejects_unmapped_ring_before_stopping_queues(driver: DefaultDriver) {
+        let (a, b) = socket_pair();
+        let frontend = VhostUserSocket::new(PolledSocket::new(&driver, a).unwrap());
+        let backend = VhostUserSocket::new(PolledSocket::new(&driver, b).unwrap());
+        let mut device = MockDevice::new();
+        // Any attempt to stop and restart queue 0 would break the connection.
+        device.reject_restart = Some(0);
+        let server =
+            VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new()).unwrap();
+        let client = async {
+            do_handshake_with(
+                &frontend,
+                VhostUserProtocolFeatures::new().with_reply_ack(true),
+            )
+            .await;
+            send_mem_table(&frontend, 0x10000).await;
+            setup_and_enable_queue(&frontend, 0).await;
+            // Queue 1 is configured but has not been kicked yet.
+            configure_ring_addr(&frontend, 1).await;
+            // Only the used ring falls outside the replacement table.
+            assert_ne!(
+                request_ack(
+                    &frontend,
+                    VhostUserRequestCode::SET_MEM_TABLE,
+                    &mem_table_payload(0, 0x6000, 0x1000_0000),
+                    &[make_memfd(0x6000)],
+                )
+                .await,
+                0
+            );
+            // The original table must still resolve all three addresses.
+            configure_ring_addr(&frontend, 1).await;
+            drop(frontend);
+        };
+        let (result, ()) = futures::join!(server.serve_connection(&driver, backend), client);
+        result.unwrap();
     }
 
     #[async_test]

@@ -8,7 +8,10 @@
 //! state and produces `QueueResources` + `QueueState` when all required fields
 //! are present.
 
-use guestmem::GuestMemory;
+use crate::memory::VhostUserMemory;
+use crate::memory::va_to_gpa;
+use crate::protocol::VhostUserVringAddr;
+use anyhow::Context as _;
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use pal_async::driver::Driver;
@@ -27,8 +30,8 @@ use vmcore::interrupt::Interrupt;
 pub struct QueueSetup {
     /// Queue size from SET_VRING_NUM.
     size: Option<u16>,
-    /// Ring addresses from SET_VRING_ADDR (as GPAs).
-    addrs: Option<QueueAddrs>,
+    /// Frontend addresses remain valid across changes in VA-to-GPA translation.
+    addrs: Option<VhostUserVringAddr>,
     /// Kick eventfd from SET_VRING_KICK.
     kick: Option<Kick>,
     /// `None` until SET_VRING_CALL; explicit NOFD installs a null interrupt.
@@ -52,10 +55,23 @@ pub struct QueueSetup {
     saved_state: Option<QueueState>,
 }
 
-struct QueueAddrs {
+struct RingGpas {
     desc_addr: u64,
     avail_addr: u64,
     used_addr: u64,
+}
+
+impl RingGpas {
+    fn translate(addr: &VhostUserVringAddr, memory: &VhostUserMemory) -> anyhow::Result<Self> {
+        Ok(Self {
+            desc_addr: va_to_gpa(&memory.regions, addr.desc_user_addr)
+                .context("SET_VRING_ADDR desc")?,
+            avail_addr: va_to_gpa(&memory.regions, addr.avail_user_addr)
+                .context("SET_VRING_ADDR avail")?,
+            used_addr: va_to_gpa(&memory.regions, addr.used_user_addr)
+                .context("SET_VRING_ADDR used")?,
+        })
+    }
 }
 
 struct Kick {
@@ -86,13 +102,22 @@ impl QueueSetup {
         self.size = Some(size);
     }
 
-    /// Store the ring addresses as GPAs (from SET_VRING_ADDR, after VA→GPA translation).
-    pub fn set_addr(&mut self, desc: u64, avail: u64, used: u64) {
-        self.addrs = Some(QueueAddrs {
-            desc_addr: desc,
-            avail_addr: avail,
-            used_addr: used,
-        });
+    /// Validate SET_VRING_ADDR before replacing the previous configuration.
+    pub fn set_addr(
+        &mut self,
+        addr: VhostUserVringAddr,
+        memory: &VhostUserMemory,
+    ) -> anyhow::Result<()> {
+        RingGpas::translate(&addr, memory)?;
+        self.addrs = Some(addr);
+        Ok(())
+    }
+
+    pub(super) fn validate_memory(&self, memory: &VhostUserMemory) -> anyhow::Result<()> {
+        if let Some(addr) = &self.addrs {
+            RingGpas::translate(addr, memory)?;
+        }
+        Ok(())
     }
 
     /// Start the vring and store its optional kick eventfd (from SET_VRING_KICK).
@@ -240,18 +265,17 @@ impl QueueSetup {
 
     /// Try to build `QueueResources` for activation.
     ///
-    /// Returns `Some((resources, raw_base))` if size, addrs, kick, and call are all set.
-    ///
     /// The caller must split `raw_base` into `QueueState` based on the
     /// negotiated features (split vs packed ring).
     ///
-    /// Kick and call are cloned (not consumed), so the queue can be
-    /// reactivated later with new `GuestMemory` (e.g., after SET_MEM_TABLE).
-    pub fn try_activate(&mut self, guest_memory: GuestMemory) -> Option<(QueueResources, u32)> {
-        let size = self.size?;
-        let addrs = self.addrs.as_ref()?;
-        let kick = self.kick.as_ref()?.event.clone();
-        let notify = self.call.clone()?;
+    /// Resolve the ring addresses against the same table that backs the worker.
+    /// SET_MEM_TABLE may have changed the GPAs since SET_VRING_ADDR.
+    pub fn try_activate(&self, memory: &VhostUserMemory) -> anyhow::Result<(QueueResources, u32)> {
+        let size = self.size.context("missing SET_VRING_NUM")?;
+        let addr = self.addrs.as_ref().context("missing SET_VRING_ADDR")?;
+        let addrs = RingGpas::translate(addr, memory)?;
+        let kick = self.kick.as_ref().context("missing SET_VRING_KICK")?;
+        let notify = self.call.clone().context("missing SET_VRING_CALL")?;
 
         let resources = QueueResources {
             params: QueueParams {
@@ -262,11 +286,11 @@ impl QueueSetup {
                 used_addr: addrs.used_addr,
             },
             notify,
-            event: kick,
-            guest_memory,
+            event: kick.event.clone(),
+            guest_memory: memory.guest_memory.clone(),
         };
 
-        Some((resources, self.base))
+        Ok((resources, self.base))
     }
 
     /// Reset all state for this queue.
@@ -287,35 +311,47 @@ impl QueueSetup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::MemoryRegionInfo;
+    use crate::tests::ring_addr;
+    use guestmem::GuestMemory;
     use test_with_tracing::test;
 
-    fn test_mem() -> GuestMemory {
-        GuestMemory::allocate(4096)
+    fn test_mem() -> VhostUserMemory {
+        VhostUserMemory {
+            guest_memory: GuestMemory::allocate(0x4000),
+            regions: vec![MemoryRegionInfo {
+                guest_phys_addr: 0,
+                size: 0x4000,
+                userspace_addr: 0,
+            }],
+        }
     }
 
     #[test]
-    fn incomplete_queue_returns_none() {
+    fn incomplete_queue_cannot_activate() {
+        let memory = test_mem();
         let mut q = QueueSetup::new();
-        assert!(q.try_activate(test_mem()).is_none());
+        assert!(q.try_activate(&memory).is_err());
 
         q.set_num(256);
-        assert!(q.try_activate(test_mem()).is_none());
+        assert!(q.try_activate(&memory).is_err());
 
-        q.set_addr(0x1000, 0x2000, 0x3000);
+        q.set_addr(ring_addr(0, 0x1000), &memory).unwrap();
         // Still missing kick.
-        assert!(q.try_activate(test_mem()).is_none());
+        assert!(q.try_activate(&memory).is_err());
     }
 
     #[test]
     fn complete_queue_activates() {
+        let memory = test_mem();
         let mut q = QueueSetup::new();
         q.set_num(256);
-        q.set_addr(0x1000, 0x2000, 0x3000);
+        q.set_addr(ring_addr(0, 0x1000), &memory).unwrap();
         q.set_kick(Some(Event::new()));
         q.set_call(Interrupt::from_event(Event::new()));
         q.set_base(42);
 
-        let (resources, raw_base) = q.try_activate(test_mem()).unwrap();
+        let (resources, raw_base) = q.try_activate(&memory).unwrap();
         assert_eq!(resources.params.size, 256);
         assert_eq!(resources.params.desc_addr, 0x1000);
         assert_eq!(resources.params.avail_addr, 0x2000);
@@ -326,14 +362,15 @@ mod tests {
 
     #[test]
     fn activation_distinguishes_missing_call_from_explicit_nofd() {
+        let memory = test_mem();
         let mut q = QueueSetup::new();
         q.set_num(128);
-        q.set_addr(0x1000, 0x2000, 0x3000);
+        q.set_addr(ring_addr(0, 0x1000), &memory).unwrap();
         q.set_kick(Some(Event::new()));
 
-        assert!(q.try_activate(test_mem()).is_none());
+        assert!(q.try_activate(&memory).is_err());
         q.set_call(Interrupt::null());
-        assert!(q.try_activate(test_mem()).is_some());
+        assert!(q.try_activate(&memory).is_ok());
     }
 
     #[pal_async::async_test]
@@ -345,10 +382,11 @@ mod tests {
         use virtio::spec::queue::DescriptorFlags;
         use virtio::test_helpers::{make_available, read_used, write_descriptor};
 
-        let mem = GuestMemory::allocate(0x4000);
+        let memory = test_mem();
+        let mem = memory.guest_memory.clone();
         let mut q = QueueSetup::new();
         q.set_num(8);
-        q.set_addr(0, 0x1000, 0x2000);
+        q.set_addr(ring_addr(0, 0), &memory).unwrap();
         q.enabled = true;
         write_descriptor(&mem, 0, 3, 0x3000, 16, DescriptorFlags::new(), 0);
         make_available(&mem, 0x1000, 8, 3, &mut 0);
@@ -376,7 +414,7 @@ mod tests {
         q.set_call(Interrupt::from_event(call.clone()));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(matches!(q.poll_start(&mut cx, false), Poll::Ready(Ok(()))));
-        let (resources, _) = q.try_activate(mem.clone()).unwrap();
+        let (resources, _) = q.try_activate(&memory).unwrap();
         let mut queue = VirtioQueue::new(
             VirtioDeviceFeatures::new(),
             resources.params,
@@ -397,9 +435,10 @@ mod tests {
 
     #[test]
     fn reset_clears_state() {
+        let memory = test_mem();
         let mut q = QueueSetup::new();
         q.set_num(256);
-        q.set_addr(0x1000, 0x2000, 0x3000);
+        q.set_addr(ring_addr(0, 0x1000), &memory).unwrap();
         q.set_kick(Some(Event::new()));
         q.set_base(10);
         q.set_active();
@@ -409,21 +448,22 @@ mod tests {
         q.reset();
         assert!(!q.is_active());
         assert!(!q.is_started());
-        assert!(q.try_activate(test_mem()).is_none());
+        assert!(q.try_activate(&memory).is_err());
     }
 
     #[test]
     fn try_activate_retains_kick_and_call() {
+        let memory = test_mem();
         let mut q = QueueSetup::new();
         q.set_num(64);
-        q.set_addr(0x1000, 0x2000, 0x3000);
+        q.set_addr(ring_addr(0, 0x1000), &memory).unwrap();
         q.set_kick(Some(Event::new()));
         q.set_call(Interrupt::from_event(Event::new()));
 
         // First activation succeeds.
-        assert!(q.try_activate(test_mem()).is_some());
+        assert!(q.try_activate(&memory).is_ok());
         // Second activation also succeeds — kick/call are cloned, not consumed.
-        assert!(q.try_activate(test_mem()).is_some());
+        assert!(q.try_activate(&memory).is_ok());
     }
 
     #[test]
