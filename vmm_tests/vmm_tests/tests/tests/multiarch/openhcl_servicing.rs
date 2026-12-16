@@ -1811,10 +1811,6 @@ async fn create_keepalive_test_config_custom(
                 .build(),
         )
         .with_custom_vtl2_settings(move |v| {
-            if v.fixed.is_none() {
-                v.fixed = Some(Default::default());
-            }
-
             // Configure SCSI so there are as many total channels as vCPUs to
             // allow IO on all CPUs. The scsi_sub_channels counts beyond the first
             // channel which is always present. so vp_count - 1 yields a total
@@ -1823,7 +1819,7 @@ async fn create_keepalive_test_config_custom(
                 vp_count >= 1,
                 "vp_count must be at least 1 when configuring SCSI sub-channels"
             );
-            v.fixed.as_mut().unwrap().scsi_sub_channels = Some(vp_count - 1);
+            v.fixed.get_or_insert_default().scsi_sub_channels = Some(vp_count - 1);
         })
         .run()
         .await

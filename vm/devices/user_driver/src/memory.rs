@@ -76,7 +76,7 @@ unsafe impl MappedDmaTarget for RestrictedView {
 
     fn pfns(&self) -> &[u64] {
         let start = self.offset / PAGE_SIZE;
-        let count = (self.base() as usize % PAGE_SIZE + self.len + 0xfff) / PAGE_SIZE;
+        let count = (self.base().addr() % PAGE_SIZE + self.len + 0xfff) / PAGE_SIZE;
         let pages = self.mem.pfns();
         &pages[start..][..count]
     }
@@ -204,6 +204,6 @@ impl MemoryBlock {
     /// Returns the offset of the beginning of the buffer in the first page
     /// returned by [`Self::pfns`].
     pub fn offset_in_page(&self) -> u32 {
-        self.base as u32 % PAGE_SIZE as u32
+        self.base.addr() as u32 % PAGE_SIZE as u32
     }
 }

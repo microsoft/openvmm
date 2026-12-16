@@ -70,6 +70,6 @@ impl AsyncResolveResource<PciDeviceHandleKind, GdmaDeviceHandle> for GdmaDeviceR
             vports,
             input.register_mmio,
         );
-        Ok(device.into())
+        Ok(ResolvedPciDevice::from(device).with_forced_removal())
     }
 }

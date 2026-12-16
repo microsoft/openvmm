@@ -12,16 +12,8 @@ use mesh_worker::WorkerId;
 use vm_resource::Resource;
 use vmm_core_defs::HaltReason;
 
-cfg_select! {
-    unix => {
-        /// File descriptor (Unix) or handle (Windows) for file-backed guest RAM.
-        pub type SharedMemoryFd = std::os::fd::OwnedFd;
-    }
-    windows => {
-        /// File descriptor (Unix) or handle (Windows) for file-backed guest RAM.
-        pub type SharedMemoryFd = std::os::windows::io::OwnedHandle;
-    }
-}
+/// File descriptor (Unix) or section handle (Windows) for file-backed guest RAM.
+pub type SharedMemoryFd = sparse_mmap::Mappable;
 
 pub const VM_WORKER: WorkerId<VmWorkerParameters> = WorkerId::new("VmWorker");
 

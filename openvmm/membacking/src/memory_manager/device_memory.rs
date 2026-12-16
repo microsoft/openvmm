@@ -250,7 +250,7 @@ mod tests {
     #[async_test]
     async fn rejected_device_mapping_changes_preserve_existing_ranges(spawn: impl Spawn) {
         let mapping_manager = MappingManager::new_without_primary(&spawn, 0x10000, None);
-        let region_manager = RegionManager::new(&spawn, mapping_manager.client().clone());
+        let region_manager = RegionManager::new(&spawn, mapping_manager.client().clone(), None);
         let region = DeviceMemoryRegion {
             len: 0x4000,
             debug_name: "test-device".into(),

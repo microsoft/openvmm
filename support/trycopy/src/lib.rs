@@ -495,12 +495,12 @@ impl MemoryError {
     fn from_last_failure(src: Option<*const u8>, dest: *mut u8, len: usize) -> Self {
         let failure = LAST_ACCESS_FAILURE.get();
         let access = failure.access;
-        let locate = |address: *mut u8, is_write: Option<bool>| {
+        let locate = |address: usize, is_write: Option<bool>| {
             let source_offset = src.and_then(|src| {
-                let offset = address.addr().wrapping_sub(src.addr());
+                let offset = address.wrapping_sub(src.addr());
                 (offset < len).then_some((offset, false))
             });
-            let offset = address.addr().wrapping_sub(dest.addr());
+            let offset = address.wrapping_sub(dest.addr());
             let dest_offset = (offset < len).then_some((offset, true));
             if is_write == Some(false) {
                 source_offset.or(dest_offset)
@@ -509,10 +509,11 @@ impl MemoryError {
             }
         };
         let reported_address_is_valid = !failure.address.is_null()
-            && (failure.address.addr().wrapping_sub(access.address.addr()) < access.width
-                || matches!(access.kind, AccessKind::Copy) && failure.address == access.copy_dest);
+            && (failure.address.addr().wrapping_sub(access.address) < access.width
+                || matches!(access.kind, AccessKind::Copy)
+                    && failure.address.addr() == access.copy_dest);
         let (offset, is_write) = if let Some(position) = reported_address_is_valid
-            .then(|| locate(failure.address, failure.is_write))
+            .then(|| locate(failure.address.addr(), failure.is_write))
             .flatten()
         {
             position
@@ -527,7 +528,7 @@ impl MemoryError {
             };
             locate(address, direction).unwrap_or_else(|| {
                 panic!(
-                    "invalid recovered address: {:p} src: {src:?} dest: {dest:p} len: {len:#x}",
+                    "invalid recovered address: {:#x} src: {src:?} dest: {dest:p} len: {len:#x}",
                     address
                 )
             })
@@ -585,10 +586,10 @@ impl AccessFailure {
             address: std::ptr::null_mut(),
             is_write: None,
             access: FaultingAccess {
-                address: std::ptr::null_mut(),
+                address: 0,
                 width: 1,
                 kind: AccessKind::Read,
-                copy_dest: std::ptr::null_mut(),
+                copy_dest: 0,
             },
             #[cfg(unix)]
             si_signo: 0,
@@ -613,10 +614,12 @@ enum AccessKind {
 
 #[derive(Copy, Clone)]
 struct FaultingAccess {
-    address: *mut u8,
+    /// Reconstructed operand address. Only compared, never dereferenced.
+    address: usize,
     width: usize,
     kind: AccessKind,
-    copy_dest: *mut u8,
+    /// Destination address for copies. Only compared, never dereferenced.
+    copy_dest: usize,
 }
 
 thread_local! {
@@ -963,14 +966,13 @@ fn recover(context: &mut Context, mut failure: AccessFailure) -> bool {
             failure.access = FaultingAccess {
                 address: get_context_register(context, r.base)
                     .wrapping_add(get_context_register(context, r.index))
-                    .wrapping_add_signed(r.displacement as isize)
-                    as *mut u8,
+                    .wrapping_add_signed(r.displacement as isize),
                 width: r.width as usize,
                 kind,
                 copy_dest: if matches!(kind, AccessKind::Copy) {
-                    get_context_register(context, r.value) as *mut u8
+                    get_context_register(context, r.value)
                 } else {
-                    std::ptr::null_mut()
+                    0
                 },
             };
             failure.is_write = match kind {
@@ -1165,6 +1167,13 @@ mod tests {
             "{error:?}, width={width}, inaccessible_offset={inaccessible_offset}"
         );
     }
+
+    /// An address in the first page, which is never mapped.
+    const UNMAPPED: *mut u8 = std::ptr::without_provenance_mut(0x100);
+
+    /// Noncanonical with either 48- or 57-bit linear addresses.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const NONCANONICAL: *mut u8 = std::ptr::without_provenance_mut(0x0100_0000_0000_0000);
 
     struct GuardedMapping {
         ptr: *mut u8,
@@ -1492,9 +1501,9 @@ mod tests {
     #[test]
     fn test_general_protection_fault_recovers_operand() {
         initialize_try_copy();
-        // Noncanonical with either 48- or 57-bit linear addresses. These
-        // low-level routines use it only as an assembly memory operand.
-        let address = 0x0100_0000_0000_0000usize as *mut u64;
+        // These low-level routines use the noncanonical address only as an
+        // assembly memory operand.
+        let address = NONCANONICAL.cast::<u64>();
         unsafe {
             for width in [1, 2, 4, 8] {
                 match width {
@@ -1508,7 +1517,7 @@ mod tests {
                 let failure = LAST_ACCESS_FAILURE.get();
                 assert_eq!(failure.trapno, 13);
                 assert!(failure.address.is_null());
-                assert_eq!(failure.access.address, address.cast());
+                assert_eq!(failure.access.address, address.addr());
                 let error = super::MemoryError::from_last_failure(
                     Some(address.cast()),
                     std::ptr::null_mut(),
@@ -1521,7 +1530,7 @@ mod tests {
             try_write64(address, 0x0123456789abcdef).unwrap_err();
             let failure = LAST_ACCESS_FAILURE.get();
             assert_eq!(failure.trapno, 13);
-            assert_eq!(failure.access.address, address.cast());
+            assert_eq!(failure.access.address, address.addr());
             let error = super::MemoryError::from_last_failure(None, address.cast(), 8);
             assert_eq!(error.offset(), 0);
             assert!(error.is_write);
@@ -1712,9 +1721,9 @@ mod tests {
         let dest_addr = std::ptr::from_mut(&mut dest);
         let src = 0x5555_5555_5555_5555u64;
         let src_addr = std::ptr::from_ref(&src).cast::<()>();
-        let bad_addr_mut = 0x100 as *mut (); // Within 0..0x1000
+        let bad_addr_mut = UNMAPPED.cast::<()>();
         let bad_addr = bad_addr_mut.cast_const();
-        let nonsense_addr = !0u64 as *mut ();
+        let nonsense_addr = std::ptr::dangling_mut::<()>();
         let expected = if size != Size::Bit64 {
             dest.wrapping_shl(size as u32) | src.wrapping_shr(64 - (size as u32))
         } else {
@@ -1913,7 +1922,7 @@ mod tests {
                     .unwrap(),
                 2
             );
-            try_compare_exchange(0x1000 as *mut u8, 0, 2).unwrap_err();
+            try_compare_exchange(UNMAPPED, 0, 2).unwrap_err();
         }
     }
 }

@@ -1225,12 +1225,6 @@ open_enum! {
     }
 }
 
-impl Default for HvMessageType {
-    fn default() -> Self {
-        HvMessageType::HvMessageTypeNone
-    }
-}
-
 pub const HV_SYNIC_INTERCEPTION_SINT_INDEX: u8 = 0;
 
 pub const NUM_SINTS: usize = 16;
@@ -1267,10 +1261,7 @@ pub struct HvMessage {
 
 impl Default for HvMessage {
     fn default() -> Self {
-        Self {
-            header: FromZeros::new_zeroed(),
-            payload_buffer: [0; 240],
-        }
+        Self::new_zeroed()
     }
 }
 

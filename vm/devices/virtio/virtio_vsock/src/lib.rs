@@ -134,18 +134,12 @@ impl VirtioDevice for VirtioVsockDevice {
         }
     }
 
-    async fn read_registers_u32(&mut self, offset: u16) -> u32 {
-        // Device config: guest_cid is a 64-bit LE value.
+    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
         let config = VsockConfig {
             guest_cid: self.guest_cid.to_le(),
         };
-        let bytes = config.as_bytes();
-        let offset = offset as usize;
-        if offset + 4 <= bytes.len() {
-            u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-        } else {
-            0
-        }
+        virtio::read_config_bytes(config.as_bytes(), offset, dst);
+        virtio::ConfigRevision::FIXED
     }
 
     async fn write_registers_u32(&mut self, offset: u16, val: u32) {

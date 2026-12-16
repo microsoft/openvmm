@@ -25,6 +25,7 @@ use vmcore::vmtime::VmTimeAccess;
 #[rustfmt::skip]
 #[derive(Inspect)]
 #[bitfield(u8)]
+#[derive(PartialEq, Eq)]
 struct ControlWord {
     #[bits(1)] bcd: bool,
     #[inspect(with = "|x| Mode::from(*x)")]
@@ -34,14 +35,6 @@ struct ControlWord {
     #[inspect(skip)] // Ignore `select` since it's not part of the persistent state.
     #[bits(2)] select: u8,
 }
-
-impl PartialEq for ControlWord {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl Eq for ControlWord {}
 
 #[rustfmt::skip]
 #[bitfield(u8)]

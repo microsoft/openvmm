@@ -64,9 +64,11 @@ pub enum AcceptGpaStatus {
     Retry,
 }
 
-#[expect(dead_code)] // Printed via Debug in the error case.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum AcceptGpaError {
+    #[error(
+        "memory security violation: error code {error_code:#x}, carry flag {carry_flag}, page number {page_number:#x}, large page {large_page}, validate {validate}"
+    )]
     MemorySecurityViolation {
         error_code: u32,
         carry_flag: u32,
@@ -74,6 +76,7 @@ pub enum AcceptGpaError {
         large_page: bool,
         validate: bool,
     },
+    #[error("unknown memory acceptance error")]
     Unknown,
 }
 
@@ -535,9 +538,9 @@ impl Ghcb {
 impl Ghcb {
     pub fn initialize() {
         // Make sure page alignment.
-        assert_eq!((PAGE_TABLE.get() as u64) & (X64_PAGE_SIZE - 1), 0);
-        assert_eq!((PD_TABLE.get() as u64) & (X64_PAGE_SIZE - 1), 0);
-        assert_eq!((PDP_TABLE.get() as u64) & (X64_PAGE_SIZE - 1), 0);
+        assert_eq!(PAGE_TABLE.get().addr() as u64 & (X64_PAGE_SIZE - 1), 0);
+        assert_eq!(PD_TABLE.get().addr() as u64 & (X64_PAGE_SIZE - 1), 0);
+        assert_eq!(PDP_TABLE.get().addr() as u64 & (X64_PAGE_SIZE - 1), 0);
 
         // Map the GHCB page in the guest as non-confidential.
 

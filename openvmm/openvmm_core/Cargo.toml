@@ -67,7 +67,6 @@ firmware_uefi_resources.workspace = true
 framebuffer.workspace = true
 generation_id.workspace = true
 get_resources.workspace = true
-gdma_resources.workspace = true
 ide.workspace = true
 floppy.workspace = true
 input_core.workspace = true

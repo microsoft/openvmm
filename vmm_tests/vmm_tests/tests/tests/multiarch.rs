@@ -71,6 +71,9 @@ mod tpm;
 mod tpm138;
 /// Tests that explicitly force owned virtio I/O staging.
 mod virtio_bounce;
+/// Linux virtio-mem guest-driver and host-control integration.
+#[cfg(target_os = "linux")]
+mod virtio_mem;
 /// Virtio-MMIO firmware discovery and interrupt delivery.
 mod virtio_mmio;
 /// Tests for VLAN (802.1Q) support on virtual NICs.
@@ -95,6 +98,18 @@ mod vmgs;
 )]
 async fn frontpage<T: PetriVmmBackend>(config: PetriVmBuilder<T>) -> anyhow::Result<()> {
     let vm = config.run_without_agent().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
+/// Boot and shut down UEFI without Hyper-V enlightenments or an OS.
+#[vmm_test_with(noagent, configs(openvmm_uefi_x64(none), openvmm_uefi_aarch64(none)))]
+async fn frontpage_no_hv(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
+    let vm = config
+        .with_no_hv()
+        .with_virtio_vsock(false)
+        .run_without_agent()
+        .await?;
     vm.wait_for_clean_teardown().await?;
     Ok(())
 }

@@ -223,8 +223,8 @@ impl ScmReceiver {
                     // that offset, so this subtraction never underflows; use
                     // `strict_sub` to fail loudly rather than silently if that
                     // assumption is ever violated.
-                    let data_len = (c.cmsg_len as usize).strict_sub(data as usize - cmsg as usize);
-                    self.fd_offset = data as usize - self.control.as_ptr() as usize;
+                    let data_len = (c.cmsg_len as usize).strict_sub(data.addr() - cmsg.addr());
+                    self.fd_offset = data.addr() - self.control.as_ptr().addr();
                     self.fd_count = data_len / size_of::<RawFd>();
                     break;
                 }

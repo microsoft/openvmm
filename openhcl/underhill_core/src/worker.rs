@@ -4107,7 +4107,7 @@ async fn new_underhill_vm(
             &runtime_params,
             load_kind,
             &dps,
-            dps.general.tpm_enabled && tpm_version >= TpmVersion::V185,
+            tpm_version,
             isolation.is_isolated(),
             &chipset_mmio,
         )
@@ -4521,7 +4521,7 @@ async fn load_firmware(
     runtime_params: &RuntimeParameters,
     load_kind: LoadKind,
     dps: &DevicePlatformSettings,
-    disable_sha1_pcr: bool,
+    tpm_version: TpmVersion,
     isolated: bool,
     chipset_mmio: &ChipsetMmioRanges,
 ) -> Result<(), anyhow::Error> {
@@ -4531,7 +4531,7 @@ async fn load_firmware(
     };
     let loader_config = crate::loader::Config {
         cmdline_append,
-        disable_sha1_pcr,
+        tpm_version,
     };
     let caps = partition.caps();
     let vtl0_vp_context = crate::loader::load(

@@ -1742,6 +1742,8 @@ impl ScsiControllerState {
     }
 }
 
+// Keep Clone test-only; production callers should not duplicate the controller.
+#[cfg_attr(test, derive(Clone))]
 pub struct ScsiController {
     state: Arc<ScsiControllerState>,
 }
@@ -1946,17 +1948,6 @@ mod tests {
     use vmbus_channel::connected_async_channels;
     use vmcore::vm_task::SingleDriverBackend;
     use vmcore::vm_task::VmTaskDriverSource;
-
-    // Discourage `Clone` for `ScsiController` outside the crate, but it is
-    // necessary for testing. The fuzzer also uses `TestWorker`, which needs
-    // a `clone` of the inner state, but is not in this crate.
-    impl Clone for ScsiController {
-        fn clone(&self) -> Self {
-            ScsiController {
-                state: self.state.clone(),
-            }
-        }
-    }
 
     #[test]
     fn test_rescan_notification_latches_coalesces_and_resets() {

@@ -22,12 +22,20 @@ cfg_select! {
 }
 
 pub use sys::AsMappableRef;
+#[cfg(target_os = "linux")]
+pub use sys::HugepageAllocationError;
 pub use sys::Mappable;
 pub use sys::MappableRef;
 pub use sys::SparseMapping;
 pub use sys::alloc_shared_memory;
-pub use sys::alloc_shared_memory_hugetlb;
+#[cfg(target_os = "linux")]
+pub use sys::alloc_shared_memory_hugetlb_sparse;
+pub use sys::alloc_shared_memory_large_pages;
+#[cfg(target_os = "linux")]
+pub use sys::allocate_shared_memory_hugetlb_range;
 pub use sys::copy_on_write::new_mappable_from_file_copy_on_write;
+#[cfg(target_os = "linux")]
+pub use sys::discard_shared_memory;
 pub use sys::new_mappable_from_file;
 
 use std::mem::MaybeUninit;
@@ -435,7 +443,6 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&original).unwrap();
         let mappable = new_mappable_from_file(&file, true, false).unwrap();
-        drop(file);
 
         let mapping = SparseMapping::new(2 * granularity).unwrap();
         mapping
@@ -454,6 +461,12 @@ mod tests {
         read_only
             .map_file(0, granularity, &mappable, granularity as u64, false)
             .unwrap();
+        // Only drop the file once views of it are mapped. On Windows, temp
+        // files are delete-on-close, and the section does not hold a file
+        // handle: closing the last file handle while no views exist lets NTFS
+        // truncate the file, so later views would read zeros. A mapped view
+        // blocks that truncation. See `new_mappable_from_file`.
+        drop(file);
         drop(mappable);
 
         let mut bytes = vec![0xff; 2 * granularity];
@@ -586,7 +599,7 @@ mod tests {
     fn test_hugetlb_rejects_invalid_page_sizes() {
         for size in [0, 3, 0x200001] {
             assert_eq!(
-                alloc_shared_memory_hugetlb(0x200000, "invalid-hugetlb", Some(size), None)
+                alloc_shared_memory_large_pages(0x200000, "invalid-hugetlb", Some(size), None)
                     .unwrap_err()
                     .kind(),
                 std::io::ErrorKind::InvalidInput
@@ -632,13 +645,13 @@ mod tests {
 
         let mapping =
             SparseMapping::new_with_minimum_alignment(SparseMapping::page_size(), 1).unwrap();
-        assert_eq!(mapping.as_ptr() as usize % SparseMapping::page_size(), 0);
+        assert_eq!(mapping.as_ptr().addr() % SparseMapping::page_size(), 0);
 
         let alignment = 0x10000;
         let mapping =
             SparseMapping::new_with_minimum_alignment(SparseMapping::page_size(), alignment)
                 .unwrap();
-        assert_eq!(mapping.as_ptr() as usize % alignment, 0);
+        assert_eq!(mapping.as_ptr().addr() % alignment, 0);
 
         // Alignments larger than the allocation granularity are honored on
         // both platforms.
@@ -646,23 +659,23 @@ mod tests {
         let mapping =
             SparseMapping::new_with_minimum_alignment(SparseMapping::page_size(), alignment)
                 .unwrap();
-        assert_eq!(mapping.as_ptr() as usize % alignment, 0);
+        assert_eq!(mapping.as_ptr().addr() % alignment, 0);
     }
 
     #[test]
     fn test_sparse_mapping_default_alignment() {
         // A small mapping only needs page alignment.
         let mapping = SparseMapping::new(SparseMapping::page_size()).unwrap();
-        assert_eq!(mapping.as_ptr() as usize % SparseMapping::page_size(), 0);
+        assert_eq!(mapping.as_ptr().addr() % SparseMapping::page_size(), 0);
 
         // Mappings of at least 2 MB are aligned to a 2 MB boundary so that they
         // can back large pages.
         let mapping = SparseMapping::new(0x200000).unwrap();
-        assert_eq!(mapping.as_ptr() as usize % 0x200000, 0);
+        assert_eq!(mapping.as_ptr().addr() % 0x200000, 0);
 
         // Mappings of at least 1 GB are aligned to a 1 GB boundary.
         let mapping = SparseMapping::new(0x40000000).unwrap();
-        assert_eq!(mapping.as_ptr() as usize % 0x40000000, 0);
+        assert_eq!(mapping.as_ptr().addr() % 0x40000000, 0);
     }
 
     #[test]

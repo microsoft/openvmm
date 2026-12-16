@@ -55,18 +55,29 @@ use memory_range::MemoryRange;
 
 const PAGE_SIZE: u64 = 4096;
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
 enum ParamsError {
+    #[error("unaligned parameter page")]
     UnalignedParams,
+    #[error("invalid parameter magic")]
     InvalidMagic,
+    #[error("unsupported parameter version")]
     UnsupportedVersion,
+    #[error("too many memory ranges")]
     TooManyRanges,
+    #[error("invalid RAM end address")]
     InvalidRamEnd,
+    #[error("nonzero reserved parameter fields")]
     Reserved,
+    #[error("empty memory range")]
     EmptyRange,
+    #[error("memory range overflow")]
     RangeOverflow,
+    #[error("memory range outside RAM")]
     RangeOutsideRam,
+    #[error("memory ranges are unordered or overlapping")]
     UnorderedRanges,
+    #[error("memory range overlaps the parameter page")]
     ParamsRangeOverlap,
 }
 
@@ -137,18 +148,27 @@ fn validate_params(
     Ok(ranges)
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
 enum PlatformError {
+    #[error("invalid platform magic")]
     InvalidMagic,
+    #[error("unsupported platform version")]
     UnsupportedVersion,
+    #[error("unknown platform flags")]
     UnknownFlags,
+    #[error("invalid C-bit mask")]
     InvalidCBit,
     /// A region is missing, unaligned, overflows, or lies outside RAM.
+    #[error("invalid {0} region")]
     InvalidRegion(&'static str),
     /// A work area does not lie in one omitted RAM range.
+    #[error("{0} work area is not in an omitted RAM range")]
     NotOmitted(&'static str),
+    #[error("kernel entry point is outside the kernel region")]
     InvalidKernelEntry,
+    #[error("invalid stack size")]
     InvalidStack,
+    #[error("invalid command line size")]
     InvalidCommandLine,
 }
 
@@ -369,7 +389,8 @@ mod arch {
         SizeMismatch,
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, thiserror::Error)]
+    #[error("failed to accept memory")]
     pub struct AcceptError;
 
     fn set_page_private(page_base: u64, large_page: bool) -> Result<(), AcceptError> {

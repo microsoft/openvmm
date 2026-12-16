@@ -30,6 +30,7 @@ use pal_event::Event;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::future::pending;
+use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -41,12 +42,15 @@ use virtio::VirtioDevice;
 use virtio::queue::QueueParams;
 use virtio::spec::VirtioDeviceFeatures;
 use virtio::spec::queue::DescriptorFlags;
+use virtio::test_helpers::ConfigInterrupt;
 use virtio::test_helpers::init_avail_ring;
 use virtio::test_helpers::init_used_ring;
 use virtio::test_helpers::make_available;
 use virtio::test_helpers::read_used;
 use virtio::test_helpers::wait_for_used;
 use virtio::test_helpers::write_descriptor;
+use virtio::transport::DeviceControlRequest;
+use virtio::transport::RemoteDeviceControl;
 use vmcore::interrupt::Interrupt;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
@@ -492,6 +496,7 @@ fn post_tx_packet(
 
 struct TestHarness {
     device: Device,
+    control: virtio::VirtioDeviceControl,
     mem: GuestMemory,
     driver: DefaultDriver,
     queue_handle_rx: mesh::Receiver<MockQueueHandle>,
@@ -535,7 +540,8 @@ impl TestHarness {
 
         let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
         let mac = MacAddress::new([0x00, 0x15, 0x5d, 0xaa, 0xbb, 0xcc]);
-        let device = Device::builder()
+        let control = virtio::VirtioDeviceControl::new();
+        let device = Device::builder(control.clone())
             .enable_rx_gso(true)
             .build(&driver_source, Box::new(endpoint), mac)
             .unwrap();
@@ -547,6 +553,7 @@ impl TestHarness {
 
         Self {
             device,
+            control,
             mem,
             driver: driver.clone(),
             queue_handle_rx,
@@ -775,6 +782,7 @@ impl TestHarness {
 
     /// Disable the device (stops all queues).
     async fn disable(&mut self) {
+        self.device.stop_device().await;
         self.device.stop_queue(1).await;
         self.device.stop_queue(0).await;
         self.device.reset().await;
@@ -1030,7 +1038,7 @@ async fn unordered_backend_rejected(driver: DefaultDriver) {
         is_ordered: false,
     };
 
-    let err = Device::builder()
+    let err = Device::builder(Default::default())
         .build(&driver_source, Box::new(endpoint), mac)
         .err()
         .expect("build must fail on an unordered backend");
@@ -1652,6 +1660,54 @@ async fn rx_offload_policy_survives_queue_recreation(driver: DefaultDriver) {
     assert!(recreated.checksum);
     assert!(recreated.tcpv4_gso);
     assert!(!recreated.tcpv6_gso);
+}
+
+#[async_test]
+async fn endpoint_link_status_updates_config(driver: DefaultDriver) {
+    for active_pair in [false, true] {
+        let mut harness = TestHarness::new(&driver);
+        let _queue = if active_pair {
+            Some(harness.enable_and_get_handle().await)
+        } else {
+            harness
+                .endpoint_action_tx
+                .send(EndpointAction::RestartRequired);
+            None
+        };
+        let mut config = ConfigInterrupt::new(&driver, harness.device, harness.control).await;
+        for (link_up, expected) in [(false, 0), (true, 1)] {
+            harness
+                .endpoint_action_tx
+                .send(EndpointAction::LinkStatusNotify(link_up));
+            assert_eq!(config.next(4).await >> 16, expected);
+        }
+    }
+}
+
+#[async_test]
+async fn endpoint_link_status_updates_after_queue_disable(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let control = RemoteDeviceControl::new(harness.control.clone());
+    harness.device.start_device();
+    let _queue = harness.enable_and_get_handle().await;
+    let up = harness.device.config_revision();
+
+    harness.device.stop_queue(1).await;
+    harness.device.stop_queue(0).await;
+    harness
+        .endpoint_action_tx
+        .send(EndpointAction::LinkStatusNotify(false));
+
+    let request = mesh::CancelContext::new()
+        .with_timeout(Duration::from_secs(2))
+        .until_cancelled(poll_fn(|cx| control.poll_request(cx)))
+        .await
+        .expect("timed out waiting for a link config notification");
+    assert!(matches!(request, DeviceControlRequest::NotifyConfig));
+    let mut status = [0; 2];
+    assert_ne!(harness.device.read_config(6, &mut status).await, up);
+    assert_eq!(u16::from_le_bytes(status), 0);
+    harness.device.stop_device().await;
 }
 
 // --- TX Offload Parsing Tests ---
@@ -2435,7 +2491,7 @@ async fn feature_negotiation_with_offloads_and_rx_gso(driver: DefaultDriver) {
         link_speed: 10_000 * BITS_PER_MEGABIT,
     };
 
-    let device = Device::builder()
+    let mut device = Device::builder(Default::default())
         .enable_rx_gso(true)
         .build(&driver_source, Box::new(endpoint), mac)
         .unwrap();
@@ -2473,9 +2529,12 @@ async fn feature_negotiation_with_offloads_and_rx_gso(driver: DefaultDriver) {
         bank1.host_uso(),
         "HOST_USO should be set when uso+udp offloads supported"
     );
-    assert_eq!(device.registers.mtu, 1500);
-    assert_eq!(device.registers.speed, 10_000);
-    assert_eq!(device.registers.duplex, 0xff);
+    // Read MTU, speed, and duplex together, starting inside a dword.
+    let mut bytes = [0; 7];
+    device.read_config(10, &mut bytes).await;
+    assert_eq!(bytes[..2], 1500u16.to_le_bytes());
+    assert_eq!(bytes[2..6], 10_000u32.to_le_bytes());
+    assert_eq!(bytes[6], 0xff);
 }
 
 /// Receive GSO is opt-in until virtio-net supports mergeable receive buffers.
@@ -2489,7 +2548,7 @@ async fn receive_gso_is_disabled_by_default(driver: DefaultDriver) {
         link_speed: 10_000 * BITS_PER_MEGABIT,
     };
 
-    let device = Device::builder()
+    let device = Device::builder(Default::default())
         .build(&driver_source, Box::new(endpoint), mac)
         .unwrap();
     let bank0 = NetworkFeaturesBank0::from(device.traits().device_features.bank(0));
@@ -2512,7 +2571,7 @@ async fn advertises_in_order(driver: DefaultDriver) {
         offloads: TxOffloadSupport::default(),
         link_speed: 10_000 * BITS_PER_MEGABIT,
     };
-    let device = Device::builder()
+    let device = Device::builder(Default::default())
         .build(&driver_source, Box::new(endpoint), mac)
         .unwrap();
     assert!(
@@ -2552,7 +2611,7 @@ async fn feature_negotiation_no_offloads(driver: DefaultDriver) {
         link_speed: 10_000 * BITS_PER_MEGABIT,
     };
 
-    let device = Device::builder()
+    let device = Device::builder(Default::default())
         .build(&driver_source, Box::new(endpoint), mac)
         .unwrap();
     let traits = device.traits();
@@ -2593,7 +2652,7 @@ async fn link_speed_boundaries(driver: DefaultDriver) {
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
     let mac = MacAddress::new([0x00, 0x15, 0x5d, 0x01, 0x02, 0x03]);
     let build_device = |link_speed| {
-        Device::builder()
+        Device::builder(Default::default())
             .build(
                 &driver_source,
                 Box::new(MockEndpointWithTxOffloads {
@@ -2609,13 +2668,17 @@ async fn link_speed_boundaries(driver: DefaultDriver) {
     assert_eq!(
         build_device(max_valid_speed * BITS_PER_MEGABIT)
             .registers
-            .speed,
+            .lock()
+            .speed
+            .get(),
         max_valid_speed as u32
     );
     assert_eq!(
         build_device((max_valid_speed + 1) * BITS_PER_MEGABIT)
             .registers
-            .speed,
+            .lock()
+            .speed
+            .get(),
         u32::MAX
     );
 }

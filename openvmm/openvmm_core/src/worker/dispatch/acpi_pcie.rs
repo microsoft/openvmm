@@ -7,11 +7,9 @@ use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
 use chipset_device::mmio::MmioIntercept;
 use closeable_mutex::CloseableMutex;
-use gdma_resources::GdmaDeviceHandle;
 use inspect::InspectMut;
 use mesh::error::RemoteError;
 use mesh::rpc::FailableRpc;
-use nvme_resources::NvmeControllerHandle;
 use nvme_resources::NvmeFaultControllerHandle;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
@@ -32,23 +30,21 @@ use vmcore::vm_task::VmTaskDriver;
 use vmotherboard::MmioRevoker;
 
 pub(super) type EjectResponse = FailableRpc<(), ()>;
+pub(super) type EjectCompletion = (u32, Option<EjectResponse>);
 
 #[cfg(guest_arch = "x86_64")]
-pub(super) fn select_ioapic_gsi(power_button_gsi: Option<u32>) -> Option<u32> {
+pub(super) fn ioapic_gsis(power_button_gsi: Option<u32>) -> impl Iterator<Item = u32> {
     // Leave ISA interrupts and the PCI and virtio MMIO lines 16 and 17 alone.
     (18..u32::from(chipset_resources::ioapic::IOAPIC_NUM_ENTRIES))
-        .find(|&gsi| Some(gsi) != power_button_gsi)
+        .filter(move |&gsi| Some(gsi) != power_button_gsi)
 }
 
 pub(super) fn validate_endpoint(resource_id: &str) -> anyhow::Result<()> {
-    let device = match resource_id {
-        NvmeControllerHandle::ID | NvmeFaultControllerHandle::ID => "NVMe",
-        GdmaDeviceHandle::ID => "GDMA",
-        _ => return Ok(()),
-    };
-    anyhow::bail!(
-        "{device} is not supported on ACPI PCIe slots because eject cannot wait for {device} teardown"
-    )
+    anyhow::ensure!(
+        resource_id != NvmeFaultControllerHandle::ID,
+        "Fault injection NVMe is not supported on ACPI PCIe slots because eject cannot wait for its teardown"
+    );
+    Ok(())
 }
 
 struct PendingEject {
@@ -91,7 +87,6 @@ pub(super) struct AcpiPcieHotplug {
     pub port: String,
     pub slot: PcieHotplugSlot,
     pub device: Arc<CloseableMutex<AcpiPcieEventDevice>>,
-    pub ejected: mesh::Receiver<Option<EjectResponse>>,
 }
 
 #[derive(InspectMut)]
@@ -99,17 +94,19 @@ pub(super) struct AcpiPcieEventDevice {
     #[inspect(skip)]
     root: Arc<CloseableMutex<GenericPcieRootComplex>>,
     port_devfn: u8,
+    slot_index: u32,
     #[inspect(skip)]
     registers: [(&'static str, RangeInclusive<u64>); 1],
     interrupt: LineInterrupt,
     events: u32,
     eject_requested: bool,
+    supports_forced_removal: bool,
     #[inspect(skip)]
     pending_eject: Option<PendingEject>,
     #[inspect(skip)]
     endpoint: Option<MmioRevoker>,
     #[inspect(skip)]
-    ejected: mesh::Sender<Option<EjectResponse>>,
+    ejected: mesh::Sender<EjectCompletion>,
 }
 
 impl AcpiPcieEventDevice {
@@ -117,12 +114,13 @@ impl AcpiPcieEventDevice {
         root: Arc<CloseableMutex<GenericPcieRootComplex>>,
         slot: PcieHotplugSlot,
         interrupt: LineInterrupt,
-        ejected: mesh::Sender<Option<EjectResponse>>,
+        ejected: mesh::Sender<EjectCompletion>,
     ) -> Self {
         let base = u64::from(slot.mmio_base);
         Self {
             root,
             port_devfn: slot.port_devfn,
+            slot_index: slot.index,
             registers: [(
                 "registers",
                 base..=base + u64::from(PcieHotplugSlot::REGISTER_LEN) - 1,
@@ -130,6 +128,7 @@ impl AcpiPcieEventDevice {
             interrupt,
             events: 0,
             eject_requested: false,
+            supports_forced_removal: false,
             pending_eject: None,
             endpoint: None,
             ejected,
@@ -140,6 +139,7 @@ impl AcpiPcieEventDevice {
         &mut self,
         endpoint: Box<dyn pci_bus::GenericPciBusDevice>,
         mmio: MmioRevoker,
+        supports_forced_removal: bool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(self.endpoint.is_none(), "ACPI PCIe slot is occupied");
         self.root
@@ -147,6 +147,7 @@ impl AcpiPcieEventDevice {
             .add_pcie_device(self.port_devfn, "hotplug-device", endpoint)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         self.endpoint = Some(mmio);
+        self.supports_forced_removal = supports_forced_removal;
         self.set_events(PcieHotplugSlot::BUS_CHECK);
         Ok(())
     }
@@ -185,14 +186,36 @@ impl AcpiPcieEventDevice {
         }
     }
 
+    pub fn force_remove(&mut self, response: EjectResponse) {
+        let result = (|| {
+            anyhow::ensure!(self.endpoint.is_some(), "ACPI PCIe slot is empty");
+            anyhow::ensure!(
+                self.supports_forced_removal,
+                "forced removal is not supported for this ACPI PCIe endpoint"
+            );
+            anyhow::ensure!(
+                self.pending_eject
+                    .as_ref()
+                    .is_some_and(|pending| pending.response.lock().is_none()),
+                "forced removal requires a timed out orderly ACPI PCIe eject"
+            );
+            self.disconnect()?;
+            self.pending_eject = None;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.ejected.send((self.slot_index, Some(response))),
+            Err(error) => response.complete(Err(RemoteError::new(error))),
+        }
+    }
+
     fn eject(&mut self) -> IoResult {
-        let Some(endpoint) = self.endpoint.take() else {
-            tracelimit::warn_ratelimited!("ACPI PCIe eject command failed: slot is empty");
-            return IoResult::Err(IoError::NoResponse);
-        };
+        // _EJ0 identifies the slot, not the attachment that prompted it.
+        if !self.eject_requested {
+            return IoResult::Ok;
+        }
         let response = self.take_eject_response();
-        if let Err(error) = self.root.lock().remove_pcie_device(self.port_devfn) {
-            self.endpoint = Some(endpoint);
+        if let Err(error) = self.disconnect() {
             self.eject_requested = false;
             tracelimit::warn_ratelimited!(%error, "ACPI PCIe eject command failed");
             if let Some(response) = response {
@@ -200,11 +223,23 @@ impl AcpiPcieEventDevice {
             }
             return IoResult::Err(IoError::NoResponse);
         }
+        self.ejected.send((self.slot_index, response));
+        IoResult::Ok
+    }
+
+    fn disconnect(&mut self) -> anyhow::Result<()> {
+        let endpoint = self
+            .endpoint
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("slot is empty"))?;
+        if let Err(error) = self.root.lock().remove_pcie_device(self.port_devfn) {
+            self.endpoint = Some(endpoint);
+            return Err(error);
+        }
         endpoint.revoke();
         self.eject_requested = false;
         self.set_events(0);
-        self.ejected.send(response);
-        IoResult::Ok
+        Ok(())
     }
 
     fn take_eject_response(&mut self) -> Option<EjectResponse> {
@@ -295,29 +330,45 @@ mod tests {
     #[cfg(guest_arch = "x86_64")]
     #[test]
     fn ioapic_gsi_avoids_the_power_button() {
-        assert_eq!(select_ioapic_gsi(None), Some(18));
-        assert_eq!(select_ioapic_gsi(Some(18)), Some(19));
+        assert_eq!(
+            ioapic_gsis(None).collect::<Vec<_>>(),
+            [18, 19, 20, 21, 22, 23]
+        );
+        assert_eq!(
+            ioapic_gsis(Some(20)).collect::<Vec<_>>(),
+            [18, 19, 21, 22, 23]
+        );
     }
 
     #[test]
     fn acpi_slot_rejects_endpoints_without_awaited_teardown() {
-        for (id, device) in [
-            (NvmeControllerHandle::ID, "NVMe"),
-            (NvmeFaultControllerHandle::ID, "NVMe"),
-            (GdmaDeviceHandle::ID, "GDMA"),
-        ] {
-            assert!(
-                validate_endpoint(id)
-                    .unwrap_err()
-                    .to_string()
-                    .starts_with(&format!("{device} is not supported on ACPI PCIe slots"))
-            );
-        }
+        assert!(validate_endpoint(NvmeFaultControllerHandle::ID).is_err());
         validate_endpoint("virtio").unwrap();
     }
 
     #[pal_async::async_test]
     async fn eject_retry_disconnects_before_host_cleanup(driver: DefaultDriver) {
+        check_disconnect_before_host_cleanup(driver, Removal::GuestEject).await;
+    }
+
+    #[pal_async::async_test]
+    async fn force_remove_allows_reuse_and_ignores_stale_eject(driver: DefaultDriver) {
+        check_disconnect_before_host_cleanup(driver, Removal::Force).await;
+    }
+
+    #[pal_async::async_test]
+    async fn force_remove_rejects_unsupported_endpoint_after_timeout(driver: DefaultDriver) {
+        check_disconnect_before_host_cleanup(driver, Removal::RejectForce).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum Removal {
+        GuestEject,
+        Force,
+        RejectForce,
+    }
+
+    async fn check_disconnect_before_host_cleanup(driver: DefaultDriver, removal: Removal) {
         const BASE: u32 = 0xfed8_1000;
         const IRQ: u32 = 18;
         const ECAM: u64 = 0xe000_0000;
@@ -370,6 +421,7 @@ mod tests {
             .unwrap();
         let (chipset, devices) = builder.build().unwrap();
         let slot = PcieHotplugSlot {
+            index: 1,
             bridge_index: 0,
             port_devfn: DEVFN,
             gsi: IRQ,
@@ -379,26 +431,35 @@ mod tests {
         let irq = TestLineInterruptTarget::new_arc();
         let interrupt = LineInterrupt::new_with_target("pcie-eject", irq.clone(), IRQ);
         let mut ged = AcpiPcieEventDevice::new(root.clone(), slot, interrupt, ejected);
-        let mut region = None;
-        let (unit, _endpoint, revoker) = devices
-            .add_dyn_device_with_revocable_mmio(&source, &units, "endpoint", async |mmio| {
-                let mut control =
-                    mmio.new_io_region("endpoint", u64::from(PcieHotplugSlot::REGISTER_LEN));
-                control.map(u64::from(ENDPOINT_MMIO));
-                region = Some(control);
-                Ok(AcpiPcieEventDevice::new(
-                    root,
-                    PcieHotplugSlot {
-                        mmio_base: ENDPOINT_MMIO,
-                        ..slot
-                    },
-                    LineInterrupt::detached(),
-                    mesh::channel().0,
-                ))
-            })
-            .await
-            .unwrap();
-        ged.attach(Box::new(TestEndpoint), revoker).unwrap();
+        let add_endpoint = async || {
+            let mut region = None;
+            let (unit, endpoint, revoker) = devices
+                .add_dyn_device_with_revocable_mmio(&source, &units, "endpoint", async |mmio| {
+                    let mut control =
+                        mmio.new_io_region("endpoint", u64::from(PcieHotplugSlot::REGISTER_LEN));
+                    control.map(u64::from(ENDPOINT_MMIO));
+                    region = Some(control);
+                    Ok(AcpiPcieEventDevice::new(
+                        root.clone(),
+                        PcieHotplugSlot {
+                            mmio_base: ENDPOINT_MMIO,
+                            ..slot
+                        },
+                        LineInterrupt::detached(),
+                        mesh::channel().0,
+                    ))
+                })
+                .await
+                .unwrap();
+            (unit, endpoint, revoker, region)
+        };
+        let (unit, endpoint, revoker, region) = add_endpoint().await;
+        ged.attach(
+            Box::new(TestEndpoint),
+            revoker,
+            !matches!(removal, Removal::RejectForce),
+        )
+        .unwrap();
         assert!(matches!(
             ged.save(),
             Err(SaveError::Other(error)) if error.to_string().contains("occupied ACPI PCIe slot")
@@ -418,6 +479,12 @@ mod tests {
         assert_eq!(data, [0; 4]);
 
         let (send, mut recv) = mesh::channel();
+        if matches!(removal, Removal::Force) {
+            let caller = send.call_failable(std::convert::identity, ());
+            ged.force_remove(recv.recv().await.unwrap());
+            let error = caller.await.unwrap_err();
+            assert!(format!("{error:#}").contains("requires a timed out orderly ACPI PCIe eject"));
+        }
         let first = send.call_failable(std::convert::identity, ());
         ged.request_eject(
             source.simple(),
@@ -431,18 +498,38 @@ mod tests {
         assert!(format!("{error:#}").contains("timed out waiting for guest ACPI PCIe eject"));
         chipset.mmio_read(0, endpoint_ecam, &mut data).await;
         assert_eq!(u32::from_le_bytes(data), 0x5678_1234);
+        assert!(cleanup.recv().now_or_never().is_none());
+
+        if matches!(removal, Removal::RejectForce) {
+            let caller = send.call_failable(std::convert::identity, ());
+            ged.force_remove(recv.recv().await.unwrap());
+            assert!(cleanup.recv().now_or_never().is_none());
+            let error = caller.await.unwrap_err();
+            assert!(
+                format!("{error:#}")
+                    .contains("forced removal is not supported for this ACPI PCIe endpoint")
+            );
+            chipset.mmio_read(0, endpoint_ecam, &mut data).await;
+            assert_eq!(u32::from_le_bytes(data), 0x5678_1234);
+            chipset.mmio_read(0, ENDPOINT_MMIO.into(), &mut data).await;
+            assert_eq!(data, [0; 4]);
+        }
 
         let mut caller = std::pin::pin!(send.call_failable(std::convert::identity, ()));
-        ged.request_eject(
-            source.simple(),
-            Duration::from_secs(30),
-            recv.recv().await.unwrap(),
-        );
+        let response = recv.recv().await.unwrap();
+        match removal {
+            Removal::GuestEject | Removal::RejectForce => {
+                ged.request_eject(source.simple(), Duration::from_secs(30), response);
+                ged.mmio_read(BASE.into(), &mut data).unwrap();
+                assert_eq!(data, [0; 4]);
+                assert!(caller.as_mut().now_or_never().is_none());
+                ged.mmio_write(u64::from(BASE) + 8, &1u32.to_le_bytes())
+                    .unwrap();
+            }
+            Removal::Force => ged.force_remove(response),
+        }
         ged.mmio_read(BASE.into(), &mut data).unwrap();
         assert_eq!(data, [0; 4]);
-        assert!(caller.as_mut().now_or_never().is_none());
-        ged.mmio_write(u64::from(BASE) + 8, &1u32.to_le_bytes())
-            .unwrap();
 
         chipset.mmio_read(0, endpoint_ecam, &mut data).await;
         assert_eq!(data, [0xff; 4]);
@@ -451,12 +538,44 @@ mod tests {
         assert_eq!(data, [0xff; 4]);
         assert!(caller.as_mut().now_or_never().is_none());
 
-        let response = cleanup.recv().await.unwrap().unwrap();
+        let (index, response) = cleanup.recv().await.unwrap();
+        assert_eq!(index, slot.index);
+        let response = response.unwrap();
         unit.remove().await;
+        drop(endpoint);
         drop(region);
         response.complete(Ok(()));
         caller.await.unwrap();
 
+        if matches!(removal, Removal::Force) {
+            let (unit, endpoint, revoker, region) = add_endpoint().await;
+            ged.attach(Box::new(TestEndpoint), revoker, true).unwrap();
+            ged.mmio_write(u64::from(BASE) + 8, &1u32.to_le_bytes())
+                .unwrap();
+            assert!(cleanup.recv().now_or_never().is_none());
+            chipset.mmio_read(0, endpoint_ecam, &mut data).await;
+            assert_eq!(u32::from_le_bytes(data), 0x5678_1234);
+            chipset.mmio_read(0, ENDPOINT_MMIO.into(), &mut data).await;
+            assert_eq!(data, [0; 4]);
+
+            let caller = send.call_failable(std::convert::identity, ());
+            ged.request_eject(
+                source.simple(),
+                Duration::from_secs(30),
+                recv.recv().await.unwrap(),
+            );
+            ged.mmio_write(u64::from(BASE) + 8, &1u32.to_le_bytes())
+                .unwrap();
+            let (index, response) = cleanup.recv().await.unwrap();
+            assert_eq!(index, slot.index);
+            chipset.mmio_read(0, endpoint_ecam, &mut data).await;
+            assert_eq!(data, [0xff; 4]);
+            unit.remove().await;
+            drop(endpoint);
+            drop(region);
+            response.unwrap().complete(Ok(()));
+            caller.await.unwrap();
+        }
         let saved = ged.save().unwrap();
         ged.set_events(PcieHotplugSlot::BUS_CHECK);
         assert!(irq.is_high(IRQ));

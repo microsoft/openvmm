@@ -77,6 +77,13 @@ open_enum! {
     }
 }
 
+open_enum! {
+    /// Requests on the separate back-end to front-end socket.
+    pub enum VhostUserBackendRequestCode: u32 {
+        CONFIG_CHANGE_MSG = 2,
+    }
+}
+
 /// vhost-user message header (12 bytes on the wire).
 #[repr(C)]
 #[derive(Debug, Copy, Clone, IntoBytes, Immutable, KnownLayout, FromBytes)]

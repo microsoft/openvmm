@@ -9,15 +9,27 @@
 use core::str::FromStr;
 use thiserror::Error;
 use zerocopy::FromBytes;
-use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
 /// Windows format GUID.
+///
+/// The default is the null GUID.
 #[repr(C)]
 #[derive(
-    Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, IntoBytes, FromBytes, Immutable, KnownLayout,
+    Copy,
+    Clone,
+    Default,
+    Eq,
+    PartialEq,
+    Hash,
+    Ord,
+    PartialOrd,
+    IntoBytes,
+    FromBytes,
+    Immutable,
+    KnownLayout,
 )]
 #[cfg_attr(
     feature = "mesh",
@@ -35,13 +47,6 @@ pub struct Guid {
     pub data3: u16,
     #[cfg_attr(feature = "mesh", mesh(4))]
     pub data4: [u8; 8],
-}
-
-// Default + FromBytes: null-guid is a reasonable return default
-impl Default for Guid {
-    fn default() -> Self {
-        Self::new_zeroed()
-    }
 }
 
 // These two macros are used to work around the fact that ? can't be used in const fn.

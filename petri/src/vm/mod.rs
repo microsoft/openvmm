@@ -112,6 +112,41 @@ impl<T: PetriVmmBackend> PetriVmArtifacts<T> {
         with_vtl0_pipette: bool,
         nested_test: Option<NestedTestDeps>,
     ) -> Option<Self> {
+        if !T::check_default_compat(&firmware, arch) {
+            return None;
+        }
+        Self::new_inner(
+            resolver,
+            firmware,
+            arch,
+            with_vtl0_pipette,
+            nested_test,
+            || T::new(resolver, arch),
+        )
+    }
+
+    /// Resolve guest artifacts using a caller-supplied backend, without resolving
+    /// the backend's default executable artifact.
+    pub fn new_with_backend(
+        resolver: &ArtifactResolver<'_>,
+        firmware: Firmware,
+        arch: MachineArch,
+        with_vtl0_pipette: bool,
+        backend: T,
+    ) -> Option<Self> {
+        Self::new_inner(resolver, firmware, arch, with_vtl0_pipette, None, || {
+            backend
+        })
+    }
+
+    fn new_inner(
+        resolver: &ArtifactResolver<'_>,
+        firmware: Firmware,
+        arch: MachineArch,
+        with_vtl0_pipette: bool,
+        nested_test: Option<NestedTestDeps>,
+        backend: impl FnOnce() -> T,
+    ) -> Option<Self> {
         // Cross-OS nesting needs shared artifacts because the host cannot query
         // the nested binary.
         let different_nested_target = nested_test
@@ -140,7 +175,7 @@ impl<T: PetriVmmBackend> PetriVmArtifacts<T> {
         };
 
         Some(Self {
-            backend: T::new(resolver, arch),
+            backend: backend(),
             arch,
             agent_image: (!firmware.is_isolated_without_paravisor()).then(|| {
                 if with_vtl0_pipette {
@@ -484,6 +519,12 @@ pub trait PetriVmmBackend: Debug {
     /// configuration is sometimes valid (for example, OpenVMM + OpenHCL is only
     /// valid on Windows X64 hosts).
     fn check_compat(firmware: &Firmware, arch: MachineArch) -> bool;
+
+    /// Check compatibility with the executable selected by [`Self::new`].
+    /// Caller-supplied backends use [`Self::check_compat`] instead.
+    fn check_default_compat(firmware: &Firmware, arch: MachineArch) -> bool {
+        Self::check_compat(firmware, arch)
+    }
 
     /// Select backend specific quirks guest and vmm quirks.
     fn quirks(firmware: &Firmware) -> (GuestQuirksInner, VmmQuirks);
@@ -1044,7 +1085,7 @@ impl<T: PetriVmmBackend> PetriVmBuilder<T> {
     ///
     /// This also disables VMBus, since VMBus depends on the hypervisor. On
     /// aarch64 UEFI this causes the loader to pass the generic SEC platform
-    /// type to the firmware. This mode is not supported on x86_64 UEFI.
+    /// type to the firmware.
     pub fn with_no_hv(mut self) -> Self {
         self.no_hv = true;
         self.with_no_vmbus()
@@ -2412,6 +2453,21 @@ impl<T: PetriVmmBackend> PetriVm<T> {
         inspector.inspect(path).await
     }
 
+    /// Updates a mutable field through the VMM's inspection interface.
+    pub async fn inspect_update_vmm(
+        &self,
+        path: &str,
+        value: &str,
+    ) -> anyhow::Result<inspect::Value> {
+        use anyhow::Context;
+
+        self.runtime
+            .inspector()
+            .context("this VMM backend does not support inspect")?
+            .update(path, value)
+            .await
+    }
+
     /// Wait for VTL 2 to report that it is ready to respond to commands.
     /// Will fail if the VM is not running OpenHCL.
     ///
@@ -2948,6 +3004,11 @@ pub trait PetriVmInspector: Send + Sync + 'static {
     /// Get information about the state of the VM at the given inspect `path`.
     /// Pass `""` to inspect the entire tree.
     async fn inspect(&self, path: &str) -> anyhow::Result<inspect::Node>;
+
+    /// Updates a mutable field, or reports that mutation is unsupported.
+    async fn update(&self, _path: &str, _value: &str) -> anyhow::Result<inspect::Value> {
+        anyhow::bail!("this VMM inspector does not support updates")
+    }
 }
 
 /// Use this for the associated type if not supported

@@ -51,6 +51,7 @@ impl VirtioFsFile {
         // Because FUSE_HANDLE_KILLPRIV is set, set-user-ID and set-group-ID must be cleared
         // depending on the attributes being set. Lxutil takes care of that on Windows (and Linux
         // does it naturally).
+        let _guard = self.inode.lock_attr();
         self.file.read().set_attr(attr)
     }
 
@@ -63,6 +64,7 @@ impl VirtioFsFile {
     pub fn write(&self, buffer: &[u8], offset: u64, thread_uid: lx::uid_t) -> lx::Result<usize> {
         // Because FUSE_HANDLE_KILLPRIV is set, set-user-ID and set-group-ID must be cleared on
         // write. Lxutil takes care of that on Windows (and Linux does it naturally).
+        let _guard = self.inode.lock_attr();
         self.file
             .read()
             .pwrite(buffer, offset as lx::off_t, thread_uid)
@@ -245,5 +247,92 @@ mod tests {
         // The guest's forget for the entry it received releases the child.
         fs.forget(node_id, 1);
         assert!(fs.get_inode(node_id).is_err(), "inode leaked");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_write_and_set_attr_kill_priv() {
+        use fuse::protocol::FATTR_MODE;
+        use fuse::protocol::fuse_setattr_in;
+        use zerocopy::FromZeros;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut options = lxutil::LxVolumeOptions::new();
+        options.metadata(true);
+        let fs = VirtioFs::new(root.path(), Some(&options)).unwrap();
+        let root_inode = fs.get_inode(FUSE_ROOT_ID).unwrap();
+        let (inode, _, lx_file) = root_inode
+            .create("suid".as_ref(), lx::O_RDWR, 0o644, 0, 0)
+            .unwrap();
+        let inode = Arc::new(inode);
+        let file = crate::file::VirtioFsFile::new(lx_file, Arc::clone(&inode));
+        let file2 = Arc::clone(&inode).open(lx::O_RDWR).unwrap();
+
+        let mode_attr = |mode: u32| {
+            let mut arg = fuse_setattr_in::new_zeroed();
+            arg.valid = FATTR_MODE;
+            arg.mode = mode;
+            arg
+        };
+
+        // write clearing S_ISUID must not clobber a concurrent node-based chmod.
+        for _ in 0..100 {
+            file.set_attr(&mode_attr(lx::S_IFREG | 0o4755), 0).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    barrier.wait();
+                    file.write(b"x", 0, 1000).unwrap();
+                });
+                s.spawn(|| {
+                    barrier.wait();
+                    inode.set_attr(&mode_attr(lx::S_IFREG | 0o640), 0).unwrap();
+                });
+            });
+            let mode = file.get_attr().unwrap().mode & 0o7777;
+            assert_eq!(mode, 0o640);
+        }
+
+        // write clearing S_ISUID must not clobber a concurrent handle-based chmod
+        // on the same handle or a separate open handle of the same inode.
+        for other in [&file, &file2] {
+            for _ in 0..100 {
+                file.set_attr(&mode_attr(lx::S_IFREG | 0o4755), 0).unwrap();
+                let barrier = std::sync::Barrier::new(2);
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        file.write(b"x", 0, 1000).unwrap();
+                    });
+                    s.spawn(|| {
+                        barrier.wait();
+                        other.set_attr(&mode_attr(lx::S_IFREG | 0o640), 0).unwrap();
+                    });
+                });
+                let mode = file.get_attr().unwrap().mode & 0o7777;
+                assert_eq!(mode, 0o640);
+            }
+        }
+
+        // Concurrent non-root writes must not complete while S_ISUID is still set.
+        for _ in 0..100 {
+            file.set_attr(&mode_attr(lx::S_IFREG | 0o4755), 0).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let (m1, m2) = std::thread::scope(|s| {
+                let t1 = s.spawn(|| {
+                    barrier.wait();
+                    file.write(b"a", 0, 1000).unwrap();
+                    file.get_attr().unwrap().mode & 0o7777
+                });
+                let t2 = s.spawn(|| {
+                    barrier.wait();
+                    file.write(b"b", 1, 1000).unwrap();
+                    file.get_attr().unwrap().mode & 0o7777
+                });
+                (t1.join().unwrap(), t2.join().unwrap())
+            });
+            assert_eq!(m1 & lx::S_ISUID, 0);
+            assert_eq!(m2 & lx::S_ISUID, 0);
+        }
     }
 }

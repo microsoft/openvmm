@@ -333,7 +333,7 @@ impl VmbusProxy {
         event: &Event,
     ) -> Result<()> {
         let output = unsafe {
-            let handle = event.as_handle().as_raw_handle() as usize as u64;
+            let handle = event.as_handle().as_raw_handle().addr() as u64;
             self.ioctl(
                 proxyioctl::IOCTL_VMBUS_PROXY_OPEN_CHANNEL,
                 StaticIoctlBuffer(proxyioctl::VMBUS_PROXY_OPEN_CHANNEL_INPUT {
@@ -351,7 +351,7 @@ impl VmbusProxy {
     }
     pub async fn set_interrupt(&self, id: u64, event: &Event) -> Result<()> {
         unsafe {
-            let handle = event.as_handle().as_raw_handle() as usize as u64;
+            let handle = event.as_handle().as_raw_handle().addr() as u64;
             self.ioctl(
                 proxyioctl::IOCTL_VMBUS_PROXY_RESTORE_SET_INTERRUPT,
                 StaticIoctlBuffer(proxyioctl::VMBUS_PROXY_SET_INTERRUPT_INPUT {

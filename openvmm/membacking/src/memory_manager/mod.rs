@@ -4,6 +4,7 @@
 //! OpenVMM's memory manager.
 
 mod device_memory;
+pub(crate) mod dynamic_ram;
 
 pub use device_memory::DeviceMemoryMapper;
 
@@ -62,6 +63,8 @@ pub struct GuestMemoryManager {
     /// enabling on-demand fault resolution via [`VaMapper`]. Recorded here for
     /// lazy-commit gating.
     supports_memory_fault_resolution: bool,
+    #[inspect(skip)]
+    dynamic_ram: Option<dynamic_ram::DynamicRamClient>,
 }
 
 /// A single RAM backing allocation — one memfd or anonymous region.
@@ -80,6 +83,8 @@ struct RamBacking {
     transparent_hugepages: bool,
     /// Host NUMA node for this backing. `None` means OS default placement.
     host_numa_node: Option<u32>,
+    /// Explicit Linux hugetlb page size, independent of reclaim.
+    hugetlb_page_size: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -102,6 +107,9 @@ pub enum PartitionAttachError {
 /// Errors creating a [`GuestMemoryManager`].
 #[derive(Error, Debug)]
 pub enum MemoryBuildError {
+    /// Unsupported dynamic RAM geometry or backing policy.
+    #[error("invalid dynamic RAM configuration")]
+    DynamicRam(#[source] anyhow::Error),
     /// RAM too large.
     #[error("ram size {0} is too large")]
     RamTooLarge(MemorySize),
@@ -120,6 +128,20 @@ pub enum MemoryBuildError {
         /// Number of hugepages required.
         page_count: usize,
         /// The allocation error.
+        #[source]
+        error: io::Error,
+    },
+    /// Couldn't establish the policy for a Linux hugetlb allocation.
+    #[cfg(target_os = "linux")]
+    #[error(
+        "failed to prepare hugetlb allocation for RAM range {range} on host NUMA node {node:?}"
+    )]
+    HugepageAllocationSetup {
+        /// The guest range being allocated.
+        range: MemoryRange,
+        /// Requested host NUMA node, if any.
+        node: Option<u32>,
+        /// The setup error.
         #[source]
         error: io::Error,
     },
@@ -209,11 +231,7 @@ pub enum MemoryBuildError {
 
 const DEFAULT_HUGEPAGE_SIZE: u64 = 2 * 1024 * 1024;
 
-/// A request to allocate one RAM backing region (one memfd or anonymous
-/// allocation). For non-NUMA VMs, a single request covers all RAM. For
-/// NUMA VMs, one request per node with memory.
-///
-/// Construct via [`RamBackingRequest::new`].
+/// A request for one RAM backing covering one or more GPA ranges.
 #[derive(Debug)]
 pub struct RamBackingRequest {
     ranges: Vec<MemoryRange>,
@@ -377,6 +395,93 @@ fn validate_hugepage_ram_alignment(
     Ok(())
 }
 
+fn allocate_large_page_backing(
+    req: &RamBackingRequest,
+    size: usize,
+    name: &str,
+    reclaim: Option<&dynamic_ram::DynamicRam>,
+) -> Result<Mappable, MemoryBuildError> {
+    let page_size = validate_hugepage_size(req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE))?;
+    validate_hugepage_ram_alignment(size as u64, &req.ranges, page_size as u64)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        use sparse_mmap::HugepageAllocationError;
+
+        let file = sparse_mmap::alloc_shared_memory_hugetlb_sparse(size, name, Some(page_size))
+            .map_err(MemoryBuildError::AllocationFailed)?;
+        let mut file_offset = 0;
+        for &range in &req.ranges {
+            let state = reclaim.map(|reclaim| reclaim.initial_state(range));
+            let runs = state
+                .iter()
+                .flat_map(|state| state.runs(range))
+                .chain(state.is_none().then_some((range, true)));
+            for (run, plugged) in runs {
+                let offset = file_offset + (run.start() - range.start());
+                if !offset.is_multiple_of(page_size as u64)
+                    || !run.len().is_multiple_of(page_size as u64)
+                {
+                    return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
+                        "initial plug state splits a hugepage at {run}"
+                    )));
+                }
+                if !plugged {
+                    continue;
+                }
+                sparse_mmap::allocate_shared_memory_hugetlb_range(
+                    &file,
+                    offset,
+                    run.len(),
+                    req.host_numa_node,
+                )
+                .map_err(|error| match error {
+                    HugepageAllocationError::Allocation(error) => {
+                        MemoryBuildError::HugepageAllocationFailed {
+                            size: MemorySize(run.len()),
+                            hugepage_size: MemorySize(page_size as u64),
+                            page_count: run.len() as usize / page_size,
+                            error,
+                        }
+                    }
+                    HugepageAllocationError::Setup(error) => {
+                        MemoryBuildError::HugepageAllocationSetup {
+                            range: run,
+                            node: req.host_numa_node,
+                            error,
+                        }
+                    }
+                })?;
+            }
+            file_offset += range.len();
+        }
+        Ok(file.into())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = reclaim;
+        // TODO: When mapping this SEC_LARGE_PAGES section into the guest VA,
+        // use MEM_LARGE_PAGES so the view itself uses large pages. Released
+        // versions of Windows do not support combining MEM_LARGE_PAGES with
+        // the placeholder reservations that sparse_mmap relies on, so the
+        // mapping omits the flag for now.
+        sparse_mmap::alloc_shared_memory_large_pages(
+            size,
+            name,
+            Some(page_size),
+            req.host_numa_node,
+        )
+        .map(Mappable::from)
+        .map_err(|error| MemoryBuildError::HugepageAllocationFailed {
+            size: MemorySize(size as u64),
+            hugepage_size: MemorySize(page_size as u64),
+            page_count: size / page_size,
+            error,
+        })
+    }
+}
+
 /// A builder for [`GuestMemoryManager`].
 pub struct GuestMemoryBuilder {
     vtl0_alias_map: Option<u64>,
@@ -385,6 +490,7 @@ pub struct GuestMemoryBuilder {
     supports_memory_fault_resolution: bool,
     backing_requests: Vec<RamBackingRequest>,
     supports_locking: bool,
+    reclaim: Option<dynamic_ram::DynamicRam>,
 }
 
 impl GuestMemoryBuilder {
@@ -397,6 +503,7 @@ impl GuestMemoryBuilder {
             supports_memory_fault_resolution: false,
             backing_requests: Vec::new(),
             supports_locking: true,
+            reclaim: None,
         }
     }
 
@@ -454,6 +561,19 @@ impl GuestMemoryBuilder {
         self
     }
 
+    /// Enables Linux reclaim across all ordinary RAM. The granule must be a
+    /// power of two at least as large as a host page. Each backing extent's
+    /// guest-physical base and length must be multiples of the granule.
+    /// All RAM starts plugged except `initially_unplugged`; these ranges need
+    /// not follow backing boundaries and do not limit what may be unplugged later.
+    pub fn ram_reclaim(mut self, plug_granule: u64, initially_unplugged: Vec<MemoryRange>) -> Self {
+        self.reclaim = Some(dynamic_ram::DynamicRam::new(
+            plug_granule,
+            initially_unplugged,
+        ));
+        self
+    }
+
     /// Builds the memory backing, allocating one memfd or anonymous region
     /// per backing request.
     ///
@@ -462,6 +582,28 @@ impl GuestMemoryBuilder {
     /// private requests use anonymous pages.
     pub async fn build(self, max_addr: u64) -> Result<GuestMemoryManager, MemoryBuildError> {
         let backing_requests = self.backing_requests;
+
+        let mut reclaim = self.reclaim;
+        if let Some(reclaim) = &mut reclaim {
+            if !cfg!(target_os = "linux")
+                || self.vtl0_alias_map.is_some()
+                || self.pin_mappings
+                || backing_requests
+                    .iter()
+                    .any(|r| r.prefetch || r.existing_mappable.is_some())
+            {
+                return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
+                    "RAM reclaim is VM-wide and requires Linux RAM on every node, without prefetch, aliases, permanent pins or existing backing"
+                )));
+            }
+            let ranges = backing_requests
+                .iter()
+                .flat_map(|r| r.ranges.iter().copied())
+                .collect();
+            reclaim
+                .validate(ranges, max_addr)
+                .map_err(MemoryBuildError::DynamicRam)?;
+        }
 
         // Validate per-request constraints.
         for req in &backing_requests {
@@ -532,7 +674,8 @@ impl GuestMemoryBuilder {
         let mut backings = Vec::with_capacity(num_backings);
         for (i, req) in backing_requests.into_iter().enumerate() {
             let size: u64 = req.ranges.iter().map(|r| r.len()).sum();
-
+            let hugetlb_page_size = (cfg!(target_os = "linux") && req.hugepages)
+                .then(|| req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE));
             if req.private_memory {
                 backings.push(RamBacking {
                     mappable: None,
@@ -541,6 +684,7 @@ impl GuestMemoryBuilder {
                     prefetch: req.prefetch,
                     transparent_hugepages: req.transparent_hugepages,
                     host_numa_node: req.host_numa_node,
+                    hugetlb_page_size: None,
                 });
                 continue;
             }
@@ -558,29 +702,7 @@ impl GuestMemoryBuilder {
                     format!("guest-ram-{i}")
                 };
                 if req.hugepages {
-                    let hugepage_size =
-                        validate_hugepage_size(req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE))?;
-                    validate_hugepage_ram_alignment(size, &req.ranges, hugepage_size as u64)?;
-                    // TODO: on Windows, when this large-page (SEC_LARGE_PAGES)
-                    // section is later mapped into the guest VA, we should
-                    // really map it with MEM_LARGE_PAGES so the view itself
-                    // uses large pages. Released versions of Windows don't
-                    // support MEM_LARGE_PAGES together with the placeholder
-                    // reservations that sparse_mmap relies on, so we leave it
-                    // out for now.
-                    sparse_mmap::alloc_shared_memory_hugetlb(
-                        backing_size,
-                        &name,
-                        Some(hugepage_size),
-                        req.host_numa_node,
-                    )
-                    .map_err(|error| MemoryBuildError::HugepageAllocationFailed {
-                        size: MemorySize(size),
-                        hugepage_size: MemorySize(hugepage_size as u64),
-                        page_count: backing_size / hugepage_size,
-                        error,
-                    })?
-                    .into()
+                    allocate_large_page_backing(&req, backing_size, &name, reclaim.as_ref())?
                 } else {
                     sparse_mmap::alloc_shared_memory(backing_size, &name)
                         .map_err(MemoryBuildError::AllocationFailed)?
@@ -604,6 +726,7 @@ impl GuestMemoryBuilder {
                 // backings are already huge, so suppress THP there.
                 transparent_hugepages: req.transparent_hugepages && !req.hugepages,
                 host_numa_node: req.host_numa_node,
+                hugetlb_page_size,
             });
         }
 
@@ -630,15 +753,21 @@ impl GuestMemoryBuilder {
             MappingManagerConfig {
                 supports_memory_fault_resolution: self.supports_memory_fault_resolution,
                 supports_locking: self.supports_locking,
+                supports_reclaim: reclaim.is_some(),
             },
         )
         .await
         .map_err(MemoryBuildError::VaMapper)?;
 
-        let region_manager = RegionManager::new(&spawner, mapping_manager.client().clone());
+        let plug_granule = reclaim.as_ref().map(|ram| ram.granule);
+        let region_manager =
+            RegionManager::new(&spawner, mapping_manager.client().clone(), reclaim);
 
         // Build RAM regions from each backing's ranges.
         let mut ram_regions = Vec::new();
+        let dynamic_ram = plug_granule.map(|granule| {
+            dynamic_ram::DynamicRamClient::new(granule, region_manager.client().clone())
+        });
         for backing in &backings {
             let mut file_offset = 0u64;
             for range in &backing.ranges {
@@ -680,18 +809,29 @@ impl GuestMemoryBuilder {
                     // region-driven DMA machinery (mapped by host VA). Without
                     // this, an assigned device DMAing to private RAM would take
                     // IOMMU faults (silent DMA failure).
-                    let backing_kind = match (&backing.mappable, backing.file_mapping_mode) {
-                        (Some(mappable), FileMappingMode::Shared) => MappingBacking::File {
+                    let backing_kind = match (
+                        &backing.mappable,
+                        backing.file_mapping_mode,
+                        backing.hugetlb_page_size,
+                    ) {
+                        (Some(mappable), FileMappingMode::Shared, Some(page_size)) => {
+                            MappingBacking::Hugetlb {
+                                mappable: mappable.clone(),
+                                file_offset,
+                                page_size,
+                            }
+                        }
+                        (Some(mappable), FileMappingMode::Shared, None) => MappingBacking::File {
                             mappable: mappable.clone(),
                             file_offset,
                         },
-                        (Some(mappable), FileMappingMode::CopyOnWrite) => {
+                        (Some(mappable), FileMappingMode::CopyOnWrite, _) => {
                             MappingBacking::CopyOnWriteFile {
                                 mappable: mappable.clone(),
                                 file_offset,
                             }
                         }
-                        (None, _) => MappingBacking::Private,
+                        (None, _, _) => MappingBacking::Private,
                     };
                     region
                         .add_mapping(
@@ -741,6 +881,7 @@ impl GuestMemoryBuilder {
             vtl0_alias_map_offset,
             pin_mappings: self.pin_mappings,
             supports_memory_fault_resolution: self.supports_memory_fault_resolution,
+            dynamic_ram,
         };
         Ok(gm)
     }
@@ -792,6 +933,23 @@ const RAM_PRIORITY: u8 = 255;
 const DEVICE_PRIORITY: u8 = 0;
 
 impl GuestMemoryManager {
+    /// Range-based RAM control, if reclaim was enabled for this VM.
+    pub fn dynamic_ram(&self) -> Option<&dynamic_ram::DynamicRamClient> {
+        self.dynamic_ram.as_ref()
+    }
+
+    /// Restores RAM to its initial plug state after devices have stopped.
+    /// Boot RAM that remained plugged keeps its contents.
+    ///
+    /// If an extent is busy it remains unchanged. Earlier extents may already
+    /// have been restored.
+    pub async fn reset_dynamic_ram(&self) -> Result<(), dynamic_ram::RamError> {
+        if let Some(control) = &self.dynamic_ram {
+            control.reset().await?;
+        }
+        Ok(())
+    }
+
     /// Returns an object to access guest memory.
     pub fn client(&self) -> GuestMemoryClient {
         GuestMemoryClient {
@@ -843,15 +1001,13 @@ impl GuestMemoryManager {
     /// should be managing a given memory backing at a time, though, or the
     /// guest may see unpredictable results.
     ///
-    /// Returns `None` unless there is exactly one backing and it is a shared
-    /// file backing. This currently means multi-backing, private-memory, and
-    /// copy-on-write configurations cannot be restarted.
+    /// Requires exactly one shared file backing with reclaim disabled. An
+    /// exported file cannot express RAM plug state or participate in withdrawal.
     pub fn shared_memory_backing(&self) -> Option<SharedMemoryBacking> {
         if !self.va_mapper.supports_locking() {
             return None;
         }
-        // Require exactly one backing, and it must be file-backed.
-        if self.guest_ram.len() != 1 {
+        if self.guest_ram.len() != 1 || self.dynamic_ram.is_some() {
             return None;
         }
         // The guest's writes to a copy-on-write backing never reach its file,
@@ -1064,6 +1220,23 @@ mod tests {
             err,
             MemoryBuildError::HugepagesWithExistingBacking
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn reclaim_rejects_prefetch_on_boot_backing() {
+        const BLOCK: u64 = 2 << 20;
+        let boot = MemoryRange::new(0..BLOCK);
+        let window = MemoryRange::new(BLOCK..2 * BLOCK);
+        let error = GuestMemoryBuilder::new()
+            .add_backing(RamBackingRequest::new(vec![boot]).prefetch(true))
+            .add_backing(RamBackingRequest::new(vec![window]))
+            .ram_reclaim(BLOCK, vec![window])
+            .build(window.end())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MemoryBuildError::DynamicRam(ref cause)
+            if cause.to_string().contains("RAM reclaim is VM-wide")));
     }
 
     /// Guest RAM mapped copy-on-write from a file reads the file's contents,

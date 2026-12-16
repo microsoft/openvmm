@@ -65,12 +65,6 @@ open_enum! {
     }
 }
 
-impl Default for EfiStatus {
-    fn default() -> Self {
-        Self::SUCCESS
-    }
-}
-
 impl EfiStatus {
     pub const ERROR_BIT: u64 = 1 << 63;
 }
