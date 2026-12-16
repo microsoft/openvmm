@@ -144,6 +144,10 @@ impl DiskIo for DiskWithReservations {
         self.inner.optimal_unmap_sectors()
     }
 
+    fn wait_resize(&self, sector_count: u64) -> impl Future<Output = u64> + Send {
+        self.inner.wait_resize(sector_count)
+    }
+
     fn pr(&self) -> Option<&dyn pr::PersistentReservation> {
         Some(self)
     }
@@ -306,12 +310,32 @@ impl pr::PersistentReservation for DiskWithReservations {
 mod tests {
     use crate::DiskWithReservations;
     use disk_backend::Disk;
+    use futures::poll;
     use pal_async::async_test;
+    use std::pin::pin;
+    use std::task::Poll;
 
     #[async_test]
     async fn sector_range_conformance() {
         let inner = disklayer_ram::ram_disk(1024 * 1024, false).unwrap();
         let disk = Disk::new(DiskWithReservations::new(inner)).unwrap();
         storage_tests::sector_range::test_disk_sector_range_conformance(&disk).await;
+    }
+
+    #[async_test]
+    async fn wait_resize_completes_when_the_inner_disk_grows() {
+        let inner = disklayer_ram::ram_disk(1024 * 1024, false).unwrap();
+        let disk = Disk::new(DiskWithReservations::new(inner.clone())).unwrap();
+        let sectors = disk.sector_count();
+        let mut resize = pin!(disk.wait_resize(sectors));
+        assert!(poll!(&mut resize).is_pending());
+        inspect::update(
+            "disk/layers/0/backing/sector_count",
+            &(sectors * 2).to_string(),
+            &inner,
+        )
+        .await
+        .unwrap();
+        assert_eq!(poll!(&mut resize), Poll::Ready(sectors * 2));
     }
 }
