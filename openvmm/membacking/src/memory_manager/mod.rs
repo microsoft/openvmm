@@ -561,7 +561,7 @@ impl GuestMemoryBuilder {
         self
     }
 
-    /// Enables Linux reclaim across all ordinary RAM. The granule must be a
+    /// Enables reclaim across all ordinary RAM. The granule must be a
     /// power of two at least as large as a host page. Each backing extent's
     /// guest-physical base and length must be multiples of the granule.
     /// All RAM starts plugged except `initially_unplugged`; these ranges need
@@ -585,7 +585,7 @@ impl GuestMemoryBuilder {
 
         let mut reclaim = self.reclaim;
         if let Some(reclaim) = &mut reclaim {
-            if !cfg!(target_os = "linux")
+            if !cfg!(any(target_os = "linux", windows))
                 || self.vtl0_alias_map.is_some()
                 || self.pin_mappings
                 || backing_requests
@@ -593,7 +593,17 @@ impl GuestMemoryBuilder {
                     .any(|r| r.prefetch || r.existing_mappable.is_some())
             {
                 return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
-                    "RAM reclaim is VM-wide and requires Linux RAM on every node, without prefetch, aliases, permanent pins or existing backing"
+                    "RAM reclaim is VM-wide and requires Linux or Windows RAM on every node, without prefetch, aliases, permanent pins or existing backing"
+                )));
+            }
+            if cfg!(windows)
+                && (reclaim.granule < DEFAULT_HUGEPAGE_SIZE
+                    || backing_requests
+                        .iter()
+                        .any(|r| !r.private_memory || r.hugepages))
+            {
+                return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
+                    "Windows RAM reclaim requires private anonymous backing and a plug granule of at least 2 MiB"
                 )));
             }
             let ranges = backing_requests

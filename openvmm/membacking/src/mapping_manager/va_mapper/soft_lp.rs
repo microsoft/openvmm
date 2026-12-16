@@ -133,6 +133,18 @@ impl SoftLp {
         self.deferred_protect
     }
 
+    /// Rearms first-write promotion after recommitting a range read-only.
+    pub(super) fn reset(&self, range: MemoryRange, mapping_start: u64) {
+        let first = range.start() / LARGE_PAGE_SIZE - mapping_start / LARGE_PAGE_SIZE;
+        let last = (range.end() - 1) / LARGE_PAGE_SIZE - mapping_start / LARGE_PAGE_SIZE;
+        for region in first..=last {
+            let bit = 1u64 << (region % 64);
+            if let Some(slot) = self.raised.0.get((region / 64) as usize) {
+                slot.fetch_and(!bit, Ordering::Release);
+            }
+        }
+    }
+
     /// Resolves a guest fault against this mapping.
     ///
     /// The first *write* to a window raises it to read-write (a read is served

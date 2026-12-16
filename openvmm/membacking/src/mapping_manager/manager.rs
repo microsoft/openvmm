@@ -212,6 +212,15 @@ impl MappingManagerClient {
         Ok(())
     }
 
+    /// Prepares private backing without publishing plug state. Returns whether
+    /// any backing was prepared and must be discarded on rollback.
+    pub(crate) async fn prepare_private_ram(&self, range: MemoryRange) -> Result<bool, RamError> {
+        self.req_send
+            .call(MappingRequest::PreparePrivateRam, range)
+            .await
+            .map_err(RamError::failed)?
+    }
+
     /// Returns a secondary VA mapper for this guest memory.
     ///
     /// A *secondary* mapper is any host-side view of guest memory other than the
@@ -377,6 +386,7 @@ pub enum MappingRequest {
     RevokeDynamicRam(Rpc<MemoryRange, Result<(), RamError>>),
     /// Discard anonymous pages in their owning mapper after successful revocation.
     DiscardPrivateRam(FailableRpc<MemoryRange, ()>),
+    PreparePrivateRam(Rpc<MemoryRange, Result<bool, RamError>>),
     /// Returns the shareable RAM mappings. An external consumer cannot follow
     /// pin withdrawal; even an already-issued sharing handle must honor this.
     GetDmaTargetMappings(FailableRpc<(), Vec<MappingParams>>),
@@ -632,8 +642,10 @@ pub enum MapperRequest {
     PrepareUnplug(Rpc<MemoryRange, bool>),
     /// Reopen only blocks that were plugged before prepare.
     AbortUnplug(Rpc<MemoryRange, ()>),
-    /// Decommit a revoked range in this mapper's private mapping.
+    /// Discard backing from a revoked range in this mapper's private mapping.
     DiscardPrivateRam(FailableRpc<MemoryRange, ()>),
+    /// Prepare backing in this mapper's private mapping, without admitting access.
+    PreparePrivateRam(Rpc<MemoryRange, Result<bool, RamError>>),
     /// Mark this mapper as eager and respond when done. Sent after all
     /// replay `MapEager` Rpcs have completed, so the mapper task
     /// processes it after all replays.
@@ -732,6 +744,22 @@ impl MappingManagerTask {
                             Ok::<_, anyhow::Error>(())
                         })
                         .await
+                    })
+                    .await
+                }
+                MappingRequest::PreparePrivateRam(rpc) => {
+                    rpc.handle(async |range| {
+                        if self.mappers.mappers.len() != 1 {
+                            return Err(RamError::failed(
+                                "private RAM preparation requires exactly one mapper",
+                            ));
+                        }
+                        let (_, mapper) = self.mappers.mappers.iter().next().unwrap();
+                        mapper
+                            .req_send
+                            .call(MapperRequest::PreparePrivateRam, range)
+                            .await
+                            .map_err(RamError::failed)?
                     })
                     .await
                 }

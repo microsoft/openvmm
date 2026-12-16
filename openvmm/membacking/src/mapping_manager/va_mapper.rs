@@ -58,7 +58,10 @@ use super::manager::MappingParams;
 use super::manager::MappingRequest;
 use super::manager::MemoryPolicy;
 use super::ram_plug_state::RamPlugState;
+use crate::RamError;
 use crate::RemoteProcess;
+#[cfg(windows)]
+use anyhow::Context as _;
 use futures::FutureExt;
 use futures::executor::block_on;
 use futures::future::LocalBoxFuture;
@@ -151,11 +154,13 @@ pub(crate) struct VaMapperConfig {
 /// static snapshot of the RAM layout.
 #[derive(Debug)]
 struct MappingProps {
-    /// Backed by memory private to this mapper — anonymous memory (committed
-    /// up front) or a copy-on-write file view — rather than a shared
+    /// Backed by memory private to this mapper — anonymous memory or a
+    /// copy-on-write file view — rather than a shared
     /// file/section mapping. This is not SNP guest page visibility.
     private: bool,
     writable: bool,
+    #[cfg(windows)]
+    numa_node: Option<u32>,
     hugetlb: bool,
     ram: Option<Box<RamPlugState>>,
     /// General per-mapping fault counters, always present. See [`FaultStats`].
@@ -686,6 +691,12 @@ impl MapperTask {
                         .decommit(range.start() as usize, range.len() as usize)?;
                     Ok::<_, anyhow::Error>(())
                 }),
+                MapperRequest::PreparePrivateRam(rpc) => rpc.handle_sync(|range| {
+                    if pending.is_some() {
+                        return Err(RamError::failed("private RAM is being retired"));
+                    }
+                    self.inner.prepare_private_ram(range)
+                }),
                 MapperRequest::Unmap(rpc) => {
                     assert!(
                         pending.is_none(),
@@ -879,6 +890,8 @@ impl MapperTask {
             MappingProps {
                 private,
                 writable: params.writable,
+                #[cfg(windows)]
+                numa_node: params.policy.numa_node,
                 hugetlb: matches!(params.backing, MappingBacking::Hugetlb { .. }),
                 ram: params.ram.map(Box::new),
                 stats: FaultStats::default(),
@@ -1075,6 +1088,32 @@ impl MapperTask {
         let offset = range.start() as usize;
         let len = range.len() as usize;
 
+        #[cfg(windows)]
+        if let Some(ram) = &params.ram {
+            self.inner
+                .mapping
+                .reserve_private(offset, len)
+                .map_err(|error| MappingError::new(range, error))?;
+            for (run, plugged) in ram.runs(range) {
+                if plugged
+                    && let Err(error) = self.inner.commit_private(run, numa_node, deferred_protect)
+                {
+                    if let Err(cleanup) = self.inner.mapping.unmap(offset, len) {
+                        return Err(MappingError::new(
+                            range,
+                            std::io::Error::other(
+                                anyhow::Error::new(cleanup).context(format!(
+                                    "failed to release reservation after {error}"
+                                )),
+                            ),
+                        ));
+                    }
+                    return Err(MappingError::new(run, error));
+                }
+            }
+            return Ok(());
+        }
+
         // On Windows, deferred-protect private RAM commits read-only so the first
         // write faults and a full 2 MB window can be raised to read-write and
         // materialized at once, giving the loader (and guest) large pages.
@@ -1145,6 +1184,74 @@ pub enum VaMapperError {
 pub struct NoMapping(MemoryRange);
 
 impl MapperInner {
+    fn prepare_private_ram(&self, range: MemoryRange) -> Result<bool, RamError> {
+        #[cfg(not(windows))]
+        {
+            // Discard leaves the anonymous view accessible on Linux.
+            let _ = range;
+            Ok(false)
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT;
+            use windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY;
+            use windows_sys::Win32::Foundation::ERROR_OUTOFMEMORY;
+
+            let index = self.mappings.read();
+            let (view, props) = index
+                .view(range.start())
+                .ok_or_else(|| RamError::failed("private RAM view is missing"))?;
+            if range.is_empty()
+                || !view.contains(&range)
+                || !props.private
+                || props
+                    .ram
+                    .as_ref()
+                    .is_none_or(|ram| ram.bits(range.start(), range.end()).any())
+            {
+                return Err(RamError::failed(
+                    "private RAM preparation requires an unplugged view",
+                ));
+            }
+
+            let deferred = props.soft_lp.as_ref().is_some_and(SoftLp::deferred_protect);
+            if let Err(error) = self.commit_private(range, props.numa_node, deferred) {
+                self.mapping
+                    .decommit(range.start() as usize, range.len() as usize)
+                    .with_context(|| {
+                        format!("failed to roll back commitment of {range} after {error}")
+                    })
+                    .map_err(RamError::failed)?;
+                return Err(match error.raw_os_error().map(|e| e as u32) {
+                    Some(ERROR_COMMITMENT_LIMIT | ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY) => {
+                        RamError::Busy
+                    }
+                    _ => RamError::failed(error),
+                });
+            }
+            if let Some(soft_lp) = &props.soft_lp {
+                soft_lp.reset(range, view.start());
+            }
+            Ok(true)
+        }
+    }
+
+    #[cfg(windows)]
+    fn commit_private(
+        &self,
+        range: MemoryRange,
+        node: Option<u32>,
+        deferred: bool,
+    ) -> std::io::Result<()> {
+        let offset = range.start() as usize;
+        let len = range.len() as usize;
+        if deferred {
+            self.mapping.commit_read_only_numa(offset, len, node)
+        } else {
+            self.mapping.commit_numa(offset, len, node)
+        }
+    }
+
     async fn drain_cached_readers(&self, timer: &mut PolledTimer) {
         if self.published.load(Ordering::Acquire) {
             guestmem::rcu()
@@ -1534,6 +1641,16 @@ unsafe impl GuestMemoryAccess for VaMapper {
         if write {
             let mappings = self.inner.mappings.read();
             if let Some((range, props)) = mappings.view(address) {
+                if props
+                    .ram
+                    .as_ref()
+                    .is_some_and(|ram| !ram.is_plugged(address))
+                {
+                    return PageFaultAction::Fail(PageFaultError::new(
+                        GuestMemoryErrorKind::OutOfRange,
+                        UnexpectedPageFault,
+                    ));
+                }
                 if let Some(sl) = &props.soft_lp {
                     return match sl.on_host_write(
                         &self.inner.mapping,
@@ -1652,6 +1769,18 @@ impl ResolveMemoryFault for VaMapper {
         // guard against a future caller passing a wider range that starts in this
         // mapping but extends past its end.
         if !range.contains(&fault) {
+            return Err(GuestMemoryBackingError::new(
+                GuestMemoryErrorKind::OutOfRange,
+                fault.start(),
+                UnexpectedPageFault,
+            ));
+        }
+        #[cfg(windows)]
+        if props
+            .ram
+            .as_ref()
+            .is_some_and(|ram| !fault.is_empty() && !ram.bits(fault.start(), fault.end()).all())
+        {
             return Err(GuestMemoryBackingError::new(
                 GuestMemoryErrorKind::OutOfRange,
                 fault.start(),
@@ -1806,6 +1935,8 @@ mod tests {
             MappingProps {
                 private: false,
                 writable,
+                #[cfg(windows)]
+                numa_node: None,
                 hugetlb: false,
                 ram: None,
                 stats: FaultStats::default(),
@@ -1827,6 +1958,8 @@ mod tests {
             MappingProps {
                 private: false,
                 writable: true,
+                #[cfg(windows)]
+                numa_node: None,
                 hugetlb: true,
                 ram: Some(Box::new(ram)),
                 stats: FaultStats::default(),

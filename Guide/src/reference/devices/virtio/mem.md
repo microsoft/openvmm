@@ -63,6 +63,21 @@ force a growth window farther up. High MMIO is placed after all nodes' RAM.
 Changing configured maxima can move later nodes and MMIO; runtime resize does
 not change the reserved layout.
 
+### Windows hosts
+
+Use private anonymous RAM throughout the VM, for example
+`--memory size=2G,max=8G,shared=off --virtio-mem node=0,bus=mmio`.
+Windows reserves VA for the full capacity but commits only plugged RAM.
+Unplug drains host accesses and decommits pages without releasing the
+reservation. Replug commits zero-filled pages with the backing's host NUMA
+preference. Commitment pressure returns BUSY after partial commitment is
+rolled back.
+
+With `thp=on`, hypervisors that resolve memory faults can promote plugged
+2 MiB ranges on first write. Replug rearms promotion; unplugged pages cannot
+trigger it. Shared sections and explicit large pages are unsupported with
+Windows reclaim.
+
 ### Multiple windows and guest NUMA nodes
 
 Set a maximum and attach a device for each node that should have a window:
