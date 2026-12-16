@@ -238,6 +238,14 @@ impl DynamicRam {
         self.check_failed()?;
         let plug = matches!(change, Change::Plug);
         let transient = matches!(change, Change::Discard);
+        if transient
+            && parts.iter().any(|part| {
+                !part.range.intersection(&range).is_empty()
+                    && matches!(part.backing, MappingBacking::Hugetlb { .. })
+            })
+        {
+            return Err(RamError::InvalidRange);
+        }
         let size = Self::plugged_size(parts, range);
         if (plug && size != 0)
             || (matches!(change, Change::Unplug | Change::Discard) && size != range.len())
@@ -725,6 +733,41 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[pal_async::async_test]
+    async fn transient_discard_rejects_hugetlb_without_touching_storage(_spawn: impl Spawn) {
+        let (manager, memory, control) = build().await;
+        control.plug(BASE, BLOCK).await.unwrap();
+        memory.write_plain(BASE, &99u64).unwrap();
+        let range = MemoryRange::new(BASE..BASE + BLOCK);
+        let mut actor = DynamicRam::new(BLOCK, vec![]);
+        let backing = MappingBacking::Hugetlb {
+            mappable: manager.guest_ram[1].mappable.clone().unwrap(),
+            file_offset: 0,
+            page_size: BLOCK,
+        };
+        let mut state = actor.initial_state(range);
+        let mut parts = [RamPart {
+            range,
+            backing: &backing,
+            numa_node: None,
+            state: &mut state,
+        }];
+        assert!(matches!(
+            actor
+                .change(
+                    manager.mapping_manager.client(),
+                    &mut parts,
+                    range,
+                    Change::Discard
+                )
+                .await,
+            Err(RamError::InvalidRange)
+        ));
+        assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 99);
+        assert_eq!(state.plugged_size(range), BLOCK);
+        actor.check_failed().unwrap();
     }
 
     #[pal_async::async_test]

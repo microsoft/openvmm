@@ -103,9 +103,11 @@ mod reclaim {
                 memory: Arc::new(manager.dynamic_ram().unwrap().clone()),
                 usable_size: RAM_SIZE,
             },
-            0,
-            true,
-            true,
+            BalloonOptions {
+                initial_size: 0,
+                deflate_on_oom: true,
+                free_page_reporting: true,
+            },
             receiver,
         )
         .await
@@ -305,6 +307,22 @@ mod reclaim {
         drop(lock);
         memory.write_plain(DATA, &456u64).unwrap();
         assert_eq!(memory.read_plain::<u64>(DATA).unwrap(), 456);
+        for (address, len, writable) in [
+            (DATA, page as u32, false),
+            (DATA + 1, page as u32, true),
+            (RAM_SIZE, page as u32, true),
+        ] {
+            guest.submit(address, len, writable);
+            guest.completion(&driver).await;
+            assert_eq!(memory.read_plain::<u64>(DATA).unwrap(), 456);
+        }
+        let held = memory
+            .lock_user_gpns(guestmem::AccessType::Read, &[DATA / PAGE])
+            .unwrap();
+        guest.submit(DATA, page as u32, true);
+        guest.completion(&driver).await;
+        assert_eq!(memory.read_plain::<u64>(DATA).unwrap(), 456);
+        drop(held);
         let state = control
             .call_failable(BalloonRequest::Query, false)
             .await
@@ -318,6 +336,18 @@ mod reclaim {
                 .is_err()
         );
         device.stop_queue(3).await.unwrap();
+        device.reset().await;
+        let features = features.with_device_specific_low(REPORTING);
+        device.accept_features(features).await.unwrap();
+        let mut guest = QueueGuest::new(memory.clone());
+        device
+            .start_queue(2, guest.resources(), &features, None)
+            .await
+            .unwrap();
+        guest.submit(DATA, page as u32, true);
+        guest.completion(&driver).await;
+        assert_eq!(memory.read_plain::<u64>(DATA).unwrap(), 0);
+        device.stop_queue(2).await.unwrap();
     }
 
     #[async_test]
