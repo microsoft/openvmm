@@ -95,6 +95,14 @@ impl ProcessExt for Option<&Process> {
     }
 }
 
+/// Calls `VirtualAlloc2`, converting failures to errors.
+///
+/// # Safety
+///
+/// If `base_address` is non-null, `base_address..base_address + size` must be
+/// within a reservation in `process` (or the current process if `None`) that is
+/// owned by the caller and whose current contents may be replaced or
+/// committed. Any pointers in `extended_parameters` must be valid for the call.
 unsafe fn virtual_alloc(
     process: Option<&Process>,
     base_address: *mut c_void,
@@ -111,6 +119,9 @@ unsafe fn virtual_alloc(
             extended_parameters.len() as u32,
         )
     };
+    // SAFETY: the caller guarantees the target range and extended parameters
+    // are valid. `params_ptr` and `params_count` describe
+    // `extended_parameters`, which outlives the call.
     let address = unsafe {
         VirtualAlloc2(
             process.handle(),
@@ -128,18 +139,36 @@ unsafe fn virtual_alloc(
     Ok(address)
 }
 
+/// Calls `VirtualFreeEx`, converting failures to errors.
+///
+/// # Safety
+///
+/// `address..address + size` must be within a reservation in `process` (or
+/// the current process if `None`) that is owned by the caller, and any memory
+/// it releases or decommits must no longer be in use other than through
+/// accesses that tolerate faults (trycopy or atomic slices of a
+/// `SparseMapping`).
 unsafe fn virtual_free(
     process: Option<&Process>,
     address: *mut c_void,
     size: usize,
     flags: u32,
 ) -> Result<(), Error> {
+    // SAFETY: the caller guarantees the range is owned and not in use.
     if unsafe { VirtualFreeEx(process.handle(), address, size, flags) } == 0 {
         return Err(Error::last_os_error());
     }
     Ok(())
 }
 
+/// Calls `VirtualProtectEx`, converting failures to errors.
+///
+/// # Safety
+///
+/// `address..address + size` must be a committed range in `process` (or the
+/// current process if `None`) within a reservation owned by the caller, whose
+/// memory is only accessed in ways that tolerate the new protection (trycopy
+/// or atomic slices of a `SparseMapping`).
 unsafe fn virtual_protect(
     process: Option<&Process>,
     address: *mut c_void,
@@ -164,6 +193,15 @@ unsafe fn virtual_protect(
     Ok(())
 }
 
+/// Calls `MapViewOfFile3`, converting failures to errors.
+///
+/// # Safety
+///
+/// `file_mapping` must be a valid section handle for the duration of the call.
+/// If `base_address` is non-null, `base_address..base_address + view_size`
+/// must be a placeholder in `process` (or the current process if `None`) owned
+/// by the caller. Any pointers in `extended_parameters` must be valid for the
+/// call.
 unsafe fn map_view_of_file(
     process: Option<&Process>,
     file_mapping: RawHandle,
@@ -182,6 +220,9 @@ unsafe fn map_view_of_file(
             extended_parameters.len() as u32,
         )
     };
+    // SAFETY: the caller guarantees the handle, target range, and extended
+    // parameters are valid. `params_ptr` and `params_count` describe
+    // `extended_parameters`, which outlives the call.
     let address = unsafe {
         MapViewOfFile3(
             file_mapping,
@@ -216,11 +257,20 @@ fn numa_extended_param(numa_node: Option<u32>) -> Option<Memory::MEM_EXTENDED_PA
     Some(param)
 }
 
+/// Calls `UnmapViewOfFile2`, converting failures to errors.
+///
+/// # Safety
+///
+/// `address` must be the base of a view in `process` (or the current process
+/// if `None`) owned by the caller, whose memory is no longer in use other than
+/// through accesses that tolerate faults (trycopy or atomic slices of a
+/// `SparseMapping`).
 unsafe fn unmap_view_of_file(
     process: Option<&Process>,
     address: *mut c_void,
     flags: u32,
 ) -> Result<(), Error> {
+    // SAFETY: the caller guarantees the view is owned and not in use.
     if unsafe {
         UnmapViewOfFile2(
             process.handle(),
@@ -333,6 +383,7 @@ pub struct SparseMapping {
 // SAFETY: SparseMapping's internal pointer represents an owned virtual address
 // range. There is no safety issue accessing this pointer across threads.
 unsafe impl Send for SparseMapping {}
+// SAFETY: See above comment.
 unsafe impl Sync for SparseMapping {}
 
 /// An owned handle to an OS object that can be mapped into a [`SparseMapping`].
@@ -376,6 +427,9 @@ pub fn new_mappable_from_file(
         }
     };
 
+    // SAFETY: `file` is a valid file handle for the duration of the call, the
+    // optional security attributes and name pointers are null, and on success
+    // `section` is a newly created handle that nothing else owns.
     unsafe {
         let section = CreateFileMappingW(file.as_raw_handle(), null_mut(), protection, 0, 0, null())
             as RawHandle;
@@ -507,6 +561,11 @@ impl SparseMapping {
         // skip it when the caller chose the address.
         let requirement =
             (address.is_none() && alignment > ALLOCATION_GRANULARITY).then_some(alignment);
+        // SAFETY: reserving new address space does not affect existing
+        // memory: either the system chooses the address, or the caller chose
+        // an address in a remote process for this new reservation, which
+        // fails if the range is in use. The extended parameter points to
+        // `requirements`, which outlives the call.
         unsafe {
             let mut requirements = Memory::MEM_ADDRESS_REQUIREMENTS {
                 LowestStartingAddress: null_mut(),
@@ -568,6 +627,9 @@ impl SparseMapping {
     /// Coalesces placeholder reservations with the given beginning and ending
     /// offset.
     fn coalesce(&self, offset: usize, end: usize) {
+        // SAFETY: callers pass the bounds of an unmapped gap within this
+        // object's reservation, which consists only of placeholders.
+        // Coalescing placeholders does not affect any accessible memory.
         unsafe {
             virtual_free(
                 self.process.as_ref(),
@@ -723,6 +785,10 @@ impl SparseMapping {
         let address = self.address.wrapping_add(offset);
         let (previous_end, next_begin) = mappings.previous_gap(index, self.len);
         if offset > previous_end || end < next_begin {
+            // SAFETY: after `unmap_internal`, `offset..end` is part of the
+            // placeholder spanning `previous_end..next_begin` within this
+            // object's reservation, so splitting it affects no accessible
+            // memory.
             unsafe {
                 virtual_free(
                     self.process.as_ref(),
@@ -759,6 +825,9 @@ impl SparseMapping {
         protect: u32,
         numa_node: Option<u32>,
     ) -> Result<(), Error> {
+        // SAFETY: `map` passes the address of a placeholder of `len` bytes
+        // within this object's reservation. The NUMA parameter contains no
+        // pointers.
         self.map(offset, len, |addr| unsafe {
             let mut param = numa_extended_param(numa_node);
             virtual_alloc(
@@ -877,6 +946,10 @@ impl SparseMapping {
         if len == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        // SAFETY: `file_mapping` is a borrowed handle that stays open for the
+        // call, and `map` passes the address of a placeholder of `len` bytes
+        // within this object's reservation. The NUMA parameter contains no
+        // pointers.
         self.map(offset, len, |addr| unsafe {
             // Keep a handle for the mapping's lifetime (unmap/split re-map
             // through it), restricted to just `access` as mild defense in depth.
@@ -912,6 +985,11 @@ impl SparseMapping {
             !mapping.info.is_copy_on_write() || (offset == mapping.offset && end == mapping.end),
             "cannot split a copy-on-write view"
         );
+        // SAFETY: `offset..end` is part of this mapping within this object's
+        // reservation, whose memory is only accessed via trycopy or atomic
+        // slices. Freeing or unmapping it preserves the range as a
+        // placeholder, from which the remaining parts of a section view are
+        // split off and remapped using the owned section `handle`.
         unsafe {
             match &mapping.info {
                 MappingInfo::Anonymous => {
@@ -1069,6 +1147,9 @@ impl SparseMapping {
         if len == 0 {
             return Ok(());
         }
+        // SAFETY: `validate_offset_len` confirmed the range lies within this
+        // object's reservation, whose memory is only accessed via trycopy or
+        // atomic slices, so decommitting it is permitted.
         unsafe {
             virtual_free(
                 self.process.as_ref(),
@@ -1091,6 +1172,9 @@ impl SparseMapping {
         if len == 0 {
             return Ok(());
         }
+        // SAFETY: `validate_offset_len` confirmed the range lies within this
+        // object's reservation. Committing does not change already-committed
+        // pages (and fails for placeholders).
         unsafe {
             virtual_alloc(
                 self.process.as_ref(),
@@ -1127,6 +1211,9 @@ impl SparseMapping {
 impl Drop for SparseMapping {
     fn drop(&mut self) {
         self.unmap_internal(&mut self.mappings.lock(), 0, self.len);
+        // SAFETY: all mappings were removed above, so the reservation is a
+        // single placeholder owned by `self`, and no borrows of it (such as
+        // atomic slices) can outlive `self`.
         unsafe {
             virtual_free(self.process.as_ref(), self.address, 0, MEM_RELEASE)
                 .expect("placeholder free failed");
@@ -1138,7 +1225,9 @@ impl Drop for SparseMapping {
 ///
 /// `name` is used for debugging on Linux; ignored on Windows.
 pub fn alloc_shared_memory(size: usize, _name: &str) -> io::Result<Mappable> {
-    // SAFETY: calling according to API
+    // SAFETY: creating a pagefile-backed section; the optional security
+    // attributes and name pointers are null. On success, `h` is a newly
+    // created handle that nothing else owns.
     unsafe {
         let h = CreateFileMappingW(
             INVALID_HANDLE_VALUE,
@@ -1207,7 +1296,8 @@ pub fn alloc_shared_memory_large_pages(
     // token) so the privilege is not left enabled process-wide, which would
     // race with concurrent large-page allocations on other threads.
     with_lock_memory_privilege(|| {
-        // SAFETY: calling according to API
+        // SAFETY: creating a pagefile-backed section; the optional security
+        // attributes and name pointers are null.
         let h = unsafe {
             CreateFileMappingNumaW(
                 INVALID_HANDLE_VALUE,
@@ -1258,8 +1348,9 @@ fn with_lock_memory_privilege<R>(f: impl FnOnce() -> io::Result<R>) -> io::Resul
     let _revert = RevertToSelfGuard::impersonate_self()?;
 
     // Open this thread's impersonation token for privilege adjustment.
-    // SAFETY: calling per API contract; the returned token handle is owned and
-    // closed on drop.
+    // SAFETY: `GetCurrentThread` returns a pseudo handle that is valid for the
+    // call, and `token` is a valid output location. On success, the returned
+    // token handle is owned and closed on drop.
     let token = unsafe {
         let mut token = null_mut();
         if OpenThreadToken(
@@ -1286,7 +1377,9 @@ fn with_lock_memory_privilege<R>(f: impl FnOnce() -> io::Result<R>) -> io::Resul
         }],
     };
 
-    // SAFETY: calling per API contract with an initialized privileges struct.
+    // SAFETY: `token` is a valid token handle, `tkp` is an initialized
+    // privileges struct that outlives the call, and the optional previous-state
+    // outputs are null.
     let r =
         unsafe { AdjustTokenPrivileges(token.as_raw_handle(), 0, &tkp, 0, null_mut(), null_mut()) };
     if r == 0 {
@@ -1314,7 +1407,6 @@ mod tests {
     use super::alloc_shared_memory;
     use super::alloc_shared_memory_large_pages;
     use std::io;
-    use trycopy::try_copy;
     use windows_sys::Win32::System::Memory::PAGE_READWRITE;
 
     #[test]
@@ -1326,22 +1418,12 @@ mod tests {
         sparse
             .map_view_of_file(0, 0x100000, &shmem, 0, PAGE_READWRITE, None)
             .unwrap();
-        let data: &mut [u32] =
-            unsafe { std::slice::from_raw_parts_mut(sparse.as_ptr().cast(), sparse.len() / 4) };
-        for (i, d) in data.iter_mut().enumerate() {
-            *d = i as u32 * 4;
-        }
+        let data = (0..sparse.len() as u32 / 4)
+            .flat_map(|i| (i * 4).to_ne_bytes())
+            .collect::<Vec<_>>();
+        sparse.write_at(0, &data).unwrap();
         let check = |offset: usize| {
-            let mut d: u32 = 0;
-            unsafe {
-                try_copy(
-                    sparse.as_ptr().wrapping_add(offset),
-                    std::ptr::from_mut(&mut d).cast(),
-                    4,
-                )
-                .unwrap();
-            }
-            assert_eq!(d, offset as u32);
+            assert_eq!(sparse.read_plain::<u32>(offset).unwrap(), offset as u32);
         };
         check(0x5000);
         sparse.unmap(0x40000, 0x2000).unwrap();
@@ -1425,12 +1507,14 @@ mod tests {
             .unwrap();
 
         // Round-trip values through the large-page-backed mapping.
-        let data: &mut [u32] =
-            unsafe { std::slice::from_raw_parts_mut(sparse.as_ptr().cast(), sparse.len() / 4) };
-        for (i, d) in data.iter_mut().enumerate() {
-            *d = i as u32;
-        }
-        assert_eq!(data[0], 0);
-        assert_eq!(data[size / 4 - 1], (size / 4 - 1) as u32);
+        let data = (0..size as u32 / 4)
+            .flat_map(|i| i.to_ne_bytes())
+            .collect::<Vec<_>>();
+        sparse.write_at(0, &data).unwrap();
+        assert_eq!(sparse.read_plain::<u32>(0).unwrap(), 0);
+        assert_eq!(
+            sparse.read_plain::<u32>(size - 4).unwrap(),
+            (size / 4 - 1) as u32
+        );
     }
 }
