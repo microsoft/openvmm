@@ -2822,6 +2822,7 @@ pub(crate) const GUEST_ARCH: &str = cfg_select! {
 fn prepare_snapshot_restore(
     snapshot_dir: &Path,
     opt: &Options,
+    backing_size: u64,
 ) -> anyhow::Result<(
     openvmm_defs::worker::SharedMemoryFd,
     mesh::payload::message::ProtobufMessage,
@@ -2832,7 +2833,7 @@ fn prepare_snapshot_restore(
     openvmm_helpers::snapshot::validate_manifest(
         snapshot.manifest(),
         GUEST_ARCH,
-        opt.memory_size(),
+        backing_size,
         opt.processors,
         system_page_size(),
     )?;
@@ -3089,13 +3090,15 @@ async fn run_control_inner(
     };
 
     // spin up the VM
+    let memory_backing_size = vm_config.numa.memory_backing_file_size()?;
     let (vm_rpc, rpc_recv) = mesh::channel();
     let (notify_send, notify_recv) = mesh::channel();
     let vm_worker = {
         let vm_host = mesh.make_host("vm", opt.log_file.clone()).await?;
 
         let (shared_memory, saved_state) = if let Some(snapshot_dir) = &opt.restore_snapshot {
-            let (fd, state_msg) = prepare_snapshot_restore(snapshot_dir, &opt)?;
+            let (fd, state_msg) =
+                prepare_snapshot_restore(snapshot_dir, &opt, memory_backing_size)?;
             (Some(fd), Some(state_msg))
         } else {
             let shared_memory = opt
@@ -3103,7 +3106,7 @@ async fn run_control_inner(
                 .map(|path| {
                     openvmm_helpers::shared_memory::open_memory_backing_file(
                         path,
-                        opt.memory_size(),
+                        memory_backing_size,
                     )
                 })
                 .transpose()?;
@@ -3170,7 +3173,7 @@ async fn run_control_inner(
         paravisor_diag: Some(paravisor_diag),
         igvm_path: opt.igvm.as_ref().map(|igvm| igvm.firmware.clone()),
         memory_backing_file: opt.memory_backing_file().cloned(),
-        memory: opt.memory_size(),
+        memory: memory_backing_size,
         processors: opt.processors,
         log_file: opt.log_file.clone(),
         crash_dump_path: opt.crash_dump_path.clone(),

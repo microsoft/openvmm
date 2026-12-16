@@ -5,12 +5,13 @@
 //!
 //! Startup memory is a count floor, not a protected GPA interval. Removal may
 //! reclaim boot memory; its addresses are retained for subsequent re-addition.
-//! Save/restore is deliberately unsupported.
 
 #![forbid(unsafe_code)]
 
 mod protocol;
 pub mod resolver;
+mod save_restore;
+mod transport;
 
 #[cfg(test)]
 mod tests;
@@ -36,8 +37,6 @@ use vmbus_channel::RawAsyncChannel;
 use vmbus_channel::bus::OfferParams;
 use vmbus_channel::channel::ChannelOpenError;
 use vmbus_channel::gpadl_ring::GpadlRingMem;
-use vmbus_channel::simple::SaveRestoreSimpleVmbusDevice;
-use vmbus_channel::simple::SimpleVmbusDevice;
 use vmcore::ram_control::RamError;
 use vmcore::ram_control::RamNode;
 use vmcore::ram_control::RamNodeTargetRequest;
@@ -271,30 +270,56 @@ impl State {
     fn reset(&mut self, id: u32, size: u64) -> anyhow::Result<()> {
         anyhow::ensure!(!self.backing_failed, "backing failed; recreate the VM");
         anyhow::ensure!(!self.transition, "backing transition is still active");
-        let node = self.node(id)?;
+        let Node {
+            topology,
+            target,
+            plugged,
+            fresh_end,
+            removed,
+            retained,
+            hot_add_failed,
+            stalled,
+            retry_at,
+        } = self.node(id)?;
         anyhow::ensure!(
-            size == node.topology.startup_size,
+            size == topology.startup_size,
             "reset must restore startup RAM"
         );
-        node.plugged = size;
-        node.fresh_end = node.topology.growth_range.map_or(0, |range| range.start());
-        node.removed.clear();
-        node.retained.clear();
-        node.hot_add_failed = false;
-        node.stalled = false;
-        node.retry_at = None;
+        *plugged = size;
+        *fresh_end = topology.growth_range.map_or(0, |range| range.start());
+        removed.clear();
+        retained.clear();
+        *hot_add_failed = false;
+        *stalled = false;
+        *retry_at = None;
         tracing::info!(
             node = id,
             plugged_bytes = size,
-            target_bytes = node.target,
+            target_bytes = *target,
             "reset dynamic memory node"
         );
-        self.operation = None;
-        self.outbound.clear();
-        self.negotiation = Negotiation::Version;
-        self.capabilities = 0;
-        self.guest_transaction = None;
-        self.failed = None;
+        let Self {
+            nodes: _,
+            negotiation,
+            capabilities,
+            alignment,
+            maximum_page,
+            transaction: _,
+            guest_transaction,
+            operation,
+            outbound,
+            transition: _,
+            failed,
+            backing_failed: _,
+        } = self;
+        *operation = None;
+        outbound.clear();
+        *negotiation = Negotiation::Version;
+        *capabilities = 0;
+        *alignment = LARGE_PAGE;
+        *maximum_page = 0;
+        *guest_transaction = None;
+        *failed = None;
         Ok(())
     }
 
@@ -466,7 +491,8 @@ impl Device {
                     state.outbound.push_back(request);
                     return Ok(());
                 }
-                let wanted = (node.target - node.plugged).min(BATCH.max(node.topology.block_size));
+                let wanted = (node.target - node.plugged)
+                    .min(BATCH.max(node.topology.block_size).max(state.alignment));
                 let (range, fresh) = if let Some(&removed) = node.removed.first() {
                     (
                         MemoryRange::new(
@@ -976,20 +1002,7 @@ pub struct Channel {
     buffer: Vec<u8>,
 }
 
-#[async_trait]
-impl SimpleVmbusDevice for Device {
-    type SavedState = vmcore::save_restore::SavedStateNotSupported;
-    type Runner = Channel;
-
-    fn offer(&self) -> OfferParams {
-        OfferParams {
-            interface_name: "dynamic-memory".into(),
-            interface_id: guid::guid!("525074dc-8985-46e2-8057-a307dc18a502"),
-            instance_id: guid::guid!("00000000-0000-0000-0000-000000000000"),
-            ..Default::default()
-        }
-    }
-
+impl Device {
     fn inspect(&mut self, req: inspect::Request<'_>, _runner: Option<&mut Channel>) {
         let state = self.shared.lock();
         req.respond()
@@ -1148,19 +1161,16 @@ impl SimpleVmbusDevice for Device {
         // A channel reconnect is not a VM reset. Keep all backing ownership,
         // multipart responses, and pending additions.
         let mut state = self.shared.lock();
+        if state.operation.is_some() && state.outbound.is_empty() {
+            state.fail(
+                "dynamic memory channel closed with an unacknowledged operation; reset the VM",
+            );
+        }
         tracelimit::info_ratelimited!(
             outstanding_transaction = state.operation.is_some(),
             queued_packets = state.outbound.len(),
             "closed dynamic memory channel; retaining backing and wire progress"
         );
         state.negotiation = Negotiation::Version;
-    }
-
-    fn supports_save_restore(
-        &mut self,
-    ) -> Option<
-        &mut dyn SaveRestoreSimpleVmbusDevice<SavedState = Self::SavedState, Runner = Channel>,
-    > {
-        None
     }
 }

@@ -533,6 +533,62 @@ pub struct MemoryConfig {
     pub max_mem_size: Option<u64>,
 }
 
+/// Existing per-node growth geometry, shared by RAM placement and file sizing.
+pub struct RamGrowthGeometry {
+    /// Maximum growth bytes, excluding reservation padding.
+    pub max_plugged_size: u64,
+    /// Minimum backing transition size.
+    pub block_size: u64,
+    /// Placement alignment of the reserved window.
+    pub alignment: u64,
+    /// Reserved bytes, including placement padding.
+    pub capacity: u64,
+}
+
+impl MemoryConfig {
+    /// Minimum transition size for this node's backing.
+    pub fn ram_block_size(&self) -> u64 {
+        if self.hugepages {
+            self.hugepage_size.unwrap_or(2 * 1024 * 1024)
+        } else {
+            2 * 1024 * 1024
+        }
+        .max(2 * 1024 * 1024)
+    }
+
+    /// Computes the existing window geometry without selecting a RAM device.
+    pub fn growth_geometry(&self) -> anyhow::Result<Option<RamGrowthGeometry>> {
+        let size = self
+            .max_mem_size
+            .unwrap_or(self.mem_size)
+            .checked_sub(self.mem_size)
+            .ok_or_else(|| anyhow::anyhow!("maximum RAM is below startup RAM"))?;
+        if size == 0 {
+            return Ok(None);
+        }
+        let block_size = self.ram_block_size();
+        anyhow::ensure!(
+            block_size.is_power_of_two(),
+            "RAM device block size must be a power of two"
+        );
+        anyhow::ensure!(
+            size.is_multiple_of(block_size),
+            "max minus size must be a multiple of {block_size} bytes"
+        );
+        let alignment = (128 * 1024 * 1024).max(block_size);
+        let capacity = size
+            .checked_add(alignment - 1)
+            .map(|size| size & !(alignment - 1))
+            .ok_or_else(|| anyhow::anyhow!("hotplug RAM window size overflows"))?;
+        Ok(Some(RamGrowthGeometry {
+            max_plugged_size: size,
+            block_size,
+            alignment,
+            capacity,
+        }))
+    }
+}
+
 /// Virtual NUMA topology for the VM.
 #[derive(Debug, MeshPayload)]
 pub struct NumaTopology {
@@ -541,6 +597,24 @@ pub struct NumaTopology {
     /// Inter-node distances for the SLIT. If empty, defaults are used
     /// (10 for self, 20 for cross-node).
     pub distances: Vec<NumaDistance>,
+}
+
+impl NumaTopology {
+    /// Compact RAM-file size, including all reserved growth windows.
+    pub fn memory_backing_file_size(&self) -> anyhow::Result<u64> {
+        self.nodes
+            .iter()
+            .filter_map(|node| node.mem.as_ref())
+            .try_fold(0u64, |total, memory| {
+                let growth = memory
+                    .growth_geometry()?
+                    .map_or(0, |growth| growth.capacity);
+                total
+                    .checked_add(memory.mem_size)
+                    .and_then(|total| total.checked_add(growth))
+                    .ok_or_else(|| anyhow::anyhow!("RAM backing file size overflows"))
+            })
+    }
 }
 
 /// A single virtual NUMA node.

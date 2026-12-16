@@ -590,10 +590,10 @@ impl GuestMemoryBuilder {
                 || self.pin_mappings
                 || backing_requests
                     .iter()
-                    .any(|r| r.prefetch || r.existing_mappable.is_some())
+                    .any(|r| r.prefetch || r.file_mapping_mode == FileMappingMode::CopyOnWrite)
             {
                 return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
-                    "RAM reclaim is VM-wide and requires Linux RAM on every node, without prefetch, aliases, permanent pins or existing backing"
+                    "RAM reclaim is VM-wide and requires Linux RAM on every node, without prefetch, aliases, permanent pins or copy-on-write backing"
                 )));
             }
             let ranges = backing_requests
@@ -1237,6 +1237,56 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, MemoryBuildError::DynamicRam(ref cause)
             if cause.to_string().contains("RAM reclaim is VM-wide")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn dynamic_ram_save_restore_preserves_contents_and_validates_geometry() {
+        const BLOCK: u64 = 2 << 20;
+        let all = MemoryRange::new(0..8 * BLOCK);
+        let growth = MemoryRange::new(4 * BLOCK..8 * BLOCK);
+        for private in [false, true] {
+            let manager = GuestMemoryBuilder::new()
+                .add_backing(RamBackingRequest::new(vec![all]).private_memory(private))
+                .ram_reclaim(BLOCK, vec![growth])
+                .build(all.end())
+                .await
+                .unwrap();
+            let memory = manager.client().guest_memory().await.unwrap();
+            let control = manager.dynamic_ram().unwrap();
+            control.unplug(BLOCK, BLOCK).await.unwrap();
+            control.plug(4 * BLOCK, 2 * BLOCK).await.unwrap();
+            memory.write_at(0, &[0x5a; 4096]).unwrap();
+            memory.write_at(4 * BLOCK, &[0xa5; 4096]).unwrap();
+            let saved = control.save().await.unwrap();
+            let saved: dynamic_ram::SavedRamState =
+                mesh::payload::decode(&mesh::payload::encode(saved)).unwrap();
+            control.plug(BLOCK, BLOCK).await.unwrap();
+            control.plug(6 * BLOCK, BLOCK).await.unwrap();
+            let mut invalid = saved.clone();
+            invalid.granule *= 2;
+            assert!(control.restore(invalid).await.is_err());
+            let mut invalid = saved.clone();
+            invalid.ranges[0].end = invalid.ranges[0].start;
+            assert!(control.restore(invalid).await.is_err());
+            assert_eq!(control.plugged_size(0, all.len()).await.unwrap(), 7 * BLOCK);
+            control.restore(saved).await.unwrap();
+            assert_eq!(control.plugged_size(0, all.len()).await.unwrap(), 5 * BLOCK);
+            assert_eq!(
+                control.state(BLOCK, BLOCK).await.unwrap(),
+                dynamic_ram::RamRangeState::Unplugged
+            );
+            assert_eq!(
+                control.state(6 * BLOCK, 2 * BLOCK).await.unwrap(),
+                dynamic_ram::RamRangeState::Unplugged
+            );
+            let late = manager.client().guest_memory().await.unwrap();
+            let mut bytes = [0; 4096];
+            late.read_at(0, &mut bytes).unwrap();
+            assert_eq!(bytes, [0x5a; 4096]);
+            late.read_at(4 * BLOCK, &mut bytes).unwrap();
+            assert_eq!(bytes, [0xa5; 4096]);
+        }
     }
 
     /// Guest RAM mapped copy-on-write from a file reads the file's contents,

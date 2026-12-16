@@ -70,12 +70,20 @@ describes the source definitions.
   to control and observe each node. Resizing is cooperative and does not
   guarantee immediate reclamation.
 
-  Hyper-V dynamic memory initially supports Linux hosts with shared or private
-  backing. Save/restore, isolation/VTL2, device assignment, external
+  Hyper-V dynamic memory supports Linux hosts with shared or private
+  backing. VM checkpoints retain targets, plug state, and protocol progress.
+  File-backed snapshots include the reserved growth capacity; restore with
+  the same startup size, maximum size, and device configuration.
+  Isolation/VTL2, device assignment, external
   memory sharing, and guest hibernation are unsupported. Resize increments
   follow each node's backing granularity: 2 MiB normally, or 1 GiB for 1 GiB
   hugepage backing. The latter requires the guest's huge-page allocation
   capability so hot-remove can request whole backing pages.
+
+  A channel close with a sent but unacknowledged memory operation requires
+  a VM reset: the host retains backing rather than guessing whether the guest
+  applied the request. Stopping or checkpointing the VM does not close the
+  channel.
 
   Examples:
 

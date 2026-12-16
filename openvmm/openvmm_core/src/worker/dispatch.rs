@@ -286,6 +286,8 @@ pub struct Manifest {
 pub struct SavedState {
     #[mesh(1)]
     pub units: Vec<SavedStateUnit>,
+    #[mesh(2)]
+    pub ram: Option<membacking::SavedRamState>,
 }
 
 async fn open_simple_disk(
@@ -4590,25 +4592,40 @@ impl LoadedVm {
     }
 
     /// Saves the VM's processor, partition, and device state.
-    ///
-    /// TODO: virtio & vmbus unsupported.
     async fn save(&mut self) -> anyhow::Result<SavedState> {
         self.ensure_acpi_pcie_slots_idle_for_save()?;
+        let ram = match self.inner.memory_manager.dynamic_ram() {
+            Some(ram) => Some(ram.save().await.context("failed to save dynamic RAM")?),
+            None => None,
+        };
         Ok(SavedState {
             units: self.state_units.save().await?,
+            ram,
         })
     }
 
     /// Restore state on the VM.
     async fn restore(&mut self, state: SavedState) -> anyhow::Result<()> {
-        self.state_units.restore(state.units).await?;
+        let SavedState { units, ram } = state;
+        match (self.inner.memory_manager.dynamic_ram(), ram) {
+            (Some(control), Some(ram)) => {
+                control
+                    .restore(ram)
+                    .await
+                    .context("failed to restore dynamic RAM")?;
+            }
+            (None, None) => {}
+            _ => anyhow::bail!("saved dynamic RAM configuration differs from this VM"),
+        }
+        self.state_units.restore(units).await?;
         Ok(())
     }
 
     /// Do a save, reset, restore.
     async fn save_reset_restore(&mut self) -> anyhow::Result<()> {
         let state = self.save().await?;
-        self.reset(false).await?;
+        // Reset device state, not the retained RAM contents being restored.
+        self.state_units.reset().await?;
         self.restore(state).await?;
         Ok(())
     }

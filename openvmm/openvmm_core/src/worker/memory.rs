@@ -33,7 +33,6 @@ use vmcore::ram_control::{RamNode, RamNodeTargetRequest, RamTargetState, Resolve
 use vmcore::ram_control::{RamTargetRequest, ResolvedRamControl};
 
 const RAM_PLUG_GRANULE_2M: u64 = 2 * 1024 * 1024;
-const LINUX_HOTPLUG_ALIGNMENT_128M: u64 = 128 * 1024 * 1024;
 
 struct HotplugRamPlan {
     request: HotplugRamRequest,
@@ -366,38 +365,22 @@ impl<'a> RamPlan<'a> {
         let mut windows = Vec::new();
         for (vnode, node) in numa.nodes.iter().enumerate() {
             let Some(memory) = node.mem else { continue };
-            let max_plugged_size = memory
-                .max_mem_size
-                .unwrap_or(memory.mem_size)
-                .checked_sub(memory.mem_size)
-                .with_context(|| format!("node {vnode}: maximum RAM is below startup RAM"))?;
-            if max_plugged_size == 0 {
+            let Some(geometry) = memory
+                .growth_geometry()
+                .with_context(|| format!("invalid RAM growth configuration for node {vnode}"))?
+            else {
                 continue;
-            }
-            let block_size = ram_block_size(&memory);
-            anyhow::ensure!(
-                block_size.is_power_of_two(),
-                "node {vnode}: RAM device block size must be a power of two"
-            );
-            anyhow::ensure!(
-                max_plugged_size.is_multiple_of(block_size),
-                "node {vnode}: max minus size must be a multiple of {block_size} bytes"
-            );
-            let alignment = LINUX_HOTPLUG_ALIGNMENT_128M.max(block_size);
-            let size = max_plugged_size
-                .checked_add(alignment - 1)
-                .map(|size| size & !(alignment - 1))
-                .with_context(|| format!("node {vnode}: hotplug RAM window size overflows"))?;
+            };
             windows.push(HotplugRamPlan {
                 request: HotplugRamRequest {
                     vnode: vnode
                         .try_into()
                         .context("guest NUMA node index exceeds 32 bits")?,
-                    size,
-                    alignment,
+                    size: geometry.capacity,
+                    alignment: geometry.alignment,
                 },
-                block_size,
-                max_plugged_size,
+                block_size: geometry.block_size,
+                max_plugged_size: geometry.max_plugged_size,
             });
         }
         Ok(Self {
@@ -515,6 +498,12 @@ impl RamPlan<'_> {
                 .unwrap_or(0);
             ranges_by_node[first_mem_node].push(range);
         }
+        let combined_backing = guest_ram.is_some();
+        if combined_backing {
+            for window in &windows {
+                ranges_by_node[window.range.vnode as usize].push(window.range.range);
+            }
+        }
         let nodes_with_ranges = ranges_by_node
             .iter()
             .filter(|ranges| !ranges.is_empty())
@@ -554,6 +543,9 @@ impl RamPlan<'_> {
             );
         }
         for window in &windows {
+            if combined_backing {
+                continue;
+            }
             let memory = numa.nodes[window.range.vnode as usize]
                 .mem
                 .as_ref()
@@ -595,7 +587,7 @@ impl RamPlan<'_> {
                             block_size: node
                                 .mem
                                 .as_ref()
-                                .map_or(RAM_PLUG_GRANULE_2M, ram_block_size),
+                                .map_or(RAM_PLUG_GRANULE_2M, MemoryConfig::ram_block_size),
                             boot_ranges: layout
                                 .ram()
                                 .iter()
@@ -619,15 +611,6 @@ impl RamPlan<'_> {
             resize,
         })
     }
-}
-
-fn ram_block_size(memory: &MemoryConfig) -> u64 {
-    if memory.hugepages {
-        memory.hugepage_size.unwrap_or(RAM_PLUG_GRANULE_2M)
-    } else {
-        RAM_PLUG_GRANULE_2M
-    }
-    .max(RAM_PLUG_GRANULE_2M)
 }
 
 fn backing_request(
@@ -790,6 +773,8 @@ mod tests {
     use vm_resource::{IntoResource, ResourceResolver};
     use vmcore::ram_control::RamControlInput;
     use vmcore::ram_control::RamGroupControlInput;
+
+    const LINUX_HOTPLUG_ALIGNMENT_128M: u64 = 128 * 1024 * 1024;
 
     fn topology(memories: Vec<MemoryConfig>) -> NumaTopology {
         NumaTopology {
@@ -1350,9 +1335,12 @@ mod tests {
     }
 
     #[async_test]
-    async fn backing_layer_rejects_existing_ram_with_growth(driver: pal_async::DefaultDriver) {
+    async fn existing_ram_restores_growth_contents_and_state(driver: pal_async::DefaultDriver) {
         let block = RAM_PLUG_GRANULE_2M;
         let numa = topology(vec![memory(block, Some(2 * block))]);
+        let size = numa.memory_backing_file_size().unwrap();
+        let file = sparse_mmap::alloc_shared_memory(size as usize, "ram-restore").unwrap();
+        let source = || GuestRamSource::MapShared(file.try_clone().unwrap());
         let plan = RamPlan::new(&numa, Some(source()), false).unwrap();
         let layout = MemoryLayout::new_from_resolved_ranges(
             vec![MemoryRangeWithNode {
@@ -1371,12 +1359,39 @@ mod tests {
             None,
         )
         .unwrap();
-        let error = plan
+        let built = plan
             .build(GuestMemoryBuilder::new(), &layout, &driver)
             .await
-            .err()
             .unwrap();
-        assert!(format!("{error:#}").contains("RAM reclaim is VM-wide"));
+        let memory = built.manager.client().guest_memory().await.unwrap();
+        let control = built.manager.dynamic_ram().unwrap();
+        let growth = layout.hotplug_ram()[0].range;
+        control.plug(growth.start(), block).await.unwrap();
+        memory.write_at(0, &[0x5a; 4096]).unwrap();
+        memory.write_at(growth.start(), &[0xa5; 4096]).unwrap();
+        let saved = control.save().await.unwrap();
+        drop(memory);
+        drop(built);
+        let restored = RamPlan::new(&numa, Some(source()), false)
+            .unwrap()
+            .build(GuestMemoryBuilder::new(), &layout, &driver)
+            .await
+            .unwrap();
+        let control = restored.manager.dynamic_ram().unwrap();
+        control.restore(saved).await.unwrap();
+        assert_eq!(
+            control
+                .plugged_size(growth.start(), growth.len())
+                .await
+                .unwrap(),
+            block
+        );
+        let memory = restored.manager.client().guest_memory().await.unwrap();
+        let mut bytes = [0; 4096];
+        memory.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x5a; 4096]);
+        memory.read_at(growth.start(), &mut bytes).unwrap();
+        assert_eq!(bytes, [0xa5; 4096]);
     }
 
     fn growth_layout(vnode: u32) -> MemoryLayout {

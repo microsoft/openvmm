@@ -46,7 +46,7 @@ impl RamError {
     }
 }
 
-#[derive(MeshPayload)]
+#[derive(Clone, Copy, MeshPayload)]
 pub(crate) enum Change {
     Plug,
     Unplug,
@@ -60,6 +60,8 @@ pub(crate) enum RamRequest {
     Change(Rpc<(u64, u64, Change), Result<(), RamError>>),
     PluggedSize(Rpc<(u64, u64), Result<u64, RamError>>),
     Reset(Rpc<(), Result<(), RamError>>),
+    Save(Rpc<(), Result<super::SavedRamState, RemoteError>>),
+    Restore(Rpc<super::SavedRamState, Result<(), RemoteError>>),
     WatchFailure(Rpc<mesh::Sender<RemoteError>, ()>),
 }
 
@@ -156,6 +158,18 @@ impl DynamicRamClient {
             .call(RamRequest::Reset, ())
             .await
             .map_err(RamError::failed)?
+    }
+
+    /// Saves logical plug state with all guest execution and RAM controllers stopped.
+    /// RAM contents must be retained or captured by the caller's memory snapshot.
+    pub async fn save(&self) -> anyhow::Result<super::SavedRamState> {
+        Ok(self.control.call(RamRequest::Save, ()).await??)
+    }
+
+    /// Restores logical plug state before devices or guest execution resume.
+    /// After failure, reset or recreate the VM rather than resuming partial state.
+    pub async fn restore(&self, state: super::SavedRamState) -> anyhow::Result<()> {
+        Ok(self.control.call(RamRequest::Restore, state).await??)
     }
 }
 

@@ -28,7 +28,7 @@ impl Device {
 }
 
 #[derive(Default, Inspect)]
-struct Backing {
+pub(super) struct Backing {
     #[inspect(skip)]
     unplugged: Mutex<Vec<MemoryRange>>,
     #[inspect(skip)]
@@ -100,7 +100,9 @@ fn huge_node() -> RamNode {
     }
 }
 
-fn device(driver: DefaultDriver) -> (Device, Arc<Backing>, mesh::Sender<RamNodeTargetRequest>) {
+pub(super) fn device(
+    driver: DefaultDriver,
+) -> (Device, Arc<Backing>, mesh::Sender<RamNodeTargetRequest>) {
     device_with_nodes(
         driver,
         vec![node(0, BOOT, GROWTH), node(1, BOOT * 2, GROWTH * 2)],
@@ -124,6 +126,37 @@ fn device_with_nodes(
     )
     .unwrap();
     (device, backing, target)
+}
+
+fn checkpoint(
+    device: Device,
+    driver: DefaultDriver,
+    open: bool,
+) -> (Device, mesh::Sender<RamNodeTargetRequest>) {
+    let saved = vmcore::save_restore::SavedStateBlob::new(device.save_state(open).unwrap());
+    let memory = ResolvedRamGroupControl {
+        nodes: device
+            .shared
+            .lock()
+            .nodes
+            .iter()
+            .map(|node| node.topology.clone())
+            .collect(),
+        control: device.memory.clone(),
+        block_size: LARGE_PAGE,
+    };
+    drop(device);
+    let (target, receiver) = mesh::channel();
+    let restored = Device::new(
+        &VmTaskDriverSource::new(SingleDriverBackend::new(driver)),
+        memory,
+        receiver,
+    )
+    .unwrap();
+    let (saved_open, state) = restored.restore_state(saved.parse().unwrap()).unwrap();
+    assert_eq!(saved_open, open);
+    *restored.shared.lock() = state;
+    (restored, target)
 }
 
 #[async_test]
@@ -298,7 +331,7 @@ async fn backing_allocation_pressure_retries_without_failing_the_device(driver: 
     );
 }
 
-async fn negotiate(device: &mut Device, caps: u64) -> bool {
+pub(super) async fn negotiate(device: &mut Device, caps: u64) -> bool {
     device
         .receive_guest(
             &VersionRequest {
@@ -371,7 +404,11 @@ fn status(transaction: u32) -> Vec<u8> {
         .into_bytes()
 }
 
-async fn grow(device: &mut Device, target: &mesh::Sender<RamNodeTargetRequest>, bytes: u64) {
+pub(super) async fn grow(
+    device: &mut Device,
+    target: &mesh::Sender<RamNodeTargetRequest>,
+    bytes: u64,
+) {
     target
         .call_failable(RamNodeTargetRequest::Set, (0, bytes))
         .await
@@ -400,6 +437,39 @@ fn removal(transaction: u32, ranges: &[MemoryRange], more: bool) -> Vec<u8> {
     .encode(transaction, &ranges)
     .unwrap()
     .into_bytes()
+}
+
+#[async_test]
+async fn fresh_growth_honors_alignment_larger_than_the_default_batch(driver: DefaultDriver) {
+    let alignment = 256 * 1024 * 1024;
+    let mut topology = node(0, BOOT, GROWTH);
+    topology.maximum_size = topology.startup_size + alignment;
+    topology.growth_range = Some(MemoryRange::new(GROWTH..GROWTH + alignment));
+    let requested = topology.maximum_size;
+    let (mut device, _, target) = device_with_nodes(driver, vec![topology]);
+    assert!(negotiate(&mut device, 0x42 | (8 << 2)).await);
+    target
+        .call_failable(RamNodeTargetRequest::Set, (0, requested))
+        .await
+        .unwrap();
+    device.prepare_next().await.unwrap();
+    let (transaction, request) = outbound(&mut device, MessageType::HOT_ADD_REQUEST);
+    assert_eq!(
+        MemoryRange::try_from(read::<HotAddRequest>(&request).range).unwrap(),
+        MemoryRange::new(GROWTH..GROWTH + alignment)
+    );
+    device
+        .receive_guest(&added(transaction, alignment, HotAddResult::SUCCESS))
+        .await
+        .unwrap();
+    assert_eq!(
+        target
+            .call_failable(RamNodeTargetRequest::Query, 0)
+            .await
+            .unwrap()
+            .plugged_size,
+        requested
+    );
 }
 
 #[async_test]
@@ -696,8 +766,10 @@ async fn busy_ranges_return_together_and_preserve_new_target(driver: DefaultDriv
 }
 
 #[async_test]
-async fn close_preserves_pending_addition_and_prepared_backing(driver: DefaultDriver) {
-    let (mut device, backing, target) = device(driver);
+async fn closed_channel_save_restore_preserves_pending_addition_and_prepared_backing(
+    driver: DefaultDriver,
+) {
+    let (mut device, backing, target) = device(driver.clone());
     negotiate(&mut device, 0x42).await;
     target
         .call_failable(RamNodeTargetRequest::Set, (0, 6 * LARGE_PAGE))
@@ -707,6 +779,7 @@ async fn close_preserves_pending_addition_and_prepared_backing(driver: DefaultDr
     assert_eq!(backing.calls.lock().len(), 1);
     device.close().await;
     assert!(device.shared.lock().operation.is_some());
+    let (mut device, target) = checkpoint(device, driver, false);
     // A re-negotiation must send its responses ahead of the pending add.
     negotiate(&mut device, 0x42).await;
     let (transaction, _) = outbound(&mut device, MessageType::HOT_ADD_REQUEST);
@@ -723,6 +796,189 @@ async fn close_preserves_pending_addition_and_prepared_backing(driver: DefaultDr
             .plugged_size,
         6 * LARGE_PAGE
     );
+}
+
+#[async_test]
+async fn save_restore_preserves_sent_hotadd_without_reallocating(driver: DefaultDriver) {
+    let (mut device, backing, target) = device(driver.clone());
+    assert!(negotiate(&mut device, 0x42).await);
+    target
+        .call_failable(RamNodeTargetRequest::Set, (0, 6 * LARGE_PAGE))
+        .await
+        .unwrap();
+    device.prepare_next().await.unwrap();
+    let (transaction, _) = outbound(&mut device, MessageType::HOT_ADD_REQUEST);
+    let (mut device, target) = checkpoint(device, driver, true);
+    assert!(device.shared.lock().outbound.is_empty());
+    device
+        .receive_guest(&added(transaction, 2 * LARGE_PAGE, HotAddResult::SUCCESS))
+        .await
+        .unwrap();
+    assert_eq!(
+        target
+            .call_failable(RamNodeTargetRequest::Query, 0)
+            .await
+            .unwrap()
+            .plugged_size,
+        6 * LARGE_PAGE
+    );
+    assert_eq!(backing.calls.lock().len(), 1);
+}
+
+#[async_test]
+async fn save_restore_preserves_multipart_removal_and_pending_readd(driver: DefaultDriver) {
+    let (mut device, backing, target) = device(driver.clone());
+    assert!(negotiate(&mut device, 0x42).await);
+    grow(&mut device, &target, 6 * LARGE_PAGE).await;
+    target
+        .call_failable(RamNodeTargetRequest::Set, (0, 4 * LARGE_PAGE))
+        .await
+        .unwrap();
+    device.prepare_next().await.unwrap();
+    let (transaction, _) = outbound(&mut device, MessageType::REMOVE_REQUEST);
+    let first = MemoryRange::new(BOOT..BOOT + LARGE_PAGE);
+    device
+        .receive_guest(&removal(transaction, &[first], true))
+        .await
+        .unwrap();
+    let (mut device, target) = checkpoint(device, driver.clone(), true);
+    assert_eq!(backing.calls.lock().len(), 1);
+    let second = MemoryRange::new(first.end()..first.end() + LARGE_PAGE);
+    device
+        .receive_guest(&removal(transaction, &[second], false))
+        .await
+        .unwrap();
+    assert_eq!(
+        target
+            .call_failable(RamNodeTargetRequest::Query, 0)
+            .await
+            .unwrap()
+            .plugged_size,
+        4 * LARGE_PAGE
+    );
+    target
+        .call_failable(RamNodeTargetRequest::Set, (0, 5 * LARGE_PAGE))
+        .await
+        .unwrap();
+    device.prepare_next().await.unwrap();
+    let (transaction, _) = outbound(&mut device, MessageType::UNBALLOON_REQUEST);
+    let calls = backing.calls.lock().len();
+    let (mut device, target) = checkpoint(device, driver, true);
+    device.receive_guest(&readded(transaction)).await.unwrap();
+    assert_eq!(
+        target
+            .call_failable(RamNodeTargetRequest::Query, 0)
+            .await
+            .unwrap()
+            .plugged_size,
+        5 * LARGE_PAGE
+    );
+    assert_eq!(backing.calls.lock().len(), calls);
+}
+
+#[async_test]
+async fn save_restore_retains_busy_return_and_the_pending_shrink_target(driver: DefaultDriver) {
+    let (mut device, backing, target) = device(driver.clone());
+    assert!(negotiate(&mut device, 0x42).await);
+    grow(&mut device, &target, 6 * LARGE_PAGE).await;
+    target
+        .call_failable(RamNodeTargetRequest::Set, (0, 4 * LARGE_PAGE))
+        .await
+        .unwrap();
+    device.prepare_next().await.unwrap();
+    let (transaction, _) = outbound(&mut device, MessageType::REMOVE_REQUEST);
+    let range = MemoryRange::new(BOOT..BOOT + 2 * LARGE_PAGE);
+    backing.busy.lock().push(range);
+    device
+        .receive_guest(&removal(transaction, &[range], false))
+        .await
+        .unwrap();
+    let calls = backing.calls.lock().len();
+    let (mut device, target) = checkpoint(device, driver, true);
+    let (transaction, packet) = outbound(&mut device, MessageType::UNBALLOON_REQUEST);
+    assert_eq!(
+        MemoryRange::try_from(read_ranges::<ReaddRequest>(&packet).ranges[0]).unwrap(),
+        range
+    );
+    device.receive_guest(&readded(transaction)).await.unwrap();
+    let state = target
+        .call_failable(RamNodeTargetRequest::Query, 0)
+        .await
+        .unwrap();
+    assert_eq!(state.requested_size, 4 * LARGE_PAGE);
+    assert_eq!(state.plugged_size, 6 * LARGE_PAGE);
+    assert_eq!(backing.calls.lock().len(), calls);
+    assert!(device.shared.lock().next_retry().is_some());
+}
+
+#[async_test]
+async fn restore_detects_a_ledger_that_disagrees_with_backing(driver: DefaultDriver) {
+    let mut topology = node(0, BOOT, GROWTH);
+    topology.maximum_size = topology.startup_size;
+    topology.growth_range = None;
+    let (device, backing, _) = device_with_nodes(driver, vec![topology]);
+    let (_, state) = device
+        .restore_state(device.save_state(false).unwrap())
+        .unwrap();
+    device.validate_backing(&state).await.unwrap();
+    backing
+        .unplugged
+        .lock()
+        .push(MemoryRange::new(BOOT..BOOT + LARGE_PAGE));
+    assert!(device.validate_backing(&state).await.is_err());
+}
+
+#[async_test]
+async fn restore_rejects_missing_nodes_and_an_active_transition_cannot_be_saved(
+    driver: DefaultDriver,
+) {
+    let (device, _, _) = device(driver);
+    let mut saved = device.save_state(false).unwrap();
+    saved.nodes.clear();
+    assert!(device.restore_state(saved).is_err());
+    device.shared.lock().transition = true;
+    assert!(device.save_state(false).is_err());
+}
+
+#[async_test]
+async fn lost_add_response_requires_reset_without_reclaiming_prepared_backing(
+    driver: DefaultDriver,
+) {
+    let (mut device, backing, target) = device(driver);
+    assert!(negotiate(&mut device, 0x42).await);
+    target
+        .call_failable(RamNodeTargetRequest::Set, (0, 6 * LARGE_PAGE))
+        .await
+        .unwrap();
+    device.prepare_next().await.unwrap();
+    outbound(&mut device, MessageType::HOT_ADD_REQUEST);
+    device.close().await;
+    assert!(
+        device
+            .shared
+            .lock()
+            .failed
+            .as_deref()
+            .is_some_and(|error| error.contains("reset"))
+    );
+    assert!(device.shared.lock().operation.is_some());
+    assert_eq!(
+        backing.calls.lock().as_slice(),
+        &[("plug", MemoryRange::new(GROWTH..GROWTH + 2 * LARGE_PAGE))]
+    );
+    assert!(
+        target
+            .call_failable(RamNodeTargetRequest::Set, (1, 6 * LARGE_PAGE))
+            .await
+            .is_err()
+    );
+    target
+        .call_failable(RamNodeTargetRequest::Reset, (0, 4 * LARGE_PAGE))
+        .await
+        .unwrap();
+    assert!(negotiate(&mut device, 0x42).await);
+    device.prepare_next().await.unwrap();
+    outbound(&mut device, MessageType::HOT_ADD_REQUEST);
 }
 
 #[async_test]

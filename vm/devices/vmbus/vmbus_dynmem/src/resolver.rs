@@ -11,7 +11,6 @@ use vm_resource::declare_static_async_resolver;
 use vm_resource::kind::VmbusDeviceHandleKind;
 use vmbus_channel::resources::ResolveVmbusDeviceHandleParams;
 use vmbus_channel::resources::ResolvedVmbusDevice;
-use vmbus_channel::simple::SimpleDeviceWrapper;
 use vmbus_dynmem_resources::DynamicMemoryHandle;
 use vmcore::ram_control::RamGroupControlInput;
 
@@ -40,6 +39,6 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, DynamicMemoryHandle> for Dynami
             .await
             .context("failed to resolve dynamic memory RAM group")?;
         let device = crate::Device::new(input.driver_source, memory, receiver)?;
-        Ok(SimpleDeviceWrapper::new(input.driver_source.simple(), device).into())
+        Ok(crate::transport::DynamicMemoryDevice::new(input.driver_source.simple(), device).into())
     }
 }

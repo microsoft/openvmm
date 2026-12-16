@@ -84,6 +84,14 @@ the input distributor) return `Ok(None)` and are omitted from `state.bin`.
 The resulting `state.bin` contains a `Vec<SavedStateUnit>`, where each
 entry pairs a unit name with its opaque protobuf-encoded state blob.
 
+The `openvmm.SavedState` root also carries optional dynamic-RAM plug state.
+The backing owner validates and restores this state before any device state
+is restored. Guest RAM contents remain in `memory.bin`; for growable RAM,
+its size includes the reserved growth capacity and placement padding.
+The DMVSC device separately saves its protocol ledger, including closed
+channels and pending operations, and validates it against the restored backing
+before resuming.
+
 ### Restore matching rules
 
 During restore, `StateUnits::restore()` matches saved-state entries to

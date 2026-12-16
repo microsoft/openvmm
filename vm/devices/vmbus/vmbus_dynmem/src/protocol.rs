@@ -485,6 +485,25 @@ pub struct OutgoingMessage {
 }
 
 impl OutgoingMessage {
+    /// Validates and reconstructs a saved host packet through its typed codec.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let packet = Message::parse(bytes)?;
+        let transaction = packet.header.transaction;
+        match packet.header.message_type {
+            MessageType::VERSION_RESPONSE => packet.read::<VersionResponse>()?.encode(transaction),
+            MessageType::CAPABILITIES_RESPONSE => {
+                packet.read::<CapabilitiesResponse>()?.encode(transaction)
+            }
+            MessageType::HOT_ADD_REQUEST => packet.read::<HotAddRequest>()?.encode(transaction),
+            MessageType::REMOVE_REQUEST => packet.read::<RemoveRequest>()?.encode(transaction),
+            MessageType::UNBALLOON_REQUEST => {
+                let packet = packet.read_ranges::<ReaddRequest>()?;
+                packet.message.encode(transaction, &packet.ranges)
+            }
+            _ => Err(ProtocolError::InvalidMessage),
+        }
+    }
+
     pub fn header(&self) -> &Header {
         &self.header
     }
