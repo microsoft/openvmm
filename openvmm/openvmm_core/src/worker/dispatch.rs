@@ -3720,9 +3720,11 @@ impl LoadedVmInner {
             },
         };
 
-        let hotplug: Option<acpi::cpu_hotplug::CpuHotplugConfig> = cfg_select! {
-            guest_arch = "x86_64" => self.cpu_hotplug.as_ref().map(|control| {
-                acpi::cpu_hotplug::CpuHotplugConfig {
+        #[cfg(guest_arch = "x86_64")]
+        let hotplug =
+            self.cpu_hotplug
+                .as_ref()
+                .map(|control| acpi::cpu_hotplug::CpuHotplugConfig {
                     boot_count: control.boot_count(),
                     apic_ids: self
                         .processor_topology
@@ -3731,10 +3733,7 @@ impl LoadedVmInner {
                         .collect(),
                     mmio_base: chipset::cpu_hotplug::MMIO_BASE as u32,
                     gsi: chipset::cpu_hotplug::IRQ,
-                }
-            }),
-            _ => None,
-        };
+                });
 
         if vtl2_only {
             assert!(matches!(self.load_mode, LoadMode::Igvm { .. }));
