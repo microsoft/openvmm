@@ -382,6 +382,21 @@ impl VhostUserFrontend {
         })
     }
 
+    async fn enable_vring(&mut self, idx: u16) -> anyhow::Result<()> {
+        if self.backend_protocol_features {
+            send_vring_state(
+                &self.socket,
+                &mut self.receiver,
+                VhostUserRequestCode::SET_VRING_ENABLE,
+                idx,
+                1,
+                self.protocol_features.reply_ack(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn drain_backend_requests(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.queues.iter().any(|q| q.started),
@@ -633,17 +648,7 @@ impl VirtioDevice for VhostUserFrontend {
 
         // Install CALL and enable the ring before the backend can observe a
         // kick. In particular a started but disabled net TX ring drops packets.
-        if self.backend_protocol_features {
-            send_vring_state(
-                &self.socket,
-                &mut self.receiver,
-                VhostUserRequestCode::SET_VRING_ENABLE,
-                idx,
-                1,
-                self.protocol_features.reply_ack(),
-            )
-            .await?;
-        }
+        self.enable_vring(idx).await?;
 
         // Transfer an already-signaled fd so activation can be reported in
         // the KICK reply even if the guest hasn't posted any work yet.
@@ -660,6 +665,9 @@ impl VirtioDevice for VhostUserFrontend {
             self.protocol_features.reply_ack(),
         )
         .await?;
+        // Older OpenVMM backends only attempt activation on ENABLE and
+        // acknowledge the first one even though KICK is still missing.
+        self.enable_vring(idx).await?;
         if !self.protocol_features.reply_ack() {
             // A peer without REPLY_ACK can report failure by disconnecting.
             send_get_u64(
@@ -670,7 +678,7 @@ impl VirtioDevice for VhostUserFrontend {
             .await?;
         }
 
-        q.params = Some(resources.params);
+        self.queues[idx as usize].params = Some(resources.params);
         Ok(())
     }
 
@@ -2778,11 +2786,13 @@ mod tests {
     }
 
     #[async_test]
-    async fn stop_forwards_final_call_without_disabling_ring(driver: DefaultDriver) {
+    async fn enable_brackets_kick_and_stop_forwards_final_call(driver: DefaultDriver) {
         #[derive(InspectMut)]
         #[inspect(skip)]
         struct Device {
+            enabled: bool,
             call: Option<Interrupt>,
+            activated: Event,
             disabled_while_running: Arc<std::sync::atomic::AtomicBool>,
         }
 
@@ -2795,8 +2805,14 @@ mod tests {
                 true
             }
             async fn set_queue_enabled(&mut self, _: u16, enabled: bool) -> anyhow::Result<()> {
-                if !enabled && self.call.is_some() {
-                    self.disabled_while_running.store(true, Ordering::Relaxed);
+                self.enabled = enabled;
+                if self.call.is_some() {
+                    if enabled {
+                        // Older backends activate only on ENABLE with the KICK fd installed.
+                        self.activated.signal();
+                    } else {
+                        self.disabled_while_running.store(true, Ordering::Relaxed);
+                    }
                 }
                 Ok(())
             }
@@ -2807,6 +2823,7 @@ mod tests {
                 _: &VirtioDeviceFeatures,
                 _: Option<QueueState>,
             ) -> anyhow::Result<()> {
+                anyhow::ensure!(self.enabled, "KICK started a disabled TX ring");
                 self.call = Some(resources.notify);
                 Ok(())
             }
@@ -2815,9 +2832,12 @@ mod tests {
                 Some(QueueState::default())
             }
         }
+        let activated = Event::new();
         let disabled_while_running = Arc::default();
         let device = Device {
+            enabled: false,
             call: None,
+            activated: activated.clone(),
             disabled_while_running: Arc::clone(&disabled_while_running),
         };
         let (mut frontend, guest_memory, backend_task) =
@@ -2839,6 +2859,7 @@ mod tests {
             .await
             .expect("start_queue failed");
 
+        assert!(activated.try_wait(), "enable-driven backend never started");
         assert!(frontend.queues[0].event_proxy.is_some());
 
         let state = frontend.stop_queue(0).await;

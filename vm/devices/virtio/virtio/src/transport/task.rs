@@ -208,6 +208,9 @@ enum RestoreState {
     None,
     Preparing,
     Pending,
+    /// Keep the command loop available for guest reset, but don't retry
+    /// queues whose progress was discarded during failed start cleanup.
+    StartFailed,
 }
 
 impl DeviceTask {
@@ -324,6 +327,10 @@ impl DeviceTask {
     }
 
     async fn start(&mut self, params: StartParams) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.restore != RestoreState::StartFailed,
+            "virtio device requires reset after queue start failure"
+        );
         self.begin_activation()?;
         if std::mem::take(&mut self.paused) {
             self.device.resume().await;
@@ -331,17 +338,24 @@ impl DeviceTask {
             return Ok(());
         }
         for (idx, resources, initial_state) in params.queues {
-            self.device
+            if let Err(err) = self
+                .device
                 .start_queue(idx, resources, &params.features, initial_state)
                 .await
-                .map_err(|err| {
-                    tracelimit::error_ratelimited!(
-                        error = &*err as &dyn std::error::Error,
-                        idx,
-                        "virtio device start_queue failed on resume"
-                    );
-                    err
-                })?;
+            {
+                tracelimit::error_ratelimited!(
+                    error = &*err as &dyn std::error::Error,
+                    idx,
+                    "virtio device start_queue failed on resume"
+                );
+                // Unlike initial enable, DRIVER_OK is already set. Preserve
+                // it so the reset request raises a configuration interrupt.
+                self.device.stop_device().await;
+                self.stop_all_queues().await;
+                self.restore = RestoreState::StartFailed;
+                self.control.request_reset();
+                return Err(err);
+            }
         }
         self.device.start_device();
         Ok(())
@@ -398,9 +412,8 @@ impl DeviceTask {
                 .await;
             }
             DeviceCommand::Start(rpc) => {
-                // Start is used by ChangeDeviceState::start(), which is
-                // sync and uses Rpc::detached() — errors are logged here
-                // but not propagated to the transport.
+                // ChangeDeviceState::start() is synchronous and uses a detached
+                // RPC. Queue start failures are reported to the guest instead.
                 // TODO: update ChangeDeviceState to allow async start()
                 // so failures can be handled by the transport.
                 rpc.handle_failable(async |params| self.start(params).await)

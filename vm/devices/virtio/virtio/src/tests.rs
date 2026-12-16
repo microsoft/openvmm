@@ -5467,7 +5467,7 @@ struct PartialFailTestDevice {
     traits: DeviceTraits,
     fail_at: u16,
     started: Vec<u16>,
-    stopped: Vec<u16>,
+    stopped: Arc<Mutex<Vec<u16>>>,
     reset_count: usize,
 }
 
@@ -5484,7 +5484,7 @@ impl PartialFailTestDevice {
             },
             fail_at,
             started: Vec::new(),
-            stopped: Vec::new(),
+            stopped: Default::default(),
             reset_count: 0,
         }
     }
@@ -5509,11 +5509,16 @@ impl VirtioDevice for PartialFailTestDevice {
         Ok(())
     }
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
-        self.stopped.push(idx);
-        None
+        let pos = self.started.iter().position(|&i| i == idx)?;
+        self.started.swap_remove(pos);
+        self.stopped.lock().push(idx);
+        Some(QueueState::default())
     }
     async fn reset(&mut self) {
         self.reset_count += 1;
+    }
+    fn supports_save_restore(&self) -> bool {
+        true
     }
 }
 
@@ -5810,6 +5815,43 @@ async fn partial_queue_failure_enters_disabling_mmio(_driver: DefaultDriver) {
     let mut transport =
         MmioTestTransport::new(Box::new(PartialFailTestDevice::new(2, 1)), &_driver, 2).await;
     verify_partial_failure_enters_disabling(&mut transport).await;
+}
+
+#[async_test]
+async fn restored_queue_start_failure_stops_siblings_and_requests_reset(driver: DefaultDriver) {
+    use vmcore::save_restore::AsyncSaveRestore;
+
+    let mut source =
+        MmioTestTransport::new(Box::new(PartialFailTestDevice::new(2, 2)), &driver, 2).await;
+    source.write_driver_ok();
+    source.stop().await;
+    let saved = source.dev.save().await.unwrap();
+    source.teardown().await;
+
+    let backend = PartialFailTestDevice::new(2, 1);
+    let stopped = backend.stopped.clone();
+    let mut destination = MmioTestTransport::new(Box::new(backend), &driver, 2).await;
+    destination.dev.reset().await;
+    destination.dev.restore(saved).await.unwrap();
+    destination.start();
+    yield_and_poll(&mut destination).await;
+
+    assert_ne!(destination.read_status() & VIRTIO_DEVICE_NEEDS_RESET, 0);
+    assert_eq!(destination.dev.read_u32(96), 2, "missing config interrupt");
+    assert_eq!(*stopped.lock(), [0]);
+
+    // A VM pause/resume before the guest resets must not retry the queues
+    // without their original cursors.
+    destination.stop().await;
+    destination.start();
+    yield_and_poll(&mut destination).await;
+    assert_eq!(*stopped.lock(), [0], "retried queue 0 before guest reset");
+
+    destination.write_status_zero();
+    yield_and_poll(&mut destination).await;
+    assert_eq!(destination.read_status(), 0);
+    assert_eq!(destination.dev.read_u32(96), 0);
+    destination.teardown().await;
 }
 
 #[async_test]
