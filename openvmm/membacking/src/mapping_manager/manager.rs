@@ -1149,10 +1149,22 @@ impl MappingManagerTask {
                     // Roll back mappers that already succeeded: restore
                     // `old_slices` in place first (no unmapped hole on
                     // previously backed pages), then unmap any newly added
-                    // uncovered gaps. The failing mapper `id` already preserved
-                    // or restored its own views under its write lock.
+                    // uncovered gaps. On Windows, the failing mapper `id`
+                    // already restored its overlapped shared section views
+                    // under its write lock. On Unix, a late `mmap(MAP_FIXED)`
+                    // failure can discard overlapped VMAs and `VaMapper` keeps
+                    // `cacheable = false`, so re-map `old_slices` on `id` too.
                     let (gaps, old_slices) = self.rollback_plan(params.range);
-                    for &rollback_id in &active_mappers {
+                    #[cfg(unix)]
+                    let failing_mapper = (!old_slices.is_empty()).then_some(id);
+                    #[cfg(not(unix))]
+                    let failing_mapper = None;
+                    for (rollback_id, unmap_gaps) in active_mappers
+                        .iter()
+                        .copied()
+                        .map(|id| (id, true))
+                        .chain(failing_mapper.map(|id| (id, false)))
+                    {
                         let Some(mapper) = self.mappers.mappers.get(rollback_id.0) else {
                             continue;
                         };
@@ -1180,18 +1192,20 @@ impl MappingManagerTask {
                                 }
                             }
                         }
-                        for &gap in &gaps {
-                            let send = send.clone();
-                            if let Err(err) = self
-                                .with_fault_progress(async move {
-                                    send.call(MapperRequest::Unmap, gap).await
-                                })
-                                .await
-                            {
-                                tracing::warn!(
-                                    error = &err as &dyn std::error::Error,
-                                    "mapper dropped unmap during rollback"
-                                );
+                        if unmap_gaps {
+                            for &gap in &gaps {
+                                let send = send.clone();
+                                if let Err(err) = self
+                                    .with_fault_progress(async move {
+                                        send.call(MapperRequest::Unmap, gap).await
+                                    })
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        error = &err as &dyn std::error::Error,
+                                        "mapper dropped unmap during rollback"
+                                    );
+                                }
                             }
                         }
                     }
@@ -3384,6 +3398,16 @@ mod tests {
                         ))));
                     }
                     other => panic!("expected MapEager, got {other:?}"),
+                }
+                #[cfg(unix)]
+                match recv2.recv().await.unwrap() {
+                    MapperRequest::MapEager(rpc) => {
+                        let (params, rpc) = rpc.split();
+                        assert_eq!(params.range, MemoryRange::new(0x1000..0x2000));
+                        assert_eq!(params.backing.file_offset(), 0x1000);
+                        rpc.complete(Ok(()));
+                    }
+                    other => panic!("expected in-place MapEager slice restore, got {other:?}"),
                 }
             }
         );

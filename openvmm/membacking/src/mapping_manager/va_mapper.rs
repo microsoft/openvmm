@@ -448,6 +448,7 @@ mod mapping_state {
         views.splice(start_idx..start_idx, replacements);
     }
 
+    #[cfg(windows)]
     fn restore_cacheable(views: &mut [(MemoryRange, MappingProps)], range: MemoryRange) {
         for (view, props) in views {
             if view.overlaps(&range) {
@@ -659,6 +660,8 @@ mod mapping_state {
             if range.is_empty() {
                 return Ok(());
             }
+            #[cfg(not(windows))]
+            let _ = is_overlap;
             let mut mappings = self.mappings.write();
             match map_va() {
                 Ok(()) => {
@@ -678,20 +681,20 @@ mod mapping_state {
                     if is_overlap {
                         VA_TRANSITION_GEN.fetch_add(1, Ordering::Release);
                     }
-                    #[cfg(not(windows))]
-                    let _ = is_overlap;
                     self.invalidation.invalidate();
                     Ok(())
                 }
                 Err(err) => {
+                    // On Windows, `SparseMapping::map` restores overlapped
+                    // shared section views under its lock before returning, so
+                    // the prior mappings are live and cache admission can be
+                    // reopened immediately. On Unix, a late `mmap(MAP_FIXED)`
+                    // failure can discard overlapped VMAs, so leave
+                    // `cacheable = false` until `MappingManager` rolls back and
+                    // remaps the old slices.
+                    #[cfg(windows)]
                     if is_overlap {
-                        // On Unix, `mmap(MAP_FIXED)` failure leaves prior views
-                        // intact; on Windows, `SparseMapping::map` restores
-                        // overlapped shared section views before returning.
-                        // Either way the prior mappings are live, so re-enable
-                        // caching on them before releasing the write lock.
                         restore_cacheable(&mut mappings.views, range);
-                        #[cfg(windows)]
                         VA_TRANSITION_GEN.fetch_add(1, Ordering::Release);
                         self.invalidation.invalidate();
                     }
