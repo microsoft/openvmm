@@ -186,7 +186,7 @@ Size suffixes accept K, M, G, and T, optionally followed by B.
 
 Options:
     size=<SIZE>              guest RAM size, default 1GB
-    max=<SIZE>               total RAM limit; growth requires an explicit --virtio-mem device
+    max=<SIZE>               total RAM limit; growth requires an explicit memory device
     shared[=on|off]          use shared file-backed RAM, default on
     prefetch[=on|off]        pre-populate guest RAM mappings
     thp[=on|off]             mark guest RAM as THP-eligible (Linux), default on
@@ -210,6 +210,13 @@ Examples:
     /// zero dynamic RAM requested.
     #[clap(long, value_name = "PARAMS")]
     pub virtio_mem: Vec<VirtioMemCli>,
+
+    /// Attach a VM-wide Hyper-V dynamic-memory device for hot-add/remove.
+    ///
+    /// Requires VMBus and a guest with true hot-remove support. Ballooning is
+    /// unsupported. Startup RAM remains the minimum target.
+    #[clap(long, conflicts_with_all = ["virtio_mem", "no_vmbus", "no_hv"])]
+    pub hyperv_dynamic_memory: bool,
 
     /// NUMA node configuration (repeatable, one per node).
     ///
@@ -1587,16 +1594,6 @@ impl Options {
     /// vs. legacy RAM, etc.) are enforced by the membacking builder at VM
     /// build time; those are not duplicated here.
     pub fn validate_memory_options(&self) -> anyhow::Result<()> {
-        if self.memory_backing_file().is_some() || self.restore_snapshot.is_some() {
-            anyhow::ensure!(
-                !std::iter::once(&self.memory)
-                    .chain(self.numa.iter().flatten().map(|n| &n.memory))
-                    .any(|m| m.max.is_some_and(
-                        |max| max.0 > m.size.map_or(DEFAULT_MEMORY_SIZE, |size| size.0)
-                    )),
-                "memory growth does not support existing RAM files or restore"
-            );
-        }
         if self.memory.file.is_some() && self.deprecated_memory_backing_file.is_some() {
             anyhow::bail!("--memory file=... conflicts with --memory-backing-file");
         }
@@ -4329,6 +4326,52 @@ mod tests {
 
     use std::path::Path;
     use test_with_tracing::test;
+
+    #[test]
+    fn dynamic_memory_accepts_file_backing_and_snapshot_restore() {
+        for args in [
+            vec![
+                "openvmm",
+                "--hyperv-dynamic-memory",
+                "--memory",
+                "size=4G,max=6G,file=memory.bin",
+            ],
+            vec![
+                "openvmm",
+                "--hyperv-dynamic-memory",
+                "--memory",
+                "size=4G,max=6G",
+                "--restore-snapshot",
+                "snapshot",
+            ],
+        ] {
+            let options = Options::try_parse_from(args).unwrap();
+            options.validate_memory_options().unwrap();
+        }
+    }
+
+    #[test]
+    fn hyperv_dynamic_memory_requires_exclusive_vmbus_transport() {
+        assert!(
+            Options::try_parse_from(["openvmm", "--hyperv-dynamic-memory"])
+                .unwrap()
+                .hyperv_dynamic_memory
+        );
+        for conflict in ["--no-vmbus", "--no-hv"] {
+            assert!(
+                Options::try_parse_from(["openvmm", "--hyperv-dynamic-memory", conflict]).is_err()
+            );
+        }
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--hyperv-dynamic-memory",
+                "--virtio-mem",
+                "node=0,bus=mmio",
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn vmgs_provision_conditions() {

@@ -206,6 +206,7 @@ impl PetriVmmBackend for OpenVmmPetriBackend {
 /// multiple worker processes.
 pub struct OpenVmmRelaunchConfig {
     builder: crate::PetriVmBuilder<OpenVmmPetriBackend>,
+    modify_config: Option<fn(&mut Config)>,
     /// Holds the disk write files shared by all launched workers.
     _diff_dir: tempfile::TempDir,
     /// Bounds the entire recipe, including time between worker launches.
@@ -271,6 +272,7 @@ impl crate::PetriVmBuilder<OpenVmmPetriBackend> {
             Self::start_watchdog_timer(&builder.resources.driver, builder.watchdog_timeout);
         Ok(OpenVmmRelaunchConfig {
             builder,
+            modify_config: None,
             _diff_dir: diff_dir,
             _watchdog_task: watchdog_task,
         })
@@ -278,18 +280,27 @@ impl crate::PetriVmBuilder<OpenVmmPetriBackend> {
 }
 
 impl OpenVmmRelaunchConfig {
+    /// Applies the same stateless configuration change to every launched worker.
+    pub fn with_custom_config(mut self, modify: fn(&mut Config)) -> Self {
+        self.modify_config = Some(modify);
+        self
+    }
+
     async fn config(
         &self,
         memory_backing_file: impl Into<PathBuf>,
     ) -> anyhow::Result<PetriVmConfigOpenVmm> {
-        Ok(PetriVmConfigOpenVmm::new(
+        let mut config = PetriVmConfigOpenVmm::new(
             &self.builder.backend.openvmm_path,
             self.builder.config.clone(),
             &self.builder.resources,
             &self.builder.properties(),
         )
-        .await?
-        .with_memory_backing_file(memory_backing_file))
+        .await?;
+        if let Some(modify) = self.modify_config {
+            config = config.with_custom_config(modify);
+        }
+        Ok(config.with_memory_backing_file(memory_backing_file))
     }
 
     /// Launch a new worker using this VM recipe and file-backed guest memory.

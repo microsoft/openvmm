@@ -107,6 +107,7 @@ pub use memory_manager::SharedMemoryBacking;
 pub use memory_manager::dynamic_ram::DynamicRamClient;
 pub use memory_manager::dynamic_ram::RamError;
 pub use memory_manager::dynamic_ram::RamRangeState;
+pub use memory_manager::dynamic_ram::SavedRamState;
 pub use region_manager::DmaMapRequest;
 pub use region_manager::DmaMapperClient;
 pub use region_manager::DmaMapperHandle;

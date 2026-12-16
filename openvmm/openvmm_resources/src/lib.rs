@@ -113,6 +113,7 @@ vm_resource::register_static_resolvers! {
     virtio_vsock::resolver::VirtioVsockVhostResolver,
 
     // Vmbus devices
+    vmbus_dynmem::resolver::DynamicMemoryResolver,
     guest_crash_device::resolver::GuestCrashDeviceResolver,
     guest_emulation_device::resolver::GuestEmulationDeviceResolver,
     guest_emulation_log::resolver::GuestEmulationLogResolver,

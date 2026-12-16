@@ -6354,6 +6354,7 @@ dependencies = [
  "vm_resource",
  "vmbfs_resources",
  "vmbus_core",
+ "vmbus_dynmem_resources",
  "vmbus_proxy",
  "vmbus_serial_resources",
  "vmcore",
@@ -6537,6 +6538,7 @@ dependencies = [
  "virtiofs",
  "vm_resource",
  "vmbfs",
+ "vmbus_dynmem",
  "vmbus_serial_host",
  "vmcore",
  "vmgs_broker",
@@ -11030,6 +11032,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "vmbus_dynmem"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bitfield-struct 0.11.0",
+ "futures",
+ "guestmem",
+ "guid",
+ "inspect",
+ "memory_range",
+ "mesh",
+ "open_enum",
+ "pal_async",
+ "parking_lot",
+ "task_control",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "tracelimit",
+ "tracing",
+ "vm_resource",
+ "vmbus_async",
+ "vmbus_channel",
+ "vmbus_dynmem_resources",
+ "vmcore",
+ "zerocopy",
+]
+
+[[package]]
+name = "vmbus_dynmem_resources"
+version = "0.0.0"
+dependencies = [
+ "mesh",
+ "vm_resource",
+]
+
+[[package]]
 name = "vmbus_proxy"
 version = "0.0.0"
 dependencies = [
@@ -11247,6 +11286,7 @@ dependencies = [
  "jiff",
  "linkme",
  "loan_cell",
+ "memory_range",
  "mesh",
  "pal_async",
  "pal_event",
@@ -11568,6 +11608,7 @@ dependencies = [
  "virtio_resources",
  "vm_resource",
  "vm_topology",
+ "vmbus_dynmem_resources",
  "vmcore",
  "vmgs",
  "vmgs_format",

@@ -26,6 +26,13 @@ Snapshots require **file-backed guest memory**. Pass `file=<PATH>` in the
 `--memory` option when launching the VM so that guest RAM is written to a
 file on disk rather than held in anonymous memory.
 
+With `--hyperv-dynamic-memory`, keep the same startup and maximum sizes on
+restore. The RAM file includes the reserved growth windows, even when those
+pages are unplugged. The snapshot also saves the backing owner's plug state
+and the device's per-node targets and in-flight protocol state.
+File-backed snapshots retain the existing restriction to one memory-bearing
+NUMA node.
+
 ```admonish warning
 The memory backing file and the snapshot directory must be on the **same
 filesystem**. OpenVMM creates a hard link from the backing file to
@@ -166,6 +173,7 @@ OpenVMM snapshots:
 | PIIX4 bridges, bus, PM, RTC | PCI | Yes |
 | Generic PCI bus | PCI | Yes |
 | StorVsp (SCSI) | VMBus | Yes |
+| Hyper-V dynamic memory | VMBus | Yes |
 | NetVsp (NIC) | VMBus | Yes |
 | Shutdown / Timesync / KVP ICs | VMBus | Yes |
 | VMBus Keyboard / Mouse / Video | VMBus | Yes |

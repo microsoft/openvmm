@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 hvdef.workspace = true
+memory_range = { workspace = true, features = ["mesh"] }
 save_restore_derive.workspace = true
 vm_resource.workspace = true
 x86defs.workspace = true

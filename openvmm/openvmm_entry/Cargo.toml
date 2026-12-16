@@ -58,6 +58,7 @@ virtio_resources.workspace = true
 vmbfs_resources.workspace = true
 vmbus_core.workspace = true
 vmbus_serial_resources.workspace = true
+vmbus_dynmem_resources.workspace = true
 vmcore.workspace = true
 vmgs_format.workspace = true
 vmgs_resources.workspace = true
