@@ -114,6 +114,8 @@ pub struct BlockDevice {
     resize_epoch: Arc<ResizeEpoch>,
     resized_acked: AtomicU64,
     #[inspect(skip)]
+    size_update_lock: parking_lot::Mutex<()>,
+    #[inspect(skip)]
     bounce_buffer_tracker: Option<Arc<BounceBufferTracker>>,
     always_bounce: bool,
 }
@@ -276,6 +278,7 @@ impl BlockDevice {
             _uevent_filter: uevent_filter,
             resize_epoch,
             resized_acked: 0.into(),
+            size_update_lock: Default::default(),
             bounce_buffer_tracker,
             always_bounce,
         };
@@ -307,6 +310,16 @@ impl BlockDevice {
     }
 
     fn handle_resize_inner(&self) -> std::io::Result<()> {
+        self.update_size_from(|| ioctl::query_block_device_size_in_bytes(&self.file))
+    }
+
+    fn update_size_from(
+        &self,
+        mut read_size: impl FnMut() -> std::io::Result<u64>,
+    ) -> std::io::Result<()> {
+        // Hold the lock across the size read, the store and the ack, so a
+        // stale read cannot be stored after a newer one has been acked.
+        let _updating = self.size_update_lock.lock();
         let mut acked = self.resized_acked.load(Ordering::SeqCst);
         loop {
             let epoch = self.resize_epoch.epoch.load(Ordering::SeqCst);
@@ -314,7 +327,7 @@ impl BlockDevice {
                 break Ok(());
             }
 
-            let size_in_bytes = ioctl::query_block_device_size_in_bytes(&self.file)?;
+            let size_in_bytes = read_size()?;
 
             let new_sector_count = size_in_bytes / self.sector_size as u64;
             let original_sector_count = self.sector_count.load(Ordering::SeqCst);
@@ -1079,6 +1092,77 @@ mod tests {
                 Err(err) => panic!("{}", err),
             }
         };
+    }
+
+    /// Runs `second` while `first` is parked inside its size read. When
+    /// `first` holds `size_update_lock` there, `second` can only run after
+    /// `first` is released, so `first` is released before waiting on `second`.
+    fn run_second_while_first_reads<A: Send, B: Send>(
+        device: &BlockDevice,
+        first: impl FnOnce(&dyn Fn()) -> A + Send,
+        between: impl FnOnce(),
+        second: impl FnOnce() -> B + Send,
+    ) -> (A, B) {
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                first(&|| {
+                    parked_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+            });
+            parked_rx.recv().unwrap();
+            between();
+            let first_holds_the_lock = device.size_update_lock.is_locked();
+            let second = scope.spawn(second);
+            let second_result = if first_holds_the_lock {
+                release_tx.send(()).unwrap();
+                second.join().unwrap()
+            } else {
+                let result = second.join().unwrap();
+                release_tx.send(()).unwrap();
+                result
+            };
+            (first.join().unwrap(), second_result)
+        })
+    }
+
+    /// A size update that read the size for one resize event must not
+    /// overwrite the size a later event stored and acked in the meantime.
+    #[test]
+    fn a_stale_size_read_cannot_overwrite_a_newer_one() {
+        let device = get_block_device_or_skip!();
+        let sector_size = device.sector_size as u64;
+        let older = 256 * sector_size;
+        let newer = 512 * sector_size;
+        let device_size = AtomicU64::new(older);
+        device.resize_epoch.epoch.store(1, Ordering::SeqCst);
+        let (a, b) = run_second_while_first_reads(
+            &device,
+            |park| {
+                let mut first = true;
+                device.update_size_from(|| {
+                    let size = device_size.load(Ordering::SeqCst);
+                    if std::mem::take(&mut first) {
+                        park();
+                    }
+                    Ok(size)
+                })
+            },
+            || {
+                device_size.store(newer, Ordering::SeqCst);
+                device.resize_epoch.epoch.fetch_add(1, Ordering::SeqCst);
+            },
+            || device.update_size_from(|| Ok(device_size.load(Ordering::SeqCst))),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(
+            device.sector_count.load(Ordering::SeqCst),
+            newer / sector_size
+        );
+        assert_eq!(device.resized_acked.load(Ordering::SeqCst), 2);
     }
 
     /// The shared sector-range conformance suite.

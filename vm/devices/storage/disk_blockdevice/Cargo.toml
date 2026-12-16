@@ -18,6 +18,7 @@ inspect = { workspace = true, features = ["filepath"] }
 open_enum.workspace = true
 pal.workspace = true
 pal_async.workspace = true
+parking_lot.workspace = true
 
 anyhow.workspace = true
 async-trait.workspace = true
