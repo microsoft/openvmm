@@ -38,6 +38,10 @@ console for the commands supported by the running binary.
   Requires file-backed guest memory (`--memory file=<FILE>`).
 * `psr` / `pulse-save-restore`: do a pulsed save-restore cycle.
 * `reset`: reset the VM.
+* `balloon [<SIZE>] [--stats]`: set occupied balloon bytes, or query cached
+  state when `SIZE` is omitted. `--stats` requests an asynchronous guest
+  statistics refresh. Requires a boot-configured
+  [virtio-balloon](../../devices/virtio/balloon.md).
 * `shutdown [-a | [-r | -h] [-f]]`: send a shutdown/reboot/hibernate
   request through the Hyper-V shutdown integration component, or use `-a`
   to inject an ACPI power-button event.

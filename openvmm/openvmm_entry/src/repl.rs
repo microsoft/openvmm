@@ -249,6 +249,13 @@ enum InteractiveCommand {
 
     /// Reset the VM.
     Reset,
+    /// Set balloon occupancy in bytes, or query cached state.
+    Balloon {
+        size: Option<vmm_cli::MemorySize>,
+        /// Request an asynchronous guest statistics refresh.
+        #[clap(long, conflicts_with = "size")]
+        stats: bool,
+    },
 
     /// Send a request to the VM to shut it down.
     Shutdown {
@@ -913,6 +920,19 @@ pub(crate) async fn run_repl(
                     VmRpc::Reset,
                     StateChange::Reset,
                 );
+            }
+            InteractiveCommand::Balloon { size, stats } => {
+                let result = if let Some(size) = size {
+                    vm_rpc.call_failable(VmRpc::SetBalloon, size.0).await
+                } else {
+                    vm_rpc
+                        .call_failable(VmRpc::QueryBalloon, stats)
+                        .await
+                        .map(|state| tracing::info!(?state, "balloon state"))
+                };
+                if let Err(err) = result {
+                    eprintln!("error: balloon command failed: {err:#}");
+                }
             }
             InteractiveCommand::SaveSnapshot { dir } => {
                 match vm_controller
@@ -1788,6 +1808,17 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use test_with_tracing::test;
+
+    #[test]
+    fn balloon_stats_conflicts_with_size() {
+        let mut parser = CommandParser::new();
+        assert!(matches!(
+            parser.parse("balloon 256M --stats"),
+            Err(err) if err.kind() == clap::error::ErrorKind::ArgumentConflict
+        ));
+        assert!(parser.parse("balloon 256M").is_ok());
+        assert!(parser.parse("balloon --stats").is_ok());
+    }
 
     #[test]
     fn console_input_stops_at_eof() {
