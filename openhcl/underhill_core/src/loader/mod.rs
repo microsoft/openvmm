@@ -986,8 +986,9 @@ mod tests {
         } else {
             table(signature, &[])
         };
-        bytes[10..16].copy_from_slice(b"GETOEM");
-        bytes[16..24].copy_from_slice(b"GETTABLE");
+        let (header, _) = acpi_spec::Header::mut_from_prefix(&mut bytes).unwrap();
+        header.oem_id = *b"GETOEM";
+        header.oem_tableid = *b"GETTABLE";
         checksum(&mut bytes);
         bytes
     }

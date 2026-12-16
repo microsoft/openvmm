@@ -1553,16 +1553,15 @@ mod test {
     const LIMIT: usize = 20 * 4096;
 
     fn fixture(count: u64, matrix: &[u8]) -> Vec<u8> {
-        let mut table = vec![0; 44];
-        table[..4].copy_from_slice(b"SLIT");
-        table[8] = 1;
-        table[10..16].copy_from_slice(b"HOST  ");
-        table[36..44].copy_from_slice(&count.to_le_bytes());
-        table.extend_from_slice(matrix);
-        let len = table.len() as u32;
-        table[4..8].copy_from_slice(&len.to_le_bytes());
-        table[9] = 0u8.wrapping_sub(table.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)));
-        table
+        let header = acpi_spec::slit::SlitHeader::new(count);
+        acpi::builder::Table::new_dyn(acpi_spec::slit::SLIT_REVISION, None, &header, &[matrix])
+            .to_vec(&acpi::builder::OemInfo {
+                oem_id: *b"HOST  ",
+                oem_tableid: [0; 8],
+                oem_revision: 0,
+                creator_id: [0; 4],
+                creator_revision: 0,
+            })
     }
 
     fn new_memory(vnode: u32) -> MemoryLayout {

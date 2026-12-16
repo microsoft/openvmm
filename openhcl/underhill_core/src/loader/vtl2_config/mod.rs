@@ -588,30 +588,38 @@ mod inspect_helpers {
 pub(super) mod tests {
     use super::*;
     use test_with_tracing::test;
+    use zerocopy::FromZeros;
 
     const SLIT_MAX_SIZE: usize =
         (paravisor::PARAVISOR_CONFIG_SLIT_SIZE_PAGES * HV_PAGE_SIZE) as usize;
 
     pub(crate) fn checksum(table: &mut [u8]) {
-        table[9] = 0;
-        table[9] = 0u8.wrapping_sub(table.iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+        let (header, body) = acpi_spec::Header::mut_from_prefix(table).unwrap();
+        header.checksum = 0;
+        header.checksum = header
+            .as_bytes()
+            .iter()
+            .chain(body.iter())
+            .fold(0u8, |s, &b| s.wrapping_sub(b));
     }
 
     pub(crate) fn table(signature: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut table = vec![0; 36];
-        table[..4].copy_from_slice(signature);
-        table[8] = 1;
-        table[10..16].copy_from_slice(b"HOST  ");
-        table[16..24].copy_from_slice(b"HOSTIGVM");
+        let header = acpi_spec::Header {
+            signature: *signature,
+            length: ((size_of::<acpi_spec::Header>() + body.len()) as u32).into(),
+            revision: 1,
+            oem_id: *b"HOST  ",
+            oem_tableid: *b"HOSTIGVM",
+            ..acpi_spec::Header::new_zeroed()
+        };
+        let mut table = header.as_bytes().to_vec();
         table.extend_from_slice(body);
-        let length = table.len() as u32;
-        table[4..8].copy_from_slice(&length.to_le_bytes());
         checksum(&mut table);
         table
     }
 
     pub(crate) fn slit_bytes() -> Vec<u8> {
-        let mut body = 2u64.to_le_bytes().to_vec();
+        let mut body = acpi_spec::slit::SlitHeader::new(2).as_bytes().to_vec();
         body.extend_from_slice(&[10, 17, 29, 10]);
         table(b"SLIT", &body)
     }
