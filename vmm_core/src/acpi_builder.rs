@@ -1736,7 +1736,7 @@ mod test {
         let bridges = vec![];
         let memory = MemoryLayout::new_from_resolved_ranges(
             boot.ram().to_vec(),
-            vec![vm_topology::memory::MemoryRangeWithNode {
+            vec![MemoryRangeWithNode {
                 range: MemoryRange::new(2 * TB..2 * TB + GB),
                 vnode: 7,
             }],
