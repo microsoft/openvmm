@@ -60,6 +60,7 @@ pub struct EpollBackend {
     wake_event: Event,
     state: Mutex<EpollState>,
     io_uring: OnceCell<EpollIoUring>,
+    io_uring_entries: Mutex<Option<u32>>,
 }
 
 impl Default for EpollBackend {
@@ -84,6 +85,7 @@ impl Default for EpollBackend {
                 fd_ready_to_delete: Vec::new(),
             }),
             io_uring: OnceCell::new(),
+            io_uring_entries: Mutex::new(None),
         }
     }
 }
@@ -505,15 +507,51 @@ impl crate::io_uring::IoUringDriver for EpollDriver {
     type Submitter = EpollIoUring;
 
     fn io_uring_submitter(&self) -> Option<&EpollIoUring> {
+        if let Some(ring) = self.inner.io_uring.get() {
+            return Some(ring);
+        }
+        let entries = self.inner.io_uring_entries.lock();
         self.inner
             .io_uring
             .get_or_try_init(|| {
                 EpollIoUring::new(
                     self.inner.epfd.0.as_raw_fd(),
                     self.inner.wake_event.as_fd().as_raw_fd(),
+                    entries.unwrap_or(64),
                 )
             })
             .ok()
+    }
+
+    fn set_entries(&self, entries: u32) -> io::Result<()> {
+        if !(1..=32768).contains(&entries) || !entries.is_power_of_two() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "io_uring entries must be a power of two from 1 to 32768",
+            ));
+        }
+        if let Some(ring) = self.inner.io_uring.get() {
+            return if ring.entries() == entries {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("io_uring ring already has {} entries", ring.entries()),
+                ))
+            };
+        }
+        let mut configured = self.inner.io_uring_entries.lock();
+        if let Some(ring) = self.inner.io_uring.get() {
+            if ring.entries() != entries {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("io_uring ring already has {} entries", ring.entries()),
+                ));
+            }
+        } else {
+            *configured = Some(entries);
+        }
+        Ok(())
     }
 }
 
@@ -720,5 +758,30 @@ mod tests {
     #[test]
     fn uring_works() {
         EpollPool::run_with(executor_tests::io_uring_tests::uring_tests)
+    }
+
+    #[test]
+    fn uring_entries_are_configured_before_creation() {
+        use crate::driver::Driver;
+        use crate::io_uring::IoUringDriver;
+
+        let pool = EpollPool::new();
+        let driver = pool.driver();
+        assert!(driver.io_uring_set_entries(0).is_err());
+        assert!(driver.io_uring_set_entries(3).is_err());
+        driver.io_uring_set_entries(256).unwrap();
+        if let Some(ring) = driver.io_uring_submitter() {
+            assert_eq!(ring.entries(), 256);
+            driver.io_uring_set_entries(256).unwrap();
+            assert_eq!(
+                driver.io_uring_set_entries(128).unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+        }
+        let default_pool = EpollPool::new();
+        let default_driver = default_pool.driver();
+        if let Some(ring) = default_driver.io_uring_submitter() {
+            assert_eq!(ring.entries(), 64);
+        }
     }
 }

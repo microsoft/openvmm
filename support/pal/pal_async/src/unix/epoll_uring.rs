@@ -39,6 +39,7 @@ use std::marker::PhantomPinned;
 use std::os::unix::io::AsRawFd;
 use std::pin::Pin;
 use std::process::abort;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -47,9 +48,6 @@ use std::task::Waker;
 
 /// Sentinel epoll user data value for the io-uring completion fd.
 pub(crate) const EPOLL_URING_TOKEN: u64 = 1;
-
-/// The default submission queue size for the standalone ring.
-const DEFAULT_RING_SIZE: u32 = 64;
 
 /// Thread-local state for on-thread io-uring access.
 ///
@@ -118,6 +116,7 @@ pub struct EpollIoUring {
     /// mutability). `probe()` and `submit()` use the submitter, which is
     /// a thread-safe syscall wrapper.
     ring: IoUring,
+    probe_cache: OnceLock<[bool; 256]>,
     /// Wake event fd to signal the epoll thread. Set during creation.
     wake_fd: i32,
 }
@@ -140,8 +139,8 @@ impl EpollIoUring {
     /// Creates a new standalone ring and registers its fd with the given
     /// epoll fd. `wake_fd` is the raw fd of the wake event, used to signal
     /// the epoll thread from off-thread callers.
-    pub(crate) fn new(epoll_fd: i32, wake_fd: i32) -> io::Result<Self> {
-        let ring = IoUring::builder().build(DEFAULT_RING_SIZE)?;
+    pub(crate) fn new(epoll_fd: i32, wake_fd: i32, entries: u32) -> io::Result<Self> {
+        let ring = IoUring::builder().build(entries)?;
 
         // Register the ring fd with epoll for edge-triggered readable events.
         let mut event = libc::epoll_event {
@@ -159,8 +158,13 @@ impl EpollIoUring {
             remote_queue: Mutex::new(VecDeque::new()),
             has_remote: AtomicBool::new(false),
             ring,
+            probe_cache: OnceLock::new(),
             wake_fd,
         })
+    }
+
+    pub(crate) fn entries(&self) -> u32 {
+        self.ring.params().sq_entries()
     }
 
     /// Queue an SQE for deferred submission. The SQE's `user_data` must already
@@ -220,9 +224,11 @@ impl EpollIoUring {
     }
 
     fn probe(&self, opcode: u8) -> bool {
-        let mut probe = io_uring::Probe::new();
-        self.ring.submitter().register_probe(&mut probe).unwrap();
-        probe.is_supported(opcode)
+        self.probe_cache.get_or_init(|| {
+            let mut probe = io_uring::Probe::new();
+            self.ring.submitter().register_probe(&mut probe).unwrap();
+            std::array::from_fn(|opcode| probe.is_supported(opcode as u8))
+        })[opcode as usize]
     }
 }
 
@@ -496,5 +502,30 @@ impl Drop for IoFuture<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::io_uring::IoUringDriver;
+    use crate::unix::EpollPool;
+    use io_uring::opcode;
+    use test_with_tracing::test;
+
+    #[test]
+    fn opcode_probes_share_the_ring_cache() {
+        let pool = EpollPool::new();
+        let driver = pool.driver();
+        let Some(ring) = driver.io_uring_submitter() else {
+            return;
+        };
+        assert!(ring.probe_cache.get().is_none());
+        let read = ring.probe(opcode::Read::CODE);
+        let cache = ring.probe_cache.get().unwrap();
+        assert_eq!(cache[opcode::Read::CODE as usize], read);
+        let readv = ring.probe(opcode::Readv::CODE);
+        assert_eq!(cache[opcode::Readv::CODE as usize], readv);
+        assert!(std::ptr::eq(cache, ring.probe_cache.get().unwrap()));
+        assert!(!ring.probe(255));
     }
 }
