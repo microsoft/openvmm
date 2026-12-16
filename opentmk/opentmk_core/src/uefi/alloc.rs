@@ -27,36 +27,32 @@ pub struct MemoryAllocator {
     uefi_allocator: Allocator,
 }
 
-// SAFETY: The methods of GlobalAlloc are unsafe because the caller must ensure the safety
+// SAFETY: `alloc` forwards to the active allocator, and `dealloc` returns each
+// block to the allocator that produced it: blocks inside the capped heap go to
+// the heap, and all others came from the UEFI allocator before the switch. Both
+// inner allocators implement `GlobalAlloc`, so their blocks meet its contract.
+// The default `alloc_zeroed` and `realloc` use these two methods.
 unsafe impl GlobalAlloc for MemoryAllocator {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        // SAFETY: caller must ensure layout is valid
+        // SAFETY: The caller guarantees that `layout` has a non-zero size.
         unsafe { self.get_allocator().alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
-        // SAFETY: caller must ensure ptr and layout are valid
-        unsafe { self.get_allocator().dealloc(ptr, layout) };
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
-        // SAFETY: caller must ensure layout is valid
-        unsafe { self.get_allocator().alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(
-        &self,
-        ptr: *mut u8,
-        layout: core::alloc::Layout,
-        new_size: usize,
-    ) -> *mut u8 {
-        // SAFETY: caller must ensure ptr is valid for layout
-        unsafe { self.get_allocator().realloc(ptr, layout, new_size) }
+        // SAFETY: The caller guarantees that `alloc` returned `ptr` for
+        // `layout`, so the allocator that owns `ptr` allocated it with
+        // `layout`.
+        unsafe { self.owner(ptr).dealloc(ptr, layout) };
     }
 }
 
 impl MemoryAllocator {
+    /// Switches future allocations to a capped heap of `size` MiB. Returns
+    /// `false` if allocating the heap fails or the heap is already in use.
     pub fn switch_to_capped_heap(&self, size: usize) -> bool {
+        if *self.use_locked_heap.lock().borrow() {
+            return false;
+        }
         let pages = ((SIZE_1MB * size) / 4096) + 1;
         let size = pages * 4096;
         let mem: Result<core::ptr::NonNull<u8>, uefi::Error> = boot::allocate_pages(
@@ -68,7 +64,9 @@ impl MemoryAllocator {
             return false;
         }
         let ptr = mem.unwrap().as_ptr();
-        // SAFETY: its safe to init a locked heap at this point, we know memory allocated is valid
+        // SAFETY: UEFI just allocated these `size` bytes, which nothing else
+        // uses and which are never freed. The heap is still empty, because
+        // the check above makes this run at most once.
         unsafe { self.locked_heap.lock().init(ptr, size) };
         *self.use_locked_heap.lock().borrow_mut() = true;
         true
@@ -90,6 +88,16 @@ impl MemoryAllocator {
 
     fn get_allocator(&self) -> &dyn GlobalAlloc {
         if *self.use_locked_heap.lock().borrow() {
+            &self.locked_heap
+        } else {
+            &self.uefi_allocator
+        }
+    }
+
+    /// Returns the allocator that allocated `ptr`.
+    fn owner(&self, ptr: *mut u8) -> &dyn GlobalAlloc {
+        let heap = self.locked_heap.lock();
+        if (heap.bottom()..heap.top()).contains(&ptr) {
             &self.locked_heap
         } else {
             &self.uefi_allocator
