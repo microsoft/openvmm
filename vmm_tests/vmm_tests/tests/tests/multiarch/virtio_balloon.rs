@@ -249,13 +249,16 @@ async fn run(
             "OOM deflation changed live guest data"
         );
     }
-    vm.backend().pause().await?;
-    let paused = vm.backend().query_balloon(false).await?;
-    vm.backend().resume().await?;
-    anyhow::ensure!(
-        vm.backend().query_balloon(false).await?.actual == paused.actual,
-        "pause/resume changed balloon occupancy"
-    );
+    for _ in 0..5 {
+        vm.backend().pause().await?;
+        let paused = vm.backend().query_balloon(false).await?;
+        vm.backend().resume().await?;
+        anyhow::ensure!(
+            vm.backend().query_balloon(false).await?.actual == paused.actual,
+            "pause/resume changed balloon occupancy"
+        );
+        timer.sleep(Duration::from_millis(10)).await;
+    }
     let first = vm.backend().query_balloon(true).await?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut timer = PolledTimer::new(&driver);
