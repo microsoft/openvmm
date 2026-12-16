@@ -943,6 +943,42 @@ mod cli_tests {
         );
     }
 
+    #[test]
+    fn explicit_openvmm_is_restricted_to_disk_benchmark() {
+        assert!(validate_vmm_args(&run_args(&["--openvmm-path", "openvmm"])).is_err());
+        assert!(
+            validate_vmm_args(&run_args(&[
+                "--test",
+                "disk-io",
+                "--openvmm-path",
+                "openvmm"
+            ]))
+            .is_ok()
+        );
+        assert!(
+            validate_vmm_args(&run_args(&[
+                "--test",
+                "disk-io",
+                "--disk-backend",
+                "storvsc",
+                "--disk-virtio-queues",
+                "2"
+            ]))
+            .is_err()
+        );
+        assert!(
+            validate_vmm_args(&run_args(&[
+                "--test",
+                "disk-io",
+                "--disk-virtio-queues",
+                "2",
+                "--disk-num-jobs",
+                "4"
+            ]))
+            .is_ok()
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn missing_qemu_is_an_error_not_an_artifact_fallback() {
