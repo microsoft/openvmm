@@ -1241,6 +1241,50 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[async_test]
+    async fn partially_applied_ram_restore_fails_closed_when_a_later_range_is_pinned() {
+        const BLOCK: u64 = 2 << 20;
+        let all = MemoryRange::new(0..4 * BLOCK);
+        let manager = GuestMemoryBuilder::new()
+            .add_backing(RamBackingRequest::new(vec![all]))
+            .ram_reclaim(BLOCK, vec![])
+            .build(all.end())
+            .await
+            .unwrap();
+        let memory = manager.client().guest_memory().await.unwrap();
+        let control = manager.dynamic_ram().unwrap();
+        for start in [0, 2 * BLOCK] {
+            control.unplug(start, BLOCK).await.unwrap();
+        }
+        let saved = control.save().await.unwrap();
+        for start in [0, 2 * BLOCK] {
+            control.plug(start, BLOCK).await.unwrap();
+        }
+        let mut failure = control.watch_failure().await.unwrap();
+        let pin = memory
+            .lock_user_gpns(guestmem::AccessType::Write, &[2 * BLOCK / 4096])
+            .unwrap();
+        let error = control.restore(saved).await.unwrap_err();
+        assert!(format!("{error:#}").contains("after changing backing"));
+        let error = mesh::CancelContext::new()
+            .with_timeout(std::time::Duration::from_secs(5))
+            .until_cancelled(failure.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(format!("{error:#}").contains("after changing backing"));
+        drop(pin);
+        assert!(matches!(
+            control.state(0, all.len()).await,
+            Err(dynamic_ram::RamError::Failed(_))
+        ));
+        assert!(matches!(
+            manager.reset_dynamic_ram().await,
+            Err(dynamic_ram::RamError::Failed(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
     async fn dynamic_ram_save_restore_preserves_contents_and_validates_geometry() {
         const BLOCK: u64 = 2 << 20;
         let all = MemoryRange::new(0..8 * BLOCK);
