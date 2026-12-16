@@ -13,6 +13,7 @@ openvmm_pcat_locator.workspace = true
 # vmcore
 memory_range = { workspace = true, features = ["mesh"] }
 vm_resource.workspace = true
+vmcore.workspace = true
 vmgs_resources.workspace = true
 
 vmotherboard.workspace = true

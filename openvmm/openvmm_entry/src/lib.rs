@@ -2285,6 +2285,27 @@ async fn vm_config_from_command_line(
             nested_virt: opt.nested_virt,
         },
         disable_guest_memory_locking: opt.force_guest_memory_bounce,
+        balloon: opt
+            .virtio_balloon
+            .as_ref()
+            .map(|balloon| {
+                Ok::<_, anyhow::Error>(openvmm_defs::config::BalloonConfig {
+                    initial_size: balloon.size.0,
+                    deflate_on_oom: balloon.deflate_on_oom,
+                    free_page_reporting: balloon.free_page_reporting,
+                    attachment: match &balloon.bus {
+                        VirtioBusCli::Auto | VirtioBusCli::Pci => {
+                            openvmm_defs::config::BalloonAttachment::Pci
+                        }
+                        VirtioBusCli::Mmio => openvmm_defs::config::BalloonAttachment::Mmio,
+                        VirtioBusCli::Pcie(port) => {
+                            openvmm_defs::config::BalloonAttachment::Pcie(port.clone())
+                        }
+                        VirtioBusCli::Vpci => anyhow::bail!("balloon does not support VPCI"),
+                    },
+                })
+            })
+            .transpose()?,
         #[cfg(windows)]
         kernel_vmnics,
         input: mesh::Receiver::new(),

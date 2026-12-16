@@ -31,6 +31,9 @@ use vm_resource::ResourceResolver;
 use vm_resource::kind::RamControlHandleKind;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::memory::MemoryRangeWithNode;
+use vmcore::balloon_control::BalloonRequest;
+use vmcore::balloon_control::BalloonState;
+use vmcore::balloon_control::ResolvedBalloonMemory;
 use vmcore::ram_control::RamTargetRequest;
 use vmcore::ram_control::ResolvedRamControl;
 
@@ -48,6 +51,7 @@ pub(super) struct RamPlan<'a> {
     windows: Vec<HotplugRamPlan>,
     with_acpi: bool,
     guest_ram: Option<GuestRamSource>,
+    balloon: bool,
 }
 
 pub(super) struct BuiltMemory {
@@ -63,6 +67,9 @@ enum RamManagementRequest {
     Resize(FailableRpc<(u32, u64), ()>),
     Query(FailableRpc<(), Vec<NodeMemoryState>>),
     Reset(FailableRpc<Vec<(u32, u64)>, ()>),
+    RegisterBalloon(FailableRpc<mesh::Sender<BalloonRequest>, ()>),
+    SetBalloon(FailableRpc<u64, ()>),
+    QueryBalloon(FailableRpc<bool, BalloonState>),
 }
 
 pub(super) struct RamResize {
@@ -90,6 +97,7 @@ impl RamResize {
             .collect();
         let (sender, mut receiver) = mesh::channel();
         let task = driver.spawn("ram-management", async move {
+            let mut balloon = None::<mesh::Sender<BalloonRequest>>;
             let mut failure_event = std::pin::pin!(async move { failure_events.recv().await }.fuse());
             let mut failure = None::<String>;
             loop {
@@ -113,6 +121,26 @@ impl RamResize {
                     }
                 };
                 match request {
+                    RamManagementRequest::RegisterBalloon(rpc) => rpc.handle_failable_sync(|target| {
+                        anyhow::ensure!(balloon.is_none(), "VM already has a balloon controller");
+                        balloon = Some(target);
+                        Ok::<_, anyhow::Error>(())
+                    }),
+                    RamManagementRequest::SetBalloon(rpc) => {
+                        rpc.handle_failable(async |size| {
+                            anyhow::ensure!(failure.is_none(), "RAM owner failed; recreate the VM");
+                            balloon.as_ref().context("VM has no balloon controller")?
+                                .call_failable(BalloonRequest::Set, size).await?;
+                            Ok::<_, anyhow::Error>(())
+                        }).await;
+                    }
+                    RamManagementRequest::QueryBalloon(rpc) => {
+                        rpc.handle_failable(async |refresh| {
+                            anyhow::ensure!(failure.is_none(), "RAM owner failed; recreate the VM");
+                            Ok::<_, anyhow::Error>(balloon.as_ref().context("VM has no balloon controller")?
+                                .call_failable(BalloonRequest::Query, refresh).await?)
+                        }).await;
+                    }
                     RamManagementRequest::Register(rpc) => rpc.handle_failable_sync(|(vnode, target)| {
                         let (_, _, endpoint) = nodes.get_mut(vnode as usize).context("unknown NUMA node")?;
                         anyhow::ensure!(endpoint.is_none(), "NUMA node already has a memory target controller");
@@ -142,6 +170,9 @@ impl RamResize {
                     }
                     RamManagementRequest::Query(rpc) => {
                         rpc.handle_failable(async |()| {
+                            if nodes.iter().all(|(_, _, endpoint)| endpoint.is_none()) {
+                                anyhow::ensure!(failure.is_none(), "RAM owner failed; recreate the VM");
+                            }
                             let mut result = Vec::new();
                             for (vnode, (startup, maximum, endpoint)) in nodes.iter().enumerate() {
                                 let state = match endpoint {
@@ -209,6 +240,20 @@ impl RamResize {
         Ok(self
             .sender
             .call_failable(RamManagementRequest::Query, ())
+            .await?)
+    }
+
+    pub async fn set_balloon(&self, size: u64) -> anyhow::Result<()> {
+        self.sender
+            .call_failable(RamManagementRequest::SetBalloon, size)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn query_balloon(&self, refresh: bool) -> anyhow::Result<BalloonState> {
+        Ok(self
+            .sender
+            .call_failable(RamManagementRequest::QueryBalloon, refresh)
             .await?)
     }
 
@@ -301,6 +346,7 @@ impl<'a> RamPlan<'a> {
             windows,
             with_acpi,
             guest_ram,
+            balloon: false,
         })
     }
 }
@@ -310,6 +356,7 @@ pub(super) fn prepare<'a>(
     hypervisor: &HypervisorConfig,
     load_mode: &LoadMode,
     guest_ram: Option<GuestRamSource>,
+    balloon: bool,
 ) -> anyhow::Result<RamPlan<'a>> {
     let with_acpi = matches!(
         load_mode,
@@ -319,7 +366,31 @@ pub(super) fn prepare<'a>(
         } | LoadMode::Uefi { .. }
     );
     validate_configuration(numa, hypervisor, with_acpi)?;
-    RamPlan::new(numa, guest_ram, with_acpi)
+    let mut plan = RamPlan::new(numa, guest_ram, with_acpi)?;
+    if balloon {
+        anyhow::ensure!(cfg!(target_os = "linux"), "balloon requires a Linux host");
+        anyhow::ensure!(
+            hypervisor.with_isolation.is_none() && hypervisor.with_vtl2.is_none(),
+            "balloon does not support isolation or VTL2"
+        );
+        anyhow::ensure!(
+            plan.windows.is_empty(),
+            "balloon and RAM growth cannot be combined"
+        );
+        anyhow::ensure!(
+            plan.guest_ram.is_none(),
+            "balloon does not support existing RAM files or restore"
+        );
+        anyhow::ensure!(
+            numa.nodes
+                .iter()
+                .filter_map(|node| node.mem)
+                .all(|memory| !memory.hugepages),
+            "balloon does not support explicit hugepages"
+        );
+        plan.balloon = true;
+    }
+    Ok(plan)
 }
 
 fn validate_configuration(
@@ -370,6 +441,7 @@ impl RamPlan<'_> {
             windows,
             with_acpi,
             guest_ram,
+            balloon,
         } = self;
         anyhow::ensure!(
             windows.len() == layout.hotplug_ram().len(),
@@ -448,6 +520,8 @@ impl RamPlan<'_> {
                 RAM_PLUG_GRANULE_2M,
                 windows.iter().map(|window| window.range.range).collect(),
             );
+        } else if balloon {
+            builder = builder.ram_reclaim(sparse_mmap::SparseMapping::page_size() as u64, vec![]);
         }
         for window in &windows {
             let memory = numa.nodes[window.range.vnode as usize]
@@ -479,6 +553,7 @@ impl RamPlan<'_> {
                 windows,
                 with_acpi,
                 management: resize.sender.clone(),
+                balloon_size: balloon.then(|| layout.ram().iter().map(|r| r.range.len()).sum()),
             });
         Ok(BuiltMemory {
             manager,
@@ -547,6 +622,47 @@ pub(super) struct NumaRamControlResolver {
     windows: Vec<RamWindow>,
     with_acpi: bool,
     management: mesh::Sender<RamManagementRequest>,
+    balloon_size: Option<u64>,
+}
+
+impl NumaRamControlResolver {
+    pub fn register(&self, resolver: &mut ResourceResolver) {
+        resolver.add_async_resolver::<RamControlHandleKind, _, _, _>(self.clone());
+        resolver.add_async_resolver::<vm_resource::kind::BalloonMemoryHandleKind, _, _, _>(
+            self.clone(),
+        );
+    }
+}
+
+#[async_trait::async_trait]
+impl
+    AsyncResolveResource<
+        vm_resource::kind::BalloonMemoryHandleKind,
+        openvmm_defs::config::BalloonMemoryHandle,
+    > for NumaRamControlResolver
+{
+    type Output = ResolvedBalloonMemory;
+    type Error = anyhow::Error;
+
+    async fn resolve(
+        &self,
+        _: &ResourceResolver,
+        _: openvmm_defs::config::BalloonMemoryHandle,
+        input: <vm_resource::kind::BalloonMemoryHandleKind as vm_resource::CanResolveTo<
+            Self::Output,
+        >>::Input<'_>,
+    ) -> anyhow::Result<Self::Output> {
+        let usable_size = self
+            .balloon_size
+            .context("VM was not configured for balloon reclaim")?;
+        self.management
+            .call_failable(RamManagementRequest::RegisterBalloon, input.target)
+            .await?;
+        Ok(ResolvedBalloonMemory {
+            memory: std::sync::Arc::new(self.client.clone()),
+            usable_size,
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -600,6 +716,163 @@ mod tests {
     use vm_resource::IntoResource;
     use vm_resource::ResourceResolver;
     use vmcore::ram_control::RamControlInput;
+
+    fn balloon_boot() -> LoadMode {
+        LoadMode::Linux {
+            kernel: std::fs::File::open("/dev/null").unwrap(),
+            initrd: None,
+            cmdline: String::new(),
+            enable_serial: true,
+            isolation: openvmm_defs::config::LinuxIsolationConfig::None,
+            boot_mode: LinuxDirectBootMode::Acpi,
+            smbios: Box::default(),
+        }
+    }
+
+    #[async_test]
+    async fn failed_owner_rejects_fixed_memory_queries(driver: pal_async::DefaultDriver) {
+        let numa = topology(vec![memory(RAM_PLUG_GRANULE_2M, None)]);
+        let (failure, events) = mesh::channel();
+        let management = RamResize::new(&numa, &driver, events);
+        assert_eq!(
+            management.query().await.unwrap()[0].plugged_bytes,
+            RAM_PLUG_GRANULE_2M
+        );
+        failure.send(mesh::error::RemoteError::new("discard failed"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut timer = pal_async::timer::PolledTimer::new(&driver);
+        while management.query().await.is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "memory queries concealed owner failure"
+            );
+            timer.sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    #[test_with_tracing::test]
+    fn balloon_rejects_growth_hugepages_existing_files_and_isolation() {
+        let hypervisor = HypervisorConfig::default();
+        let boot = balloon_boot();
+        let mut numa = topology(vec![memory(RAM_PLUG_GRANULE_2M, None)]);
+        assert!(prepare(&numa, &hypervisor, &boot, None, true).is_ok());
+        numa.nodes[0].mem.as_mut().unwrap().max_mem_size = Some(2 * RAM_PLUG_GRANULE_2M);
+        assert!(prepare(&numa, &hypervisor, &boot, None, true).is_err());
+        numa.nodes[0].mem.as_mut().unwrap().max_mem_size = None;
+        numa.nodes[0].mem.as_mut().unwrap().hugepages = true;
+        assert!(prepare(&numa, &hypervisor, &boot, None, true).is_err());
+        numa.nodes[0].mem.as_mut().unwrap().hugepages = false;
+        assert!(prepare(&numa, &hypervisor, &boot, Some(source()), true).is_err());
+        let isolated = HypervisorConfig {
+            with_isolation: Some(openvmm_defs::config::IsolationType::Vbs),
+            ..Default::default()
+        };
+        assert!(prepare(&numa, &isolated, &boot, None, true).is_err());
+    }
+
+    #[async_test]
+    async fn balloon_reuses_owner_without_changing_numa_layout_or_counts(
+        driver: pal_async::DefaultDriver,
+    ) {
+        let block = RAM_PLUG_GRANULE_2M;
+        let numa = topology(vec![memory(block, None), memory(block, None)]);
+        let ranges = vec![
+            MemoryRangeWithNode {
+                range: MemoryRange::new(0..block),
+                vnode: 0,
+            },
+            MemoryRangeWithNode {
+                range: MemoryRange::new(2 * block..3 * block),
+                vnode: 1,
+            },
+        ];
+        let layout = MemoryLayout::new_from_resolved_ranges(
+            ranges.clone(),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let built = prepare(
+            &numa,
+            &HypervisorConfig::default(),
+            &balloon_boot(),
+            None,
+            true,
+        )
+        .unwrap()
+        .build(GuestMemoryBuilder::new(), &layout, &driver)
+        .await
+        .unwrap();
+        assert_eq!(layout.ram(), ranges);
+        assert!(layout.hotplug_ram().is_empty());
+        let resize = built.resize.as_ref().unwrap();
+        let before = resize.query().await.unwrap();
+        let resolver = built.ram_control.as_ref().unwrap();
+        let (target, mut receiver) = mesh::channel();
+        let resolved = resolver
+            .resolve(
+                &ResourceResolver::new(),
+                openvmm_defs::config::BalloonMemoryHandle,
+                vmcore::balloon_control::BalloonMemoryInput { target },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.usable_size, 2 * block);
+        let (duplicate, _) = mesh::channel();
+        assert!(
+            resolver
+                .resolve(
+                    &ResourceResolver::new(),
+                    openvmm_defs::config::BalloonMemoryHandle,
+                    vmcore::balloon_control::BalloonMemoryInput { target: duplicate },
+                )
+                .await
+                .is_err()
+        );
+        let _device = driver.spawn("test-balloon", async move {
+            let mut state = BalloonState::default();
+            while let Ok(request) = receiver.recv().await {
+                match request {
+                    BalloonRequest::Set(rpc) => rpc.handle_failable_sync(|size| {
+                        state.target = size;
+                        Ok::<_, anyhow::Error>(())
+                    }),
+                    BalloonRequest::Query(rpc) => {
+                        rpc.handle_failable_sync(|_| Ok::<_, anyhow::Error>(state.clone()))
+                    }
+                }
+            }
+        });
+        resize.set_balloon(4096).await.unwrap();
+        assert_eq!(resize.query_balloon(false).await.unwrap().target, 4096);
+        let gm = built.manager.client().guest_memory().await.unwrap();
+        gm.write_plain(2 * block, &77u64).unwrap();
+        resolved
+            .memory
+            .discard(2 * block, resolved.memory.page_size())
+            .await
+            .unwrap();
+        assert_eq!(gm.read_plain::<u64>(2 * block).unwrap(), 0);
+        assert!(matches!(
+            resolved
+                .memory
+                .discard(block, resolved.memory.page_size())
+                .await,
+            Err(vmcore::ram_control::RamError::InvalidRange)
+        ));
+        let after = resize.query().await.unwrap();
+        assert_eq!(before.len(), after.len());
+        for (before, after) in before.iter().zip(after) {
+            assert_eq!(before.node, after.node);
+            assert_eq!(before.startup_bytes, after.startup_bytes);
+            assert_eq!(before.maximum_bytes, after.maximum_bytes);
+            assert_eq!(before.requested_bytes, after.requested_bytes);
+            assert_eq!(before.plugged_bytes, after.plugged_bytes);
+        }
+    }
 
     fn topology(memories: Vec<MemoryConfig>) -> NumaTopology {
         NumaTopology {
@@ -1103,8 +1376,9 @@ mod tests {
             }],
             with_acpi: true,
             management: resize.sender.clone(),
+            balloon_size: None,
         };
-        resolver.add_async_resolver(ram_resolver.clone());
+        ram_resolver.register(&mut resolver);
         let handle = |vnode| NumaRamControlHandle { vnode }.into_resource();
         assert!(resolver.resolve(handle(0), target_input()).await.is_err());
         let ram: ResolvedRamControl = resolver.resolve(handle(3), target_input()).await.unwrap();

@@ -199,7 +199,7 @@ pub fn new_device_thread() -> (JoinHandle<()>, DefaultDriver) {
 
 impl Manifest {
     fn from_config(config: Config) -> Self {
-        Self {
+        let mut manifest = Self {
             load_mode: config.load_mode,
             floppy_disks: config.floppy_disks,
             ide_disks: config.ide_disks,
@@ -221,6 +221,7 @@ impl Manifest {
             vga_firmware: config.vga_firmware,
             vtl2_gfx: config.vtl2_gfx,
             virtio_devices: config.virtio_devices,
+            balloon: config.balloon,
             vmbus: config.vmbus,
             vtl2_vmbus: config.vtl2_vmbus,
             #[cfg(all(windows, feature = "virt_whp"))]
@@ -235,7 +236,31 @@ impl Manifest {
             chipset_capabilities: config.chipset_capabilities,
             layout: config.layout,
             rtc_delta_milliseconds: config.rtc_delta_milliseconds,
+        };
+        if let Some(balloon) = &manifest.balloon {
+            let resource = virtio_resources::balloon::VirtioBalloonHandle {
+                memory: openvmm_defs::config::BalloonMemoryHandle.into_resource(),
+                initial_size: balloon.initial_size,
+                deflate_on_oom: balloon.deflate_on_oom,
+                free_page_reporting: balloon.free_page_reporting,
+            }
+            .into_resource();
+            match &balloon.attachment {
+                openvmm_defs::config::BalloonAttachment::Pci => {
+                    manifest.virtio_devices.push((VirtioBus::Pci, resource))
+                }
+                openvmm_defs::config::BalloonAttachment::Mmio => {
+                    manifest.virtio_devices.push((VirtioBus::Mmio, resource))
+                }
+                openvmm_defs::config::BalloonAttachment::Pcie(port_name) => {
+                    manifest.pcie_devices.push(PcieDeviceConfig {
+                        port_name: port_name.clone(),
+                        resource: virtio_resources::VirtioPciDeviceHandle(resource).into_resource(),
+                    })
+                }
+            }
         }
+        manifest
     }
 }
 
@@ -266,6 +291,7 @@ pub struct Manifest {
     vga_firmware: Option<RomFileLocation>,
     vtl2_gfx: bool,
     virtio_devices: Vec<(VirtioBus, Resource<VirtioDeviceHandle>)>,
+    balloon: Option<openvmm_defs::config::BalloonConfig>,
     vmbus: Option<VmbusConfig>,
     vtl2_vmbus: Option<VmbusConfig>,
     #[cfg(all(windows, feature = "virt_whp"))]
@@ -1138,8 +1164,13 @@ impl InitializedVm {
     {
         let acpi_hotplug_port_count =
             pcie_topology::acpi_hotplug_port_count(&cfg.pcie_root_complexes, &cfg.pcie_switches)?;
-        let ram_plan =
-            super::memory::prepare(&cfg.numa, &cfg.hypervisor, &cfg.load_mode, guest_ram)?;
+        let ram_plan = super::memory::prepare(
+            &cfg.numa,
+            &cfg.hypervisor,
+            &cfg.load_mode,
+            guest_ram,
+            cfg.balloon.is_some(),
+        )?;
         let node_mem_sizes = ram_plan.boot_ram_sizes();
         let hotplug_requests = ram_plan.hotplug_requests();
 
@@ -1621,7 +1652,7 @@ impl InitializedVm {
         let mut resolver = ResourceResolver::new();
 
         if let Some(memory) = &ram_control {
-            resolver.add_async_resolver(memory.clone());
+            memory.register(&mut resolver);
         }
 
         // Expose the partition reference time source, if available.
@@ -4044,6 +4075,18 @@ impl LoadedVm {
                             }
                         }).await;
                     }
+                    VmRpc::SetBalloon(rpc) => {
+                        rpc.handle_failable(async |size| {
+                            self.inner.ram_resize.as_ref().context("VM has no balloon controller")?
+                                .set_balloon(size).await
+                        }).await;
+                    }
+                    VmRpc::QueryBalloon(rpc) => {
+                        rpc.handle_failable(async |refresh| {
+                            self.inner.ram_resize.as_ref().context("VM has no balloon controller")?
+                                .query_balloon(refresh).await
+                        }).await;
+                    }
                     VmRpc::ClearHalt(rpc) => {
                         rpc.handle(async |()| self.inner.partition_unit.clear_halt().await)
                             .await
@@ -4605,6 +4648,10 @@ impl LoadedVm {
     ///
     /// TODO: virtio & vmbus unsupported.
     async fn save(&mut self) -> anyhow::Result<SavedState> {
+        anyhow::ensure!(
+            self.inner.memory_manager.dynamic_ram().is_none(),
+            "save/restore is not supported with reclaimable RAM"
+        );
         self.ensure_acpi_pcie_slots_idle_for_save()?;
         Ok(SavedState {
             units: self.state_units.save().await?,
@@ -4664,9 +4711,10 @@ impl LoadedVm {
             vga_firmware: None,     // TODO
             vtl2_gfx: false,        // TODO
             virtio_devices: vec![], // TODO
+            balloon: None,
             #[cfg(all(windows, feature = "virt_whp"))]
             vpci_resources: vec![], // TODO
-            vmgs: None,             // TODO
+            vmgs: None, // TODO
             firmware_event_send: self.inner.firmware_event_send,
             debugger_rpc: None,          // TODO
             vmbus_devices: vec![],       // TODO
@@ -5014,7 +5062,7 @@ impl chipset_device_worker::RemoteDynamicResolvers for OpenVmmRemoteDynamicResol
             resolver.add_resolver(vmgs);
         }
         if let Some(memory) = self.ram_control {
-            resolver.add_async_resolver(memory);
+            memory.register(resolver);
         }
         Ok(())
     }
