@@ -3,10 +3,10 @@
 
 //! Memory-related abstractions.
 
-// UNSAFETY: Manual pointer manipulation, dealing with mmap, and a signal handler.
+// UNSAFETY: Manual pointer manipulation, OS virtual memory APIs, and
+// fault-tolerant access to mapped memory via trycopy.
 #![expect(unsafe_code)]
 #![expect(missing_docs)]
-#![expect(clippy::undocumented_unsafe_blocks, clippy::missing_safety_doc)]
 
 pub mod alloc;
 pub mod unix;
@@ -38,7 +38,6 @@ pub use sys::copy_on_write::new_mappable_from_file_copy_on_write;
 pub use sys::discard_shared_memory;
 pub use sys::new_mappable_from_file;
 
-use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicU8;
 use thiserror::Error;
 use zerocopy::FromBytes;
@@ -93,9 +92,10 @@ impl SparseMapping {
         Ok(())
     }
 
-    /// Reads a type `T` from `offset` in the sparse mapping using a single read instruction.
+    /// Reads a type `T` from `offset` in the sparse mapping.
     ///
-    /// Panics if `T` is not 1, 2, 4, or 8 bytes in size.
+    /// If `T` is 1, 2, 4, or 8 bytes in size, exactly one read instruction is
+    /// used.
     pub fn read_volatile<T: FromBytes + Immutable + KnownLayout>(
         &self,
         offset: usize,
@@ -108,9 +108,10 @@ impl SparseMapping {
             .map_err(SparseMappingError::Memory)
     }
 
-    /// Writes a type `T` at `offset` in the sparse mapping using a single write instruciton.
+    /// Writes a type `T` at `offset` in the sparse mapping.
     ///
-    /// Panics if `T` is not 1, 2, 4, or 8 bytes in size.
+    /// If `T` is 1, 2, 4, or 8 bytes in size, exactly one write instruction is
+    /// used.
     pub fn write_volatile<T: IntoBytes + Immutable + KnownLayout>(
         &self,
         offset: usize,
@@ -154,20 +155,7 @@ impl SparseMapping {
         &self,
         offset: usize,
     ) -> Result<T, SparseMappingError> {
-        if matches!(size_of::<T>(), 1 | 2 | 4 | 8) {
-            self.read_volatile(offset)
-        } else {
-            let mut obj = MaybeUninit::<T>::uninit();
-            // SAFETY: `obj` is a valid target for writes.
-            unsafe {
-                self.read_at(
-                    offset,
-                    std::slice::from_raw_parts_mut(obj.as_mut_ptr().cast::<u8>(), size_of::<T>()),
-                )?;
-            }
-            // SAFETY: `obj` was fully initialized by `read_at`.
-            Ok(unsafe { obj.assume_init() })
-        }
+        self.read_volatile(offset)
     }
 
     /// Tries to fill a region of the sparse mapping with `val`.
@@ -193,9 +181,16 @@ impl SparseMapping {
     /// In the latter case, actually accessing the data may cause a fault, which
     /// will likely lead to a process crash, so care must nonetheless be taken
     /// when using this method.
+    ///
+    /// Panics if the range is out of bounds or the mapping is not local to
+    /// this process.
     pub fn atomic_slice(&self, start: usize, len: usize) -> &[AtomicU8] {
+        assert!(self.is_local(), "cannot access remote mappings");
         assert!(self.len() >= start && self.len() - start >= len);
-        // SAFETY: slice is within the mapped range
+        // SAFETY: the mapping is local, and `start..start + len` was checked
+        // to be within the non-null reserved VA range owned by `self`, which
+        // stays reserved for the returned lifetime and is never referenced
+        // non-atomically, as described above.
         unsafe { std::slice::from_raw_parts((self.as_ptr() as *const AtomicU8).add(start), len) }
     }
 }
@@ -612,20 +607,13 @@ mod tests {
 
         let mapping = SparseMapping::new(range_size).unwrap();
         mapping.alloc(page_size, page_size).unwrap();
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut(mapping.as_ptr().add(page_size).cast::<u8>(), page_size)
-        };
-        slice.copy_from_slice(&BUF[..page_size]);
+        mapping.write_at(page_size, &BUF[..page_size]).unwrap();
         mapping.unmap(page_size, page_size).unwrap();
 
         mapping.alloc(range_size - page_size, page_size).unwrap();
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut(
-                mapping.as_ptr().add(range_size - page_size).cast::<u8>(),
-                page_size,
-            )
-        };
-        slice.copy_from_slice(&BUF[..page_size]);
+        mapping
+            .write_at(range_size - page_size, &BUF[..page_size])
+            .unwrap();
         mapping.unmap(range_size - page_size, page_size).unwrap();
         drop(mapping);
     }

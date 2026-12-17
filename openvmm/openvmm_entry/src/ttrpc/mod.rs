@@ -764,6 +764,7 @@ struct RestoreParameters {
     /// The opened snapshot, whose manifest was already validated against the
     /// caller's expectations.
     snapshot: openvmm_helpers::snapshot::restore::OpenedSnapshot,
+    kind: openvmm_defs::worker::RestoreKind,
     population: RestoreMemoryPopulation,
 }
 
@@ -1120,6 +1121,16 @@ impl VmService {
         &mut self,
         request: vmservice::RestoreVmRequest,
     ) -> anyhow::Result<vmservice::RestoreVmResponse> {
+        let kind = match request.kind() {
+            vmservice::RestoreKind::Unspecified => {
+                return Err(anyhow!(Code::InvalidArgument).context(format!(
+                    "unspecified or invalid restore kind {}",
+                    request.kind
+                )));
+            }
+            vmservice::RestoreKind::SameVm => openvmm_defs::worker::RestoreKind::SameVm,
+            vmservice::RestoreKind::Clone => openvmm_defs::worker::RestoreKind::Clone,
+        };
         let source_dir = PathBuf::from(request.source_dir);
         if source_dir.as_os_str().is_empty() {
             return Err(anyhow!(Code::InvalidArgument).context("missing snapshot source directory"));
@@ -1169,6 +1180,7 @@ impl VmService {
                 Some(RestoreParameters {
                     source_dir,
                     snapshot,
+                    kind,
                     population,
                 }),
             )
@@ -1656,13 +1668,16 @@ impl VmService {
             .await
             .context("spawning vm process failed")?;
 
-        let (guest_ram, saved_state, active_memory_backing_file, snapshot_id) =
+        let (guest_ram, worker_restore, active_memory_backing_file, snapshot_id) =
             if let Some(restore) = &restore {
                 let prepared =
                     prepare_snapshot_restore(restore, config_mem_size, config_proc_count)?;
                 (
                     Some(prepared.guest_ram),
-                    Some(prepared.saved_state),
+                    Some(openvmm_defs::worker::RestoreParameters {
+                        saved_state: prepared.saved_state,
+                        kind: restore.kind,
+                    }),
                     prepared.active_memory_backing_file,
                     Some(prepared.snapshot_id),
                 )
@@ -1686,7 +1701,7 @@ impl VmService {
                 VmWorkerParameters {
                     hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
                     cfg: config,
-                    saved_state,
+                    restore: worker_restore,
                     guest_ram,
                     rpc: recv,
                     notify: notify_send,
@@ -3811,6 +3826,7 @@ mod tests {
         let restore = RestoreParameters {
             snapshot: OpenedSnapshot::open_read_only(&source_dir).unwrap(),
             source_dir: source_dir.clone(),
+            kind: openvmm_defs::worker::RestoreKind::Clone,
             population: RestoreMemoryPopulation::CopyOnWrite,
         };
         let prepared = prepare_snapshot_restore(&restore, page_size as u64, 1).unwrap();
@@ -3852,6 +3868,7 @@ mod tests {
                     .restore_vm(vmservice::RestoreVmRequest {
                         source_dir: dir.path().join("missing").to_string_lossy().into_owned(),
                         config: Some(numa_restore_config(Some(source))),
+                        kind: vmservice::RestoreKind::Clone as i32,
                         ..Default::default()
                     })
                     .await
@@ -3920,6 +3937,7 @@ mod tests {
                     .restore_vm(vmservice::RestoreVmRequest {
                         source_dir: dir.path().join("missing").to_string_lossy().into_owned(),
                         config: Some(config),
+                        kind: vmservice::RestoreKind::Clone as i32,
                         ..Default::default()
                     })
                     .await

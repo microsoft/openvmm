@@ -17,6 +17,9 @@ use windows_sys::Win32::System::Memory::PAGE_WRITECOPY;
 
 /// Creates a section whose writable views are private copies of file pages.
 pub fn new_mappable_from_file_copy_on_write(file: &std::fs::File) -> io::Result<Mappable> {
+    // SAFETY: `file` is a valid file handle for the duration of the call, the
+    // optional security attributes and name pointers are null, and on success
+    // `section` is a newly created handle that nothing else owns.
     unsafe {
         let section = CreateFileMappingW(
             file.as_raw_handle(),
