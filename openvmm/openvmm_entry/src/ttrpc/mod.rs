@@ -4867,6 +4867,45 @@ mod tests {
     }
 
     #[test]
+    fn pcie_removal_rpc_rejects_incomplete_or_unknown_mode() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            let (send, mut recv) = mesh::channel();
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+            for (mode, request_id) in [
+                (
+                    vmservice::PcieRemovalMode::Unspecified as i32,
+                    Guid::new_random().to_string(),
+                ),
+                (vmservice::PcieRemovalMode::Orderly as i32, String::new()),
+                (i32::MAX, Guid::new_random().to_string()),
+            ] {
+                let (send, response) = mesh::oneshot();
+                service
+                    .handle(
+                        mesh::CancelContext::new(),
+                        vmservice::Vm::RemovePcieDevice(
+                            vmservice::RemovePcieDeviceRequest {
+                                port_name: "rp0".into(),
+                                mode,
+                                request_id,
+                            },
+                            send,
+                        ),
+                    )
+                    .await;
+                assert_eq!(
+                    response.await.unwrap().unwrap_err().code,
+                    Code::InvalidArgument as i32
+                );
+                assert!(futures::poll!(recv.next()).is_pending());
+            }
+        });
+    }
+
+    #[test]
     fn hvsocket_modify_resource_responses() {
         DefaultPool::run_with(async |driver| {
             let mut service = service(driver, None);
