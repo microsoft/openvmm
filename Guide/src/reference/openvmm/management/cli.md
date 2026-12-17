@@ -464,7 +464,7 @@ available during a conventional boot. The flag defaults to off and requires
 name:
 
 ```sh
---pcie-root-port rc0:rp0,hotplug,acs=0x005f,cxl
+--pcie-root-port rc0:rp0,hotplug=native,acs=0x005f,cxl
 ```
 
 - `addr=<dev>[.<fn>]`: places the root port at a fixed device/function on
