@@ -680,18 +680,65 @@ impl Drop for AttrList {
     }
 }
 
+/// Appends `arg` to a command line, quoting it so that `CommandLineToArgvW`
+/// and the C runtime parse it back as a single argument.
+fn append_arg(command_line: &mut Vec<u16>, arg: &OsStr) {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    let arg: Vec<u16> = arg.encode_wide().collect();
+    let quote = arg.is_empty() || arg.iter().any(|&c| c == b' ' as u16 || c == b'\t' as u16);
+    if quote {
+        command_line.push(QUOTE);
+    }
+    let mut backslashes = 0;
+    for &c in &arg {
+        if c == BACKSLASH {
+            backslashes += 1;
+        } else {
+            if c == QUOTE {
+                // Escape the preceding backslashes and the quote itself.
+                command_line.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
+            }
+            backslashes = 0;
+        }
+        command_line.push(c);
+    }
+    if quote {
+        // Escape trailing backslashes so they don't escape the closing quote.
+        command_line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+        command_line.push(QUOTE);
+    }
+}
+
 impl<'a> Builder<'a> {
+    /// Creates a builder that runs `application_name` with `args`, quoting
+    /// each argument as needed.
+    ///
+    /// `application_name` is not searched for on `PATH`.
     pub fn from_args<I, S>(application_name: impl AsRef<OsStr>, args: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut command_line = application_name.as_ref().to_owned();
-        for arg in args {
-            command_line.push(" ");
-            command_line.push(arg.as_ref()); // TODO: quote
+        // The program name is parsed without backslash escapes, and a file
+        // name cannot contain a quote, so it only needs quoting for spaces.
+        let mut command_line = Vec::new();
+        let program: Vec<u16> = application_name.as_ref().encode_wide().collect();
+        if program
+            .iter()
+            .any(|&c| c == b' ' as u16 || c == b'\t' as u16)
+        {
+            command_line.push(b'"' as u16);
+            command_line.extend(&program);
+            command_line.push(b'"' as u16);
+        } else {
+            command_line.extend(&program);
         }
-        let mut builder = Self::new(&command_line);
+        for arg in args {
+            command_line.push(b' ' as u16);
+            append_arg(&mut command_line, arg.as_ref());
+        }
+        let mut builder = Self::new(OsString::from_wide(&command_line));
         builder.application_name(application_name);
         builder
     }
@@ -718,6 +765,12 @@ impl<'a> Builder<'a> {
 
     pub fn application_name(&mut self, path: impl AsRef<OsStr>) -> &mut Self {
         self.application_name = Some(U16String::from_os_str(&path));
+        self
+    }
+
+    /// Sets the working directory of the new process.
+    pub fn current_directory(&mut self, path: impl AsRef<OsStr>) -> &mut Self {
+        self.current_directory = Some(U16String::from_os_str(&path));
         self
     }
 
@@ -1057,6 +1110,26 @@ mod tests {
                 Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
             );
         }
+    }
+
+    #[test]
+    fn from_args_quotes_arguments() {
+        let builder = Builder::from_args(
+            r"C:\Program Files\tool.exe",
+            [
+                "plain",
+                "",
+                "two words",
+                r#"a"b"#,
+                r"dir\",
+                r"dir with space\",
+                r#"x\"y"#,
+            ],
+        );
+        assert_eq!(
+            builder.command_line.to_string_lossy(),
+            r#""C:\Program Files\tool.exe" plain "" "two words" a\"b dir\ "dir with space\\" x\\\"y"#
+        );
     }
 
     #[test]

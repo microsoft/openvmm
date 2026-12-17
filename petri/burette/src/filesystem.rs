@@ -5,6 +5,8 @@
 //! Preparation, validation and scratch I/O are outside measured intervals.
 
 use anyhow::Context as _;
+use pal_async::DefaultDriver;
+use pal_async::timer::PolledTimer;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -13,9 +15,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Component;
 use std::path::Path;
-use std::process::Child;
 use std::process::Command;
-use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -211,310 +211,256 @@ pub fn hash_file(path: &Path) -> anyhow::Result<String> {
     Ok(hex)
 }
 
-struct OwnedProcess(Child, #[cfg(windows)] pal::windows::job::Job);
+#[cfg(unix)]
+type OutputHandle = std::os::fd::OwnedFd;
+#[cfg(windows)]
+type OutputHandle = std::os::windows::io::OwnedHandle;
 
-impl OwnedProcess {
-    fn spawn(command: &mut Command) -> anyhow::Result<Self> {
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::{AsHandle, AsRawHandle};
-            use std::os::windows::process::CommandExt;
-            use windows::Win32::Foundation::HANDLE;
-            use windows::Win32::System::JobObjects::AssignProcessToJobObject;
-            let job = pal::windows::job::Job::new()?;
-            job.set_terminate_on_close()?;
-            command.creation_flags(windows::Win32::System::Threading::CREATE_SUSPENDED.0);
-            let mut child = Self(command.spawn()?, job);
-            // UNSAFETY: Assigning and resuming the suspended child process we own.
-            #[expect(unsafe_code)]
-            // SAFETY: Both handles are live; no child code runs before job assignment.
-            let result = unsafe {
-                AssignProcessToJobObject(
-                    HANDLE(child.1.as_handle().as_raw_handle()),
-                    HANDLE(child.0.as_raw_handle()),
-                )
-                .map_err(anyhow::Error::from)
-                .and_then(|()| {
-                    let status = ntapi::ntpsapi::NtResumeProcess(child.0.as_raw_handle().cast());
-                    anyhow::ensure!(status >= 0, "NtResumeProcess failed: {status:#x}");
-                    Ok(())
-                })
-            };
-            if let Err(error) = result {
-                child.0.kill()?;
-                child.stop()?;
-                return Err(error);
+/// Runs `future`, giving up after `timeout`.
+async fn with_timeout<F: Future>(
+    timer: &mut PolledTimer,
+    timeout: Duration,
+    future: F,
+) -> Option<F::Output> {
+    match futures::future::select(std::pin::pin!(future), std::pin::pin!(timer.sleep(timeout)))
+        .await
+    {
+        futures::future::Either::Left((output, _)) => Some(output),
+        futures::future::Either::Right(_) => None,
+    }
+}
+
+/// A command and every process it starts: a process group on Linux, or a job
+/// on Windows.
+///
+/// Call [`ProcessTree::stop`] before using files the command may have open.
+/// Dropping the tree kills it without waiting.
+struct ProcessTree {
+    #[cfg(target_os = "linux")]
+    leader: pal_async::process::PolledChild<std::process::Child>,
+    #[cfg(target_os = "linux")]
+    stopped: bool,
+    #[cfg(windows)]
+    leader: pal_async::windows::PolledProcess,
+    #[cfg(windows)]
+    job: pal::windows::job::Job,
+    #[cfg(not(any(target_os = "linux", windows)))]
+    never: std::convert::Infallible,
+}
+
+impl ProcessTree {
+    #[cfg(target_os = "linux")]
+    fn spawn(
+        driver: &DefaultDriver,
+        command: &mut Command,
+        stdout: OutputHandle,
+        stderr: OutputHandle,
+    ) -> anyhow::Result<Self> {
+        use std::os::unix::process::CommandExt;
+        let child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .process_group(0)
+            .spawn()?;
+        let pid = child.id();
+        match pal_async::process::PolledChild::<std::process::Child>::new(driver, child) {
+            Ok(leader) => Ok(Self {
+                leader,
+                stopped: false,
+            }),
+            Err(error) => {
+                kill_group(pid)?;
+                Err(error.into())
             }
-            Ok(child)
         }
-        #[cfg(not(windows))]
-        Ok(Self(command.spawn()?))
     }
 
-    fn stop(&mut self) -> std::io::Result<()> {
+    #[cfg(windows)]
+    fn spawn(
+        driver: &DefaultDriver,
+        command: &mut Command,
+        stdout: OutputHandle,
+        stderr: OutputHandle,
+    ) -> anyhow::Result<Self> {
+        use pal::windows::process::Builder;
+        use pal::windows::process::Stdio;
+        use std::os::windows::io::AsHandle;
+
+        let job = pal::windows::job::Job::new()?;
+        job.set_terminate_on_close()?;
+        let program = which::which(command.get_program())
+            .with_context(|| format!("failed to find {}", command.get_program().display()))?;
+        let mut builder = Builder::from_args(&program, command.get_args());
+        // Create the process in the job so that its descendants are too.
+        builder
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Handle(stdout.as_handle()))
+            .stderr(Stdio::Handle(stderr.as_handle()))
+            .job(job.as_handle());
+        if let Some(directory) = command.get_current_dir() {
+            builder.current_directory(directory);
+        }
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => builder.env(key, value),
+                None => builder.env_remove(key),
+            };
+        }
+        let process = builder.spawn()?;
+        Ok(Self {
+            leader: pal_async::windows::PolledProcess::new(driver, process)?,
+            job,
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn spawn(
+        _driver: &DefaultDriver,
+        _command: &mut Command,
+        _stdout: OutputHandle,
+        _stderr: OutputHandle,
+    ) -> anyhow::Result<Self> {
+        anyhow::bail!("filesystem workloads support Linux and Windows hosts only")
+    }
+
+    /// Waits for the command's own process to exit.
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         #[cfg(target_os = "linux")]
         {
-            // UNSAFETY: Sending SIGKILL to the unreaped child's owned process group.
-            #[expect(unsafe_code)]
-            // SAFETY: The PID identifies the process group created for this child.
-            let result = unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) };
-            if result != 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error);
-                }
-            }
+            self.leader.wait().await
         }
         #[cfg(windows)]
         {
-            use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
-            use windows::Win32::Foundation::{
-                ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE, WAIT_OBJECT_0,
-            };
-            use windows::Win32::System::JobObjects::{
-                IsProcessInJob, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-                JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicAccountingInformation,
-                JobObjectBasicProcessIdList, QueryInformationJobObject, TerminateJobObject,
-            };
-            use windows::Win32::System::Threading::{
-                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-                WaitForSingleObject,
-            };
-            let job = HANDLE(self.1.as_handle().as_raw_handle());
-            // UNSAFETY: Terminating and querying this command's private job object.
-            #[expect(unsafe_code)]
-            // SAFETY: The job handle and accounting output buffer remain valid throughout.
-            unsafe {
-                let mut ids = vec![0usize; 128];
-                loop {
-                    match QueryInformationJobObject(
-                        Some(job),
-                        JobObjectBasicProcessIdList,
-                        ids.as_mut_ptr().cast(),
-                        (ids.len() * size_of::<usize>()) as u32,
-                        None,
-                    ) {
-                        Ok(()) => break,
-                        Err(error)
-                            if error.code() == ERROR_MORE_DATA.to_hresult()
-                                && ids.len() < 65536 =>
-                        {
-                            ids.resize(ids.len() * 2, 0);
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                let list = &*ids.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
-                let process_ids = std::slice::from_raw_parts(
-                    list.ProcessIdList.as_ptr(),
-                    list.NumberOfProcessIdsInList as usize,
-                );
-                let mut processes = Vec::new();
-                for id in process_ids {
-                    match OpenProcess(
-                        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                        false,
-                        *id as u32,
-                    ) {
-                        Ok(handle) => {
-                            let owned = OwnedHandle::from_raw_handle(handle.0);
-                            let mut member = windows::core::BOOL::default();
-                            IsProcessInJob(handle, Some(job), &mut member)?;
-                            if member.as_bool() {
-                                processes.push(owned);
-                            }
-                        }
-                        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                TerminateJobObject(job, 1)?;
-                for process in processes {
-                    if WaitForSingleObject(HANDLE(process.as_raw_handle()), 5000) != WAIT_OBJECT_0 {
-                        return Err(std::io::Error::other("benchmark descendant did not exit"));
-                    }
-                }
-                let start = Instant::now();
-                loop {
-                    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-                    QueryInformationJobObject(
-                        Some(job),
-                        JobObjectBasicAccountingInformation,
-                        std::ptr::from_mut(&mut info).cast(),
-                        size_of_val(&info) as u32,
-                        None,
-                    )?;
-                    if info.ActiveProcesses == 0 {
-                        break;
-                    }
-                    if start.elapsed() >= Duration::from_secs(5) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "benchmark process tree did not terminate",
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
+            use std::os::windows::process::ExitStatusExt;
+            Ok(std::process::ExitStatus::from_raw(
+                self.leader.wait().await?,
+            ))
         }
-        self.0.wait()?;
+        #[cfg(not(any(target_os = "linux", windows)))]
+        match self.never {}
+    }
+
+    /// Kills any processes left in the tree and reaps the command.
+    #[cfg(target_os = "linux")]
+    async fn stop(&mut self, _driver: &DefaultDriver) -> std::io::Result<()> {
+        // Group members keep the group ID allocated even after the leader is
+        // reaped, so this cannot signal an unrelated group.
+        kill_group(self.leader.get().id())?;
+        self.leader.wait().await?;
+        self.stopped = true;
         Ok(())
     }
+
+    /// Terminates any processes left in the job and waits for them to exit,
+    /// which also closes their handles.
+    #[cfg(windows)]
+    async fn stop(&mut self, driver: &DefaultDriver) -> std::io::Result<()> {
+        let mut timer = PolledTimer::new(driver);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // A process can start between listing and terminating the job, so
+        // repeat until the job is empty.
+        loop {
+            let processes = self.job.processes()?;
+            if processes.is_empty() {
+                return Ok(());
+            }
+            self.job.terminate(1)?;
+            for process in processes {
+                let mut process = pal_async::windows::PolledProcess::new(driver, process)?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                with_timeout(&mut timer, remaining, process.wait())
+                    .await
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "benchmark process tree did not terminate",
+                        )
+                    })??;
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    async fn stop(&mut self, _driver: &DefaultDriver) -> std::io::Result<()> {
+        match self.never {}
+    }
 }
 
-impl Drop for OwnedProcess {
+#[cfg(target_os = "linux")]
+impl Drop for ProcessTree {
     fn drop(&mut self) {
-        #[cfg(windows)]
-        if let Err(error) = self.stop() {
-            eprintln!("filesystem benchmark command-tree cleanup failed: {error}");
+        if self.stopped {
+            return;
         }
-        #[cfg(not(windows))]
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            if let Err(error) = self.stop() {
-                eprintln!("filesystem benchmark child cleanup failed: {error}");
-            }
+        if let Err(error) = kill_group(self.leader.get().id()) {
+            eprintln!("filesystem benchmark process group cleanup failed: {error}");
+        }
+        // The leader was just killed, so this does not block for long.
+        if let Err(error) = self.leader.get_mut().wait() {
+            eprintln!("filesystem benchmark child cleanup failed: {error}");
         }
     }
 }
 
-fn execute(
+#[cfg(target_os = "linux")]
+fn kill_group(pid: u32) -> std::io::Result<()> {
+    // UNSAFETY: Sending SIGKILL to a command's process group.
+    #[expect(unsafe_code)]
+    // SAFETY: Sending a signal has no memory-safety requirements.
+    let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+async fn execute(
+    driver: &DefaultDriver,
     command: &mut Command,
     timeout: Duration,
     stdout: &Path,
     stderr: &Path,
 ) -> anyhow::Result<Duration> {
-    execute_with_codes(command, timeout, stdout, stderr, &[])
+    execute_with_codes(driver, command, timeout, stdout, stderr, &[]).await
 }
 
-fn execute_with_codes(
+/// Runs `command` to completion and returns how long it took, killing it and
+/// anything it started if it runs longer than `timeout`.
+async fn execute_with_codes(
+    driver: &DefaultDriver,
     command: &mut Command,
     timeout: Duration,
     stdout: &Path,
     stderr: &Path,
     accepted: &[i32],
 ) -> anyhow::Result<Duration> {
-    anyhow::ensure!(
-        cfg!(any(target_os = "linux", windows)),
-        "filesystem workloads support Linux and Windows hosts only"
-    );
-    command
-        .stdin(Stdio::null())
-        .stdout(fs_err::File::create(stdout)?.into_file())
-        .stderr(fs_err::File::create(stderr)?.into_file());
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    #[cfg(target_os = "linux")]
-    let (finished, launch, timer) = {
-        use parking_lot::{Condvar, Mutex};
-        use std::sync::Arc;
-        let finished = Arc::new((Mutex::new(false), Condvar::new()));
-        let watchdog = Arc::clone(&finished);
-        let (launch, ready) = std::sync::mpsc::channel::<(u32, Instant)>();
-        let timer = std::thread::spawn(move || -> std::io::Result<bool> {
-            let Ok((pid, start)) = ready.recv() else {
-                return Ok(false);
-            };
-            let (lock, wake) = &*watchdog;
-            let mut done = lock.lock();
-            while !*done {
-                let remaining = timeout.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    break;
-                }
-                wake.wait_for(&mut done, remaining);
-            }
-            if *done {
-                return Ok(false);
-            }
-            // UNSAFETY: Sending SIGKILL to the benchmark child's owned process group.
-            #[expect(unsafe_code)]
-            // SAFETY: The PID identifies the process group created for this command.
-            let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            if result != 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error);
-                }
-            }
-            Ok(true)
-        });
-        (finished, launch, timer)
-    };
+    let stdout_file = fs_err::File::create(stdout)?.into_file();
+    let stderr_file = fs_err::File::create(stderr)?.into_file();
     let start = Instant::now();
-    let mut child = OwnedProcess::spawn(command).with_context(|| format!("spawn {command:?}"))?;
-    #[cfg(target_os = "linux")]
-    {
-        let pid = child.0.id();
-        launch
-            .send((pid, start))
-            .map_err(|_| anyhow::anyhow!("benchmark watchdog stopped before launch"))?;
-        // Observe exit without reaping: the PID/PGID stays owned until the watchdog joins.
-        // UNSAFETY: Waiting on this command's live child with a valid siginfo buffer.
-        #[expect(unsafe_code)]
-        // SAFETY: WNOWAIT preserves the child for the later Child::wait call.
-        let exited = unsafe {
-            loop {
-                let mut info = std::mem::zeroed::<libc::siginfo_t>();
-                if libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) == 0 {
-                    break Ok(());
-                }
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    break Err(error);
-                }
-            }
-        };
-        let elapsed = start.elapsed();
-        *finished.0.lock() = true;
-        finished.1.notify_all();
-        let timed_out = timer
-            .join()
-            .map_err(|_| anyhow::anyhow!("benchmark watchdog panicked"))??;
-        exited?;
-        // The unreaped leader still reserves the group ID while leftover helpers are killed.
-        child
-            .stop()
-            .context("failed to clean benchmark process group")?;
-        let status = child.0.wait()?;
-        anyhow::ensure!(
-            !timed_out,
-            "command {command:?} timed out after {timeout:?}"
-        );
-        anyhow::ensure!(
-            status.success() || status.code().is_some_and(|code| accepted.contains(&code)),
-            "command {command:?} exited {status}: {}",
-            fs_err::read_to_string(stderr)?
-        );
-        Ok(elapsed)
-    }
-    #[cfg(not(target_os = "linux"))]
-    loop {
-        if let Some(status) = child.0.try_wait()? {
-            let elapsed = start.elapsed();
-            child
-                .stop()
-                .context("failed to clean benchmark command tree")?;
-            anyhow::ensure!(
-                status.success() || status.code().is_some_and(|code| accepted.contains(&code)),
-                "command {command:?} exited {status}: {}",
-                fs_err::read_to_string(stderr)?
-            );
-            return Ok(elapsed);
-        }
-        if start.elapsed() >= timeout {
-            child
-                .stop()
-                .context("failed to terminate timed-out benchmark")?;
-            anyhow::bail!("command {command:?} timed out after {timeout:?}");
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let mut tree = ProcessTree::spawn(driver, command, stdout_file.into(), stderr_file.into())
+        .with_context(|| format!("spawn {command:?}"))?;
+    let mut timer = PolledTimer::new(driver);
+    let status = with_timeout(&mut timer, timeout, tree.wait()).await;
+    let elapsed = start.elapsed();
+    tree.stop(driver)
+        .await
+        .context("failed to clean up benchmark command tree")?;
+    let status =
+        status.with_context(|| format!("command {command:?} timed out after {timeout:?}"))??;
+    anyhow::ensure!(
+        status.success() || status.code().is_some_and(|code| accepted.contains(&code)),
+        "command {command:?} exited {status}: {}",
+        fs_err::read_to_string(stderr)?
+    );
+    Ok(elapsed)
 }
 
-pub fn prepare(
+pub async fn prepare(
+    driver: &DefaultDriver,
     root: &Path,
     mirror: &Path,
     profile: &Profile,
@@ -548,11 +494,13 @@ pub fn prepare(
             .arg(mirror)
             .arg(&destination);
         execute(
+            driver,
             &mut clone,
             timeout,
             &scratch.path().join("clone.stdout"),
             &scratch.path().join("clone.stderr"),
-        )?;
+        )
+        .await?;
         let mut checkout = Command::new(git);
         configure(&mut checkout, scratch.path());
         checkout
@@ -569,14 +517,16 @@ pub fn prepare(
             .args(["checkout", "--detach"])
             .arg(profile.fixture_commit.as_ref().context("missing commit")?);
         execute(
+            driver,
             &mut checkout,
             timeout,
             &scratch.path().join("checkout.stdout"),
             &scratch.path().join("checkout.stderr"),
-        )?;
+        )
+        .await?;
         if kind == "status" {
             // Separate index write time from checkout timestamps before the host refresh.
-            std::thread::sleep(Duration::from_secs(1));
+            PolledTimer::new(driver).sleep(Duration::from_secs(1)).await;
             let mut refresh = Command::new(git);
             configure(&mut refresh, scratch.path());
             refresh.arg("-C").arg(&destination).args([
@@ -585,11 +535,13 @@ pub fn prepare(
                 "--force-write-index",
             ]);
             execute(
+                driver,
                 &mut refresh,
                 timeout,
                 &scratch.path().join("refresh.stdout"),
                 &scratch.path().join("refresh.stderr"),
-            )?;
+            )
+            .await?;
         }
     }
     Ok(())
@@ -650,7 +602,8 @@ pub mod payload {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn run(
+    pub async fn run(
+        driver: &DefaultDriver,
         root: &Path,
         scratch: &Path,
         profile: Profile,
@@ -671,7 +624,7 @@ pub mod payload {
             phases: Vec::new(),
             metrics_ms: BTreeMap::new(),
         };
-        let result = run_inner(root, scratch, timeout, &mut report);
+        let result = run_inner(driver, root, scratch, timeout, &mut report).await;
         match &result {
             Ok(()) => report.status = "passed".into(),
             Err(error) => {
@@ -689,7 +642,8 @@ pub mod payload {
     }
 
     #[cfg(target_os = "linux")]
-    fn run_inner(
+    async fn run_inner(
+        driver: &DefaultDriver,
         root: &Path,
         scratch: &Path,
         timeout: Duration,
@@ -761,11 +715,13 @@ pub mod payload {
             let mut command = Command::new(&paths["uname"]);
             command.arg("-a");
             execute(
+                driver,
                 &mut command,
                 timeout,
                 &scratch.join("environment.stdout"),
                 &scratch.join("environment.stderr"),
-            )?;
+            )
+            .await?;
             report.environment.insert(
                 "uname".into(),
                 fs_err::read_to_string(scratch.join("environment.stdout"))?,
@@ -776,11 +732,13 @@ pub mod payload {
                 let mut command = Command::new(path);
                 command.arg("--version");
                 execute(
+                    driver,
                     &mut command,
                     timeout,
                     &scratch.join("version.stdout"),
                     &scratch.join("version.stderr"),
-                )?;
+                )
+                .await?;
                 report.environment.insert(
                     tool.into(),
                     fs_err::read_to_string(scratch.join("version.stdout"))?,
@@ -802,11 +760,13 @@ pub mod payload {
                 .arg(&repo)
                 .args(["rev-parse", "HEAD"]);
             execute(
+                driver,
                 &mut git,
                 timeout,
                 &scratch.join("revision.stdout"),
                 &scratch.join("revision.stderr"),
-            )?;
+            )
+            .await?;
             anyhow::ensure!(
                 fs_err::read_to_string(scratch.join("revision.stdout"))?.trim()
                     == profile
@@ -816,10 +776,11 @@ pub mod payload {
                 "prepared fixture revision mismatch"
             );
         }
-        let mut measure = |name: &str, command: &mut Command| -> anyhow::Result<PathBuf> {
+        let mut measure = async |name: &str, command: &mut Command| -> anyhow::Result<PathBuf> {
             configure(command, scratch);
             let stdout = scratch.join(format!("{name}.stdout"));
             let elapsed = execute_with_codes(
+                driver,
                 command,
                 timeout,
                 &stdout,
@@ -829,7 +790,8 @@ pub mod payload {
                 } else {
                     &[]
                 },
-            )?;
+            )
+            .await?;
             let ns = u64::try_from(elapsed.as_nanos()).context("duration overflow")?;
             report.phases.push(Phase {
                 name: name.into(),
@@ -844,13 +806,13 @@ pub mod payload {
             let mut create = Command::new(&paths["sh"]);
             create.args(["-c", "i=1; while [ \"$i\" -le \"$2\" ]; do printf '%s\\n' \"$i\" > \"$1/f$i\" || exit; i=$((i+1)); done", "fsbench"])
             .arg(&small).arg(profile.small_files.to_string());
-            measure("small_create", &mut create)?;
+            measure("small_create", &mut create).await?;
             let mut stat = Command::new(&paths["find"]);
             stat.arg(&small)
                 .args(["-type", "f", "-exec"])
                 .arg(&paths["stat"])
                 .args(["-c", "%s", "{}", "+"]);
-            let sizes = measure("small_stat", &mut stat)?;
+            let sizes = measure("small_stat", &mut stat).await?;
             let mut sizes = fs_err::read_to_string(sizes)?
                 .lines()
                 .map(str::parse::<usize>)
@@ -866,7 +828,7 @@ pub mod payload {
                 .args(["-type", "f", "-exec"])
                 .arg(&paths["cat"])
                 .args(["{}", "+"]);
-            let contents = measure("small_read", &mut read)?;
+            let contents = measure("small_read", &mut read).await?;
             let data = fs_err::read(contents)?;
             let mut actual = data
                 .split(|b| *b == b'\n')
@@ -884,7 +846,7 @@ pub mod payload {
             );
             let mut delete = Command::new(&paths["find"]);
             delete.arg(&small).args(["-type", "f", "-delete"]);
-            measure("small_delete", &mut delete)?;
+            measure("small_delete", &mut delete).await?;
             anyhow::ensure!(
                 fs_err::read_dir(&small)?.next().is_none(),
                 "small-file deletion incomplete"
@@ -906,7 +868,7 @@ pub mod payload {
                     ])
                     .arg(&repo)
                     .args(["status", "--porcelain=v1", "--untracked-files=all"]);
-                let output = measure(name, &mut status)?;
+                let output = measure(name, &mut status).await?;
                 anyhow::ensure!(
                     fs_err::metadata(output)?.len() == 0,
                     "fixture status is not clean"
@@ -925,7 +887,7 @@ pub mod payload {
                 .args(["worktree", "add", "--quiet", "--detach"])
                 .arg(&copy)
                 .arg(profile.fixture_commit.as_ref().context("missing commit")?);
-            measure("worktree_add", &mut worktree)?;
+            measure("worktree_add", &mut worktree).await?;
             let mut verify = Command::new(&paths["git"]);
             configure(&mut verify, scratch);
             verify
@@ -935,11 +897,13 @@ pub mod payload {
                 .arg(&copy)
                 .args(["status", "--porcelain=v1", "--untracked-files=all"]);
             execute(
+                driver,
                 &mut verify,
                 timeout,
                 &scratch.join("worktree.stdout"),
                 &scratch.join("worktree.stderr"),
-            )?;
+            )
+            .await?;
             anyhow::ensure!(
                 fs_err::metadata(scratch.join("worktree.stdout"))?.len() == 0,
                 "worktree is not clean"
@@ -969,11 +933,11 @@ pub mod payload {
                 rg.arg("--")
                     .arg(profile.search_pattern.as_ref().context("missing pattern")?)
                     .arg(".");
-                outputs.push((name, measure(name, &mut rg)?));
+                outputs.push((name, measure(name, &mut rg).await?));
             }
             // Validate only after both runs so validation cannot warm the repeat.
             for (name, output) in outputs {
-                (|| -> anyhow::Result<()> {
+                let validation: anyhow::Result<()> = async {
                     let data = fs_err::read(&output)?;
                     anyhow::ensure!(
                         data.iter().filter(|b| **b == b'\n').count() as u64
@@ -992,7 +956,14 @@ pub mod payload {
                     configure(&mut sort, scratch);
                     sort.arg(scratch.join("normalized.txt"));
                     let sorted = scratch.join("sorted.txt");
-                    execute(&mut sort, timeout, &sorted, &scratch.join("sort.stderr"))?;
+                    execute(
+                        driver,
+                        &mut sort,
+                        timeout,
+                        &sorted,
+                        &scratch.join("sort.stderr"),
+                    )
+                    .await?;
                     anyhow::ensure!(
                         hash_file(&sorted)?
                             == profile
@@ -1003,8 +974,9 @@ pub mod payload {
                         "search digest mismatch"
                     );
                     Ok(())
-                })()
-                .with_context(|| format!("{name} validation failed"))?;
+                }
+                .await;
+                validation.with_context(|| format!("{name} validation failed"))?;
             }
         }
         for (path, digest) in &report.input_sha256 {
@@ -1020,6 +992,7 @@ pub mod payload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pal_async::DefaultPool;
 
     fn profile() -> Profile {
         Profile {
@@ -1096,12 +1069,16 @@ mod tests {
             let mut command = Command::new(git);
             configure(&mut command, tmp.path());
             command.current_dir(&repo).args(args);
-            execute(
-                &mut command,
-                Duration::from_secs(30),
-                &tmp.path().join("out"),
-                &tmp.path().join("err"),
-            )
+            DefaultPool::run_with(async |driver| {
+                execute(
+                    &driver,
+                    &mut command,
+                    Duration::from_secs(30),
+                    &tmp.path().join("out"),
+                    &tmp.path().join("err"),
+                )
+                .await
+            })
             .unwrap();
         }
         let revision = Command::new(git)
@@ -1119,13 +1096,17 @@ mod tests {
         );
         let destination = tmp.path().join("sample");
         fs_err::create_dir(&destination).unwrap();
-        prepare(
-            &destination,
-            &repo,
-            &p,
-            Case::Status,
-            Duration::from_secs(30),
-        )
+        DefaultPool::run_with(async |driver| {
+            prepare(
+                &driver,
+                &destination,
+                &repo,
+                &p,
+                Case::Status,
+                Duration::from_secs(30),
+            )
+            .await
+        })
         .unwrap();
         assert_eq!(
             fs_err::read(destination.join("status/repo/file.txt")).unwrap(),
@@ -1154,49 +1135,56 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 60 & wait"]);
-        let error = execute(
-            &mut command,
-            Duration::from_millis(30),
-            &tmp.path().join("out"),
-            &tmp.path().join("err"),
-        )
+        let error = DefaultPool::run_with(async |driver| {
+            execute(
+                &driver,
+                &mut command,
+                Duration::from_millis(30),
+                &tmp.path().join("out"),
+                &tmp.path().join("err"),
+            )
+            .await
+        })
         .unwrap_err();
         assert!(format!("{error:#}").contains("timed out"));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn immediate_child_exit_disarms_watchdog_before_reaping() {
+    fn immediately_exiting_commands_succeed() {
         let tmp = tempfile::tempdir().unwrap();
-        for _ in 0..10 {
-            let mut command = Command::new("sh");
-            command.args(["-c", "exit 0"]);
-            execute(
-                &mut command,
-                Duration::from_secs(2),
-                &tmp.path().join("out"),
-                &tmp.path().join("err"),
-            )
-            .unwrap();
-        }
+        DefaultPool::run_with(async |driver| {
+            for _ in 0..10 {
+                let mut command = Command::new("sh");
+                command.args(["-c", "exit 0"]);
+                execute(
+                    &driver,
+                    &mut command,
+                    Duration::from_secs(2),
+                    &tmp.path().join("out"),
+                    &tmp.path().join("err"),
+                )
+                .await
+                .unwrap();
+            }
+        });
     }
 
     #[cfg(windows)]
     mod windows_job {
         use super::*;
         use pal_async::DefaultDriver;
-        use pal_async::DefaultPool;
         use pal_async::timer::PolledTimer;
-        use pal_async::windows::PolledProcess;
         use std::os::windows::fs::OpenOptionsExt;
-        use std::os::windows::io::AsHandle;
+        use std::process::Stdio;
         use test_with_tracing::test;
         use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
         const ROLE: &str = "BURETTE_TEST_WINDOWS_JOB_ROLE";
         const LOCK_PATH: &str = "BURETTE_TEST_WINDOWS_JOB_LOCK_PATH";
+        const PARENT_EXITS: &str = "BURETTE_TEST_WINDOWS_JOB_PARENT_EXITS";
 
-        fn helper_command(role: &str, locked: &Path) -> Command {
+        fn helper_command(role: &str, locked: &Path, parent_exits: bool) -> Command {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .args([
@@ -1206,8 +1194,29 @@ mod tests {
                 ])
                 .env(ROLE, role)
                 .env(LOCK_PATH, locked)
-                .stdout(Stdio::null());
+                .env(PARENT_EXITS, parent_exits.to_string());
             command
+        }
+
+        fn wait_until_locked(locked: &Path) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match std::fs::File::open(locked) {
+                    Err(error)
+                        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) =>
+                    {
+                        return;
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("descendant did not lock the file: {error}"),
+                    Ok(_) => panic!("descendant file is not locked"),
+                }
+            }
         }
 
         /// Acts as the parent or descendant process when the tests below run
@@ -1229,34 +1238,55 @@ mod tests {
             } else {
                 assert_eq!(role, "parent");
                 drop(
-                    helper_command("descendant", Path::new(&locked))
+                    helper_command("descendant", Path::new(&locked), false)
                         .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
                         .spawn()
                         .unwrap(),
                 );
-                // Exit when the test closes stdin, leaving the descendant running.
-                std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
+                wait_until_locked(Path::new(&locked));
+                if std::env::var_os(PARENT_EXITS).is_none_or(|value| value != "true") {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
             }
         }
 
         /// Starts a parent in its own job and waits until its descendant holds
         /// `locked` open without sharing.
-        async fn spawn_tree(driver: &DefaultDriver, locked: &Path) -> OwnedProcess {
-            let parent =
-                OwnedProcess::spawn(helper_command("parent", locked).stdin(Stdio::piped()))
-                    .unwrap();
+        async fn spawn_tree(
+            driver: &DefaultDriver,
+            tmp: &Path,
+            locked: &Path,
+            parent_exits: bool,
+        ) -> ProcessTree {
+            let mut command = helper_command("parent", locked, parent_exits);
+            let stdout = fs_err::File::create(tmp.join("parent.stdout"))
+                .unwrap()
+                .into_file();
+            let stderr = fs_err::File::create(tmp.join("parent.stderr"))
+                .unwrap()
+                .into_file();
+            let tree =
+                ProcessTree::spawn(driver, &mut command, stdout.into(), stderr.into()).unwrap();
             let mut timer = PolledTimer::new(driver);
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                let error = std::fs::File::open(locked).expect_err("descendant file is not locked");
-                if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) {
-                    return parent;
+                match std::fs::File::open(locked) {
+                    Err(error)
+                        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) =>
+                    {
+                        return tree;
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && Instant::now() < deadline =>
+                    {
+                        timer.sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(error) => panic!("descendant did not lock the file: {error}"),
+                    Ok(_) => panic!("descendant file is not locked"),
                 }
-                assert!(
-                    error.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline,
-                    "descendant did not lock the file: {error}"
-                );
-                timer.sleep(Duration::from_millis(5)).await;
             }
         }
 
@@ -1265,9 +1295,9 @@ mod tests {
             DefaultPool::run_with(async |driver| {
                 let tmp = tempfile::tempdir().unwrap();
                 let locked = tmp.path().join("locked");
-                let mut parent = spawn_tree(&driver, &locked).await;
+                let mut tree = spawn_tree(&driver, tmp.path(), &locked, false).await;
                 // This is the cleanup `execute` performs when a command times out.
-                parent.stop().unwrap();
+                tree.stop(&driver).await.unwrap();
                 fs_err::File::open(&locked).expect("job did not release the descendant's file");
                 tmp.close().unwrap();
             });
@@ -1278,22 +1308,15 @@ mod tests {
             DefaultPool::run_with(async |driver| {
                 let tmp = tempfile::tempdir().unwrap();
                 let locked = tmp.path().join("locked");
-                let mut parent = spawn_tree(&driver, &locked).await;
-                drop(parent.0.stdin.take());
-                let handle = parent.0.as_handle().try_clone_to_owned().unwrap();
-                let mut exit = PolledProcess::new(&driver, handle.into()).unwrap();
+                let mut tree = spawn_tree(&driver, tmp.path(), &locked, true).await;
                 let mut timer = PolledTimer::new(&driver);
-                match futures::future::select(
-                    exit.wait(),
-                    std::pin::pin!(timer.sleep(Duration::from_secs(5))),
-                )
-                .await
-                {
-                    futures::future::Either::Left((code, _)) => assert_eq!(code.unwrap(), 0),
-                    futures::future::Either::Right(_) => panic!("parent did not exit"),
-                }
+                let status = with_timeout(&mut timer, Duration::from_secs(5), tree.wait())
+                    .await
+                    .expect("parent did not exit")
+                    .unwrap();
+                assert!(status.success());
                 // This is the cleanup `execute` performs after a command exits.
-                parent.stop().unwrap();
+                tree.stop(&driver).await.unwrap();
                 fs_err::File::open(&locked).expect("job did not release the descendant's file");
                 tmp.close().unwrap();
             });

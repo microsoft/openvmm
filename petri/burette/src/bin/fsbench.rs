@@ -105,9 +105,10 @@ fn main() -> anyhow::Result<()> {
     };
     let sample_root = sample.as_ref().map_or(root.as_path(), |s| s.path());
     let timeout = Duration::from_secs(args.timeout_secs);
-    let result = (|| {
+    let result = pal_async::DefaultPool::run_with(async |driver| {
         if !args.prepared && args.case != filesystem::Case::Small {
             filesystem::prepare(
+                &driver,
                 sample_root,
                 args.fixture
                     .as_deref()
@@ -115,22 +116,25 @@ fn main() -> anyhow::Result<()> {
                 &profile,
                 args.case,
                 timeout,
-            )?;
+            )
+            .await?;
         }
         filesystem::payload::run(
+            &driver,
             sample_root,
             scratch.path(),
             profile.clone(),
             args.case,
             timeout,
             &args.output,
-        )?;
+        )
+        .await?;
         anyhow::ensure!(
             filesystem::hash_file(&args.profile)? == profile_hash,
             "profile changed during execution"
         );
         Ok(())
-    })();
+    });
     let mut report = if fs_err::metadata(&args.output)?.len() != 0 {
         serde_json::from_slice::<filesystem::RunReport>(&fs_err::read(&args.output)?)?
     } else {

@@ -220,12 +220,14 @@ impl Config {
         fs_err::create_dir(&root)?;
         if self.case != Case::Small {
             prepare(
+                &state.driver,
                 &root,
                 self.fixture.as_deref().context("missing fixture")?,
                 &profile,
                 self.case,
                 Duration::from_secs(self.timeout_secs),
-            )?;
+            )
+            .await?;
         }
         fs_err::copy(&self.profile, root.join("profile.json"))?;
         let guest_root = if self.tools.is_some() {
