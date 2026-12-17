@@ -52,6 +52,7 @@ use virtio::spec::VirtioDeviceFeatures;
 use virtio::spec::blk::VirtioBlkDiscardWriteZeroes;
 use virtio::spec::blk::*;
 use virtio::spec::queue::DescriptorFlags;
+use virtio::test_helpers::ConfigInterrupt;
 use virtio::test_helpers::init_avail_ring;
 use virtio::test_helpers::init_used_ring;
 use virtio::test_helpers::make_available;
@@ -99,6 +100,7 @@ fn non_lockable_memory(size: usize) -> GuestMemory {
 
 struct TestHarness {
     device: VirtioBlkDevice,
+    control: virtio::VirtioDeviceControl,
     mem: GuestMemory,
     driver: DefaultDriver,
     queue_event: Event,
@@ -140,13 +142,16 @@ impl TestHarness {
 
         let driver_source =
             VmTaskDriverSource::new(SingleDriverBackend::new(device_driver.clone()));
-        let device = VirtioBlkDevice::new(&driver_source, disk, read_only, serial).unwrap();
+        let control = virtio::VirtioDeviceControl::new();
+        let device =
+            VirtioBlkDevice::new(&driver_source, disk, read_only, serial, control.clone()).unwrap();
 
         let queue_event = Event::new();
         let interrupt_event = Event::new();
 
         Self {
             device,
+            control,
             mem,
             driver: driver.clone(),
             queue_event,
@@ -599,7 +604,7 @@ async fn default_queue_uses_dedicated_thread(driver: DefaultDriver) {
         .into_disk();
     let source = VmTaskDriverSource::new(ThreadDriverBackend::new(driver.clone()));
     let mut harness = TestHarness::new(&driver, disk.clone(), false);
-    harness.device = VirtioBlkDevice::new(&source, disk, false, None).unwrap();
+    harness.device = VirtioBlkDevice::new(&source, disk, false, None, Default::default()).unwrap();
     harness.enable().await;
     harness.post_read_request(0, 0, 512);
     assert_eq!(harness.wait_for_used().await, (0, 513));
@@ -642,6 +647,7 @@ async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) 
             queue_count: 2,
             io_depth: 1,
         },
+        virtio::VirtioDeviceControl::new(),
     )
     .unwrap();
     let mut second = TestHarness::new(&driver, disk, false);
@@ -719,6 +725,7 @@ async fn multiqueue_uses_one_dedicated_thread_per_queue(driver: DefaultDriver) {
             queue_count: 4,
             io_depth: 1,
         },
+        virtio::VirtioDeviceControl::new(),
     )
     .unwrap();
     let features = VirtioDeviceFeatures::new()
@@ -780,6 +787,7 @@ async fn multiqueue_requires_negotiation_and_valid_queue_indices(driver: Default
             queue_count: 2,
             ..Default::default()
         },
+        virtio::VirtioDeviceControl::new(),
     )
     .unwrap();
     assert_eq!(harness.device.traits().max_queues, 2);
@@ -826,6 +834,7 @@ async fn multiqueue_requires_negotiation_and_valid_queue_indices(driver: Default
                     queue_count,
                     io_depth,
                 },
+                virtio::VirtioDeviceControl::new(),
             )
             .is_err()
         );
@@ -858,6 +867,7 @@ async fn configured_depth_backpressures_and_resumes_queue(driver: DefaultDriver)
             io_depth: 2,
             ..Default::default()
         },
+        virtio::VirtioDeviceControl::new(),
     )
     .unwrap();
     harness.enable().await;
@@ -907,6 +917,122 @@ fn ram_disk(size: u64, read_only: bool) -> Disk {
         .into_disk()
 }
 
+#[async_test]
+async fn disk_resize_updates_guest_capacity(driver: DefaultDriver) {
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    for active_queue in [false, true] {
+        let disk = disklayer_ram::ram_disk_with_sector_size(8192, false, 4096).unwrap();
+        let control = virtio::VirtioDeviceControl::new();
+        let mut device =
+            VirtioBlkDevice::new(&source, disk.clone(), false, None, control.clone()).unwrap();
+        if active_queue {
+            let harness = TestHarness::new(&driver, disk.clone(), false);
+            let features = device.traits().device_features;
+            device
+                .start_queue(0, harness.resources(), &features, None)
+                .await
+                .unwrap();
+        }
+        let mut config = ConfigInterrupt::new(&driver, device, control).await;
+
+        for (sector_count, capacity) in [("4", 32), ("6", 48)] {
+            inspect::update("disk/layers/0/backing/sector_count", sector_count, &disk)
+                .await
+                .unwrap();
+            assert_eq!(config.next(0).await, capacity);
+        }
+    }
+}
+
+#[async_test]
+async fn resize_watcher_restarts_and_releases_disk_on_teardown(driver: DefaultDriver) {
+    let disk = disklayer_ram::ram_disk_with_sector_size(8192, false, 4096).unwrap();
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let control = virtio::VirtioDeviceControl::new();
+    let mut device =
+        VirtioBlkDevice::new(&source, disk.clone(), false, None, control.clone()).unwrap();
+    let control = virtio::RemoteDeviceControl::new(control);
+
+    for (sector_count, capacity) in [("4", 32), ("6", 48)] {
+        device.start_device();
+        inspect::update("disk/layers/0/backing/sector_count", sector_count, &disk)
+            .await
+            .unwrap();
+        let request = mesh::CancelContext::new()
+            .with_timeout(Duration::from_secs(2))
+            .until_cancelled(poll_fn(|cx| control.poll_request(cx)))
+            .await
+            .expect("resize notification after starting device");
+        assert!(matches!(
+            request,
+            virtio::DeviceControlRequest::NotifyConfig
+        ));
+        let mut bytes = [0; 8];
+        device.read_config(0, &mut bytes).await;
+        assert_eq!(u64::from_le_bytes(bytes), capacity);
+        device.stop_device().await;
+    }
+
+    drop(disk);
+    device.teardown().await.unwrap();
+}
+
+#[async_test]
+async fn config_capacity_tracks_resize_across_queue_lifecycle(driver: DefaultDriver) {
+    let disk = disklayer_ram::ram_disk_with_sector_size(8192, false, 4096).unwrap();
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let mut device = VirtioBlkDevice::with_options(
+        &source,
+        disk.clone(),
+        false,
+        None,
+        VirtioBlkOptions {
+            queue_count: 2,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let queues = [
+        TestHarness::new(&driver, disk.clone(), false),
+        TestHarness::new(&driver, disk.clone(), false),
+    ];
+    let features = device.traits().device_features;
+    let mut states = [None, None];
+    let mut previous = device.config_revision();
+    for (sectors, stopped) in [(4u64, true), (6, false), (8, true), (10, false)] {
+        if sectors == 8 {
+            for (index, state) in states.iter_mut().enumerate() {
+                *state = Some(device.stop_queue(index as u16).await.unwrap());
+            }
+        }
+        if !stopped {
+            for (index, (queue, state)) in queues.iter().zip(&mut states).enumerate() {
+                device
+                    .start_queue(index as u16, queue.resources(), &features, state.take())
+                    .await
+                    .unwrap();
+            }
+        }
+        inspect::update(
+            "disk/layers/0/backing/sector_count",
+            &sectors.to_string(),
+            &disk,
+        )
+        .await
+        .unwrap();
+        let revision = device.config_revision();
+        assert_ne!(revision, previous);
+        let mut bytes = [0; 8];
+        assert_eq!(device.read_config(0, &mut bytes).await, revision);
+        assert_eq!(u64::from_le_bytes(bytes), sectors * 8);
+        previous = revision;
+    }
+    for index in 0..2 {
+        device.stop_queue(index).await.unwrap();
+    }
+}
+
 struct RequeueResources {
     mem: GuestMemory,
     queue_event: Event,
@@ -948,11 +1074,12 @@ async fn teardown_releases_disk_backend(driver: DefaultDriver) {
         })
         .into_disk();
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
-    let device = VirtioBlkDevice::new(&driver_source, disk, false, None).unwrap();
+    let control = virtio::VirtioDeviceControl::new();
+    let device = VirtioBlkDevice::new(&driver_source, disk, false, None, control.clone()).unwrap();
     let msi = MsiConnection::new();
     let mut transport = VirtioPciDevice::new(
         Box::new(device),
-        virtio::VirtioDeviceControl::new(),
+        control,
         &driver,
         GuestMemory::empty(),
         PciInterruptModel::Msix(&msi.target()),
@@ -1014,6 +1141,7 @@ async fn teardown_closes_vhdx_without_guest_flush(driver: DefaultDriver) {
             })
             .into_disk();
         let mut harness = TestHarness::new(&driver, disk, false);
+        harness.device.start_device();
         harness
             .enable_with_features(
                 VirtioDeviceFeatures::new().with_device_specific_low(
@@ -1044,8 +1172,10 @@ async fn teardown_closes_vhdx_without_guest_flush(driver: DefaultDriver) {
         assert_eq!(harness.wait_for_used().await, (0, 1));
         assert_eq!(harness.read_status(status), VIRTIO_BLK_S_OK);
 
+        harness.device.stop_device().await;
         let state = harness.device.stop_queue(0).await.unwrap();
         harness.start_with_state(Some(state)).await;
+        harness.device.start_device();
         let data = harness.post_read_request(0, sectors_per_block * 2, 512);
         assert_eq!(harness.wait_for_used().await, (0, 513));
         assert_eq!(harness.read_status(data + 512), VIRTIO_BLK_S_OK);
@@ -1061,7 +1191,7 @@ async fn teardown_closes_vhdx_without_guest_flush(driver: DefaultDriver) {
         let msi = MsiConnection::new();
         let mut transport = VirtioPciDevice::new(
             Box::new(harness.device),
-            virtio::VirtioDeviceControl::new(),
+            harness.control,
             &driver,
             GuestMemory::empty(),
             PciInterruptModel::Msix(&msi.target()),
@@ -1857,8 +1987,11 @@ async fn copy_only_aligned_io_reaches_backend_without_staging(driver: DefaultDri
     let mut harness =
         TestHarness::with_memory(&driver, disk, false, non_lockable_memory(TOTAL_MEM_SIZE));
     assert!(harness.device.supports_save_restore());
-    assert_eq!(harness.device.config.size_max, 0);
-    assert_eq!(harness.device.config.seg_max, crate::DEFAULT_SEG_MAX);
+    {
+        let config = harness.device.config.lock();
+        assert_eq!(config.size_max, 0);
+        assert_eq!(config.seg_max, crate::DEFAULT_SEG_MAX);
+    }
     assert!(!BlkFeatures::from(harness.device.traits().device_features.bank(0)).size_max());
     harness.enable().await;
     harness.next_data_offset = DATA_BASE + guestmem::PAGE_SIZE as u64 - REQ_HEADER_SIZE as u64;

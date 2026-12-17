@@ -853,6 +853,7 @@ name = "closeable_mutex"
 version = "0.0.0"
 dependencies = [
  "parking_lot",
+ "static_assertions",
 ]
 
 [[package]]
@@ -4693,6 +4694,7 @@ dependencies = [
  "anyhow",
  "widestring",
  "windows-sys 0.61.0",
+ "zerocopy",
 ]
 
 [[package]]
@@ -4715,6 +4717,8 @@ dependencies = [
  "pci_core",
  "safe_intrinsics",
  "test_with_tracing",
+ "thiserror 2.0.16",
+ "tracelimit",
  "tracing",
  "user_driver",
  "user_driver_emulated_mock",
@@ -4749,6 +4753,7 @@ name = "membacking"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bitvec",
  "blocking",
  "futures",
@@ -5133,9 +5138,9 @@ dependencies = [
 
 [[package]]
 name = "mshv-bindings"
-version = "0.7.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b4b2414499597c6e31b1cd25239f19e8e8c55023b3bf8fcfa44d927cff6a123"
+checksum = "3afc9f67bc95eec8d1b936515e84351ec6698ad511e2ee0f45c13531265504cc"
 dependencies = [
  "libc",
  "num_enum",
@@ -5147,9 +5152,9 @@ dependencies = [
 
 [[package]]
 name = "mshv-ioctls"
-version = "0.7.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c30d1b5b76a709e30b46248f52bbb44dde04a659d6d58255c7f06c88d528d210"
+checksum = "a282f87d11105de6fca8e4b0a61833508db1198c0141c17ddf244224f8b0a2e9"
 dependencies = [
  "libc",
  "mshv-bindings",
@@ -6095,7 +6100,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "crypto",
  "embed-resource",
@@ -6128,7 +6133,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm_build_info"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "test_with_tracing",
 ]
@@ -6527,6 +6532,7 @@ dependencies = [
  "virtio",
  "virtio_blk",
  "virtio_console",
+ "virtio_mem",
  "virtio_net",
  "virtio_p9",
  "virtio_pmem",
@@ -10559,6 +10565,7 @@ dependencies = [
  "disk_backend",
  "disk_hook",
  "disk_layered",
+ "disklayer_ram",
  "disklayer_vhdx",
  "futures",
  "guestmem",
@@ -10605,6 +10612,33 @@ dependencies = [
  "virtio_resources",
  "vm_resource",
  "vmcore",
+]
+
+[[package]]
+name = "virtio_mem"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chipset_device",
+ "futures",
+ "guestmem",
+ "inspect",
+ "membacking",
+ "memory_range",
+ "mesh",
+ "pal_async",
+ "pal_event",
+ "parking_lot",
+ "pci_core",
+ "task_control",
+ "thiserror 2.0.16",
+ "tracelimit",
+ "virtio",
+ "virtio_resources",
+ "vm_resource",
+ "vmcore",
+ "zerocopy",
 ]
 
 [[package]]
@@ -12739,6 +12773,7 @@ dependencies = [
  "serde_json",
  "syn 3.0.4",
  "tempfile",
+ "test_with_tracing",
  "toml_edit",
  "walkdir",
  "which 8.0.0",

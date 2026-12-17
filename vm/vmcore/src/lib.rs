@@ -20,6 +20,7 @@ pub mod monitor;
 pub mod msi;
 pub mod non_volatile_store;
 pub mod notify;
+pub mod ram_control;
 pub mod reference_time;
 pub mod save_restore;
 pub mod slim_event;

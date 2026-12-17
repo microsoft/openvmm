@@ -36,6 +36,7 @@ use libc::O_NONBLOCK;
 use libc::STDERR_FILENO;
 use libc::STDOUT_FILENO;
 use pal_async::local::block_with_io;
+use std::ffi::CStr;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::io::Read;
@@ -56,6 +57,23 @@ use zerocopy::KnownLayout;
 
 const KMSG_NOTE_BYTES: usize = 1024 * 256; // 256 KB
 
+/// Parses the major and minor version from a NUL-terminated kernel release
+/// string, such as `uname`'s `release` field.
+fn parse_kernel_release(release: &[u8]) -> (u32, u32) {
+    let release = CStr::from_bytes_until_nul(release)
+        .ok()
+        .and_then(|s| s.to_str().ok())
+        .unwrap_or("");
+    let mut parts = release.split('.').take(2);
+    let major_iter = parts.next();
+    let minor_iter = parts.next();
+    match (major_iter, minor_iter) {
+        (Some(major), None) => (major.parse().unwrap_or(0), 0),
+        (Some(major), Some(minor)) => (major.parse().unwrap_or(0), minor.parse().unwrap_or(0)),
+        _ => (0, 0),
+    }
+}
+
 struct OsVersionInfo {
     banner: [u8; 256],
     major_minor: (u32, u32),
@@ -73,20 +91,10 @@ impl OsVersionInfo {
         let major_minor = {
             // SAFETY: zero is a valid bit pattern for the members of the structure
             let mut utsname: libc::utsname = unsafe { std::mem::zeroed() };
-            // SAFETY: calling the function according to the documentation
+            // SAFETY: `uname` only writes to the provided `utsname`, which is
+            // valid for the duration of the call.
             if unsafe { libc::uname(&mut utsname) } == 0 {
-                // SAFETY: the OS uses ASCII characters which form a valid UTF-8 string
-                let release = unsafe { std::str::from_utf8_unchecked(utsname.release.as_bytes()) };
-                let mut parts = release.split('.').take(2);
-                let major_iter = parts.next();
-                let minor_iter = parts.next();
-                match (major_iter, minor_iter) {
-                    (Some(major), None) => (major.parse().unwrap_or(0), 0),
-                    (Some(major), Some(minor)) => {
-                        (major.parse().unwrap_or(0), minor.parse().unwrap_or(0))
-                    }
-                    _ => (0, 0),
-                }
+                parse_kernel_release(utsname.release.as_bytes())
             } else {
                 (0, 0)
             }
@@ -263,7 +271,10 @@ pub fn main() -> ! {
     if !options.no_redirect {
         let ttyprintk = OpenOptions::new().write(true).open("/dev/ttyprintk");
         if let Ok(ttyprintk) = &ttyprintk {
-            // SAFETY: calling as documented.
+            // SAFETY: `ttyprintk` is open for the duration of the calls, and
+            // replacing stdout and stderr does not invalidate any owned file
+            // descriptor, since the standard streams are not owned by any
+            // object.
             unsafe {
                 libc::dup2(ttyprintk.as_raw_fd(), STDOUT_FILENO);
                 libc::dup2(ttyprintk.as_raw_fd(), STDERR_FILENO);
@@ -655,6 +666,18 @@ mod tests {
     use vmbus_channel::connected_async_channels;
     use vmbus_ring::FlatRingMem;
     use vmbus_ring::Ring;
+
+    #[test]
+    fn kernel_release_parsing() {
+        // Trailing NULs, as in a fixed-size `utsname` field, are ignored.
+        assert_eq!(parse_kernel_release(b"6.1.0-openhcl\0\0\0"), (6, 1));
+        assert_eq!(parse_kernel_release(b"5\0\0"), (5, 0));
+        assert_eq!(parse_kernel_release(b"\0"), (0, 0));
+        // Invalid UTF-8 or a missing terminator yields no version rather than
+        // undefined behavior or a panic.
+        assert_eq!(parse_kernel_release(b"6.\xff\0"), (0, 0));
+        assert_eq!(parse_kernel_release(b"6.1"), (0, 0));
+    }
 
     // Large enough for the biggest message: a full dump data payload.
     // Tests use the second pipe as the host because only that endpoint

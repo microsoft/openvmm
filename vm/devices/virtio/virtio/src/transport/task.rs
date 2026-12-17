@@ -233,10 +233,12 @@ impl DeviceTask<'_> {
                 return TransportStateResult::Reset;
             }
         }
+        self.device.start_device();
         TransportStateResult::Enabled
     }
 
     async fn stop(&mut self) -> Vec<Option<QueueState>> {
+        self.device.stop_device().await;
         let mut states = vec![None; self.max_queues as usize];
         for idx in 0..self.max_queues {
             states[idx as usize] = self.device.stop_queue(idx).await;
@@ -258,10 +260,12 @@ impl DeviceTask<'_> {
                     err
                 })?;
         }
+        self.device.start_device();
         Ok(())
     }
 
     async fn reset(&mut self) {
+        self.device.stop_device().await;
         // Queue shutdown is part of reset. Preserve requests raised by
         // stop_queue as well as by the device reset hook.
         self.control.reset();
@@ -364,6 +368,7 @@ async fn run_device_commands(
                 rpc.handle(async |()| task.reset().await).await;
             }
             DeviceCommand::Teardown(rpc) => {
+                task.device.stop_device().await;
                 let result = task.device.teardown().await;
                 drop(task);
                 rpc.handle_failable(async |()| result).await;

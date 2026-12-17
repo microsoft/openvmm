@@ -169,6 +169,19 @@ pub trait VirtioDevice: InspectMut + Send {
     /// iterating all queue indices, not just active ones.
     fn stop_queue(&mut self, idx: u16) -> impl Future<Output = Option<QueueState>> + Send;
 
+    /// Start device activity that does not depend on enabled queues.
+    ///
+    /// Called when the transport activates or resumes the device, even if it
+    /// starts no queues. Repeated calls must be harmless.
+    fn start_device(&mut self) {}
+
+    /// Quiesce device activity before stopping queues or resetting the device.
+    ///
+    /// May be called on an already stopped device or before the first start.
+    fn stop_device(&mut self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
     /// Reset device-internal state to initial values.
     ///
     /// Called after all queues have been stopped on guest-initiated reset.
@@ -246,6 +259,12 @@ pub trait DynVirtioDevice: InspectMut + Send {
         &mut self,
         idx: u16,
     ) -> Pin<Box<dyn Future<Output = Option<QueueState>> + Send + '_>>;
+
+    /// Start device activity that does not depend on enabled queues.
+    fn start_device(&mut self);
+
+    /// Quiesce device activity before stopping queues or resetting the device.
+    fn stop_device(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 
     /// Reset device-internal state.
     fn reset(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
@@ -326,6 +345,14 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
         idx: u16,
     ) -> Pin<Box<dyn Future<Output = Option<QueueState>> + Send + '_>> {
         Box::pin(VirtioDevice::stop_queue(self, idx))
+    }
+
+    fn start_device(&mut self) {
+        VirtioDevice::start_device(self);
+    }
+
+    fn stop_device(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(VirtioDevice::stop_device(self))
     }
 
     fn reset(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {

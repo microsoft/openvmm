@@ -1586,7 +1586,9 @@ async fn test_ttrpc_interface(
                     vmservice::VmState::Running as i32,
                     "after ResumeVm, expected RUNNING"
                 );
-                shell.run("echo PRE-$((40+2))", "PRE-42").await?;
+                shell
+                    .run("COW_MARKER=original; echo PRE-$((40+2))", "PRE-42")
+                    .await?;
 
                 // An existing destination is rejected before the VM is paused.
                 std::fs::create_dir_all(&snapshot_path).unwrap();
@@ -1731,6 +1733,125 @@ async fn test_ttrpc_interface(
                     "RestoreVm with the wrong snapshot ID: {}",
                     err.message
                 );
+
+                let cow_config = || {
+                    let mut config = restore_config.clone().unwrap();
+                    let memory = config.memory_config.take().unwrap();
+                    config.numa_config = Some(vmservice::NumaConfig {
+                        nodes: vec![vmservice::NumaNode {
+                            memory: Some(vmservice::NodeMemoryConfig {
+                                memory_mb: memory.memory_mb,
+                                source: Some(vmservice::MemorySource {
+                                    kind: Some(vmservice::memory_source::Kind::Snapshot(
+                                        vmservice::SnapshotMemorySource {
+                                            population:
+                                                vmservice::SnapshotMemoryPopulation::CopyOnWrite
+                                                    as i32,
+                                        },
+                                    )),
+                                }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                    config
+                };
+                let mut conflicting_config = cow_config();
+                conflicting_config.memory_config =
+                    restore_config.as_ref().unwrap().memory_config.clone();
+                let err = client
+                    .call()
+                    .start(
+                        vmservice::Vm::RestoreVm,
+                        vmservice::RestoreVmRequest {
+                            source_dir: snapshot_path.to_string_lossy().into_owned(),
+                            config: Some(conflicting_config),
+                            expected_snapshot_id: Some(snapshot_id.clone()),
+                            resume: false,
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.code,
+                    mesh_rpc::service::Code::InvalidArgument as i32,
+                    "CoW RestoreVm with both memory_config and numa_config: {}",
+                    err.message
+                );
+
+                // Both clones must start from the saved shell state, not the
+                // preceding clone's writes. The in-place restore below must
+                // still start from the original snapshot too.
+                for clone in 0..2 {
+                    let restored = client
+                        .call()
+                        .start(
+                            vmservice::Vm::RestoreVm,
+                            vmservice::RestoreVmRequest {
+                                source_dir: snapshot_path.to_string_lossy().into_owned(),
+                                config: Some(cow_config()),
+                                expected_snapshot_id: Some(snapshot_id.clone()),
+                                resume: false,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(restored.snapshot_id, snapshot_id);
+                    assert_eq!(
+                        query_props().await.unwrap().state,
+                        vmservice::VmState::Paused as i32
+                    );
+                    let cow_save_path = tempdir.path().join(format!("cow-save-{clone}"));
+                    let err = client
+                        .call()
+                        .start(
+                            vmservice::Vm::SaveVm,
+                            vmservice::SaveVmRequest {
+                                destination_dir: cow_save_path.to_string_lossy().into_owned(),
+                            },
+                        )
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        err.code,
+                        mesh_rpc::service::Code::FailedPrecondition as i32,
+                        "SaveVm after CoW restore: {}",
+                        err.message
+                    );
+                    assert!(!cow_save_path.exists());
+                    if petri_artifacts_common::tags::MachineArch::host()
+                        == petri_artifacts_common::tags::MachineArch::X86_64
+                    {
+                        let mut shell = SerialShell::new(
+                            &driver,
+                            PolledSocket::new(&driver, UnixStream::connect(&com1_path)?)?,
+                            params.log_source.log_file(&format!("linux-cow-{clone}"))?,
+                        );
+                        client
+                            .call()
+                            .start(vmservice::Vm::ResumeVm, ())
+                            .await
+                            .unwrap();
+                        shell
+                            .run(
+                                "test \"$COW_MARKER\" = original && COW_MARKER=clone && echo COW-$COW_MARKER-$((40+7))",
+                                "COW-clone-47",
+                            )
+                            .await?;
+                        assert!(
+                            !shell.output.contains("Linux version"),
+                            "the CoW clone rebooted"
+                        );
+                    }
+                    client
+                        .call()
+                        .start(vmservice::Vm::TeardownVm, ())
+                        .await
+                        .unwrap();
+                }
+
                 let restore_result = client
                     .call()
                     .start(
@@ -1782,7 +1903,12 @@ async fn test_ttrpc_interface(
                         vmservice::VmState::Running as i32,
                         "after resuming the restored VM, expected RUNNING"
                     );
-                    shell.run("echo POST-$((40+3))", "POST-43").await?;
+                    shell
+                        .run(
+                            "test \"$COW_MARKER\" = original && echo POST-$((40+3))",
+                            "POST-43",
+                        )
+                        .await?;
                     assert!(
                         !shell.output.contains("Linux version"),
                         "the restored guest rebooted"

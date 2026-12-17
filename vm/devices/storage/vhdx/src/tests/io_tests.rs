@@ -4,7 +4,8 @@
 use crate::AsyncFile;
 use crate::AsyncFileExt;
 use crate::cache::PageKey;
-use crate::create::{self, CreateParams};
+use crate::create::CreateParams;
+use crate::create::{self};
 use crate::error::VhdxIoError;
 use crate::error::VhdxIoErrorInner;
 use crate::format;

@@ -4,6 +4,7 @@
 //! PKCS#7 SignedData parsing using the Windows CryptoAPI (`crypt32.dll`).
 
 use super::*;
+use crate::win::blob_as_slice;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use windows::Win32::Security::Cryptography::CMSG_CERT_COUNT_PARAM;
@@ -13,7 +14,6 @@ use windows::Win32::Security::Cryptography::CMSG_SIGNER_COUNT_PARAM;
 use windows::Win32::Security::Cryptography::CMSG_SIGNER_INFO;
 use windows::Win32::Security::Cryptography::CMSG_SIGNER_INFO_PARAM;
 use windows::Win32::Security::Cryptography::CMSG_TYPE_PARAM;
-use windows::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB;
 use windows::Win32::Security::Cryptography::PKCS_7_ASN_ENCODING;
 use windows::Win32::Security::Cryptography::X509_ASN_ENCODING;
 
@@ -30,8 +30,10 @@ fn invalid_err(reason: &'static str) -> Pkcs7Error {
 }
 
 /// RAII wrapper around `HCRYPTMSG`.
+///
+/// Invariant: `.0` is an open message handle owned by this value.
 struct Msg(NonNull<c_void>);
-// SAFETY: handle can be sent across threads.
+// SAFETY: message handles are not tied to the thread that opened them.
 unsafe impl Send for Msg {}
 // SAFETY: handle is read-only after the final CryptMsgUpdate.
 unsafe impl Sync for Msg {}
@@ -69,7 +71,7 @@ impl Pkcs7SignedDataInner {
         .map_err(|e| err(e, "decoding the PKCS#7 message"))?;
 
         // Confirm the message is SignedData (type 2)
-        let mtype: u32 = get_param_value::<u32>(&msg, CMSG_TYPE_PARAM, 0)?;
+        let mtype = get_param_u32(&msg, CMSG_TYPE_PARAM, 0)?;
         if mtype != CMSG_SIGNED.0 {
             return Err(invalid_err("PKCS#7 message is not SignedData"));
         }
@@ -96,6 +98,7 @@ impl Pkcs7SignedDataInner {
         use windows::Win32::Security::Cryptography::CERT_NCRYPT_KEY_SPEC;
         use windows::Win32::Security::Cryptography::CERT_STORE_NO_CRYPT_RELEASE_FLAG;
         use windows::Win32::Security::Cryptography::CRYPT_ALGORITHM_IDENTIFIER;
+        use windows::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB;
         use windows::Win32::Security::Cryptography::CRYPT_SIGN_MESSAGE_PARA;
         use windows::Win32::Security::Cryptography::CertCreateCertificateContext;
         use windows::Win32::Security::Cryptography::CertSetCertificateContextProperty;
@@ -163,10 +166,13 @@ impl Pkcs7SignedDataInner {
             Anonymous: CERT_KEY_CONTEXT_0 { hNCryptKey: nkey.0 },
             dwKeySpec: CERT_NCRYPT_KEY_SPEC.0,
         };
-        // SAFETY: signing_ctx owns a valid CERT_CONTEXT; key_ctx is sized
-        // to match CERT_KEY_CONTEXT. signing_ctx is dropped before nkey.
-        // The flag prevents certificate cleanup from releasing the key;
-        // NCryptKey remains its sole owner and releases it once.
+        // SAFETY: `signing_ctx` owns a valid CERT_CONTEXT, and
+        // CERT_KEY_CONTEXT_PROP_ID takes a pointer to a CERT_KEY_CONTEXT with
+        // `cbSize` set, which `key_ctx` is; the API copies it. Without
+        // CERT_STORE_NO_CRYPT_RELEASE_FLAG the context would take ownership of
+        // the key and free it, and `nkey` would then free it again. With the
+        // flag, `nkey` keeps ownership and, being declared first, outlives
+        // `signing_ctx`.
         unsafe {
             CertSetCertificateContextProperty(
                 signing_ctx.0.as_ptr(),
@@ -202,7 +208,12 @@ impl Pkcs7SignedDataInner {
         let data_len: u32 = data.len().try_into().expect("signed content fits in u32");
 
         let mut needed: u32 = 0;
-        // SAFETY: size query; output buffer pointer is None.
+        // SAFETY: `params` is a fully initialized CRYPT_SIGN_MESSAGE_PARA
+        // whose certificate pointers reference `signing_ctx`, whose OID is a
+        // static NUL-terminated string, and whose `rgpMsgCert` points to the
+        // single-element array `msg_cert`. The single content buffer
+        // (`data_ptr`, `data_len`) describes `data`. With no output buffer,
+        // the call only writes the required size to `needed`.
         unsafe {
             CryptSignMessage(
                 &params,
@@ -237,7 +248,7 @@ impl Pkcs7SignedDataInner {
     }
 
     pub fn embedded_certificates(&self) -> Result<Vec<X509Certificate>, Pkcs7Error> {
-        let count: u32 = get_param_value::<u32>(&self.msg, CMSG_CERT_COUNT_PARAM, 0)?;
+        let count = get_param_u32(&self.msg, CMSG_CERT_COUNT_PARAM, 0)?;
         let mut out = Vec::with_capacity(count as usize);
         for i in 0..count {
             let der = get_param_bytes(&self.msg, CMSG_CERT_PARAM, i)?;
@@ -251,7 +262,7 @@ impl Pkcs7SignedDataInner {
 
     pub fn signer_cert_sig(&self) -> Result<(X509Certificate, Vec<u8>), Pkcs7Error> {
         // Require exactly one signer.
-        let signer_count: u32 = get_param_value::<u32>(&self.msg, CMSG_SIGNER_COUNT_PARAM, 0)?;
+        let signer_count = get_param_u32(&self.msg, CMSG_SIGNER_COUNT_PARAM, 0)?;
         if signer_count != 1 {
             return Err(invalid_err(
                 "PKCS#7 SignedData does not have exactly one signer",
@@ -281,20 +292,28 @@ impl Pkcs7SignedDataInner {
                 "PKCS#7 signer identifier is not an IssuerAndSerialNumber; SubjectKeyIdentifier signers are not supported",
             ));
         }
-        let want_issuer =
-            blob_to_vec(&si.Issuer).ok_or_else(|| invalid_err("malformed signer issuer blob"))?;
-        let want_serial = blob_to_vec(&si.SerialNumber)
-            .ok_or_else(|| invalid_err("malformed signer serial number blob"))?;
-        let signature = blob_to_vec(&si.EncryptedHash)
-            .ok_or_else(|| invalid_err("malformed signer signature blob"))?;
+        // SAFETY: the blobs point into `signer_buf`, which outlives the
+        // borrows.
+        let (want_issuer, want_serial, signature) = unsafe {
+            (
+                blob_as_slice(&si.Issuer),
+                blob_as_slice(&si.SerialNumber),
+                blob_as_slice(&si.EncryptedHash),
+            )
+        };
+        let want_issuer = want_issuer.ok_or_else(|| invalid_err("malformed signer issuer blob"))?;
+        let want_serial =
+            want_serial.ok_or_else(|| invalid_err("malformed signer serial number blob"))?;
+        let signature = signature
+            .ok_or_else(|| invalid_err("malformed signer signature blob"))?
+            .to_vec();
 
-        let count: u32 = get_param_value::<u32>(&self.msg, CMSG_CERT_COUNT_PARAM, 0)?;
+        let count = get_param_u32(&self.msg, CMSG_CERT_COUNT_PARAM, 0)?;
         for i in 0..count {
             let der = get_param_bytes(&self.msg, CMSG_CERT_PARAM, i)?;
             let cert = X509Certificate::from_der(&der)
                 .map_err(|e| Pkcs7Error(crate::x509::win::backend_err(e)))?;
-            let (issuer, serial) = extract_issuer_and_serial(&cert.0)
-                .map_err(|e| Pkcs7Error(crate::x509::win::backend_err(e)))?;
+            let (issuer, serial) = extract_issuer_and_serial(&cert.0)?;
             if issuer == want_issuer && serial == want_serial {
                 return Ok((cert, signature));
             }
@@ -303,18 +322,6 @@ impl Pkcs7SignedDataInner {
             "no embedded certificate matches the PKCS#7 signer",
         ))
     }
-}
-
-fn blob_to_vec(b: &CRYPT_INTEGER_BLOB) -> Option<Vec<u8>> {
-    if b.cbData == 0 {
-        return Some(Vec::new());
-    }
-    if b.pbData.is_null() {
-        return None;
-    }
-    // SAFETY: pbData is non-null and describes cbData bytes owned by the
-    // CryptMsgGetParam-returned buffer; we copy the contents out.
-    Some(unsafe { std::slice::from_raw_parts(b.pbData, b.cbData as usize) }.to_vec())
 }
 
 /// Fetch the bytes of a CryptMsg parameter, allocating the buffer ourselves
@@ -348,16 +355,13 @@ fn get_param_bytes(msg: &Msg, param: u32, index: u32) -> Result<Vec<u8>, Pkcs7Er
     Ok(buf)
 }
 
-/// Fetch a fixed-size CryptMsg parameter and reinterpret it as `T`.
-fn get_param_value<T: Copy>(msg: &Msg, param: u32, index: u32) -> Result<T, Pkcs7Error> {
+/// Fetch a DWORD-valued CryptMsg parameter.
+fn get_param_u32(msg: &Msg, param: u32, index: u32) -> Result<u32, Pkcs7Error> {
     let buf = get_param_bytes(msg, param, index)?;
-    if buf.len() < size_of::<T>() {
-        return Err(invalid_err(
-            "CryptMsgGetParam returned fewer bytes than it reported",
-        ));
-    }
-    // SAFETY: buffer is at least size_of::<T>() bytes; T is Copy.
-    Ok(unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<T>()) })
+    let value = buf
+        .first_chunk()
+        .ok_or_else(|| invalid_err("CryptMsgGetParam returned fewer bytes than it reported"))?;
+    Ok(u32::from_ne_bytes(*value))
 }
 
 /// Extract the Issuer Name DER and SerialNumber blob from an X509Certificate
@@ -366,19 +370,20 @@ fn get_param_value<T: Copy>(msg: &Msg, param: u32, index: u32) -> Result<T, Pkcs
 /// little-endian-ordered bytes.
 fn extract_issuer_and_serial(
     cert: &crate::x509::win::X509CertificateInner,
-) -> Result<(Vec<u8>, Vec<u8>), crate::x509::X509Error> {
+) -> Result<(&[u8], &[u8]), Pkcs7Error> {
     let info = cert.0.cert_info();
-    // SAFETY: Issuer.pbData/cbData are populated by CryptoAPI and remain
-    // valid for the lifetime of the cert context.
-    let issuer =
-        unsafe { std::slice::from_raw_parts(info.Issuer.pbData, info.Issuer.cbData as usize) }
-            .to_vec();
-    // SAFETY: same lifetime/validity argument as Issuer above.
-    let serial = unsafe {
-        std::slice::from_raw_parts(info.SerialNumber.pbData, info.SerialNumber.cbData as usize)
-    }
-    .to_vec();
-    Ok((issuer, serial))
+    // SAFETY: the blobs point into memory owned by the cert context, which
+    // outlives the borrows.
+    let (issuer, serial) = unsafe {
+        (
+            blob_as_slice(&info.Issuer),
+            blob_as_slice(&info.SerialNumber),
+        )
+    };
+    Ok((
+        issuer.ok_or_else(|| invalid_err("malformed certificate issuer blob"))?,
+        serial.ok_or_else(|| invalid_err("malformed certificate serial number blob"))?,
+    ))
 }
 
 #[cfg(any(test, feature = "test_helpers"))]
@@ -405,11 +410,14 @@ impl Drop for NCryptKey {
     fn drop(&mut self) {
         // SAFETY: imported by NCryptImportKey; NCRYPT_HANDLE and
         // NCRYPT_KEY_HANDLE both wrap the same usize value.
-        let _ = unsafe {
+        let result = unsafe {
             windows::Win32::Security::Cryptography::NCryptFreeObject(
                 windows::Win32::Security::Cryptography::NCRYPT_HANDLE(self.0.0),
             )
         };
+        // Freeing an owned handle cannot fail; a failure means something else
+        // (such as a certificate context) already freed it.
+        assert!(result.is_ok(), "failed to free the NCrypt key: {result:?}");
     }
 }
 

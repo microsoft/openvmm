@@ -37,10 +37,6 @@
 //! read-only mapping) and its per-window first-fault bitmap starts fully set, so
 //! `resolve` treats every window as already attempted.
 
-// UNSAFETY: Implementing the unsafe GuestMemoryAccess trait by calling unsafe
-// low level memory manipulation functions.
-#![expect(unsafe_code)]
-
 // Soft large pages are a Windows-only optimization; other targets get an
 // uninhabited stub with the same interface (`SoftLp::new` returns `None`) so the
 // fault paths compile without per-item `cfg`s.
@@ -1402,8 +1398,17 @@ impl VaMapper {
     }
 }
 
-/// SAFETY: the underlying VA mapping is guaranteed to be valid for the lifetime
-/// of this object.
+// SAFETY:
+// * `mapping` returns the start of `self.inner.mapping`, a VA reservation of
+//   `max_address()` bytes owned by the shared `MapperInner`, so it stays
+//   reserved for the lifetime of this object (sub-ranges are only unmapped,
+//   never released) and is unaffected by moving this object. This crate does
+//   not create Rust references to the reserved memory.
+// * `refresh_cache` only translates ranges present in the mapping index, into
+//   the same reservation. Every index change invalidates the shared
+//   `CacheBacking` domain returned by `cache_backing`, and an unmapped range's
+//   VA is only retired after an RCU grace period (see `MapperTask`).
+// * No access bitmaps or read/write fallbacks are provided.
 unsafe impl GuestMemoryAccess for VaMapper {
     fn supports_kernel_lock(&self) -> bool {
         self.inner.supports_locking
