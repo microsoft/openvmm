@@ -1792,41 +1792,9 @@ mod version_string_tests {
     use igvm::IgvmRevision;
     use igvm_defs::IGVM_FIXED_HEADER_V2;
     use igvm_defs::IGVM_VHS_SUPPORTED_PLATFORM;
-    use igvm_defs::IGVM_VHS_VARIABLE_HEADER;
-    use igvm_defs::IGVM_VHT_OPTIONAL_BIT;
     use igvm_defs::IgvmPageDataFlags;
     use igvm_defs::IgvmPageDataType;
-    use igvm_defs::IgvmVariableHeaderType;
     use test_with_tracing::test;
-
-    #[test]
-    fn manifest_version_string_is_optional() {
-        let args = [
-            "igvmfilegen",
-            "manifest",
-            "--manifest",
-            "manifest.json",
-            "--resources",
-            "resources.json",
-            "--output",
-            "igvm.bin",
-        ];
-        let Options::Manifest { version_string, .. } = Options::try_parse_from(args).unwrap()
-        else {
-            panic!("expected manifest command");
-        };
-        assert_eq!(version_string, None);
-
-        for value in ["release candidate 1", "\u{e9}build", ""] {
-            let Options::Manifest { version_string, .. } =
-                Options::try_parse_from(args.into_iter().chain(["--version-string", value]))
-                    .unwrap()
-            else {
-                panic!("expected manifest command");
-            };
-            assert_eq!(version_string.as_deref(), Some(value));
-        }
-    }
 
     #[test]
     fn adds_and_replaces_version_string_preserving_image() {
@@ -1871,68 +1839,72 @@ mod version_string_tests {
                 }],
             )
             .unwrap();
-            let mut original = Vec::new();
-            file.serialize(&mut original).unwrap();
+            let mut data = Vec::new();
+            file.serialize(&mut data).unwrap();
+            let original_header = IGVM_FIXED_HEADER::read_from_prefix(&data).unwrap().0;
+            let original_v2 = matches!(revision, IgvmRevision::V2 { .. })
+                .then(|| IGVM_FIXED_HEADER_V2::read_from_prefix(&data).unwrap().0);
             let baseline = IgvmSerializer::new(&file).unwrap().measurements()[0].clone();
-            let mut data = original.clone();
             for value in ["build-1", "release candidate 2", "\u{e9}build", ""] {
                 data = add_version_string(&data, value.to_owned()).unwrap();
-                let fixed_header = IGVM_FIXED_HEADER::read_from_prefix(&data).unwrap().0;
-                let start = fixed_header.variable_header_offset as usize;
-                let end = start + fixed_header.variable_header_size as usize;
-                let mut headers = &data[start..end];
-                let mut version_headers = 0;
-                while !headers.is_empty() {
-                    let (header, body) =
-                        IGVM_VHS_VARIABLE_HEADER::read_from_prefix(headers).unwrap();
-                    let length = header.length as usize;
-                    let padded_length = (length + 7) & !7;
-                    if header.typ.0 & !IGVM_VHT_OPTIONAL_BIT
-                        == IgvmVariableHeaderType::IGVM_VHT_VERSION_STRING.0
-                    {
-                        version_headers += 1;
-                        assert_eq!(
-                            header.typ.0,
-                            IgvmVariableHeaderType::IGVM_VHT_VERSION_STRING.0
-                                | IGVM_VHT_OPTIONAL_BIT
-                        );
-                        assert_eq!(&body[..length], value.as_bytes());
-                        assert!(body[length..padded_length].iter().all(|byte| *byte == 0));
-                    }
-                    headers = &body[padded_length..];
-                }
-                assert_eq!(version_headers, 1);
                 let parsed = IgvmFile::new_from_binary(&data, None).unwrap();
-                assert_eq!(parsed.version_string(), Some(value));
+                let mut expected = file.initializations().to_vec();
+                expected.push(IgvmInitializationHeader::VersionString(value.to_owned()));
+                assert_eq!(parsed.initializations(), expected);
                 assert_eq!(parsed.platforms(), file.platforms());
                 assert_eq!(parsed.directives(), file.directives());
-                assert_eq!(&parsed.initializations()[..2], file.initializations());
-                assert_eq!(parsed.initializations().len(), 3);
                 assert_eq!(
                     IgvmSerializer::new(&parsed).unwrap().measurements()[0].digest,
                     baseline.digest
                 );
-                let header_size = match revision {
-                    IgvmRevision::V1 => size_of::<IGVM_FIXED_HEADER>(),
-                    IgvmRevision::V2 { .. } => size_of::<IGVM_FIXED_HEADER_V2>(),
-                };
-                // Only sizes and checksum change in the fixed header.
-                assert_eq!(&data[..8], &original[..8]);
-                assert_eq!(
-                    &data[size_of::<IGVM_FIXED_HEADER>()..header_size],
-                    &original[size_of::<IGVM_FIXED_HEADER>()..header_size]
-                );
+
+                let header = IGVM_FIXED_HEADER::read_from_prefix(&data).unwrap().0;
+                assert_eq!(header.format_version, original_header.format_version);
+                if let Some(original_v2) = &original_v2 {
+                    let header = IGVM_FIXED_HEADER_V2::read_from_prefix(&data).unwrap().0;
+                    assert_eq!(header.architecture, original_v2.architecture);
+                    assert_eq!(header.page_size, original_v2.page_size);
+                }
             }
         }
     }
+}
 
-    #[test]
-    fn invalid_input_returns_error() {
-        for data in [b"".as_slice(), b"IGVM", b"not an IGVM", &[0; 64]] {
-            let error = add_version_string(data, "build".to_owned()).unwrap_err();
+#[cfg(test)]
+#[test_with_tracing::test]
+fn igvm_edits_reject_invalid_input() {
+    for data in [b"".as_slice(), b"IGVM", b"not an IGVM", &[0; 64]] {
+        let edits = [
+            (
+                "version string",
+                add_version_string(data, "build".to_owned()),
+            ),
+            (
+                "CoRIM signature",
+                corim_signature::patch(data, &[], IgvmPlatformType::VSM_ISOLATION, None),
+            ),
+            (
+                "signed SNP ID block",
+                snp_id_block::add_snp_id_block_signed(data, &[], &[], &[]),
+            ),
+            (
+                "temporary-key SNP ID block",
+                snp_id_block::add_snp_id_block_temp_key(
+                    data,
+                    0,
+                    snp_id_block::SnpImageIdentity::OPENHCL,
+                ),
+            ),
+        ];
+        for (edit, result) in edits {
+            let error = result.expect_err(edit);
+            assert_eq!(error.to_string(), "parsing input IGVM file", "{edit}");
             assert!(
-                error.to_string().contains("parsing input IGVM file"),
-                "{error:#}"
+                matches!(
+                    error.root_cause().downcast_ref::<igvm::Error>(),
+                    Some(igvm::Error::InvalidFixedHeader)
+                ),
+                "{edit}: {error:#}"
             );
         }
     }

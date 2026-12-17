@@ -4001,7 +4001,7 @@ dependencies = [
 [[package]]
 name = "igvm"
 version = "0.5.0"
-source = "git+https://github.com/microsoft/igvm?rev=7b199516736e41be326ff9a1c2d608f9b456937b#7b199516736e41be326ff9a1c2d608f9b456937b"
+source = "git+https://github.com/microsoft/igvm?rev=e37a238ee043860bd0dfb5867c3422af6727ae2b#e37a238ee043860bd0dfb5867c3422af6727ae2b"
 dependencies = [
  "bitfield-struct 0.13.0",
  "corim",
@@ -4021,7 +4021,7 @@ dependencies = [
 [[package]]
 name = "igvm_defs"
 version = "0.5.0"
-source = "git+https://github.com/microsoft/igvm?rev=7b199516736e41be326ff9a1c2d608f9b456937b#7b199516736e41be326ff9a1c2d608f9b456937b"
+source = "git+https://github.com/microsoft/igvm?rev=e37a238ee043860bd0dfb5867c3422af6727ae2b#e37a238ee043860bd0dfb5867c3422af6727ae2b"
 dependencies = [
  "bitfield-struct 0.13.0",
  "open-enum",
