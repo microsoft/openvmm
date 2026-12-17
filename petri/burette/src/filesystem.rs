@@ -7,6 +7,8 @@
 use anyhow::Context as _;
 use pal_async::DefaultDriver;
 use pal_async::timer::PolledTimer;
+#[cfg(windows)]
+use pal_async::wait::PolledWait;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -352,33 +354,21 @@ impl ProcessTree {
         Ok(())
     }
 
-    /// Terminates any processes left in the job and waits for them to exit,
-    /// which also closes their handles.
+    /// Terminates the job and waits for its processes to release their handles.
     #[cfg(windows)]
     async fn stop(&mut self, driver: &DefaultDriver) -> std::io::Result<()> {
+        let mut job_wait = PolledWait::new(driver, &self.job)?;
+        self.job.terminate(1)?;
         let mut timer = PolledTimer::new(driver);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        // A process can start between listing and terminating the job, so
-        // repeat until the job is empty.
-        loop {
-            let processes = self.job.processes()?;
-            if processes.is_empty() {
-                return Ok(());
-            }
-            self.job.terminate(1)?;
-            for process in processes {
-                let mut process = pal_async::windows::PolledProcess::new(driver, process)?;
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                with_timeout(&mut timer, remaining, process.wait())
-                    .await
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "benchmark process tree did not terminate",
-                        )
-                    })??;
-            }
-        }
+        with_timeout(&mut timer, Duration::from_secs(5), job_wait.wait())
+            .await
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "benchmark process tree did not terminate",
+                )
+            })??;
+        Ok(())
     }
 
     #[cfg(not(any(target_os = "linux", windows)))]
