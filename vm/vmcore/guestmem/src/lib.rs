@@ -2398,6 +2398,10 @@ impl GuestMemory {
     /// This is dangerous--if the pages have not been locked, then it could
     /// cause an access violation or guest memory corruption.
     ///
+    /// Note that this is not `unsafe` since this cannot cause memory corruption
+    /// in this process. Even if there is an access violation, the underlying VA
+    /// space is known to be reserved.
+    ///
     /// Panics if the requested buffer is out of range or not accessible for
     /// `access`.
     fn dangerous_access_pre_locked_memory(
