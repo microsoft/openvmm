@@ -145,6 +145,12 @@ impl ScmReceiver {
     /// descriptors per message. A message carrying more than `max_fds`
     /// descriptors is rejected, including when ancillary-buffer padding
     /// allows the excess to fit without kernel truncation.
+    ///
+    /// The control buffer is sized for `SCM_RIGHTS` only. Any truncated
+    /// ancillary data is treated as fatal, so this receiver must not be used on
+    /// sockets that enable other ancillary messages (such as `SO_PASSCRED` or
+    /// `SO_PASSSEC`): the kernel would truncate them and every
+    /// [`recv`](Self::recv) would fail.
     pub fn new(max_fds: usize) -> Self {
         let control_len = if max_fds == 0 {
             0
@@ -168,8 +174,9 @@ impl ScmReceiver {
     ///
     /// Any descriptors still held from a previous `recv` are closed first (see
     /// the type-level docs), so consume them before calling again. If the
-    /// control buffer is too small for the descriptors in a message the
-    /// received descriptors are closed and an error is returned.
+    /// message carries more than `max_fds` descriptors, or its ancillary data
+    /// is otherwise truncated, the received descriptors are closed and an
+    /// [`io::ErrorKind::InvalidData`] error is returned.
     pub fn recv(&mut self, sock: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
         assert!(!buf.is_empty());
         // Close any descriptors left unconsumed from a previous `recv`. Each
@@ -254,13 +261,16 @@ impl ScmReceiver {
         // set, so close them and fail. Besides a control buffer too small (or
         // absent, when `max_fds == 0`) for the sender's descriptors, this
         // happens when installing them would exceed this process's
-        // RLIMIT_NOFILE (unix(7)).
+        // RLIMIT_NOFILE (unix(7)), or when the socket enables other ancillary
+        // messages (e.g. `SO_PASSCRED`) that the buffer was not sized for. All
+        // truncation is fatal; see `new`.
         if hdr.msg_flags & libc::MSG_CTRUNC != 0 {
             self.clear();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "control message truncated: sender sent too many file descriptors, \
-                 or receiving them would exceed the open file limit (RLIMIT_NOFILE)",
+                "ancillary data truncated: too many file descriptors or unexpected \
+                 control messages, or receiving the descriptors would exceed the \
+                 open file limit (RLIMIT_NOFILE)",
             ));
         }
 
