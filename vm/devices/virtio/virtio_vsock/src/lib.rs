@@ -570,9 +570,13 @@ unsafe impl<'a> LockedRange<'a> for LockedIoSlice<'a> {
     fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
         // SAFETY: `AtomicU8` has the same size, alignment, and bit validity as
         // `u8`, and the new slice covers exactly `sub_range`, which is borrowed
-        // for `'a`. N.B. The guest may write this memory concurrently, which a
-        // `&[u8]` does not formally permit; the slices are only passed to socket
-        // I/O or copied, so a racing guest can only cause torn payload data.
+        // for `'a`.
+        //
+        // N.B. This is not fully sound: the guest may write this memory
+        // concurrently, which violates the immutability guarantee of `&[u8]`.
+        // This is unresolved undefined behavior; restricting how the slices
+        // are used does not bound its consequences. Fixing it requires
+        // vectored socket I/O that does not go through `&[u8]`.
         let slice =
             unsafe { std::slice::from_raw_parts(sub_range.as_ptr().cast::<u8>(), sub_range.len()) };
         self.0.push(IoSlice::new(slice));
@@ -593,12 +597,17 @@ unsafe impl<'a> LockedRange<'a> for LockedIoSliceMut<'a> {
     fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
         // SAFETY: `AtomicU8` has the same size, alignment, and bit validity as
         // `u8`, the new slice covers exactly `sub_range`, which is borrowed for
-        // `'a`, and writes are permitted because `AtomicU8` is an `UnsafeCell`.
-        // N.B. The guest may access this memory concurrently, and a guest
-        // descriptor chain can reference the same page twice, producing
-        // overlapping `&mut [u8]`s; neither is formally permitted. The slices
-        // are only passed to vectored socket reads, so this can only cause torn
-        // payload data.
+        // `'a`, and writes through it are permitted because `AtomicU8` is an
+        // `UnsafeCell`.
+        //
+        // N.B. This is not fully sound: the guest may access this memory
+        // concurrently, and a guest descriptor chain can reference the same
+        // memory more than once, producing overlapping `&mut [u8]`s. Both
+        // violate the exclusivity guarantee of `&mut [u8]`, which
+        // `AtomicU8`'s `UnsafeCell` does not relax. This is unresolved
+        // undefined behavior; restricting how the slices are used does not
+        // bound its consequences. Fixing it requires vectored socket I/O that
+        // does not go through `&mut [u8]`.
         let slice = unsafe {
             std::slice::from_raw_parts_mut(sub_range.as_ptr() as *mut u8, sub_range.len())
         };
