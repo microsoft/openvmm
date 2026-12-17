@@ -383,9 +383,10 @@ unsafe extern "efiapi" fn handle_protocol(
 ///
 /// # Safety
 ///
-/// Each pointer must be null or valid for reads and writes of its type, and a
-/// non-null `*device_path` must point to a device path that ends with an end
-/// node.
+/// `protocol` must be null or valid for reads of a GUID, `device_path` must be
+/// null or valid for reads and writes of a pointer, and `device` must be null
+/// or valid for writes of a `usize`. A non-null `*device_path` must point to a
+/// device path that ends with an end node.
 unsafe extern "efiapi" fn locate_device_path(
     protocol: *const Guid,
     device_path: *mut *const u8,

@@ -123,8 +123,6 @@ pub(crate) use guest::install_exception_handlers;
 mod guest {
     use crate::Failure;
     use crate::terminate;
-    use core::sync::atomic::AtomicU64;
-    use core::sync::atomic::Ordering::Relaxed;
     use x86defs::DescriptorTableRegister;
     use x86defs::Exception;
     use x86defs::IdtAttributes;
