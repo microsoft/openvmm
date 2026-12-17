@@ -2,8 +2,10 @@
 // Licensed under the MIT License.
 
 use crate::tests::common::LockTestBehavior;
+use crate::tests::common::SingleCellCpu;
+use crate::tests::common::TestCpu;
+use crate::tests::common::TestCpuError;
 use crate::tests::common::run_lockable_test;
-use crate::tests::common::{SingleCellCpu, TestCpu, TestCpuError};
 use futures::FutureExt;
 use iced_x86::code_asm::*;
 use test_with_tracing::test;

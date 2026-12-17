@@ -25,6 +25,7 @@
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 use std::cell::UnsafeCell;
+use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::ops::DerefMut;
@@ -34,6 +35,13 @@ use std::sync::Arc;
 ///
 /// A closed mutex can be accessed freely by the owner, but while closed it
 /// cannot be locked by anyone else.
+//
+// `value` may only be accessed by the holder of an `OpenGuard` (which holds the
+// `mutex` lock), by the single `ClosedGuard` (while `closed` is set, so no
+// `OpenGuard` can be created), or with exclusive access to the
+// `CloseableMutex`. Once `taken` is set, `value` has been moved out and must
+// not be accessed or dropped again; `taken` is only set while permanently
+// closed.
 pub struct CloseableMutex<T: ?Sized> {
     mutex: Mutex<MutexState>,
     value: UnsafeCell<ManuallyDrop<T>>,
@@ -87,6 +95,7 @@ impl<T: ?Sized> CloseableMutex<T> {
         ClosedGuard {
             mutex: ManuallyDrop::new(self),
             reopen: true,
+            _phantom: PhantomData,
         }
     }
 
@@ -110,7 +119,7 @@ impl<T: ?Sized> CloseableMutex<T> {
             return None;
         }
         MutexGuard::leak(closed);
-        Some(OpenGuard(self))
+        Some(OpenGuard(self, PhantomData))
     }
 
     /// Waits for the lock to become available and returns a guard that can be
@@ -126,8 +135,12 @@ impl<T: ?Sized> CloseableMutex<T> {
 
 /// A guard that can be used to access the underlying value of a
 /// [`CloseableMutex`].
+//
+// The `PhantomData` makes the guard `Sync` only if `T` is `Sync` (in addition
+// to `Send`, required by `&CloseableMutex<T>: Sync`), since `&OpenGuard`
+// provides `&T`.
 #[must_use]
-pub struct OpenGuard<'a, T: ?Sized>(&'a CloseableMutex<T>);
+pub struct OpenGuard<'a, T: ?Sized>(&'a CloseableMutex<T>, PhantomData<&'a mut T>);
 
 impl<T: ?Sized> Drop for OpenGuard<'_, T> {
     fn drop(&mut self) {
@@ -162,10 +175,15 @@ impl<T: ?Sized> DerefMut for OpenGuard<'_, T> {
 // TODO: if this Arc-based functionality is not used or is otherwise
 // inconvenient, then replace or augment this with a standard
 // lifetime-based lock.
+//
+// The `PhantomData` makes the guard `Sync` only if `T` is `Sync` (in addition
+// to `Send`, required by `Arc<CloseableMutex<T>>: Sync`), since `&ClosedGuard`
+// provides `&T`.
 #[must_use]
 pub struct ClosedGuard<T: ?Sized> {
     mutex: ManuallyDrop<Arc<CloseableMutex<T>>>,
     reopen: bool,
+    _phantom: PhantomData<Box<T>>,
 }
 
 impl<T: ?Sized> Drop for ClosedGuard<T> {
@@ -221,9 +239,12 @@ impl<T: ?Sized> ClosedGuard<T> {
         v
     }
 
+    /// Releases the closed state (if `reopen`) and returns the guard's `Arc`.
+    ///
     /// # Safety
     ///
-    /// This must be called exactly once.
+    /// This must be called at most once per guard, and the guard must not be
+    /// dereferenced afterwards (its `mutex` field has been moved out).
     unsafe fn release_ownership(&mut self) -> Arc<CloseableMutex<T>> {
         {
             let mut closed = self.mutex.mutex.lock();
@@ -232,7 +253,8 @@ impl<T: ?Sized> ClosedGuard<T> {
                 closed.closed = false;
             }
         }
-        // SAFETY: this is called exactly once.
+        // SAFETY: the caller guarantees this is the only call, so `mutex`
+        // has not been taken yet and will not be used again.
         unsafe { ManuallyDrop::take(&mut self.mutex) }
     }
 }
@@ -256,7 +278,24 @@ impl<T: ?Sized> DerefMut for ClosedGuard<T> {
 #[cfg(test)]
 mod tests {
     use crate::CloseableMutex;
+    use crate::ClosedGuard;
+    use crate::OpenGuard;
+    use crate::PermanentClosedGuard;
+    use std::cell::Cell;
     use std::sync::Arc;
+
+    // Guards provide `&T`, so they must only be `Sync` if `T` is `Sync`, but
+    // they can still be sent (or the mutex shared) when `T` is just `Send`.
+    static_assertions::assert_impl_all!(CloseableMutex<Cell<u8>>: Send, Sync);
+    static_assertions::assert_impl_all!(OpenGuard<'static, Cell<u8>>: Send);
+    static_assertions::assert_not_impl_any!(OpenGuard<'static, Cell<u8>>: Sync);
+    static_assertions::assert_impl_all!(ClosedGuard<Cell<u8>>: Send);
+    static_assertions::assert_not_impl_any!(ClosedGuard<Cell<u8>>: Sync);
+    static_assertions::assert_impl_all!(PermanentClosedGuard<Cell<u8>>: Send);
+    static_assertions::assert_not_impl_any!(PermanentClosedGuard<Cell<u8>>: Sync);
+    static_assertions::assert_impl_all!(OpenGuard<'static, u8>: Send, Sync);
+    static_assertions::assert_impl_all!(ClosedGuard<u8>: Send, Sync);
+    static_assertions::assert_not_impl_any!(CloseableMutex<std::rc::Rc<u8>>: Send, Sync);
 
     #[test]
     fn test_mutex() {

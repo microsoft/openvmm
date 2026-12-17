@@ -6,6 +6,7 @@ use crate::queues::Cq;
 use crate::queues::Doorbell;
 use crate::queues::DoorbellPage;
 use crate::queues::Eq;
+use crate::queues::MAX_QUEUE_ID;
 use crate::queues::Wq;
 use crate::resources::Resource;
 use crate::resources::ResourceArena;
@@ -56,11 +57,13 @@ use gdma_defs::HWC_DATA_TYPE_HW_VPORT_LINK_DISCONNECT;
 use gdma_defs::HWC_DEV_ID;
 use gdma_defs::HWC_INIT_DATA_CQID;
 use gdma_defs::HWC_INIT_DATA_GPA_MKEY;
+use gdma_defs::HWC_INIT_DATA_MAX_NUM_CQS;
 use gdma_defs::HWC_INIT_DATA_PDID;
 use gdma_defs::HWC_INIT_DATA_RQID;
 use gdma_defs::HWC_INIT_DATA_SQID;
 use gdma_defs::HwcInitEqIdDb;
 use gdma_defs::HwcInitTypeData;
+use gdma_defs::HwcRxOob;
 use gdma_defs::HwcTxOob;
 use gdma_defs::HwcTxOobFlags3;
 use gdma_defs::HwcTxOobFlags4;
@@ -377,6 +380,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
         let mut eq = Eq::new_eq(dma_buffer.subblock(0, PAGE_SIZE), DoorbellPage::null(), 0);
 
         let mut cq_id = None;
+        let mut max_cq_id = None;
         let mut rq_id = None;
         let mut sq_id = None;
         let mut db_id = None;
@@ -416,6 +420,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
                     let data = HwcInitTypeData::read_from_prefix(&eqe.data[..]).unwrap().0; // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
                     match data.ty() {
                         HWC_INIT_DATA_CQID => cq_id = Some(data.value()),
+                        HWC_INIT_DATA_MAX_NUM_CQS => max_cq_id = Some(data.value()),
                         HWC_INIT_DATA_RQID => rq_id = Some(data.value()),
                         HWC_INIT_DATA_SQID => sq_id = Some(data.value()),
                         HWC_INIT_DATA_GPA_MKEY => gpa_mkey = Some(data.value()),
@@ -449,6 +454,11 @@ impl<T: DeviceBacking> GdmaDriver<T> {
         let pdid = pdid.context("pdid not provided")?;
 
         let cq_id = cq_id.context("cq id not provided")?;
+        let max_cq_id = max_cq_id.context("CQ ID limit not provided")?;
+        anyhow::ensure!(
+            cq_id < max_cq_id,
+            "HWC CQ ID {cq_id:#x} exceeds advertised CQ limit {max_cq_id:#x}",
+        );
         let cq = Cq::new_cq(
             dma_buffer.subblock(CQ_PAGE * PAGE_SIZE, PAGE_SIZE),
             DoorbellPage::new(bar0.clone(), db_id)?,
@@ -508,7 +518,19 @@ impl<T: DeviceBacking> GdmaDriver<T> {
             .query_max_resources()
             .await
             .context("query_max_resources")?;
-        tracing::info!("Max VF resources: {:?}", max_vf_resources);
+        tracing::info!(
+            max_sq = max_vf_resources.max_sq,
+            max_rq = max_vf_resources.max_rq,
+            max_cq = max_vf_resources.max_cq,
+            max_eq = max_vf_resources.max_eq,
+            max_db = max_vf_resources.max_db,
+            max_mst = max_vf_resources.max_mst,
+            max_cq_mod_ctx = max_vf_resources.max_cq_mod_ctx,
+            max_mod_cq = max_vf_resources.max_mod_cq,
+            max_msix = max_vf_resources.max_msix,
+            max_cq_id = max_cq_id,
+            "Max VF resources"
+        );
 
         let device = this.device.as_mut().expect("device should be present");
         let num_msix = num_vps
@@ -847,6 +869,31 @@ impl<T: DeviceBacking> GdmaDriver<T> {
         dev_id: GdmaDevId,
         req: Req,
     ) -> anyhow::Result<(Resp, u32)> {
+        let mut resp = Resp::new_zeroed();
+        let activity_id = self
+            .request_version_bytes(
+                req_msg_type,
+                req_msg_version,
+                resp_msg_type,
+                resp_msg_version,
+                dev_id,
+                req.as_bytes(),
+                resp.as_mut_bytes(),
+            )
+            .await?;
+        Ok((resp, activity_id))
+    }
+
+    async fn request_version_bytes(
+        &mut self,
+        req_msg_type: u32,
+        req_msg_version: u16,
+        resp_msg_type: u32,
+        resp_msg_version: u16,
+        dev_id: GdmaDevId,
+        req: &[u8],
+        resp: &mut [u8],
+    ) -> anyhow::Result<u32> {
         if self.reset_request_pending.is_some() {
             anyhow::bail!("HWC reset request pending");
         }
@@ -858,12 +905,12 @@ impl<T: DeviceBacking> GdmaDriver<T> {
             msg_type: req_msg_type,
             msg_version: req_msg_version,
             hwc_msg_id: 0,
-            msg_size: (size_of::<GdmaReqHdr>() + size_of_val(&req)) as u32,
+            msg_size: (size_of::<GdmaReqHdr>() + req.len()) as u32,
         };
         let expected_resp_hdr = GdmaMsgHdr {
             msg_type: resp_msg_type,
             msg_version: resp_msg_version,
-            msg_size: (size_of::<GdmaRespHdr>() + size_of::<Resp>()) as u32,
+            msg_size: (size_of::<GdmaRespHdr>() + resp.len()) as u32,
             ..req_hdr
         };
         self.hwc_activity_id = self.hwc_activity_id.wrapping_add(1);
@@ -883,7 +930,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
         // the request. This ensures that fields added in newer response versions
         // read as zero when talking to an older socmana that does not populate
         // them, rather than containing stale data.
-        let expected_resp_size = size_of::<GdmaRespHdr>() + size_of::<Resp>();
+        let expected_resp_size = size_of::<GdmaRespHdr>() + resp.len();
         assert!(
             expected_resp_size <= PAGE_SIZE,
             "response size {expected_resp_size} exceeds {PAGE_SIZE}"
@@ -893,7 +940,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
 
         self.dma_buffer.write_obj(REQUEST_PAGE * PAGE_SIZE, &hdr);
         self.dma_buffer
-            .write_obj(REQUEST_PAGE * PAGE_SIZE + size_of_val(&hdr), &req);
+            .write_at(REQUEST_PAGE * PAGE_SIZE + size_of_val(&hdr), req);
 
         let oob = HwcTxOob {
             flags3: HwcTxOobFlags3::new().with_vscq_id(self.cq.id()),
@@ -909,7 +956,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
                     [Sge {
                         address: self.dma_buffer.pfns()[REQUEST_PAGE] * PAGE_SIZE64,
                         mem_key: self.gpa_mkey,
-                        size: (size_of_val(&hdr) + size_of_val(&req)) as u32,
+                        size: (size_of_val(&hdr) + req.len()) as u32,
                     }],
                 )
                 .expect("send queue should not be full");
@@ -925,43 +972,60 @@ impl<T: DeviceBacking> GdmaDriver<T> {
                     hdr.activity_id,
                     sgl_phys_addr,
                     req_phys_addr,
-                    size_of_val(&hdr) + size_of_val(&req),
+                    size_of_val(&hdr) + req.len(),
                     mem_key,
                 )
             };
-            self.wait_cq().await.with_context(cq_wait_context)?;
-            self.wait_cq().await.with_context(cq_wait_context)?;
+            let first_cqe = self.wait_cq().await.with_context(cq_wait_context)?;
+            let second_cqe = self.wait_cq().await.with_context(cq_wait_context)?;
+            let cqes = [first_cqe, second_cqe];
+            let received_size = match validate_completions(&cqes, self.sq.id(), self.rq.id()) {
+                Ok(received_size) => received_size,
+                Err(err) => {
+                    tracelimit::error_ratelimited!(
+                        error = &err as &dyn std::error::Error,
+                        request_type = hdr.req.msg_type,
+                        activity_id = hdr.activity_id,
+                        dev_type = hdr.dev_id.ty.0,
+                        dev_instance = hdr.dev_id.instance,
+                        "HWC completion validation failed"
+                    );
+                    return Err(err.into());
+                }
+            };
             self.sq.advance_head(sqe_len);
             self.rq.advance_head(RWQE_SIZE);
-            self.push_rqe();
 
+            // Save the response before returning the DMA page to the device.
             let resp_hdr = self
                 .dma_buffer
                 .read_obj::<GdmaRespHdr>(RESPONSE_PAGE * PAGE_SIZE);
+            self.dma_buffer
+                .read_at(RESPONSE_PAGE * PAGE_SIZE + size_of_val(&resp_hdr), resp);
+            self.push_rqe();
 
-            if resp_hdr.response.msg_size < size_of::<Resp>() as u32 {
-                anyhow::bail!(
-                    "response too small, request={:#x}, activity_id={:#x}",
-                    req_msg_type,
-                    hdr.activity_id
+            if let Err(err) = validate_response(&hdr, &resp_hdr, received_size) {
+                tracelimit::error_ratelimited!(
+                    error = &err as &dyn std::error::Error,
+                    request_type = hdr.req.msg_type,
+                    expected_type = hdr.resp.msg_type,
+                    response_type = resp_hdr.response.msg_type,
+                    activity_id = hdr.activity_id,
+                    response_activity_id = resp_hdr.activity_id,
+                    dev_type = hdr.dev_id.ty.0,
+                    dev_instance = hdr.dev_id.instance,
+                    response_size = resp_hdr.response.msg_size,
+                    received_size,
+                    response_status = resp_hdr.status,
+                    "HWC response validation failed"
                 );
-            }
-            if resp_hdr.status != 0 {
-                anyhow::bail!(
-                    "failed with {:#x}, request={:#x}, activity_id={:#x}",
-                    resp_hdr.status,
-                    req_msg_type,
-                    hdr.activity_id
-                );
+                return Err(err.into());
             }
 
-            let resp = self
-                .dma_buffer
-                .read_obj::<Resp>(RESPONSE_PAGE * PAGE_SIZE + size_of_val(&resp_hdr));
-            Ok(resp)
+            Ok(())
         };
-        let resp = match hw_access.await {
-            Ok(resp) => resp,
+        match hw_access.await {
+            Ok(()) => (),
             Err(err) => {
                 self.hwc_failure = true;
                 return Err(err);
@@ -973,7 +1037,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
             activity_id = format!("{:#x}", hdr.activity_id),
             "HWC response success",
         );
-        Ok((resp, self.hwc_activity_id))
+        Ok(self.hwc_activity_id)
     }
 
     pub async fn request<
@@ -1432,6 +1496,14 @@ impl<T: DeviceBacking> GdmaDriver<T> {
             dev_id,
             eq_id: resp.queue_index,
         });
+        if let Err(err) = validate_eq_id(resp.queue_index) {
+            tracelimit::error_ratelimited!(
+                error = &err as &dyn std::error::Error,
+                eq_id = resp.queue_index,
+                "GDMA EQ ID validation failed"
+            );
+            return Err(err.into());
+        }
         tracing::trace!(id = resp.queue_index, cpu, msix, "created eq",);
         let interrupt = self.start_listening(resp.queue_index, msix);
         Ok((resp.queue_index, interrupt))
@@ -1505,5 +1577,554 @@ impl<T: DeviceBacking> GdmaDriver<T> {
             GdmaDestroyDmaRegionReq { gdma_region },
         )
         .await
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("GDMA EQ ID {0:#x} exceeds the 24-bit doorbell field")]
+struct EqIdOutOfRange(u32);
+
+fn validate_eq_id(id: u32) -> Result<(), EqIdOutOfRange> {
+    if id > MAX_QUEUE_ID {
+        return Err(EqIdOutOfRange(id));
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+enum CompletionValidationError {
+    #[error("HWC completions have duplicate direction, is_send={is_send}")]
+    DuplicateDirection { is_send: bool },
+    #[error("HWC send completion queue mismatch: expected={expected}, received={received}")]
+    SendQueueIdMismatch { expected: u32, received: u32 },
+    #[error("HWC receive completion queue mismatch: expected={expected}, received={received}")]
+    ReceiveQueueIdMismatch { expected: u32, received: u32 },
+}
+
+fn validate_completions(
+    cqes: &[Cqe; 2],
+    sq_id: u32,
+    rq_id: u32,
+) -> Result<Option<u32>, CompletionValidationError> {
+    let same_wq_direction = cqes[0].params.is_send_wq() == cqes[1].params.is_send_wq();
+    if same_wq_direction {
+        return Err(CompletionValidationError::DuplicateDirection {
+            is_send: cqes[0].params.is_send_wq(),
+        });
+    }
+    let mut received_size = None;
+    for cqe in cqes {
+        let received = cqe.params.wq_number();
+        if cqe.params.is_send_wq() {
+            if received != sq_id {
+                return Err(CompletionValidationError::SendQueueIdMismatch {
+                    expected: sq_id,
+                    received,
+                });
+            }
+        } else {
+            if received != rq_id {
+                return Err(CompletionValidationError::ReceiveQueueIdMismatch {
+                    expected: rq_id,
+                    received,
+                });
+            }
+            let (rx_oob, _) =
+                HwcRxOob::read_from_prefix(&cqe.data).expect("CQE data holds HWC receive OOB");
+            received_size = Some(rx_oob.tx_oob_data_size);
+        }
+    }
+    Ok(received_size)
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+enum ResponseValidationError {
+    #[error("HWC response message type mismatch, expected={expected:#x}, received={received:#x}")]
+    MessageTypeMismatch { expected: u32, received: u32 },
+    #[error("HWC response activity ID mismatch, expected={expected:#x}, received={received:#x}")]
+    ActivityIdMismatch { expected: u32, received: u32 },
+    #[error("HWC response device mismatch, expected={expected:?}, received={received:?}")]
+    DeviceIdMismatch {
+        expected: GdmaDevId,
+        received: GdmaDevId,
+    },
+    #[error("HWC response channel mismatch, expected={expected}, received={received}")]
+    ChannelIdMismatch { expected: u16, received: u16 },
+    #[error("response too small, size={received}, minimum={minimum}")]
+    TooSmall { received: u32, minimum: usize },
+    #[error("HWC response truncated, received={received}, minimum={minimum}")]
+    Truncated { received: u32, minimum: usize },
+    #[error("HWC received response exceeds receive capacity, size={size}, capacity={capacity}")]
+    ReceivedTooLarge { size: u32, capacity: usize },
+    #[error(
+        "HWC declared response size exceeds receive capacity, size={size}, capacity={capacity}"
+    )]
+    DeclaredTooLarge { size: u32, capacity: usize },
+    #[error("HWC response failed with {0:#x}")]
+    FailedStatus(u32),
+}
+
+fn validate_response(
+    req_hdr: &GdmaReqHdr,
+    resp_hdr: &GdmaRespHdr,
+    received_size: Option<u32>,
+) -> Result<(), ResponseValidationError> {
+    let header_size = size_of::<GdmaRespHdr>();
+    let received_size = received_size.unwrap_or(PAGE_SIZE as u32);
+    if received_size as usize > PAGE_SIZE {
+        return Err(ResponseValidationError::ReceivedTooLarge {
+            size: received_size,
+            capacity: PAGE_SIZE,
+        });
+    }
+    if (received_size as usize) < header_size {
+        return Err(ResponseValidationError::Truncated {
+            received: received_size,
+            minimum: header_size,
+        });
+    }
+
+    if resp_hdr.response.msg_type != req_hdr.resp.msg_type {
+        return Err(ResponseValidationError::MessageTypeMismatch {
+            expected: req_hdr.resp.msg_type,
+            received: resp_hdr.response.msg_type,
+        });
+    }
+
+    if resp_hdr.activity_id != req_hdr.activity_id {
+        return Err(ResponseValidationError::ActivityIdMismatch {
+            expected: req_hdr.activity_id,
+            received: resp_hdr.activity_id,
+        });
+    }
+
+    if resp_hdr.dev_id != req_hdr.dev_id {
+        return Err(ResponseValidationError::DeviceIdMismatch {
+            expected: req_hdr.dev_id,
+            received: resp_hdr.dev_id,
+        });
+    }
+
+    if resp_hdr.response.hwc_msg_id != req_hdr.req.hwc_msg_id {
+        return Err(ResponseValidationError::ChannelIdMismatch {
+            expected: req_hdr.req.hwc_msg_id,
+            received: resp_hdr.response.hwc_msg_id,
+        });
+    }
+
+    if resp_hdr.status != 0 {
+        return Err(ResponseValidationError::FailedStatus(resp_hdr.status));
+    }
+
+    let declared_size = resp_hdr.response.msg_size;
+    if declared_size as usize > PAGE_SIZE {
+        return Err(ResponseValidationError::DeclaredTooLarge {
+            size: declared_size,
+            capacity: PAGE_SIZE,
+        });
+    }
+
+    // The response buffer is zeroed before each request, so omitted payload
+    // fields remain zero without requiring command-specific size rules.
+    if (declared_size as usize) < header_size {
+        return Err(ResponseValidationError::TooSmall {
+            received: declared_size,
+            minimum: header_size,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use CompletionValidationError::ReceiveQueueIdMismatch;
+    use ResponseValidationError::ActivityIdMismatch;
+    use ResponseValidationError::FailedStatus;
+    use ResponseValidationError::MessageTypeMismatch;
+    use ResponseValidationError::TooSmall;
+    use ResponseValidationError::Truncated;
+    use gdma_defs::bnic::ManaCommandCode;
+    use test_with_tracing::test;
+
+    #[test]
+    fn test_validate_eq_id() {
+        assert_eq!(validate_eq_id(0), Ok(()));
+        assert_eq!(validate_eq_id(MAX_QUEUE_ID), Ok(()));
+        for id in [0x0100_0000, u32::MAX] {
+            assert_eq!(validate_eq_id(id), Err(EqIdOutOfRange(id)));
+        }
+    }
+
+    fn check_validate_completions(
+        first: (bool, u32),
+        second: (bool, u32),
+        expected: Result<Option<u32>, CompletionValidationError>,
+    ) {
+        let cqes = [first, second].map(|(is_send, queue_id)| {
+            let oob = HwcRxOob {
+                tx_oob_data_size: if is_send { 96 } else { 48 },
+                ..FromZeros::new_zeroed()
+            };
+            let mut cqe = Cqe::new_zeroed();
+            cqe.params = cqe.params.with_is_send_wq(is_send).with_wq_number(queue_id);
+            cqe.data[..size_of_val(&oob)].copy_from_slice(oob.as_bytes());
+            cqe
+        });
+
+        assert_eq!(validate_completions(&cqes, 3, 5), expected);
+    }
+
+    #[test]
+    fn test_validate_completions_send_then_receive() {
+        check_validate_completions((true, 3), (false, 5), Ok(Some(48)));
+    }
+
+    #[test]
+    fn test_validate_completions_receive_then_send() {
+        check_validate_completions((false, 5), (true, 3), Ok(Some(48)));
+    }
+
+    #[test]
+    fn test_validate_completions_two_send() {
+        for id in [3, 4] {
+            check_validate_completions(
+                (true, 3),
+                (true, id),
+                Err(CompletionValidationError::DuplicateDirection { is_send: true }),
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_completions_two_receive() {
+        for id in [5, 6] {
+            check_validate_completions(
+                (false, 5),
+                (false, id),
+                Err(CompletionValidationError::DuplicateDirection { is_send: false }),
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_completions_wrong_send_queue() {
+        check_validate_completions(
+            (true, 4),
+            (false, 5),
+            Err(CompletionValidationError::SendQueueIdMismatch {
+                expected: 3,
+                received: 4,
+            }),
+        );
+    }
+
+    #[test]
+    fn test_validate_completions_wrong_receive_queue() {
+        check_validate_completions(
+            (true, 3),
+            (false, 6),
+            Err(ReceiveQueueIdMismatch {
+                expected: 5,
+                received: 6,
+            }),
+        );
+    }
+
+    fn check_validate_response(
+        msg_type: u32,
+        activity_id: u32,
+        status: u32,
+        expected: Result<(), ResponseValidationError>,
+    ) {
+        let mut hdr = GdmaReqHdr::new_zeroed();
+        hdr.req.msg_type = 1;
+        hdr.resp.msg_type = 2;
+        hdr.activity_id = 7;
+        let mut resp_hdr = GdmaRespHdr::new_zeroed();
+        resp_hdr.response.msg_type = msg_type;
+        resp_hdr.response.msg_size = 32;
+        resp_hdr.activity_id = activity_id;
+        resp_hdr.status = status;
+
+        assert_eq!(validate_response(&hdr, &resp_hdr, Some(32)), expected);
+    }
+
+    #[test]
+    fn test_validate_response_matching_response() {
+        check_validate_response(2, 7, 0, Ok(()));
+    }
+
+    #[test]
+    fn test_validate_response_message_type_mismatch() {
+        check_validate_response(
+            3,
+            7,
+            0,
+            Err(MessageTypeMismatch {
+                expected: 2,
+                received: 3,
+            }),
+        );
+    }
+
+    #[test]
+    fn test_validate_response_activity_id_mismatch() {
+        check_validate_response(
+            2,
+            8,
+            0,
+            Err(ActivityIdMismatch {
+                expected: 7,
+                received: 8,
+            }),
+        );
+    }
+
+    #[test]
+    fn test_validate_response_failed_status() {
+        check_validate_response(2, 7, 1, Err(FailedStatus(1)));
+    }
+
+    #[test]
+    fn test_validate_response_identity_nonzero_match() {
+        let mut hdr = GdmaReqHdr::new_zeroed();
+        hdr.dev_id.ty = gdma_defs::GdmaDevType::GDMA_DEVICE_MANA;
+        hdr.dev_id.instance = 7;
+        hdr.req.hwc_msg_id = 11;
+        let mut resp_hdr = GdmaRespHdr::new_zeroed();
+        resp_hdr.dev_id = hdr.dev_id;
+        resp_hdr.response.hwc_msg_id = hdr.req.hwc_msg_id;
+        resp_hdr.response.msg_size = 32;
+
+        assert_eq!(validate_response(&hdr, &resp_hdr, Some(32)), Ok(()));
+        resp_hdr.status = 1;
+        resp_hdr.response.msg_size = 0;
+        assert_eq!(
+            validate_response(&hdr, &resp_hdr, Some(32)),
+            Err(FailedStatus(1))
+        );
+    }
+
+    #[test]
+    fn test_validate_response_identity_mismatch() {
+        use gdma_defs::GdmaDevType;
+
+        let mut hdr = GdmaReqHdr::new_zeroed();
+        hdr.dev_id.ty = GdmaDevType::GDMA_DEVICE_MANA;
+        hdr.dev_id.instance = 7;
+        hdr.req.hwc_msg_id = 11;
+        let mut failures = Vec::new();
+        for (field, ty, instance, channel) in [
+            ("device type", GdmaDevType::GDMA_DEVICE_HWC, 7, 11),
+            ("device instance", GdmaDevType::GDMA_DEVICE_MANA, 8, 11),
+            ("channel", GdmaDevType::GDMA_DEVICE_MANA, 7, 12),
+        ] {
+            for status in [0, 1] {
+                let mut resp_hdr = GdmaRespHdr::new_zeroed();
+                resp_hdr.dev_id.ty = ty;
+                resp_hdr.dev_id.instance = instance;
+                resp_hdr.response.hwc_msg_id = channel;
+                resp_hdr.response.msg_size = if status == 0 { 32 } else { 0 };
+                resp_hdr.status = status;
+                let result = validate_response(&hdr, &resp_hdr, Some(32));
+                if result.is_ok() || result == Err(FailedStatus(status)) {
+                    failures.push((field, status, result));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "identity mismatches must be rejected before firmware status: {failures:?}"
+        );
+    }
+
+    fn check_create_wq_response_size(
+        msg_size: u32,
+        received_size: Option<u32>,
+        status: u32,
+        expected: Result<(), ResponseValidationError>,
+    ) {
+        let mut hdr = GdmaReqHdr::new_zeroed();
+        hdr.req.msg_type = ManaCommandCode::MANA_CREATE_WQ_OBJ.0;
+        hdr.resp.msg_type = hdr.req.msg_type;
+        let mut resp_hdr = GdmaRespHdr::new_zeroed();
+        resp_hdr.response.msg_type = hdr.resp.msg_type;
+        resp_hdr.response.msg_size = msg_size;
+        resp_hdr.status = status;
+
+        assert_eq!(validate_response(&hdr, &resp_hdr, received_size), expected);
+    }
+
+    #[test]
+    fn test_create_wq_response_size_header_only() {
+        check_create_wq_response_size(32, Some(48), 0, Ok(()));
+    }
+
+    #[test]
+    fn test_create_wq_response_size_short_declared_payload() {
+        check_create_wq_response_size(47, Some(48), 0, Ok(()));
+    }
+
+    #[test]
+    fn test_create_wq_response_size_complete() {
+        check_create_wq_response_size(48, Some(48), 0, Ok(()));
+    }
+
+    #[test]
+    fn test_create_wq_response_size_failed_header_only() {
+        check_create_wq_response_size(32, Some(32), 1, Err(FailedStatus(1)));
+    }
+
+    #[test]
+    fn test_create_wq_response_size_truncated_received_header() {
+        check_create_wq_response_size(
+            48,
+            Some(31),
+            0,
+            Err(Truncated {
+                received: 31,
+                minimum: 32,
+            }),
+        );
+    }
+
+    #[test]
+    fn test_create_wq_response_size_truncated_failed_header() {
+        check_create_wq_response_size(
+            48,
+            Some(31),
+            1,
+            Err(Truncated {
+                received: 31,
+                minimum: 32,
+            }),
+        );
+    }
+
+    #[test]
+    fn test_create_wq_response_size_short_received_payload() {
+        check_create_wq_response_size(48, Some(47), 0, Ok(()));
+    }
+
+    #[test]
+    fn test_create_wq_response_size_failed_header_unset_size() {
+        check_create_wq_response_size(0, Some(32), 1, Err(FailedStatus(1)));
+    }
+
+    #[test]
+    fn test_create_wq_response_size_failed_header_success_size() {
+        check_create_wq_response_size(48, Some(32), 1, Err(FailedStatus(1)));
+    }
+
+    #[test]
+    fn test_create_wq_response_size_unknown_received_size() {
+        check_create_wq_response_size(48, None, 0, Ok(()));
+    }
+
+    #[test]
+    fn test_create_wq_response_size_unknown_received_size_short_declared() {
+        check_create_wq_response_size(47, None, 0, Ok(()));
+    }
+
+    #[test]
+    fn test_validate_response_size_errors() {
+        check_create_wq_response_size(
+            48,
+            Some(4097),
+            0,
+            Err(ResponseValidationError::ReceivedTooLarge {
+                size: 4097,
+                capacity: PAGE_SIZE,
+            }),
+        );
+        check_create_wq_response_size(
+            4097,
+            Some(48),
+            0,
+            Err(ResponseValidationError::DeclaredTooLarge {
+                size: 4097,
+                capacity: PAGE_SIZE,
+            }),
+        );
+    }
+
+    #[test]
+    fn test_validate_response_short_payloads() {
+        for msg_type in [
+            ManaCommandCode::MANA_QUERY_DEV_CONFIG.0,
+            ManaCommandCode::MANA_CREATE_WQ_OBJ.0,
+        ] {
+            let mut hdr = GdmaReqHdr::new_zeroed();
+            hdr.resp.msg_type = msg_type;
+            let mut resp_hdr = GdmaRespHdr::new_zeroed();
+            resp_hdr.response.msg_type = msg_type;
+            for (declared, received) in [
+                (32, 32),
+                (47, 48),
+                (48, 47),
+                (72, 72),
+                (80, 80),
+                (80, 72),
+                (81, 72),
+                (80, 73),
+            ] {
+                resp_hdr.response.msg_size = declared;
+                assert_eq!(
+                    validate_response(&hdr, &resp_hdr, Some(received)),
+                    Ok(()),
+                    "msg_type={msg_type:#x}, declared={declared}, received={received}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_validate_response_size_bounds() {
+        let hdr = GdmaReqHdr::new_zeroed();
+        let mut resp_hdr = GdmaRespHdr::new_zeroed();
+        for (declared, received, status, accepted) in [
+            (4096, Some(4096), 0, true),
+            (4097, Some(4097), 0, false),
+            (4097, Some(4096), 0, false),
+            (4097, None, 0, false),
+            (48, Some(4097), 0, false),
+            (49, Some(48), 0, true),
+            (48, Some(64), 0, true),
+            (0, Some(4097), 1, false),
+        ] {
+            resp_hdr.response.msg_size = declared;
+            resp_hdr.status = status;
+            let result = validate_response(&hdr, &resp_hdr, received);
+            assert_eq!(
+                result.is_ok() || result == Err(FailedStatus(1)),
+                accepted,
+                "declared={declared}, received={received:?}, status={status}: {result:?}"
+            );
+        }
+    }
+
+    fn check_empty_response_size(msg_size: u32, expected: Result<(), ResponseValidationError>) {
+        let hdr = GdmaReqHdr::new_zeroed();
+        let mut resp_hdr = GdmaRespHdr::new_zeroed();
+        resp_hdr.response.msg_size = msg_size;
+
+        assert_eq!(validate_response(&hdr, &resp_hdr, Some(32)), expected);
+    }
+
+    #[test]
+    fn test_empty_response_size_truncated_header() {
+        check_empty_response_size(
+            31,
+            Err(TooSmall {
+                received: 31,
+                minimum: 32,
+            }),
+        );
+    }
+
+    #[test]
+    fn test_empty_response_size_complete_header() {
+        check_empty_response_size(32, Ok(()));
     }
 }

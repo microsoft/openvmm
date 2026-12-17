@@ -223,6 +223,12 @@ requirements, regressions, boundaries, and realistic error paths.
 This project uses the **Rust 2024 edition** (`edition = "2024"` in root
 `Cargo.toml`).
 
+## Coding Conventions
+
+When writing or reviewing Rust code, read and follow the
+[OpenVMM coding conventions](../Guide/src/dev_guide/contrib/code.md),
+including conventions not enforced by rustfmt.
+
 ## Common Pitfalls
 
 - **`guest_arch` not `target_arch`**: For guest-architecture-specific code,

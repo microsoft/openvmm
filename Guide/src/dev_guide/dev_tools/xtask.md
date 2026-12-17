@@ -55,7 +55,7 @@ four pass families:
 
 | Pass | Coverage |
 | --- | --- |
-| `rustfmt` | Rust formatting and generated formatting expectations |
+| `rustfmt` | Split grouped module imports and run rustfmt |
 | `lints` | Repository source, metadata, documentation, and policy lints |
 | `verify-fuzzers` | Fuzz-target manifest and registration consistency |
 | `verify-flowey` | Flowey pipeline and generated-definition consistency |

@@ -444,6 +444,67 @@ mod tests {
     }
 
     #[test]
+    fn public_key_from_components_roundtrip() {
+        let key = RsaKeyPair::generate(2048).unwrap();
+        let components = key.to_components().unwrap();
+        let public =
+            RsaPublicKey::from_components(&components.modulus, &components.public_exponent)
+                .unwrap();
+        assert_eq!(public.to_components().unwrap(), components);
+        assert_eq!(public.to_pkcs1_der().unwrap(), key.to_pkcs1_der().unwrap());
+        assert_eq!(public.modulus_size(), 256);
+
+        let message = b"public key from components";
+        let signature = key.pkcs1_sign(message, HashAlgorithm::Sha256).unwrap();
+        assert!(
+            public
+                .pkcs1_verify(message, &signature, HashAlgorithm::Sha256)
+                .unwrap()
+        );
+        let ciphertext = public.oaep_encrypt(message, HashAlgorithm::Sha256).unwrap();
+        assert_eq!(
+            key.oaep_decrypt(&ciphertext, HashAlgorithm::Sha256)
+                .unwrap(),
+            message
+        );
+    }
+
+    #[test]
+    fn pkcs8_der_rejects_non_rsa_and_empty_keys() {
+        use der::asn1::OctetString;
+        use x509_cert::spki::AlgorithmIdentifierOwned;
+
+        let key = RsaKeyPair::generate(2048).unwrap();
+        let der = key.to_pkcs8_der().unwrap();
+        let pki = pkcs8::PrivateKeyInfoRef::from_der(&der).unwrap();
+        let encode = |oid, private_key: &[u8]| {
+            pkcs8::PrivateKeyInfoOwned {
+                algorithm: AlgorithmIdentifierOwned {
+                    oid,
+                    parameters: Some(der::Any::null()),
+                },
+                private_key: OctetString::new(private_key).unwrap(),
+                public_key: None,
+            }
+            .to_der()
+            .unwrap()
+        };
+
+        // The original encoding is accepted.
+        let valid = encode(pkcs1::ALGORITHM_OID, pki.private_key.as_bytes());
+        assert!(RsaKeyPair::from_pkcs8_der(&valid).is_ok());
+        // A valid RSA key labeled with another algorithm is rejected.
+        let mislabeled = encode(
+            const_oid::db::rfc5912::ID_EC_PUBLIC_KEY,
+            pki.private_key.as_bytes(),
+        );
+        assert!(RsaKeyPair::from_pkcs8_der(&mislabeled).is_err());
+        // An RSA PrivateKeyInfo without key material is rejected.
+        let empty = encode(pkcs1::ALGORITHM_OID, &[]);
+        assert!(RsaKeyPair::from_pkcs8_der(&empty).is_err());
+    }
+
+    #[test]
     fn private_components_match_pkcs8() {
         let key = RsaKeyPair::generate(2048).unwrap();
         let der = key.to_pkcs8_der().unwrap();

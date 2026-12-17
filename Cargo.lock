@@ -853,6 +853,7 @@ name = "closeable_mutex"
 version = "0.0.0"
 dependencies = [
  "parking_lot",
+ "static_assertions",
 ]
 
 [[package]]
@@ -4691,6 +4692,7 @@ dependencies = [
  "anyhow",
  "widestring",
  "windows-sys 0.61.0",
+ "zerocopy",
 ]
 
 [[package]]
@@ -4713,6 +4715,8 @@ dependencies = [
  "pci_core",
  "safe_intrinsics",
  "test_with_tracing",
+ "thiserror 2.0.16",
+ "tracelimit",
  "tracing",
  "user_driver",
  "user_driver_emulated_mock",
@@ -4747,6 +4751,7 @@ name = "membacking"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bitvec",
  "blocking",
  "futures",
@@ -6092,7 +6097,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "crypto",
  "embed-resource",
@@ -6125,7 +6130,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm_build_info"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "test_with_tracing",
 ]
@@ -6524,6 +6529,7 @@ dependencies = [
  "virtio",
  "virtio_blk",
  "virtio_console",
+ "virtio_mem",
  "virtio_net",
  "virtio_p9",
  "virtio_pmem",
@@ -10606,6 +10612,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtio_mem"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chipset_device",
+ "futures",
+ "guestmem",
+ "inspect",
+ "membacking",
+ "memory_range",
+ "mesh",
+ "pal_async",
+ "pal_event",
+ "parking_lot",
+ "pci_core",
+ "task_control",
+ "thiserror 2.0.16",
+ "tracelimit",
+ "virtio",
+ "virtio_resources",
+ "vm_resource",
+ "vmcore",
+ "zerocopy",
+]
+
+[[package]]
 name = "virtio_net"
 version = "0.0.0"
 dependencies = [
@@ -12739,6 +12772,7 @@ dependencies = [
  "serde_json",
  "syn 3.0.4",
  "tempfile",
+ "test_with_tracing",
  "toml_edit",
  "walkdir",
  "which 8.0.0",

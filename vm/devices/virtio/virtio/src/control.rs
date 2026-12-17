@@ -5,7 +5,9 @@ use crate::spec::VirtioDeviceStatus;
 use futures::task::AtomicWaker;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 
 /// Device-wide control supplied by the adapter before device construction.
 /// Clones refer to the same attachment, independently of queue lifetimes.
