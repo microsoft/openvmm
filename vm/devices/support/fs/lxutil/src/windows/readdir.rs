@@ -677,8 +677,13 @@ impl DirectoryEnumerator {
             if status.0 < 0 {
                 match status {
                     Foundation::STATUS_BUFFER_OVERFLOW => {
-                        // If the buffer was too small, ignore the last, incomplete entry.
-                        buffer_too_small = !drop_incomplete_entry(self.buffer.as_mut_bytes());
+                        // If the buffer was too small, ignore the last,
+                        // incomplete entry. Only consider the bytes returned
+                        // by this query, as the rest of the buffer may hold
+                        // stale entries from a previous one.
+                        let buffer = self.buffer.as_mut_bytes();
+                        let returned = iosb.Information.min(buffer.len());
+                        buffer_too_small = !drop_incomplete_entry(&mut buffer[..returned]);
                     }
                     Foundation::STATUS_NO_MORE_FILES | Foundation::STATUS_NO_SUCH_FILE => {
                         //

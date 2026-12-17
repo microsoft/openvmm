@@ -208,6 +208,10 @@ impl FsContext {
         let mut fs_attributes: HeaderVec<FileSystem::FILE_FS_ATTRIBUTE_INFORMATION, u16, 1> =
             HeaderVec::with_capacity(Default::default(), LX_UTIL_FS_NAME_LENGTH);
         let mut device_info = SystemServices::FILE_FS_DEVICE_INFORMATION::default();
+        // Get the capacity first, as taking `&self` would invalidate the
+        // mutable pointer.
+        let fs_attributes_capacity = fs_attributes.total_byte_capacity();
+        let fs_attributes_ptr = fs_attributes.as_mut_ptr();
 
         // SAFETY: The handle is owned by `file_handle`, and `iosb` is a valid
         // out pointer. The first output buffer is the start of
@@ -219,8 +223,8 @@ impl FsContext {
             let _ = util::check_status(FileSystem::NtQueryVolumeInformationFile(
                 Foundation::HANDLE(file_handle.as_raw_handle()),
                 &mut iosb,
-                fs_attributes.as_mut_ptr().cast(),
-                fs_attributes.total_byte_capacity() as _,
+                fs_attributes_ptr.cast(),
+                fs_attributes_capacity as _,
                 FileSystem::FileFsAttributeInformation,
             ))?;
             let _ = util::check_status(FileSystem::NtQueryVolumeInformationFile(
@@ -1176,6 +1180,10 @@ pub fn get_lx_file_system_attributes(
     let mut size_info: SystemServices::FILE_FS_FULL_SIZE_INFORMATION = Default::default();
     let mut attribute_info: HeaderVec<FileSystem::FILE_FS_ATTRIBUTE_INFORMATION, u16, 1> =
         HeaderVec::with_capacity(Default::default(), LX_UTIL_FS_NAME_LENGTH);
+    // Get the capacity first, as taking `&self` would invalidate the mutable
+    // pointer.
+    let attribute_info_capacity = attribute_info.total_byte_capacity();
+    let attribute_info_ptr = attribute_info.as_mut_ptr();
     // SAFETY: The handle is owned by `file_handle`, and `iosb` is a valid out
     // pointer. The first output buffer is a writable
     // FILE_FS_FULL_SIZE_INFORMATION (integers only) whose size is passed. The
@@ -1193,8 +1201,8 @@ pub fn get_lx_file_system_attributes(
         let _ = util::check_status(FileSystem::NtQueryVolumeInformationFile(
             Foundation::HANDLE(file_handle.as_raw_handle()),
             &mut iosb,
-            attribute_info.as_mut_ptr().cast(),
-            attribute_info.total_byte_capacity() as _,
+            attribute_info_ptr.cast(),
+            attribute_info_capacity as _,
             FileSystem::FileFsAttributeInformation,
         ))?;
     }
