@@ -822,7 +822,8 @@ impl FailureFlag {
 mod tests {
     use super::*;
     use crate::AsyncFileExt;
-    use crate::create::{self, CreateParams};
+    use crate::create::CreateParams;
+    use crate::create::{self};
     use crate::error::OpenError;
     use crate::format::BatEntry;
     use crate::format::BatEntryState;

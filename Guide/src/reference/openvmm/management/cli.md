@@ -35,6 +35,14 @@ describes the source definitions.
   Supported keys:
   * `size=<SIZE>` - guest RAM size. Sizes accept `K`, `M`, `G`, and
     `T` suffixes, optionally followed by `B`.
+  * `max=<SIZE>` - maximum **total** RAM, including `size`. Defaults to
+    `    size` (no hotplug device). A larger maximum reserves a
+    [virtio-mem](../../devices/virtio/mem.md) window for the difference and
+    requires an explicit device, such as
+    `--virtio-mem node=0,bus=pcie:mem0` on a declared PCIe port or
+    `--virtio-mem node=0,bus=mmio`. For example, `--memory size=2G,max=8G` boots with
+    2 GiB and reserves capacity to grow by 6 GiB; it does not create a device.
+    With `--numa`, the limit applies to that node only.
   * `shared[=on|off]` - use shared file-backed guest RAM. The default is
     `on`; `off` uses private anonymous memory.
   * `prefetch[=on|off]` - pre-populate guest RAM mappings up front.
@@ -44,7 +52,8 @@ describes the source definitions.
     opt out.
   * `hugepages[=on|off]` - allocate guest RAM from explicit large/huge pages
     (Linux hugetlb pages or a Windows `SEC_LARGE_PAGES` section). Requires
-    shared memory.
+    shared memory. On Linux, fixed RAM is allocated from the hugetlb pool at
+    startup; VM creation fails if the pool cannot satisfy the request.
   * `hugepage_size=<SIZE>` - request a specific large-page size, such
     as `2MB` or `1GB`. Requires `hugepages=on`; defaults to 2 MB. On
     Windows only 2 MB is supported.
@@ -63,16 +72,17 @@ describes the source definitions.
   exports, using copying paths where supported. Intended for testing; defaults
   to off. MSHV SNP applies this restriction automatically. This option does not
   provide kernel memory isolation.
-* `--restore-snapshot <DIR>`: Restore RAM and device state from a snapshot.
-  Pass the same boot and device flags used at save time. Uses
-  `<DIR>/memory.bin` and conflicts with explicit memory backing files.
+* `--restore path=<DIR>,kind=<same-vm|clone>`: Restore RAM and device state
+  from a snapshot. Both options are required. `kind` says whether the restored
+  VM is the saved VM (`same-vm`) or a new copy of it (`clone`). Pass the same
+  boot and device flags used at save time. Uses `<DIR>/memory.bin` and
+  conflicts with explicit memory backing files.
 * `--hv`: Exposes Hyper-V enlightenments. VMBus is enabled by default
   when `--hv` is active; pass `--no-vmbus` to suppress VMBus while keeping
   enlightenments.
-* `--no-hv`: Boots AArch64 UEFI without exposing Hyper-V enlightenments.
+* `--no-hv`: Boots UEFI without exposing Hyper-V enlightenments.
   By default, UEFI exposes the enlightenments. This option requires
-  `--no-vmbus`, is not supported for x86_64 UEFI, and conflicts with `--hv`,
-  `--vtl2`, `--get`, and `--pcat`.
+  `--no-vmbus` and conflicts with `--hv`, `--vtl2`, `--get`, and `--pcat`.
 * `--no-vmbus`: Disables the VMBus server and all VMBus devices, even when
   `--hv` or `--uefi` is active. The guest boots using only standard PCIe
   devices and virtio transports. Incompatible with `--disk`, `--pcat`,
@@ -200,6 +210,8 @@ describes the source definitions.
   * A fixed VHD1 file with a `.vhd` extension on any supported host
   * A dynamic or differencing VHD1 file with a `.vhd` extension on Windows
   * A VHDX file with a `.vhdx` extension
+  * On Windows, a whole physical disk such as `\\.\PhysicalDriveN`, whose size
+    and sector sizes are queried from the device
 
   On Linux, raw files and block devices use the `disk_blockdevice` backend
   (io_uring-based async I/O) by default. Append `;direct` to the path to
@@ -212,7 +224,9 @@ describes the source definitions.
   guest NUMA node with its own memory backing and optional VP assignment.
 
   Supported keys (in addition to all `--memory` keys except `file`):
-  * `host_numa_node=<N>` - bind memory allocation to host NUMA node N
+  * `host_numa_node=<N>` - bind memory allocation to host NUMA node N. For
+    explicit Linux hugetlb RAM, OpenVMM applies the policy before allocating
+    pages; failure to establish the policy fails the allocation.
   * `vps=<LIST>` - explicit VP indices for this node. Uses bracket syntax
     with comma-separated indices and dash ranges: `vps=[0,1]`,
     `vps=[0-3]`, `vps=[0,1,4-5]`. When omitted, VPs are assigned by
@@ -277,7 +291,9 @@ describes the source definitions.
   You can specify this argument multiple times to create multiple file systems.
 * `--virtio-fs`: Expose a virtio-fs file system. The format is the same as `--virtio-9p`. The
   file system can be mounted in a Linux guest using `mount -t virtiofs tag /mnt/point`.
-  You can specify this argument multiple times to create multiple file systems.
+  You can specify this argument multiple times to create multiple file systems. Append
+  `,num_queues=<count>` to set the number of request queues (default 2), each served
+  by its own worker thread.
 * `--virtio-fs-bus <BUS>`: Select the bus for `--virtio-fs` and
   `--virtio-fs-shmem` devices. Accepted values are `auto`, `mmio`, `pci`,
   `pcie:PORT`, and `vpci`. Defaults to `auto`. A `pcie_port` prefix on either
@@ -458,7 +474,7 @@ available during a conventional boot. The flag defaults to off and requires
 name:
 
 ```sh
---pcie-root-port rc0:rp0,hotplug,acs=0x005f,cxl
+--pcie-root-port rc0:rp0,hotplug=native,acs=0x005f,cxl
 ```
 
 - `addr=<dev>[.<fn>]`: places the root port at a fixed device/function on
@@ -466,7 +482,12 @@ name:
   `0x`-prefixed hex). When omitted, the port is assigned the lowest
   available devfn. Ports are assigned in order, so an explicit `addr` that
   collides with an already-assigned port is an error.
-- `hotplug`: enables hotplug support for that root port.
+- `hotplug=native`: enables native hotplug for that root port.
+- `hotplug=acpi`: configures ACPI hotplug for a root port that is empty at
+  boot. Use UEFI or ACPI Linux direct boot (with an IOAPIC on x86). The
+  host bridge cannot use CXL, contain switches, or have native hotplug
+  ports. This option configures the port only; the standalone CLI does
+  not provide commands to attach or eject devices at runtime.
 - `acs=<mask>`: sets the Access Control Services capability mask for the
   root port. The value can be decimal or hexadecimal. Default is `0x005f`.
   Use `acs=0` to disable ACS for a root port.
@@ -481,7 +502,8 @@ name:
 ```
 
 - `num_downstream_ports=<N>`: number of downstream ports for the switch.
-- `hotplug`: enables hotplug support on all downstream switch ports.
+- `hotplug=native`: enables native hotplug on all downstream
+  switch ports. ACPI hotplug is supported only on root ports.
 - `acs=<mask>`: ACS capability mask requested for downstream switch ports.
   The upstream switch port does not expose ACS. Default is `0x005f`.
   Use `acs=0` to disable ACS for switch downstream ports.

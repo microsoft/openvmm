@@ -3,9 +3,6 @@
 
 //! Reentrant resolver backend implementation for macOS and GNU libc.
 
-// UNSAFETY: FFI calls to libc resolver functions.
-#![expect(unsafe_code)]
-
 use super::DnsRequestInternal;
 use super::DnsResponse;
 use super::build_servfail_response;
@@ -175,7 +172,8 @@ mod tests {
     impl InitializedResState {
         fn new() -> Self {
             let mut state = ResState::new_zeroed();
-            // SAFETY: res_ninit initializes the resolver state
+            // SAFETY: `state` is an exclusively borrowed, zeroed buffer with
+            // the size of `struct __res_state` and at least its alignment.
             let result = unsafe { res_ninit(&mut state) };
             assert_eq!(result, 0, "res_ninit() should succeed");
             Self { state }
@@ -184,7 +182,9 @@ mod tests {
         /// Send a DNS query and return the response length.
         fn send_query(&mut self, query: &[u8]) -> c_int {
             let mut answer = vec![0u8; 4096];
-            // SAFETY: res_nsend is called with valid state, query buffer and answer buffer.
+            // SAFETY: `self.state` was initialized by res_ninit in `new`, the
+            // query pointer and length come from the same slice, and res_nsend
+            // writes at most `answer.len()` bytes into `answer`.
             unsafe {
                 res_nsend(
                     &mut self.state,
@@ -199,7 +199,8 @@ mod tests {
 
     impl Drop for InitializedResState {
         fn drop(&mut self) {
-            // SAFETY: res_nclose frees resources associated with the resolver state.
+            // SAFETY: `self.state` was initialized by res_ninit in `new` (which
+            // asserts success) and is closed exactly once, on drop.
             unsafe { res_nclose(&mut self.state) };
         }
     }

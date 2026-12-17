@@ -139,7 +139,7 @@ impl CacheInvalidation {
     /// Call again after preparing newly accessible backing or permissions.
     pub fn invalidate(&self) {
         self.generation
-            .fetch_update(Ordering::Release, Ordering::Relaxed, |generation| {
+            .try_update(Ordering::Release, Ordering::Relaxed, |generation| {
                 generation.checked_add(GENERATION_STEP)
             })
             .expect("guest memory cache generation exhausted");
@@ -315,9 +315,17 @@ impl CachedRange {
             }
         };
         let mapping = if let Some(fixed) = cache.fixed {
-            Some(CacheMapping {
-                // SAFETY: the installed capability covers this validated region range.
-                pointer: unsafe { fixed.pointer.0.add(backing.offset as usize) },
+            // The fixed mapping covers the whole region, and `backing.offset`
+            // was checked to be within it.
+            NonNull::new(
+                fixed
+                    .pointer
+                    .0
+                    .as_ptr()
+                    .wrapping_add(backing.offset as usize),
+            )
+            .map(|pointer| CacheMapping {
+                pointer,
                 permissions: fixed.permissions,
             })
         } else {
@@ -447,7 +455,10 @@ impl CachedAccess<'_> {
         let len = dest.len();
         let (gpa, offset) = self.range(offset, len, GuestMemoryOperation::Read)?;
         if let Some(mapping) = self.read_mapping {
-            // SAFETY: both buffers cover dest.len() bytes.
+            // SAFETY: `range` checked that `offset..offset + len` is within
+            // this view, whose admitted read mapping stays accessible until
+            // the borrowed RCU scope ends. `dest` is an exclusively borrowed
+            // buffer of `len` bytes.
             unsafe { trycopy::try_copy(mapping.as_ptr().add(offset), dest.as_mut_ptr(), len) }
                 .map_err(|fault| self.fault(gpa, len, GuestMemoryOperation::Read, fault))
         } else {
@@ -463,7 +474,10 @@ impl CachedAccess<'_> {
         if let Some(mapping) = self.write_mapping {
             #[cfg(feature = "write-observation")]
             let attempt = self.write_attempt(offset, len);
-            // SAFETY: both buffers cover src.len() bytes.
+            // SAFETY: `range` checked that `offset..offset + len` is within
+            // this view, whose admitted write mapping stays accessible (and
+            // never referenced by Rust references) until the borrowed RCU
+            // scope ends. `src` is a borrowed buffer of `len` bytes.
             let result =
                 unsafe { trycopy::try_copy(src.as_ptr(), mapping.as_ptr().add(offset), len) }
                     .map_err(|fault| self.fault(gpa, len, GuestMemoryOperation::Write, fault));
@@ -564,10 +578,13 @@ mod tests {
                 return None;
             }
             let active = self.active.load(Ordering::Acquire);
-            // SAFETY: bounds were checked and both allocations remain owned.
-            let pointer = unsafe { self.pointers[active].0.add(address as usize) };
             Some(CacheMapping {
-                pointer,
+                pointer: NonNull::new(
+                    self.pointers[active]
+                        .0
+                        .as_ptr()
+                        .wrapping_add(address as usize),
+                )?,
                 permissions: CachePermissions::READ_WRITE,
             })
         }
@@ -747,7 +764,8 @@ mod tests {
                 len: usize,
             ) -> Result<(), GuestMemoryBackingError> {
                 self.ordinary_accesses.fetch_add(1, Ordering::Relaxed);
-                // SAFETY: the caller supplies the destination for this read.
+                // SAFETY: the caller guarantees `dest[..len]` is valid for
+                // writes; in these tests it is always a private buffer.
                 let dest = unsafe { std::slice::from_raw_parts_mut(dest, len) };
                 self.memory
                     .read_at(address, dest)

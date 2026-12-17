@@ -684,11 +684,12 @@ mod tests {
     use crate::requirements::ExecutionEnvironment;
     use crate::requirements::OpenVmmHypervisor;
     use crate::requirements::Vendor;
+    use crate::requirements::VmHostInfo;
     use test_with_tracing::test;
 
     fn host_context(hypervisor: Option<OpenVmmHypervisor>) -> HostContext {
         HostContext {
-            vm_host_info: None,
+            vm_host_info: VmHostInfo::default(),
             vendor: Vendor::Intel,
             execution_environment: ExecutionEnvironment::Baremetal,
             openvmm_hypervisor: hypervisor,

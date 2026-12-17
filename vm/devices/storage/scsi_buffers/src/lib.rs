@@ -49,7 +49,6 @@ use guestmem::MemoryWrite;
 use guestmem::ranges::GuestMemoryView;
 use guestmem::ranges::PagedRange;
 use guestmem::ranges::PagedRangeWriter;
-use safeatomic::AsAtomicBytes;
 use smallvec::SmallVec;
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -71,15 +70,6 @@ pub struct AtomicIoVec {
     pub len: usize,
 }
 
-impl Default for AtomicIoVec {
-    fn default() -> Self {
-        Self {
-            address: std::ptr::null(),
-            len: 0,
-        }
-    }
-}
-
 impl From<&'_ [AtomicU8]> for AtomicIoVec {
     fn from(p: &'_ [AtomicU8]) -> Self {
         Self {
@@ -90,13 +80,18 @@ impl From<&'_ [AtomicU8]> for AtomicIoVec {
 }
 
 impl AtomicIoVec {
-    /// Returns a pointer to a slice backed by the buffer.
+    /// Returns a slice backed by the buffer.
     ///
     /// # Safety
-    /// The caller must ensure this iovec points to [valid](std::ptr#Safety)
-    /// data.
+    /// The caller must ensure that `address` is non-null and points to `len`
+    /// bytes that are [valid](std::ptr#safety) for reads and writes for the
+    /// lifetime of the returned slice, and that no `&mut` reference to that
+    /// memory exists during that lifetime.
     pub unsafe fn as_slice_unchecked(&self) -> &[AtomicU8] {
-        // SAFETY: guaranteed by caller.
+        // SAFETY: the caller guarantees that `address..address + len` is a
+        // valid, non-null allocation that is not mutably aliased for the
+        // returned lifetime. `AtomicU8` has alignment 1 and every byte value
+        // is a valid `AtomicU8`.
         unsafe { std::slice::from_raw_parts(self.address, self.len) }
     }
 }
@@ -109,7 +104,7 @@ unsafe impl Sync for AtomicIoVec {}
 
 /// Wrapper around an &[AtomicU8] guaranteed to be ABI compatible with the
 /// `iovec` type on Linux.
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone)]
 #[repr(transparent)]
 pub struct IoBuffer<'a> {
     io_vec: AtomicIoVec,
@@ -131,7 +126,8 @@ impl<'a> IoBuffer<'a> {
     /// Reinterprets `io_vec` as `IoBuffer`.
     ///
     /// # Safety
-    /// `io_vec` must reference a valid buffer for the lifetime of `Self`.
+    /// `io_vec` must satisfy the requirements of
+    /// [`AtomicIoVec::as_slice_unchecked`] for the lifetime `'a`.
     pub unsafe fn from_io_vec(io_vec: &AtomicIoVec) -> &Self {
         // SAFETY: IoBuffer is #[repr(transparent)] over AtomicIoVec
         unsafe { std::mem::transmute(io_vec) }
@@ -140,10 +136,13 @@ impl<'a> IoBuffer<'a> {
     /// Reinterprets the `io_vecs` slice as `[IoBuffer]`.
     ///
     /// # Safety
-    /// `io_vecs` must reference valid buffers for the lifetime of `Self`.
+    /// Each element of `io_vecs` must satisfy the requirements of
+    /// [`AtomicIoVec::as_slice_unchecked`] for the lifetime `'a`.
     pub unsafe fn from_io_vecs(io_vecs: &[AtomicIoVec]) -> &[Self] {
-        // SAFETY: IoBuffer is #[repr(transparent)] over AtomicIoVec
-        unsafe { std::mem::transmute(io_vecs) }
+        // SAFETY: `IoBuffer` is `repr(transparent)` over `AtomicIoVec`, so the
+        // slices have identical layout and the cast preserves the length. The
+        // caller guarantees each buffer is valid for `'a`.
+        unsafe { &*(std::ptr::from_ref(io_vecs) as *const [Self]) }
     }
 
     /// Returns a pointer to the beginning of the buffer.
@@ -161,8 +160,9 @@ impl Deref for IoBuffer<'_> {
     type Target = [AtomicU8];
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: the buffer is guaranteed to be valid for the lifetime of
-        // self.
+        // SAFETY: an `IoBuffer<'a>` is only constructed from a `&'a
+        // [AtomicU8]` or via the unsafe `from_io_vec{,s}`, whose callers
+        // guarantee validity for `'a`, which outlives `&self`.
         unsafe { self.io_vec.as_slice_unchecked() }
     }
 }
@@ -190,16 +190,30 @@ const ZERO_PAGE: Page = Page([0; PAGE_SIZE]);
 /// The buffer is always page-aligned (4096 bytes), satisfying the
 /// alignment requirements of O_DIRECT and io_uring.
 pub struct BounceBuffer {
-    pages: Vec<Page>,
+    /// Owns the storage that `io_vec` points to. It is never accessed directly
+    /// after construction so that `io_vec`'s pointer is not invalidated by a
+    /// new borrow of the vector's contents.
+    _pages: Vec<Page>,
     io_vec: AtomicIoVec,
 }
 
 impl BounceBuffer {
+    /// The alignment, in bytes, of every bounce buffer's memory.
+    pub const ALIGNMENT: usize = align_of::<Page>();
+
     /// Allocates a new bounce buffer of `size` bytes.
     pub fn new(size: usize) -> Self {
         let mut pages = vec![ZERO_PAGE; size.div_ceil(PAGE_SIZE)];
-        let io_vec = pages.as_mut_bytes()[..size].as_atomic_bytes().into();
-        BounceBuffer { pages, io_vec }
+        // Use `as_mut_ptr` so that no reference to the contents is created;
+        // all later accesses derive from this pointer.
+        let io_vec = AtomicIoVec {
+            address: pages.as_mut_ptr().cast::<AtomicU8>(),
+            len: size,
+        };
+        BounceBuffer {
+            _pages: pages,
+            io_vec,
+        }
     }
 
     fn len(&self) -> usize {
@@ -208,8 +222,14 @@ impl BounceBuffer {
 
     /// Returns the bounce buffer memory.
     pub fn as_mut_bytes(&mut self) -> &mut [u8] {
-        let len = self.len();
-        &mut self.pages.as_mut_bytes()[..len]
+        // SAFETY: `io_vec.address` is the non-null, aligned base of the
+        // `_pages` allocation, derived with write permission. The allocation is
+        // at least `len` initialized bytes and is owned (and never resized)
+        // by `self`. `&mut self` guarantees that no `IoBuffer` borrowed from
+        // `io_vecs` is live, so the returned slice is not aliased.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.io_vec.address.cast::<u8>().cast_mut(), self.len())
+        }
     }
 
     /// Returns a reference to the underlying buffer.
@@ -217,7 +237,10 @@ impl BounceBuffer {
     /// This is returned in a form convenient for using with IO functions.
     pub fn io_vecs(&self) -> &[IoBuffer<'_>] {
         std::slice::from_ref({
-            // SAFETY: io_vec contains a pointer to the live data in pages.
+            // SAFETY: `io_vec` points to `len` initialized bytes of the
+            // `_pages` allocation, which `self` owns and keeps alive for the
+            // returned lifetime. `&self` guarantees that no `&mut` reference
+            // from `as_mut_bytes` is live.
             unsafe { IoBuffer::from_io_vec(&self.io_vec) }
         })
     }
@@ -616,6 +639,28 @@ mod tests {
                     .all(|(i, &byte)| byte == (i % 251) as u8)
             );
         }
+    }
+
+    // Verifies that the IO buffer view and the byte view of a bounce buffer
+    // alias the same storage, in both directions, across repeated borrows.
+    #[test]
+    fn bounce_buffer_io_vecs_share_storage_with_bytes() {
+        for size in [1, PAGE_SIZE + 7] {
+            let mut buffer = BounceBuffer::new(size);
+            buffer.as_mut_bytes().fill(0xa5);
+            let io_vecs = buffer.io_vecs();
+            assert_eq!(io_vecs.len(), 1);
+            assert!(io_vecs[0].iter().all(|b| b.load(Ordering::Relaxed) == 0xa5));
+            io_vecs[0][size - 1].store(0x11, Ordering::Relaxed);
+
+            let bytes = buffer.as_mut_bytes();
+            assert_eq!(bytes[size - 1], 0x11);
+            bytes[0] = 0x22;
+            assert_eq!(buffer.io_vecs()[0][0].load(Ordering::Relaxed), 0x22);
+        }
+
+        let empty = BounceBuffer::new(0);
+        assert_eq!(empty.io_vecs()[0].len(), 0);
     }
 
     /// Checks that the selected inline capacity matches the default lock's ranges

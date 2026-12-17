@@ -49,6 +49,9 @@ pub mod fs {
     pub struct VirtioFsHandle {
         pub tag: String,
         pub fs: VirtioFsBackend,
+        /// Number of request queues, each served by its own worker thread.
+        /// `None` uses the device default.
+        pub num_request_queues: Option<u32>,
     }
 
     #[derive(MeshPayload, Default)]
@@ -110,6 +113,26 @@ pub mod pmem {
 
     impl ResourceId<VirtioDeviceHandle> for VirtioPmemHandle {
         const ID: &'static str = "virtio-pmem";
+    }
+}
+
+/// Memory hotplug over a capability resolved from the RAM owner.
+pub mod mem {
+    use mesh::MeshPayload;
+    use vm_resource::Resource;
+    use vm_resource::ResourceId;
+    use vm_resource::kind::RamControlHandleKind;
+    use vm_resource::kind::VirtioDeviceHandle;
+
+    /// A dynamic RAM window with an initially zero host target.
+    #[derive(MeshPayload)]
+    pub struct VirtioMemHandle {
+        /// Identifies manager-owned RAM, resolved when constructing the device.
+        pub memory: Resource<RamControlHandleKind>,
+    }
+
+    impl ResourceId<VirtioDeviceHandle> for VirtioMemHandle {
+        const ID: &'static str = "virtio-mem";
     }
 }
 

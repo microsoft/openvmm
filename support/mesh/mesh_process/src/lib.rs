@@ -16,7 +16,8 @@
 //! This crate is used by OpenVMM to launch worker processes and by OpenHCL to
 //! run device emulators in isolated child processes.
 
-// UNSAFETY: Needed to accept a raw Fd/Handle from our spawning process.
+// UNSAFETY: Needed to remove the invitation from the environment and to accept
+// a raw Fd/Handle from our spawning process.
 #![expect(unsafe_code)]
 
 cfg_select! {
@@ -105,6 +106,10 @@ static PROCESS_NAME: DebugPtr<String> = DebugPtr::new();
 /// If a mesh invitation is available, this function joins the mesh and runs the
 /// future returned by `f` until `f` returns or the parent process shuts down
 /// the mesh.
+///
+/// This removes the invitation from the process environment, so it should be
+/// called early in `main`, before any threads that might access the
+/// environment (other than through `std::env`) are created.
 pub fn try_run_mesh_host<U, F, T>(base_name: &str, f: F) -> anyhow::Result<()>
 where
     U: 'static + MeshPayload + Send,
@@ -177,14 +182,18 @@ async fn node_from_environment() -> anyhow::Result<Option<NodeResult>> {
     // Clear the string to avoid leaking the invitation information into child
     // processes.
     //
-    // TODO: this function is unsafe because
-    // it can cause UB if non-Rust code is concurrently accessing the
-    // environment in another thread. To be completely sound,
-    // either this function and its callers need to become
+    // TODO: `remove_var` is unsafe because it can cause UB if non-Rust code
+    // is concurrently accessing the environment in another thread. To be
+    // completely sound, either this function and its callers need to become
     // `unsafe`, or we need to avoid using the environment to propagate the
     // invitation so that we can avoid this call.
     //
-    // SAFETY: Seems to work so far.
+    // SAFETY: `remove_var` requires that no other thread concurrently accesses
+    // the environment other than through `std::env` (which is internally
+    // synchronized). This is NOT enforced: it relies on
+    // `try_run_mesh_host` being called early in process startup, before
+    // threads that might access the environment via libc are created (see the
+    // TODO above).
     unsafe {
         std::env::remove_var(INVITATION_ENV_NAME);
     }
@@ -829,7 +838,7 @@ impl MeshInner {
                     mesh::payload::encode(Invitation {
                         node_name: name.clone(),
                         credentials,
-                        directory_handle: directory.as_raw_handle() as usize,
+                        directory_handle: directory.as_raw_handle().addr(),
                     }),
                 );
 
@@ -862,7 +871,7 @@ impl MeshInner {
                     let preparation = sandbox::prepare(
                         profile,
                         &sandbox::Identity::default(),
-                        &[sandbox::RawHandle(directory.as_raw_handle() as usize as u64)],
+                        &[sandbox::RawHandle(directory.as_raw_handle().addr() as u64)],
                     )
                     .context("failed to prepare sandboxed Mesh process")?;
                     builder

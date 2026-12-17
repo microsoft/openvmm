@@ -8,13 +8,15 @@
 //! The transports become thin MMIO/PCI forwarders that send RPCs to
 //! the task.
 
+use super::core::ConfigCursor;
+use crate::ConfigRevision;
 use crate::DynVirtioDevice;
 use crate::QueueResources;
-use crate::device::DeviceConfigReadContext;
 use crate::queue::QueueState;
 use crate::spec::VirtioDeviceFeatures;
 use chipset_device::io::IoResult;
 use chipset_device::io::deferred::DeferredRead;
+use chipset_device::io::deferred::DeferredToken;
 use chipset_device::io::deferred::DeferredWrite;
 use chipset_device::io::deferred::defer_read;
 use chipset_device::io::deferred::defer_write;
@@ -24,20 +26,22 @@ use mesh::rpc::FailableRpc;
 use mesh::rpc::PendingRpc;
 use mesh::rpc::Rpc;
 use mesh::rpc::RpcSend;
+use pci_core::capabilities::msix::MsixInterrupt;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
 /// Commands sent from the transport to the device task.
 pub enum DeviceCommand {
-    /// Guest writes DRIVER_OK — start all enabled queues.
-    /// Returns true on success, false on failure (errors are logged
-    /// inside the device task).
-    Enable(Rpc<EnableParams, bool>),
+    /// Accept features and/or start queues as requested by a status write.
+    Enable(Rpc<EnableParams, TransportStateResult>),
     /// Guest writes status=0 — stop all queues, reset device.
     Disable(Rpc<(), ()>),
     /// ChangeDeviceState::stop() — stop queues, return states for resume.
     Stop(Rpc<(), Vec<Option<QueueState>>>),
+    /// Reinstate negotiated features on the stopped device before sampling its revision.
+    RestoreConfig(FailableRpc<Option<VirtioDeviceFeatures>, ConfigRevision>),
+    SetSharedMemoryAddress(Option<u64>),
     /// ChangeDeviceState::start() — restart queues with saved states.
     Start(FailableRpc<StartParams, ()>),
     /// ChangeDeviceState::reset() — stop queues, reset device.
@@ -48,7 +52,6 @@ pub enum DeviceCommand {
     ReadConfig {
         offset: u16,
         len: u8,
-        context: DeviceConfigReadContext,
         completion: ConfigReadCompletion,
         deferred: DeferredRead,
     },
@@ -57,6 +60,12 @@ pub enum DeviceCommand {
         offset: u16,
         len: u8,
         data: [u8; 8],
+        deferred: DeferredWrite,
+    },
+    /// Finish a queue mapping and any STATUS update from the same write.
+    MapInterrupt {
+        interrupt: MsixInterrupt,
+        status: Option<DeferredToken>,
         deferred: DeferredWrite,
     },
     /// Inspect the device state.
@@ -78,7 +87,9 @@ pub enum ConfigReadCompletion {
 
 /// Parameters for the Enable command.
 pub struct EnableParams {
-    pub queues: Vec<(u16, QueueResources)>,
+    pub accept_features: bool,
+    /// None for FEATURES_OK without DRIVER_OK; Some(empty) still starts the device.
+    pub queues: Option<Vec<(u16, QueueResources)>>,
     pub features: VirtioDeviceFeatures,
 }
 
@@ -90,24 +101,24 @@ pub struct StartParams {
 
 /// Transport-side state machine tracking in-flight device operations.
 ///
-/// When the guest writes DRIVER_OK, the transport sends an Enable RPC to
-/// the device task and transitions to `Enabling`.  The guest's MMIO/PCI
-/// write is deferred (via [`chipset_device::io::IoResult::Defer`]) so the
-/// writing VCPU blocks until the enable completes.  Concurrent transport
+/// A FEATURES_OK or DRIVER_OK transition sends one Enable RPC: the device
+/// accepts the selected features before starting any requested queues. The
+/// transport defers the guest's status write until it has applied the result.
+/// Concurrent transport
 /// register accesses from other VCPUs are stalled and replayed once the
 /// operation finishes.  Device-config register accesses are not stalled —
 /// they are forwarded to the device task via the channel and serialized
 /// with Enable/Disable naturally.
 ///
-/// Similarly, when the guest writes STATUS=0 with queues active, a Disable
-/// RPC is sent and the write is deferred until teardown is complete.
+/// Once features have been accepted, STATUS=0 also waits for device reset,
+/// even if the driver never started a queue.
 #[derive(Inspect)]
 #[inspect(tag = "state")]
 pub enum TransportState {
     Ready,
     Enabling {
         #[inspect(skip)]
-        rpc: PendingRpc<bool>,
+        rpc: PendingRpc<TransportStateResult>,
     },
     Disabling {
         #[inspect(skip)]
@@ -118,8 +129,11 @@ pub enum TransportState {
 /// Result from polling the transport state machine.
 #[must_use]
 pub enum TransportStateResult {
-    EnableComplete(bool),
-    DisableComplete,
+    FeaturesAccepted,
+    FeaturesRejected,
+    Enabled,
+    Reset,
+    DeviceTaskGone,
 }
 
 impl TransportState {
@@ -130,14 +144,9 @@ impl TransportState {
     /// Send Enable to the device task and transition to `Enabling`.
     ///
     /// Panics if the transport is not `Ready`.
-    pub fn start_enable(
-        &mut self,
-        sender: &mesh::Sender<DeviceCommand>,
-        queues: Vec<(u16, QueueResources)>,
-        features: VirtioDeviceFeatures,
-    ) {
+    pub fn start_enable(&mut self, sender: &mesh::Sender<DeviceCommand>, params: EnableParams) {
         assert!(!self.is_busy());
-        let rpc = sender.call(DeviceCommand::Enable, EnableParams { queues, features });
+        let rpc = sender.call(DeviceCommand::Enable, params);
         *self = TransportState::Enabling { rpc };
     }
 
@@ -156,14 +165,14 @@ impl TransportState {
             TransportState::Enabling { rpc } => {
                 let result = std::task::ready!(Pin::new(rpc).poll(cx));
                 *self = TransportState::Ready;
-                Poll::Ready(TransportStateResult::EnableComplete(
-                    result.unwrap_or(false),
-                ))
+                Poll::Ready(result.unwrap_or(TransportStateResult::DeviceTaskGone))
             }
             TransportState::Disabling { rpc } => {
-                let _ = std::task::ready!(Pin::new(rpc).poll(cx));
+                let result = std::task::ready!(Pin::new(rpc).poll(cx));
                 *self = TransportState::Ready;
-                Poll::Ready(TransportStateResult::DisableComplete)
+                Poll::Ready(result.map_or(TransportStateResult::DeviceTaskGone, |()| {
+                    TransportStateResult::Reset
+                }))
             }
         }
     }
@@ -174,27 +183,42 @@ impl TransportState {
     pub async fn drain(&mut self) -> Option<TransportStateResult> {
         match std::mem::replace(self, TransportState::Ready) {
             TransportState::Enabling { rpc } => {
-                let result = rpc.await.unwrap_or(false);
-                Some(TransportStateResult::EnableComplete(result))
+                Some(rpc.await.unwrap_or(TransportStateResult::DeviceTaskGone))
             }
-            TransportState::Disabling { rpc } => {
-                let _ = rpc.await;
-                Some(TransportStateResult::DisableComplete)
-            }
+            TransportState::Disabling { rpc } => Some(
+                rpc.await
+                    .map_or(TransportStateResult::DeviceTaskGone, |()| {
+                        TransportStateResult::Reset
+                    }),
+            ),
             TransportState::Ready => None,
         }
     }
 }
 
 /// Owns the virtio device and processes commands from the transport.
-struct DeviceTask {
+struct DeviceTask<'a> {
     device: Box<dyn DynVirtioDevice>,
+    control: crate::VirtioDeviceControl,
     max_queues: u16,
+    interrupts: &'a [MsixInterrupt],
 }
 
-impl DeviceTask {
-    async fn enable(&mut self, params: EnableParams) -> bool {
-        for (idx, resources) in params.queues {
+impl DeviceTask<'_> {
+    async fn enable(&mut self, params: EnableParams) -> TransportStateResult {
+        if params.accept_features
+            && let Err(err) = self.device.accept_features(params.features).await
+        {
+            tracelimit::warn_ratelimited!(
+                error = &*err as &dyn std::error::Error,
+                "virtio device rejected selected features"
+            );
+            return TransportStateResult::FeaturesRejected;
+        }
+        let Some(queues) = params.queues else {
+            return TransportStateResult::FeaturesAccepted;
+        };
+        for (idx, resources) in queues {
             if let Err(err) = self
                 .device
                 .start_queue(idx, resources, &params.features, None)
@@ -205,20 +229,16 @@ impl DeviceTask {
                     idx,
                     "virtio device start_queue failed"
                 );
-                self.stop_all_queues().await;
-                self.device.reset().await;
-                return false;
+                self.reset().await;
+                return TransportStateResult::Reset;
             }
         }
-        true
-    }
-
-    async fn disable(&mut self) {
-        self.stop_all_queues().await;
-        self.device.reset().await;
+        self.device.start_device();
+        TransportStateResult::Enabled
     }
 
     async fn stop(&mut self) -> Vec<Option<QueueState>> {
+        self.device.stop_device().await;
         let mut states = vec![None; self.max_queues as usize];
         for idx in 0..self.max_queues {
             states[idx as usize] = self.device.stop_queue(idx).await;
@@ -240,12 +260,20 @@ impl DeviceTask {
                     err
                 })?;
         }
+        self.device.start_device();
         Ok(())
     }
 
     async fn reset(&mut self) {
+        self.device.stop_device().await;
+        // Queue shutdown is part of reset. Preserve requests raised by
+        // stop_queue as well as by the device reset hook.
+        self.control.reset();
         self.stop_all_queues().await;
         self.device.reset().await;
+        for interrupt in self.interrupts {
+            std::future::poll_fn(|cx| interrupt.poll_mapping(cx)).await;
+        }
     }
 
     async fn stop_all_queues(&mut self) {
@@ -256,13 +284,45 @@ impl DeviceTask {
 }
 
 /// Runs the device task, processing commands from the transport.
-pub async fn run_device_task(
+pub(super) async fn run_device_task(
+    device: Box<dyn DynVirtioDevice>,
+    recv: mesh::Receiver<DeviceCommand>,
+    cursor: std::sync::Arc<parking_lot::Mutex<ConfigCursor>>,
+    control: crate::VirtioDeviceControl,
+    interrupts: Vec<MsixInterrupt>,
+) {
+    // Keep software interrupts progressing while commands await device IO.
+    let events = std::future::poll_fn(|cx| {
+        for interrupt in &interrupts {
+            if interrupt.poll_event(cx).is_ready() {
+                cx.waker().wake_by_ref();
+            }
+        }
+        Poll::<()>::Pending
+    });
+    let commands = std::pin::pin!(run_device_commands(
+        device,
+        recv,
+        cursor,
+        control,
+        &interrupts,
+    ));
+    let events = std::pin::pin!(events);
+    futures::future::select(commands, events).await;
+}
+
+async fn run_device_commands(
     device: Box<dyn DynVirtioDevice>,
     mut recv: mesh::Receiver<DeviceCommand>,
+    cursor: std::sync::Arc<parking_lot::Mutex<ConfigCursor>>,
+    control: crate::VirtioDeviceControl,
+    interrupts: &[MsixInterrupt],
 ) {
     let mut task = DeviceTask {
         max_queues: device.traits().max_queues,
+        control,
         device,
+        interrupts,
     };
 
     while let Some(cmd) = recv.next().await {
@@ -271,10 +331,17 @@ pub async fn run_device_task(
                 rpc.handle(async |params| task.enable(params).await).await;
             }
             DeviceCommand::Disable(rpc) => {
-                rpc.handle(async |()| task.disable().await).await;
+                rpc.handle(async |()| task.reset().await).await;
             }
             DeviceCommand::Stop(rpc) => {
-                rpc.handle(async |()| task.stop().await).await;
+                rpc.handle(async |()| {
+                    let states = task.stop().await;
+                    for interrupt in interrupts {
+                        std::future::poll_fn(|cx| interrupt.poll_drain(cx)).await;
+                    }
+                    states
+                })
+                .await;
             }
             DeviceCommand::Start(rpc) => {
                 // Start is used by ChangeDeviceState::start(), which is
@@ -285,34 +352,51 @@ pub async fn run_device_task(
                 rpc.handle_failable(async |params| task.start(params).await)
                     .await;
             }
+            DeviceCommand::RestoreConfig(rpc) => {
+                rpc.handle_failable(async |features| {
+                    if let Some(features) = features {
+                        task.device.accept_features(features).await?;
+                    }
+                    anyhow::Ok(task.device.config_revision())
+                })
+                .await;
+            }
+            DeviceCommand::SetSharedMemoryAddress(address) => {
+                task.device.set_shared_memory_address(address);
+            }
             DeviceCommand::Reset(rpc) => {
                 rpc.handle(async |()| task.reset().await).await;
             }
             DeviceCommand::Teardown(rpc) => {
+                task.device.stop_device().await;
                 drop(task);
                 rpc.complete(());
                 return;
             }
+            DeviceCommand::MapInterrupt {
+                interrupt,
+                status,
+                deferred,
+            } => {
+                std::future::poll_fn(|cx| interrupt.poll_mapping(cx)).await;
+                if let Some(status) = status
+                    && let Err(error) = status.write_future().await
+                {
+                    deferred.complete_error(error);
+                    continue;
+                }
+                deferred.complete();
+            }
             DeviceCommand::ReadConfig {
                 offset,
                 len,
-                context,
                 completion,
                 deferred,
             } => {
-                let start_word = offset & !3;
-                let end = offset as usize + len as usize;
-                let mut buf = [0u8; 12];
-                for word_off in (start_word as usize..end).step_by(4) {
-                    let val = task
-                        .device
-                        .read_registers_u32_with_context(word_off as u16, context)
-                        .await;
-                    let i = word_off - start_word as usize;
-                    buf[i..i + 4].copy_from_slice(&val.to_ne_bytes());
-                }
-                let byte_off = (offset - start_word) as usize;
-                let data = &buf[byte_off..byte_off + len as usize];
+                let mut buf = [0; 8];
+                let data = &mut buf[..usize::from(len)];
+                let revision = task.device.read_config(offset, data).await;
+                cursor.lock().observe(revision);
                 match completion {
                     ConfigReadCompletion::Exact => deferred.complete(data),
                     ConfigReadCompletion::LeftAlignedDword => {
@@ -340,11 +424,10 @@ pub async fn run_device_task(
                     let end = offset as usize + len as usize;
                     let byte_off = (offset - start_word) as usize;
                     let mut buf = [0u8; 12];
-                    for word_off in (start_word as usize..end).step_by(4) {
-                        let val = task.device.read_registers_u32(word_off as u16).await;
-                        let i = word_off - start_word as usize;
-                        buf[i..i + 4].copy_from_slice(&val.to_ne_bytes());
-                    }
+                    // This snapshot preserves neighboring bytes for the write,
+                    // but is not a guest observation of the configuration.
+                    let span = end.next_multiple_of(4) - usize::from(start_word);
+                    task.device.read_config(start_word, &mut buf[..span]).await;
                     buf[byte_off..byte_off + len as usize].copy_from_slice(&data[..len as usize]);
                     for word_off in (start_word as usize..end).step_by(4) {
                         let i = word_off - start_word as usize;
@@ -365,15 +448,20 @@ pub async fn run_device_task(
 pub fn defer_config_read(
     sender: &mesh::Sender<DeviceCommand>,
     offset: u16,
-    len: u8,
-    context: DeviceConfigReadContext,
+    len: usize,
     completion: ConfigReadCompletion,
 ) -> IoResult {
+    let max = match completion {
+        ConfigReadCompletion::Exact => 8,
+        ConfigReadCompletion::LeftAlignedDword => 4,
+    };
+    if !(1..=max).contains(&len) {
+        return IoResult::Err(chipset_device::io::IoError::InvalidAccessSize);
+    }
     let (deferred, token) = defer_read();
     sender.send(DeviceCommand::ReadConfig {
         offset,
-        len,
-        context,
+        len: len as u8,
         completion,
         deferred,
     });
@@ -396,4 +484,177 @@ pub fn defer_config_write(
         deferred,
     });
     IoResult::Defer(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DeviceTraits;
+    use crate::VirtioDevice;
+    use crate::VirtioDeviceControl;
+    use inspect::InspectMut;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use pci_core::capabilities::msix::MsixEmulator;
+    use pci_core::msi::MsiConnection;
+    use std::future::Future;
+    use std::future::poll_fn;
+
+    #[derive(InspectMut)]
+    struct IdleDevice;
+
+    impl VirtioDevice for IdleDevice {
+        fn traits(&self) -> DeviceTraits {
+            DeviceTraits::default()
+        }
+
+        async fn write_registers_u32(&mut self, _: u16, _: u32) {}
+
+        async fn start_queue(
+            &mut self,
+            _: u16,
+            _: QueueResources,
+            _: &VirtioDeviceFeatures,
+            _: Option<QueueState>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn stop_queue(&mut self, _: u16) -> Option<QueueState> {
+            None
+        }
+    }
+
+    #[async_test]
+    async fn stop_drains_software_interrupt_before_acknowledging(driver: DefaultDriver) {
+        use vmcore::save_restore::ProtobufSaveRestore;
+
+        for vector in [Some(0), None] {
+            let conn = MsiConnection::new();
+            let (msix, mut cap) = MsixEmulator::new(2, 1, &conn.target());
+            let source = msix.new_interrupt(&driver).unwrap();
+            assert!(source.set_vector(vector));
+            let interrupt = source.interrupt();
+            let (event, proxy) = interrupt.event_or_proxy(&driver).unwrap();
+            assert!(proxy.is_none());
+
+            let (sender, receiver) = mesh::channel();
+            let mut stopped = sender.call(DeviceCommand::Stop, ());
+            let interrupts = [source];
+            let mut commands = std::pin::pin!(run_device_commands(
+                Box::new(IdleDevice),
+                receiver,
+                Default::default(),
+                VirtioDeviceControl::new(),
+                &interrupts
+            ));
+            event.signal();
+            poll_fn(|cx| {
+                assert!(commands.as_mut().poll(cx).is_pending());
+                Pin::new(&mut stopped).poll(cx)
+            })
+            .await
+            .unwrap();
+
+            let saved = cap.save().unwrap();
+            let (restored, mut restored_cap) = MsixEmulator::new(2, 1, &conn.target());
+            restored_cap.restore(saved).unwrap();
+            assert_eq!(restored.read_u32(16), u32::from(vector.is_some()));
+            assert!(!event.try_wait());
+        }
+    }
+
+    #[async_test]
+    async fn disable_finishes_pending_interrupt_mapping_before_acknowledging(
+        driver: DefaultDriver,
+    ) {
+        let conn = MsiConnection::new();
+        let (msix, _cap) = MsixEmulator::new(2, 1, &conn.target());
+        let source = msix.new_interrupt(&driver).unwrap();
+        assert!(source.set_vector(Some(0)));
+        let interrupt = source.interrupt();
+        let event = interrupt.event().unwrap();
+        poll_fn(|cx| {
+            assert!(source.poll_event(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        event.signal();
+        assert!(source.set_vector(None));
+        assert!(source.mapping_pending());
+
+        let (sender, receiver) = mesh::channel();
+        let mut disabled = sender.call(DeviceCommand::Disable, ());
+        let interrupts = [source.clone()];
+        let mut commands = std::pin::pin!(run_device_commands(
+            Box::new(IdleDevice),
+            receiver,
+            Default::default(),
+            VirtioDeviceControl::new(),
+            &interrupts
+        ));
+        poll_fn(|cx| {
+            assert!(commands.as_mut().poll(cx).is_pending());
+            Pin::new(&mut disabled).poll(cx)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(msix.read_u32(16), 1);
+        assert!(!source.mapping_pending());
+        assert!(!event.try_wait());
+    }
+
+    #[async_test]
+    async fn software_interrupt_while_mapping_waits_for_status(driver: DefaultDriver) {
+        let conn = MsiConnection::new();
+        let (msix, _cap) = MsixEmulator::new(2, 1, &conn.target());
+        let source = msix.new_interrupt(&driver).unwrap();
+        assert!(source.set_vector(Some(0)));
+        let interrupt = source.interrupt();
+        let (event, proxy) = interrupt.event_or_proxy(&driver).unwrap();
+        assert!(proxy.is_none());
+
+        let (sender, receiver) = mesh::channel();
+        let (status, status_token) = defer_write();
+        let (deferred, mut token) = defer_write();
+        sender.send(DeviceCommand::MapInterrupt {
+            interrupt: source.clone(),
+            status: Some(status_token),
+            deferred,
+        });
+        let mut task = std::pin::pin!(run_device_task(
+            Box::new(IdleDevice),
+            receiver,
+            Default::default(),
+            VirtioDeviceControl::new(),
+            vec![source]
+        ));
+        let mut timer = pal_async::timer::PolledTimer::new(&driver);
+        let mut timeout = std::pin::pin!(timer.sleep(std::time::Duration::from_secs(5)));
+        event.signal();
+        poll_fn(|cx| {
+            assert!(
+                timeout.as_mut().poll(cx).is_pending(),
+                "software interrupt stalled"
+            );
+            assert!(task.as_mut().poll(cx).is_pending());
+            assert!(token.poll_write(cx).is_pending());
+            if msix.read_u32(16) == 1 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+
+        status.complete();
+        poll_fn(|cx| {
+            assert!(task.as_mut().poll(cx).is_pending());
+            token.poll_write(cx)
+        })
+        .await
+        .unwrap();
+    }
 }

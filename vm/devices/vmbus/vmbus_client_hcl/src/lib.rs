@@ -22,6 +22,7 @@ use pal_async::timer::Instant;
 use pal_async::timer::PolledTimer;
 use std::io;
 use std::io::IoSliceMut;
+use std::io::Read as _;
 use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -138,7 +139,7 @@ impl AsyncRecv for HclMessageSource {
     fn poll_recv(
         &mut self,
         cx: &mut std::task::Context<'_>,
-        mut bufs: &mut [IoSliceMut<'_>],
+        bufs: &mut [IoSliceMut<'_>],
     ) -> Poll<io::Result<usize>> {
         let mut msg = HvMessage::default();
         let size = ready!(Pin::new(&mut self.pipe).poll_read(cx, msg.as_mut_bytes()))?;
@@ -147,17 +148,7 @@ impl AsyncRecv for HclMessageSource {
         }
 
         assert!(size >= size_of::<HvMessageHeader>());
-        let mut remaining = msg.payload();
-        let mut total_size = 0;
-        while !remaining.is_empty() && !bufs.is_empty() {
-            let size = bufs[0].len().min(remaining.len());
-            bufs[0][..size].copy_from_slice(&remaining[..size]);
-            remaining = &remaining[size..];
-            bufs = &mut bufs[1..];
-            total_size += size;
-        }
-
-        Ok(total_size).into()
+        msg.payload().read_vectored(bufs).into()
     }
 }
 

@@ -69,6 +69,15 @@ pub struct SlitInfo {
     pub distances: Vec<(u32, u32, u8)>,
 }
 
+impl From<&acpi::slit::Slit> for SlitInfo {
+    fn from(slit: &acpi::slit::Slit) -> Self {
+        Self {
+            num_nodes: slit.num_nodes(),
+            distances: slit.distances().collect(),
+        }
+    }
+}
+
 /// A PCI generic initiator to expose in the SRAT.
 ///
 /// Associates a passthrough PCI device with a (typically CPU-less) NUMA node
@@ -281,20 +290,20 @@ pub struct BuiltPcieAcpiTables {
 pub fn build_pcie_acpi_tables(
     pcie_host_bridges: &[PcieHostBridge],
 ) -> Result<BuiltPcieAcpiTables, PcieAcpiBuildError> {
-    build_pcie_acpi_tables_with_hotplug(pcie_host_bridges, None)
+    build_pcie_acpi_tables_with_hotplug(pcie_host_bridges, &[])
 }
 
-/// Build PCIe SSDT/CEDT payloads with an optional ACPI hotplug slot.
+/// Build PCIe SSDT/CEDT payloads with ACPI hotplug slots.
 pub fn build_pcie_acpi_tables_with_hotplug(
     pcie_host_bridges: &[PcieHostBridge],
-    slot: Option<PcieHotplugSlot>,
+    slots: &[PcieHotplugSlot],
 ) -> Result<BuiltPcieAcpiTables, PcieAcpiBuildError> {
     let mut ssdt = Ssdt::new();
     let mut cedt = Cedt::new();
     let mut has_cedt_entries = false;
 
     for bridge in pcie_host_bridges {
-        ssdt.add_pcie_with_hotplug_slot(
+        ssdt.add_pcie_with_hotplug_slots(
             acpi::ssdt::PcieHostBridgeEntry {
                 index: bridge.index,
                 segment: bridge.segment,
@@ -307,7 +316,7 @@ pub fn build_pcie_acpi_tables_with_hotplug(
                 vnode: bridge.vnode,
                 preserve_boot_config: bridge.preserve_boot_config,
             },
-            slot.filter(|slot| slot.bridge_index == bridge.index),
+            slots,
         );
 
         if let Some(cxl) = &bridge.cxl {
@@ -508,6 +517,17 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 )
                 .as_bytes(),
             );
+        }
+        for range in self.mem_layout.hotplug_ram() {
+            let mut affinity = acpi_spec::srat::SratMemory::new(
+                range.range.start(),
+                range.range.len(),
+                range.vnode,
+            );
+            affinity.flags = (acpi_spec::srat::SratMemoryFlags::ENABLED.0
+                | acpi_spec::srat::SratMemoryFlags::HOT_PLUGGABLE.0)
+                .into();
+            srat_extra.extend_from_slice(affinity.as_bytes());
         }
         for gi in self.generic_initiators {
             srat_extra.extend_from_slice(
@@ -1186,14 +1206,14 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
     where
         F: FnOnce(&mut dsdt::Dsdt),
     {
-        self.build_acpi_tables_with_pcie_hotplug(gpa, None, add_devices_to_dsdt)
+        self.build_acpi_tables_with_pcie_hotplug(gpa, &[], add_devices_to_dsdt)
     }
 
-    /// Builds ACPI tables with an optional ACPI managed PCIe slot.
+    /// Builds ACPI tables with ACPI managed PCIe slots.
     pub fn build_acpi_tables_with_pcie_hotplug<F>(
         &self,
         gpa: u64,
-        slot: Option<PcieHotplugSlot>,
+        slots: &[PcieHotplugSlot],
         add_devices_to_dsdt: F,
     ) -> BuiltAcpiTables
     where
@@ -1230,14 +1250,14 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             dsdt_data.add_object(&proc);
         }
 
-        self.build_acpi_tables_inner(gpa, &dsdt_data.to_bytes(), slot)
+        self.build_acpi_tables_inner(gpa, &dsdt_data.to_bytes(), slots)
     }
 
     fn build_acpi_tables_inner(
         &self,
         gpa: u64,
         dsdt: &[u8],
-        slot: Option<PcieHotplugSlot>,
+        slots: &[PcieHotplugSlot],
     ) -> BuiltAcpiTables {
         let mut b = acpi::builder::Builder::new(gpa + 0x1000, OEM_INFO);
 
@@ -1389,7 +1409,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 self.with_iort(|t| b.append(t));
             }
 
-            let pcie_tables = build_pcie_acpi_tables_with_hotplug(self.pcie_host_bridges, slot)
+            let pcie_tables = build_pcie_acpi_tables_with_hotplug(self.pcie_host_bridges, slots)
                 .expect("PCIe ACPI table build should not fail");
             b.append_raw(&pcie_tables.ssdt);
             if let Some(cedt) = pcie_tables.cedt {
@@ -1520,13 +1540,157 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use acpi::slit::Slit;
     use acpi_spec::madt::MadtParser;
     use acpi_spec::mcfg::parse_mcfg;
     use test_with_tracing::test;
     use virt::VpIndex;
     use virt::VpInfo;
+    use vm_topology::memory::MemoryRangeWithNode;
     use vm_topology::processor::TopologyBuilder;
     use vm_topology::processor::x86::X86VpInfo;
+    use zerocopy::FromBytes;
+
+    const LIMIT: usize = 20 * 4096;
+
+    fn fixture(count: u64, matrix: &[u8]) -> Vec<u8> {
+        let header = acpi_spec::slit::SlitHeader::new(count);
+        acpi::builder::Table::new_dyn(acpi_spec::slit::SLIT_REVISION, None, &header, &[matrix])
+            .to_vec(&acpi::builder::OemInfo {
+                oem_id: *b"HOST  ",
+                oem_tableid: [0; 8],
+                oem_revision: 0,
+                creator_id: [0; 4],
+                creator_revision: 0,
+            })
+    }
+
+    fn new_memory(vnode: u32) -> MemoryLayout {
+        MemoryLayout::new_from_ranges(
+            &[MemoryRangeWithNode {
+                range: MemoryRange::new(0..4096),
+                vnode,
+            }],
+            &[],
+        )
+        .unwrap()
+    }
+
+    fn builder<'a>(
+        info: Option<&'a SlitInfo>,
+        topology: &'a ProcessorTopology<X86Topology>,
+        memory: &'a MemoryLayout,
+        pcie: &'a Vec<PcieHostBridge>,
+        initiators: &'a [GenericInitiator],
+    ) -> AcpiTablesBuilder<'a, X86Topology> {
+        AcpiTablesBuilder {
+            processor_topology: topology,
+            mem_layout: memory,
+            cache_topology: None,
+            pcie_host_bridges: pcie,
+            slit_info: info,
+            generic_initiators: initiators,
+            arch: AcpiArchConfig::X86 {
+                with_ioapic: false,
+                with_pic: false,
+                with_pit: false,
+                with_psp: false,
+                pm_base: 0,
+                acpi_irq: 0,
+                iommu: None,
+            },
+        }
+    }
+
+    fn build(info: &SlitInfo) -> Vec<u8> {
+        let topology = TopologyBuilder::new_x86().build(1).unwrap();
+        let memory = new_memory(0);
+        builder(Some(info), &topology, &memory, &vec![], &[])
+            .build_slit()
+            .unwrap()
+    }
+
+    fn assert_wire(table: &[u8], count: u64, matrix: &[u8]) {
+        let (header, body) = acpi_spec::Header::read_from_prefix(table).unwrap();
+        let (slit, distances) = acpi_spec::slit::SlitHeader::read_from_prefix(body).unwrap();
+        assert_eq!(header.signature, *b"SLIT");
+        assert_eq!(header.length.get() as usize, table.len());
+        assert_eq!(header.revision, 1);
+        assert_eq!(header.oem_id, *b"HVLITE");
+        assert_eq!(header.oem_tableid, *b"HVLITETB");
+        assert_eq!(header.creator_id.get().to_le_bytes(), *b"MSHV");
+        assert_eq!(slit.number_of_system_localities.get(), count);
+        assert_eq!(distances, matrix);
+        assert_eq!(table.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)), 0);
+    }
+
+    #[test]
+    fn fixture_parse_build_parse() {
+        for (count, matrix, overrides) in [
+            (1, vec![10], vec![]),
+            (2, vec![10, 20, 20, 10], vec![]),
+            (2, vec![10, 17, 29, 10], vec![(0, 1, 17), (1, 0, 29)]),
+            (2, vec![10, 10, 255, 10], vec![(0, 1, 10), (1, 0, 255)]),
+        ] {
+            let input = fixture(count, &matrix);
+            let parsed = Slit::parse(&input, LIMIT).unwrap();
+            let info = SlitInfo::from(&parsed);
+            assert_eq!(info.num_nodes, count as usize);
+            assert_eq!(info.distances, overrides);
+            let output = build(&info);
+            assert_wire(&output, count, &matrix);
+            let parsed = Slit::parse(&output, LIMIT).unwrap();
+            assert_eq!(parsed.distances().collect::<Vec<_>>(), overrides);
+        }
+    }
+
+    #[test]
+    fn generate_parse_generate() {
+        for (info, matrix) in [
+            (
+                SlitInfo {
+                    num_nodes: 1,
+                    distances: vec![],
+                },
+                vec![10],
+            ),
+            (
+                SlitInfo {
+                    num_nodes: 2,
+                    distances: vec![],
+                },
+                vec![10, 20, 20, 10],
+            ),
+            (
+                SlitInfo {
+                    num_nodes: 2,
+                    distances: vec![(0, 1, 17), (1, 0, 29)],
+                },
+                vec![10, 17, 29, 10],
+            ),
+            (
+                SlitInfo {
+                    num_nodes: 2,
+                    distances: vec![(0, 1, 10), (1, 0, 255)],
+                },
+                vec![10, 10, 255, 10],
+            ),
+        ] {
+            let output = build(&info);
+            assert_wire(&output, info.num_nodes as u64, &matrix);
+            let parsed = Slit::parse(&output, LIMIT).unwrap();
+            assert_eq!(build(&SlitInfo::from(&parsed)), output);
+        }
+    }
+
+    #[test]
+    fn absent_slit_info_builds_no_table() {
+        let topology = TopologyBuilder::new_x86().build(1).unwrap();
+        let memory = new_memory(0);
+        let pcie = vec![];
+        let b = builder(None, &topology, &memory, &pcie, &[]);
+        assert_eq!(b.build_slit(), None);
+    }
 
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
@@ -1564,6 +1728,54 @@ mod test {
                 iommu: None,
             },
         }
+    }
+
+    #[test]
+    fn srat_dynamic_only_node_has_hotplug_affinity_not_boot_ram() {
+        let boot = new_mem();
+        let topology = TopologyBuilder::new_x86().build(2).unwrap();
+        let bridges = vec![];
+        let memory = MemoryLayout::new_from_resolved_ranges(
+            boot.ram().to_vec(),
+            vec![MemoryRangeWithNode {
+                range: MemoryRange::new(2 * TB..2 * TB + GB),
+                vnode: 7,
+            }],
+            boot.mmio().to_vec(),
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let srat = new_builder(&memory, &topology, &bridges).build_srat();
+        let mut found = false;
+        acpi_spec::srat::parse_srat(
+            &srat,
+            |_| {},
+            |range| {
+                if u32::from(range.proximity_domain) == 7 {
+                    assert_eq!(
+                        u32::from(range.flags),
+                        acpi_spec::srat::SratMemoryFlags::ENABLED.0
+                            | acpi_spec::srat::SratMemoryFlags::HOT_PLUGGABLE.0
+                    );
+                    assert_eq!(
+                        (u64::from(u32::from(range.high_address)) << 32)
+                            | u64::from(u32::from(range.low_address)),
+                        2 * TB
+                    );
+                    found = true;
+                } else {
+                    assert_eq!(
+                        u32::from(range.flags),
+                        acpi_spec::srat::SratMemoryFlags::ENABLED.0
+                    );
+                }
+            },
+        )
+        .unwrap();
+        assert!(found);
+        assert_eq!(memory.ram(), boot.ram());
     }
 
     #[test]

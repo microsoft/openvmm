@@ -6,28 +6,21 @@ use crate::gdb::targets::VmTarget;
 use gdbstub::target;
 use gdbstub::target::TargetError;
 use gdbstub::target::TargetResult;
-
-/// Copy all bytes of `data` to `buf`.
-/// Return the size of data copied.
-fn copy_to_buf(data: &[u8], buf: &mut [u8]) -> usize {
-    let len = buf.len().min(data.len());
-    buf[..len].copy_from_slice(&data[..len]);
-    len
-}
+use std::io;
+use std::io::Read;
 
 /// Copy a range of `data` (start at `offset` with a size of `length`) to `buf`.
-/// Return the size of data copied. Returns 0 if `offset >= buf.len()`.
+/// Return the size of data copied. Returns 0 if `offset >= data.len()`.
 ///
 /// Mainly used by qXfer:_object_:read commands.
-fn copy_range_to_buf(data: &[u8], offset: u64, length: usize, buf: &mut [u8]) -> usize {
-    let offset = offset as usize;
-    if offset > data.len() {
-        return 0;
-    }
-
-    let start = offset;
-    let end = (offset + length).min(data.len());
-    copy_to_buf(&data[start..end], buf)
+fn copy_range_to_buf(data: &[u8], offset: u64, length: usize, buf: &mut [u8]) -> io::Result<usize> {
+    let Ok(offset) = usize::try_from(offset) else {
+        return Ok(0);
+    };
+    let Some(data) = data.get(offset..) else {
+        return Ok(0);
+    };
+    data.take(length as u64).read(buf)
 }
 
 impl target::ext::target_description_xml_override::TargetDescriptionXmlOverride
@@ -47,12 +40,7 @@ impl target::ext::target_description_xml_override::TargetDescriptionXmlOverride
             _ => return Err(TargetError::NonFatal),
         };
 
-        Ok(copy_range_to_buf(
-            xml.trim().as_bytes(),
-            offset,
-            length,
-            buf,
-        ))
+        copy_range_to_buf(xml.trim().as_bytes(), offset, length, buf).map_err(TargetError::Io)
     }
 }
 
@@ -60,3 +48,39 @@ impl target::ext::target_description_xml_override::TargetDescriptionXmlOverride
 const TARGET_XML: &str = r#"
 <?xml version="1.0"?><!DOCTYPE target SYSTEM "gdb-target.dtd"><target><architecture>i386:x86-64</architecture><xi:include href="i386-64bit.xml"/></target>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::copy_range_to_buf;
+    use test_with_tracing::test;
+
+    #[test]
+    fn range_reads_clip_length_without_overflow() {
+        for (offset, length, expected) in [
+            (2, 3, b"cde".as_slice()),
+            (6, usize::MAX, b"gh".as_slice()),
+            (0, usize::MAX, b"abcde".as_slice()),
+            (2, 0, b"".as_slice()),
+        ] {
+            let mut buf = [0xcc; 5];
+            assert_eq!(
+                copy_range_to_buf(b"abcdefgh", offset, length, &mut buf).unwrap(),
+                expected.len()
+            );
+            assert_eq!(&buf[..expected.len()], expected);
+            assert!(buf[expected.len()..].iter().all(|&b| b == 0xcc));
+        }
+    }
+
+    #[test]
+    fn range_reads_past_end_return_no_data() {
+        for offset in [8, 9, u64::MAX] {
+            let mut buf = [0xcc; 4];
+            assert_eq!(
+                copy_range_to_buf(b"abcdefgh", offset, usize::MAX, &mut buf).unwrap(),
+                0
+            );
+            assert_eq!(buf, [0xcc; 4]);
+        }
+    }
+}

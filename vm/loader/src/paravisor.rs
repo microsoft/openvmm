@@ -929,20 +929,12 @@ where
         config_region_page_base + PARAVISOR_MEASURED_VTL2_CONFIG_ACCEPTED_MEMORY_PAGE_INDEX;
 
     importer.set_imported_regions_config_page(imported_region_base);
-
-    // Also announce the per-page expected-hashes region. The IGVM file
-    // loader populates it in finalize alongside the imported-regions page
-    // (both regions are derived from the same set of shared pages). See
-    // `openhcl_boot::verify_imported_regions_hash` diagnostic changes.
-    let expected_page_hashes_base =
-        config_region_page_base + PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_HASHES_PAGE_INDEX;
-    importer.set_expected_page_hashes_config_page(expected_page_hashes_base);
     Ok(())
 }
 
 /// Create a hypervisor SNP CPUID page with the default values.
 fn create_snp_cpuid_page() -> HV_PSP_CPUID_PAGE {
-    let mut cpuid_page = HV_PSP_CPUID_PAGE::default();
+    let mut cpuid_page = HV_PSP_CPUID_PAGE::new_zeroed();
 
     // TODO SNP: The list used here is based earlier Microsoft projects.
     // 1. ExtendedStateEnumeration should be part of BootPageAcceptance::CpuidExtendedStatePage,
@@ -1506,12 +1498,6 @@ where
         config_region_page_base + PARAVISOR_MEASURED_VTL2_CONFIG_ACCEPTED_MEMORY_PAGE_INDEX;
 
     importer.set_imported_regions_config_page(imported_region_base);
-
-    // Also announce the per-page expected-hashes region (see comments in
-    // the x86 sibling above).
-    let expected_page_hashes_base =
-        config_region_page_base + PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_HASHES_PAGE_INDEX;
-    importer.set_expected_page_hashes_config_page(expected_page_hashes_base);
 
     Ok(())
 }

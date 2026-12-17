@@ -401,7 +401,7 @@ fn import_snp_guest_pages(
             &[],
         )
         .map_err(Error::Importer)?;
-    let mut cpuid_page = crate::cpuid::HV_PSP_CPUID_PAGE::default();
+    let mut cpuid_page = crate::cpuid::HV_PSP_CPUID_PAGE::new_zeroed();
     // TODO: Decide whether the paravisor leaf list is correct for enlightened
     // direct-boot Linux SNP guests. It currently provides the extended-state
     // subleaves Linux needs.

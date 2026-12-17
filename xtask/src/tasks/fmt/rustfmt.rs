@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+mod imports;
+
 use super::FmtPass;
 use crate::fs_helpers::git_diffed;
 use crate::shell::XtaskShell;
@@ -54,11 +56,25 @@ impl FmtPass for Rustfmt {
 
         let packages = workspace_packages(&sh)?;
 
+        // Split imports before invoking rustfmt so it can sort the new
+        // statements in the same `xtask fmt --fix` run.
+        let mut failed = false;
         let groups = if only_diffed {
             let mut files = git_diffed(ctx.in_git_hook)?;
             files.retain(|f| f.extension().unwrap_or_default() == "rs");
+            for file in &files {
+                failed |= imports::check(file, fix)?;
+            }
             group_diffed(&packages, files)
         } else {
+            for entry in ignore::Walk::new(&ctx.root) {
+                let entry = entry?;
+                if entry.file_type().is_some_and(|ty| ty.is_file())
+                    && entry.path().extension().is_some_and(|ext| ext == "rs")
+                {
+                    failed |= imports::check(entry.path(), fix)?;
+                }
+            }
             // Deliberately avoid `cargo fmt`: it spawns a single `rustfmt` with
             // every crate root in the workspace on the command line, which
             // overflows the Windows command line length limit and leaves all
@@ -66,7 +82,8 @@ impl FmtPass for Rustfmt {
             group_roots(&packages)
         };
 
-        if run_rustfmt(rust_toolchain.as_deref(), fmt_check, &groups)? {
+        failed |= run_rustfmt(rust_toolchain.as_deref(), fmt_check, &groups)?;
+        if failed {
             anyhow::bail!("found formatting issues");
         }
 

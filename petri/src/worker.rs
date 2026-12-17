@@ -9,9 +9,11 @@ use mesh::rpc::RpcSend;
 use mesh_worker::WorkerHandle;
 use mesh_worker::WorkerHost;
 use openvmm_defs::config::Config;
+use openvmm_defs::rpc::PcieRemovalMode;
 use openvmm_defs::rpc::PulseSaveRestoreError;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
+use openvmm_defs::worker::RestoreParameters;
 use openvmm_defs::worker::VM_WORKER;
 use openvmm_defs::worker::VmWorkerParameters;
 use vmm_core_defs::HaltReason;
@@ -26,7 +28,7 @@ impl Worker {
         host: &WorkerHost,
         cfg: Config,
         shared_memory: Option<openvmm_defs::worker::SharedMemoryFd>,
-        saved_state: Option<mesh::payload::message::ProtobufMessage>,
+        restore: Option<RestoreParameters>,
     ) -> anyhow::Result<(Self, mesh::Receiver<HaltReason>)> {
         let (vm_rpc, rpc_recv) = mesh::channel();
         let (notify_send, notify_recv) = mesh::channel();
@@ -34,7 +36,7 @@ impl Worker {
         let params = VmWorkerParameters {
             hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
             cfg,
-            saved_state,
+            restore,
             guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
@@ -66,6 +68,19 @@ impl Worker {
     pub(crate) async fn reset(&self) -> anyhow::Result<()> {
         self.rpc.call(VmRpc::Reset, ()).await??;
         Ok(())
+    }
+
+    pub(crate) async fn resize_ram(&self, node: u32, memory_bytes: u64) -> anyhow::Result<()> {
+        self.rpc
+            .call_failable(VmRpc::ResizeRam, (node, memory_bytes))
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn query_memory(
+        &self,
+    ) -> anyhow::Result<Vec<openvmm_defs::rpc::NodeMemoryState>> {
+        Ok(self.rpc.call_failable(VmRpc::QueryMemory, ()).await?)
     }
 
     pub(crate) async fn dump_state(&self, path: &std::path::Path) -> anyhow::Result<()> {
@@ -138,7 +153,10 @@ impl Worker {
 
     pub(crate) async fn remove_pcie_device(&self, port_name: String) -> anyhow::Result<()> {
         self.rpc
-            .call_failable(VmRpc::RemovePcieDevice, port_name)
+            .call_failable(
+                VmRpc::RemovePcieDevice,
+                (port_name, PcieRemovalMode::Legacy),
+            )
             .await?;
         Ok(())
     }
@@ -148,8 +166,23 @@ impl Worker {
         port_name: String,
         timeout: std::time::Duration,
     ) -> anyhow::Result<()> {
+        let response = self.rpc.call_failable(
+            VmRpc::RemovePcieDevice,
+            (port_name, PcieRemovalMode::Orderly),
+        );
+        mesh::CancelContext::new()
+            .with_timeout(timeout)
+            .until_cancelled(response)
+            .await??;
+        Ok(())
+    }
+
+    pub(crate) async fn force_remove_pcie_device(&self, port_name: String) -> anyhow::Result<()> {
         self.rpc
-            .call_failable(VmRpc::EjectPcieDevice, (port_name, timeout))
+            .call_failable(
+                VmRpc::RemovePcieDevice,
+                (port_name, PcieRemovalMode::Surprise),
+            )
             .await?;
         Ok(())
     }
@@ -176,6 +209,14 @@ impl Worker {
         let mut inspection = inspect::inspect(path, &self.handle);
         inspection.resolve().await;
         inspection.results()
+    }
+
+    pub(crate) async fn inspect_update(
+        &self,
+        path: &str,
+        value: &str,
+    ) -> anyhow::Result<inspect::Value> {
+        Ok(inspect::update(path, value, &self.handle).await?)
     }
 
     pub(crate) async fn shutdown(mut self) -> anyhow::Result<()> {

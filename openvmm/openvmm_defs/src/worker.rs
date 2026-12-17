@@ -12,18 +12,29 @@ use mesh_worker::WorkerId;
 use vm_resource::Resource;
 use vmm_core_defs::HaltReason;
 
-cfg_select! {
-    unix => {
-        /// File descriptor (Unix) or handle (Windows) for file-backed guest RAM.
-        pub type SharedMemoryFd = std::os::fd::OwnedFd;
-    }
-    windows => {
-        /// File descriptor (Unix) or handle (Windows) for file-backed guest RAM.
-        pub type SharedMemoryFd = std::os::windows::io::OwnedHandle;
-    }
-}
+/// File descriptor (Unix) or section handle (Windows) for file-backed guest RAM.
+pub type SharedMemoryFd = sparse_mmap::Mappable;
 
 pub const VM_WORKER: WorkerId<VmWorkerParameters> = WorkerId::new("VmWorker");
+
+/// Whether a VM restored from saved state is the VM that was saved, or a
+/// clone of it.
+#[derive(MeshPayload, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreKind {
+    /// The same VM that was saved, continuing where it left off.
+    SameVm,
+    /// A new copy of the saved VM.
+    Clone,
+}
+
+/// Parameters for restoring the VM from saved state.
+#[derive(MeshPayload)]
+pub struct RestoreParameters {
+    /// The saved state to restore.
+    pub saved_state: ProtobufMessage,
+    /// Whether the restored VM is the saved VM or a clone of it.
+    pub kind: RestoreKind,
+}
 
 /// How the VM worker sources guest RAM.
 #[derive(MeshPayload)]
@@ -47,8 +58,8 @@ pub struct VmWorkerParameters {
     pub hypervisor: Resource<HypervisorKind>,
     /// The initial configuration.
     pub cfg: Config,
-    /// The saved state.
-    pub saved_state: Option<ProtobufMessage>,
+    /// Restore the VM from saved state instead of booting it, if set.
+    pub restore: Option<RestoreParameters>,
     /// How guest RAM is sourced. When `None`, fresh memory is allocated
     /// according to `cfg`.
     pub guest_ram: Option<GuestRamSource>,

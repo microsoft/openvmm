@@ -30,6 +30,7 @@ use std::net::Shutdown;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -147,10 +148,12 @@ unsafe impl GuestMemoryAccess for FaultMemory {
                 std::io::Error::other("injected read fault"),
             ));
         }
-        // SAFETY: The caller supplies a valid destination for this copy.
-        let dest = unsafe { std::slice::from_raw_parts_mut(dest, len) };
+        // SAFETY: The caller guarantees that `dest[..len]` is valid for writes.
+        // It may be aliased, so view it as atomics, which have the same layout
+        // as `u8` and permit shared mutation.
+        let dest = unsafe { std::slice::from_raw_parts(dest.cast::<AtomicU8>(), len) };
         self.memory
-            .read_at(address, dest)
+            .read_to_atomic(address, dest)
             .map_err(|err| GuestMemoryBackingError::other(address, err))
     }
 
@@ -166,10 +169,12 @@ unsafe impl GuestMemoryAccess for FaultMemory {
                 std::io::Error::other("injected write fault"),
             ));
         }
-        // SAFETY: The caller supplies a valid source for this copy.
-        let src = unsafe { std::slice::from_raw_parts(src, len) };
+        // SAFETY: The caller guarantees that `src[..len]` is valid for reads. It
+        // may be aliased, so view it as atomics, which have the same layout as
+        // `u8` and permit shared mutation.
+        let src = unsafe { std::slice::from_raw_parts(src.cast::<AtomicU8>(), len) };
         self.memory
-            .write_at(address, src)
+            .write_from_atomic(address, src)
             .map_err(|err| GuestMemoryBackingError::other(address, err))
     }
 
@@ -1061,10 +1066,9 @@ async fn config_returns_guest_cid(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
     let mut harness = TestHarness::new(&driver, tmp_dir);
 
-    let lo = harness.device.read_registers_u32(0).await;
-    let hi = harness.device.read_registers_u32(4).await;
-    let cid = lo as u64 | ((hi as u64) << 32);
-    assert_eq!(cid, GUEST_CID);
+    let mut bytes = [0xff; 8];
+    harness.device.read_config(0, &mut bytes).await;
+    assert_eq!(u64::from_le_bytes(bytes), GUEST_CID);
 }
 
 #[async_test]

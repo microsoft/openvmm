@@ -16,7 +16,6 @@ use crate::arch::x86_64::get_hv_vp_register;
 use crate::arch::x86_64::hypercall;
 use crate::arch::x86_64::log;
 use arrayvec::ArrayVec;
-use core::fmt::Display;
 use core::fmt::Write;
 use core::hint::spin_loop;
 use core::mem::MaybeUninit;
@@ -165,44 +164,22 @@ static mut IDT: Idt = {
     [zero; IRQ as usize + 1]
 };
 
+#[derive(Debug, thiserror::Error)]
 enum InitError {
+    #[error("failed to provide required memory: {required:#x}, actual: {actual:#x}")]
     RequiredMemory { required: u64, actual: u64 },
-    GetVsmCodePageOffset(HvError),
-    GetVsmCapabilities(HvError),
+    #[error("failed to get vsm code page offset: {0}")]
+    GetVsmCodePageOffset(#[source] HvError),
+    #[error("failed to get vsm capabilities: {0}")]
+    GetVsmCapabilities(#[source] HvError),
 }
 
-impl Display for InitError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            InitError::RequiredMemory { required, actual } => {
-                write!(
-                    f,
-                    "failed to provide required memory: {:#x}, actual: {:#x}",
-                    required, actual
-                )
-            }
-            InitError::GetVsmCodePageOffset(err) => {
-                write!(f, "failed to get vsm code page offset: {err}")
-            }
-            InitError::GetVsmCapabilities(err) => {
-                write!(f, "failed to get vsm capabilities: {err}")
-            }
-        }
-    }
-}
-
+#[derive(Debug, thiserror::Error)]
 enum InitVpError {
-    EnableVtl2(HvError),
-    StartVp(HvError),
-}
-
-impl Display for InitVpError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            InitVpError::EnableVtl2(err) => write!(f, "failed to enable vtl2: {err}"),
-            InitVpError::StartVp(err) => write!(f, "failed to start vp: {err}"),
-        }
-    }
+    #[error("failed to enable vtl2: {0}")]
+    EnableVtl2(#[source] HvError),
+    #[error("failed to start vp: {0}")]
+    StartVp(#[source] HvError),
 }
 
 /// BSP entry point from the naked startup function. Called with BSS, stack, and page tables

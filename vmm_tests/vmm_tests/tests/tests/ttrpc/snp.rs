@@ -67,7 +67,9 @@ async fn virtio_blk_file<A>(
         virtio_device(vmservice::virtio_device::Kind::Blk(vmservice::VirtioBlk {
             backend: Some(vmservice::DiskBackend {
                 kind: Some(vmservice::disk_backend::Kind::File(vmservice::FileDisk {
-                    path: path.to_string_lossy().into(),
+                    source: Some(vmservice::file_disk::Source::Path(
+                        path.to_string_lossy().into(),
+                    )),
                     direct: false,
                     create_size_bytes: None,
                 })),
@@ -213,6 +215,7 @@ async fn virtio_blk_file<A>(
                 vmservice::Vm::RemovePcieDevice,
                 vmservice::RemovePcieDeviceRequest {
                     port_name: "hotblk".into(),
+                    ..Default::default()
                 },
             )
             .await

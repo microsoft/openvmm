@@ -437,6 +437,7 @@ impl MshvProtoPartition<'_> {
                 self.config.isolation.isolation_type(),
                 true,
             ),
+            clock_frequencies: None,
             xsave: XsaveCapabilities {
                 features: xsave_states,
                 supervisor_features: 0,
@@ -591,6 +592,16 @@ impl ProtoPartition for MshvProtoPartition<'_> {
                     self.caps_from_properties()?
                 }
             };
+            caps.clock_frequencies = Some(virt::x86::ClockFrequencies {
+                tsc_hz: self
+                    .vmfd
+                    .get_partition_property(HvPartitionPropertyCode::ProcessorClockFrequency.0)
+                    .map_err(|err| ErrorInner::GetPartitionProperty(err.into()))?,
+                apic_hz: self
+                    .vmfd
+                    .get_partition_property(HvPartitionPropertyCode::ApicFrequency.0)
+                    .map_err(|err| ErrorInner::GetPartitionProperty(err.into()))?,
+            });
             caps.hv1 = self.config.hv_config.is_some();
             caps.hv1_reference_tsc_page = hv1_reference_tsc_page_supported(
                 caps.hv1,
@@ -1317,11 +1328,12 @@ impl EmulatorSupport for MshvEmulationState<'_> {
     }
 
     fn is_gpa_mapped(&self, gpa: u64, _write: bool) -> bool {
-        self.partition
-            .mem_layout
-            .ram()
-            .iter()
-            .any(|r| r.range.contains_addr(gpa))
+        use vm_topology::memory::AddressType;
+
+        matches!(
+            self.partition.mem_layout.probe_address(gpa),
+            Some(AddressType::Ram | AddressType::HotplugRam)
+        )
     }
 
     fn lapic_base_address(&self) -> Option<u64> {

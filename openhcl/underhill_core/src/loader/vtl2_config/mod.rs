@@ -9,14 +9,14 @@
 //! expected to be already validated by the bootloader.
 
 use crate::nvme_manager::save_restore_helpers::VPInterruptState;
+use acpi::slit::Slit;
 use anyhow::Context;
 use bootloader_fdt_parser::IsolationType;
 use bootloader_fdt_parser::ParsedBootDtInfo;
 use cvm_tracing::CVM_ALLOWED;
 use hvdef::HV_PAGE_SIZE;
 use inspect::Inspect;
-use loader_defs::paravisor::PARAVISOR_CONFIG_PPTT_PAGE_INDEX;
-use loader_defs::paravisor::PARAVISOR_CONFIG_SLIT_PAGE_INDEX;
+use loader_defs::paravisor;
 use loader_defs::paravisor::PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_INDEX;
 use loader_defs::paravisor::PARAVISOR_RESERVED_VTL2_SNP_CPUID_PAGE_INDEX;
 use loader_defs::paravisor::PARAVISOR_RESERVED_VTL2_SNP_CPUID_SIZE_PAGES;
@@ -28,16 +28,53 @@ use memory_range::MemoryRange;
 use sparse_mmap::SparseMapping;
 use string_page_buf::StringBuffer;
 use vm_topology::memory::MemoryRangeWithNode;
+use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
+
+/// Only non-isolated VMs retain the original IGVM table for UEFI passthrough.
+#[derive(Debug)]
+pub(super) enum SlitParameter {
+    Parsed(Slit),
+    Passthrough(Vec<u8>),
+}
+
+impl Inspect for SlitParameter {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let mut response = req.respond();
+        let parsed;
+        let slit = match self {
+            Self::Parsed(slit) => slit,
+            Self::Passthrough(bytes) => {
+                response.field("host_igvm_parameter", bytes);
+                parsed = match Slit::parse(bytes, bytes.len()) {
+                    Ok(slit) => slit,
+                    Err(err) => {
+                        response.field("parse_error", err.to_string());
+                        return;
+                    }
+                };
+                &parsed
+            }
+        };
+        response
+            .field("num_nodes", slit.num_nodes())
+            .child("distance_overrides", |req| {
+                let mut resp = req.respond();
+                for (src, dst, distance) in slit.distances() {
+                    resp.field(&format!("{src}->{dst}"), distance);
+                }
+            });
+    }
+}
 
 /// Structure that holds parameters provided at runtime. Some are read from the
 /// guest address space, and others from openhcl_boot provided via devicetree.
 #[derive(Debug, Inspect)]
 pub struct RuntimeParameters {
     parsed_openhcl_boot: ParsedBootDtInfo,
-    slit: Option<Vec<u8>>,
+    slit: Option<SlitParameter>,
     pptt: Option<Vec<u8>>,
     cvm_cpuid_info: Option<Vec<u8>>,
     snp_secrets: Option<Vec<u8>>,
@@ -63,9 +100,9 @@ impl RuntimeParameters {
         &self.parsed_openhcl_boot.vtl2_memory
     }
 
-    /// The VM's ACPI SLIT table provided by the host.
-    pub fn slit(&self) -> Option<&[u8]> {
-        self.slit.as_deref()
+    /// The VM's parsed SLIT or original host table.
+    pub(super) fn slit(&self) -> Option<&SlitParameter> {
+        self.slit.as_ref()
     }
 
     /// The VM's ACPI PPTT table provided by the host.
@@ -108,6 +145,103 @@ struct Vtl2ParamsMap<'a> {
     mapping: SparseMapping,
     zero_on_drop: bool,
     ranges: &'a [MemoryRange],
+}
+
+#[derive(Debug, thiserror::Error)]
+enum AcpiParameterError {
+    #[error("ACPI parameter offset overflow")]
+    OffsetOverflow,
+    #[error("reading ACPI parameter failed")]
+    Read(#[source] anyhow::Error),
+    #[error("ACPI parameter header is truncated")]
+    TruncatedHeader,
+    #[error("ACPI parameter signature {actual:?} does not match {expected:?}")]
+    Signature { expected: [u8; 4], actual: [u8; 4] },
+    #[error("ACPI parameter length {length} is outside the permitted header..={limit} range")]
+    Length { length: usize, limit: usize },
+    #[error("ACPI parameter length changed while reading")]
+    ChangedLength,
+    #[error("ACPI parameter checksum is invalid")]
+    Checksum,
+}
+
+/// Checks an ACPI table's signature, exact length, and checksum, not its body.
+fn validate_parameter(
+    bytes: &[u8],
+    expected_signature: [u8; 4],
+    max_size: usize,
+) -> Result<(), AcpiParameterError> {
+    let (header, _) = acpi_spec::Header::read_from_prefix(bytes)
+        .map_err(|_| AcpiParameterError::TruncatedHeader)?;
+    if header.signature != expected_signature {
+        return Err(AcpiParameterError::Signature {
+            expected: expected_signature,
+            actual: header.signature,
+        });
+    }
+
+    let length = header.length.get() as usize;
+    if !(size_of::<acpi_spec::Header>()..=max_size).contains(&length) {
+        return Err(AcpiParameterError::Length {
+            length,
+            limit: max_size,
+        });
+    }
+    if length != bytes.len() {
+        return Err(AcpiParameterError::ChangedLength);
+    }
+
+    if bytes.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)) != 0 {
+        return Err(AcpiParameterError::Checksum);
+    }
+    Ok(())
+}
+
+/// Reads an ACPI table from the caller's offset within the size limit.
+/// Zero declared length means no table. Otherwise, checks the signature,
+/// declared length, and checksum of the table read into the buffer.
+fn read_acpi_parameter(
+    offset: usize,
+    max_size: usize,
+    expected_signature: [u8; 4],
+    read: &mut impl FnMut(usize, &mut [u8]) -> anyhow::Result<()>,
+) -> Result<Option<Vec<u8>>, AcpiParameterError> {
+    let mut header_bytes = [0; size_of::<acpi_spec::Header>()];
+    if max_size < header_bytes.len() {
+        return Err(AcpiParameterError::Length {
+            length: header_bytes.len(),
+            limit: max_size,
+        });
+    }
+    offset
+        .checked_add(max_size)
+        .ok_or(AcpiParameterError::OffsetOverflow)?;
+    read(offset, &mut header_bytes).map_err(AcpiParameterError::Read)?;
+    let header = acpi_spec::Header::read_from_bytes(&header_bytes)
+        .map_err(|_| AcpiParameterError::TruncatedHeader)?;
+
+    let length = header.length.get() as usize;
+    if length == 0 {
+        return Ok(None);
+    }
+    if header.signature != expected_signature {
+        return Err(AcpiParameterError::Signature {
+            expected: expected_signature,
+            actual: header.signature,
+        });
+    }
+    if !(header_bytes.len()..=max_size).contains(&length) {
+        return Err(AcpiParameterError::Length {
+            length,
+            limit: max_size,
+        });
+    }
+
+    let mut bytes = vec![0; length];
+    read(offset, &mut bytes).map_err(AcpiParameterError::Read)?;
+
+    validate_parameter(&bytes, expected_signature, max_size)?;
+    Ok(Some(bytes))
 }
 
 impl<'a> Vtl2ParamsMap<'a> {
@@ -171,7 +305,7 @@ impl<'a> Vtl2ParamsMap<'a> {
         Ok(self.mapping.read_at(offset, buf)?)
     }
 
-    fn read_plain<T: IntoBytes + zerocopy::FromBytes + Immutable + KnownLayout>(
+    fn read_plain<T: IntoBytes + FromBytes + Immutable + KnownLayout>(
         &self,
         offset: usize,
     ) -> anyhow::Result<T> {
@@ -282,6 +416,43 @@ pub fn write_persisted_info(
     Ok(())
 }
 
+/// Isolated VMs keep only validated SLIT data and never read the PPTT.
+fn read_acpi_parameters(
+    isolated: bool,
+    mapping: &Vtl2ParamsMap<'_>,
+) -> anyhow::Result<(Option<SlitParameter>, Option<Vec<u8>>)> {
+    let mut read = |offset, bytes: &mut [u8]| mapping.read_at(offset, bytes);
+    let slit = read_acpi_parameter(
+        (paravisor::PARAVISOR_CONFIG_SLIT_PAGE_INDEX * HV_PAGE_SIZE) as usize,
+        (paravisor::PARAVISOR_CONFIG_SLIT_SIZE_PAGES * HV_PAGE_SIZE) as usize,
+        *b"SLIT",
+        &mut read,
+    )
+    .context("reading IGVM SLIT")?
+    .map(|bytes| {
+        if isolated {
+            Slit::parse(&bytes, bytes.len()).map(SlitParameter::Parsed)
+        } else {
+            Ok(SlitParameter::Passthrough(bytes))
+        }
+    })
+    .transpose()
+    .context("parsing IGVM SLIT")?;
+
+    let pptt = if !isolated {
+        read_acpi_parameter(
+            (paravisor::PARAVISOR_CONFIG_PPTT_PAGE_INDEX * HV_PAGE_SIZE) as usize,
+            (paravisor::PARAVISOR_CONFIG_PPTT_SIZE_PAGES * HV_PAGE_SIZE) as usize,
+            *b"PPTT",
+            &mut read,
+        )
+        .context("reading IGVM PPTT")?
+    } else {
+        None
+    };
+    Ok((slit, pptt))
+}
+
 /// Reads the VTL 2 parameters from the config region and VTL2 reserved region.
 pub fn read_vtl2_params() -> anyhow::Result<(RuntimeParameters, MeasuredVtl2Info)> {
     let parsed_openhcl_boot = ParsedBootDtInfo::new().context("failed to parse openhcl_boot dt")?;
@@ -289,48 +460,8 @@ pub fn read_vtl2_params() -> anyhow::Result<(RuntimeParameters, MeasuredVtl2Info
     let mapping = Vtl2ParamsMap::new(&parsed_openhcl_boot.config_ranges, true)
         .context("failed to map igvm parameters")?;
 
-    // For the various ACPI tables, read the header to see how big the table
-    // is, then read the exact table.
-
-    let slit = {
-        let table_header: acpi_spec::Header = mapping
-            .read_plain((PARAVISOR_CONFIG_SLIT_PAGE_INDEX * HV_PAGE_SIZE) as usize)
-            .context("failed to read slit header")?;
-        tracing::trace!(?table_header, "Read SLIT ACPI header");
-
-        if table_header.length.get() == 0 {
-            None
-        } else {
-            let mut slit: Vec<u8> = vec![0; table_header.length.get() as usize];
-            mapping
-                .read_at(
-                    (PARAVISOR_CONFIG_SLIT_PAGE_INDEX * HV_PAGE_SIZE) as usize,
-                    slit.as_mut_slice(),
-                )
-                .context("failed to read slit")?;
-            Some(slit)
-        }
-    };
-
-    let pptt = {
-        let table_header: acpi_spec::Header = mapping
-            .read_plain((PARAVISOR_CONFIG_PPTT_PAGE_INDEX * HV_PAGE_SIZE) as usize)
-            .context("failed to read pptt header")?;
-        tracing::trace!(?table_header, "Read PPTT ACPI header");
-
-        if table_header.length.get() == 0 {
-            None
-        } else {
-            let mut pptt: Vec<u8> = vec![0; table_header.length.get() as usize];
-            mapping
-                .read_at(
-                    (PARAVISOR_CONFIG_PPTT_PAGE_INDEX * HV_PAGE_SIZE) as usize,
-                    pptt.as_mut_slice(),
-                )
-                .context("failed to read pptt")?;
-            Some(pptt)
-        }
-    };
+    let isolated = parsed_openhcl_boot.isolation != IsolationType::None;
+    let (slit, pptt) = read_acpi_parameters(isolated, &mapping)?;
 
     // Read SNP specific information from the reserved region.
     let (cvm_cpuid_info, snp_secrets) = {
@@ -450,5 +581,338 @@ mod inspect_helpers {
                 .iter()
                 .map(|region| (region, inspect::AsDebug(region))), // TODO ??
         )
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use test_with_tracing::test;
+    use zerocopy::FromZeros;
+
+    const HEADER_SIZE: usize = size_of::<acpi_spec::Header>();
+    pub(crate) const EMPTY_HEADER: [u8; HEADER_SIZE] = [0; HEADER_SIZE];
+
+    const SLIT_MAX_SIZE: usize =
+        (paravisor::PARAVISOR_CONFIG_SLIT_SIZE_PAGES * HV_PAGE_SIZE) as usize;
+
+    pub(crate) fn checksum(table: &mut [u8]) {
+        let (header, body) = acpi_spec::Header::mut_from_prefix(table).unwrap();
+        header.checksum = 0;
+        header.checksum = header
+            .as_bytes()
+            .iter()
+            .chain(body.iter())
+            .fold(0u8, |s, &b| s.wrapping_sub(b));
+    }
+
+    pub(crate) fn table(signature: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let header = acpi_spec::Header {
+            signature: *signature,
+            length: ((HEADER_SIZE + body.len()) as u32).into(),
+            revision: 1,
+            oem_id: *b"HOST  ",
+            oem_tableid: *b"HOSTIGVM",
+            ..acpi_spec::Header::new_zeroed()
+        };
+        let mut table = header.as_bytes().to_vec();
+        table.extend_from_slice(body);
+        checksum(&mut table);
+        table
+    }
+
+    pub(crate) fn slit_bytes() -> Vec<u8> {
+        let mut body = acpi_spec::slit::SlitHeader::new(2).as_bytes().to_vec();
+        body.extend_from_slice(&[10, 17, 29, 10]);
+        table(b"SLIT", &body)
+    }
+
+    /// Backs parameter reads with anonymous memory, leaving PPTT inaccessible
+    /// when no PPTT fixture is supplied.
+    fn acpi_mapping(slit: &[u8], pptt: Option<&[u8]>) -> anyhow::Result<Vtl2ParamsMap<'static>> {
+        let page_size = SparseMapping::page_size();
+        let slit_offset = (paravisor::PARAVISOR_CONFIG_SLIT_PAGE_INDEX * HV_PAGE_SIZE) as usize;
+        let pptt_offset = (paravisor::PARAVISOR_CONFIG_PPTT_PAGE_INDEX * HV_PAGE_SIZE) as usize;
+        let size = (pptt_offset
+            + (paravisor::PARAVISOR_CONFIG_PPTT_SIZE_PAGES * HV_PAGE_SIZE) as usize)
+            .next_multiple_of(page_size);
+        let mapping = SparseMapping::new(size)?;
+        if pptt.is_some() {
+            mapping.alloc(0, size)?;
+        } else {
+            let start = slit_offset / page_size * page_size;
+            let end = (slit_offset + slit.len().max(size_of::<acpi_spec::Header>()))
+                .next_multiple_of(page_size);
+            mapping.alloc(start, end - start)?;
+        }
+        mapping.write_at(slit_offset, slit)?;
+        if let Some(pptt) = pptt {
+            mapping.write_at(pptt_offset, pptt)?;
+        }
+        Ok(Vtl2ParamsMap {
+            mapping,
+            ranges: &[],
+            zero_on_drop: false,
+        })
+    }
+
+    pub(crate) fn runtime(
+        slit: &[u8],
+        pptt: &[u8],
+        isolated: bool,
+    ) -> anyhow::Result<RuntimeParameters> {
+        let mapping = acpi_mapping(slit, (!isolated).then_some(pptt))?;
+        let (slit, pptt) = read_acpi_parameters(isolated, &mapping)?;
+        Ok(RuntimeParameters {
+            parsed_openhcl_boot: ParsedBootDtInfo {
+                cpus: vec![],
+                vtl0_alias_map: None,
+                vtl2_memory: vec![],
+                partition_memory_map: vec![],
+                vtl0_mmio: vec![],
+                config_ranges: vec![],
+                vtl2_reserved_range: MemoryRange::EMPTY,
+                vtl2_persisted_header: MemoryRange::EMPTY,
+                vtl2_persisted_protobuf_region: MemoryRange::EMPTY,
+                accepted_ranges: vec![],
+                memory_allocation_mode: bootloader_fdt_parser::MemoryAllocationMode::Host,
+                isolation: if isolated {
+                    IsolationType::Vbs
+                } else {
+                    IsolationType::None
+                },
+                private_pool_ranges: vec![],
+                gic: None,
+            },
+            slit,
+            pptt,
+            cvm_cpuid_info: None,
+            snp_secrets: None,
+            bootshim_logs: vec![],
+            bootshim_log_dropped: 0,
+        })
+    }
+
+    /// Isolated parsing must not read PPTT, even when its backing is absent.
+    #[test]
+    fn isolated_parameters_skip_inaccessible_pptt() {
+        let mapping = acpi_mapping(&slit_bytes(), None).unwrap();
+        let pptt_offset = (paravisor::PARAVISOR_CONFIG_PPTT_PAGE_INDEX * HV_PAGE_SIZE) as usize;
+        let mut header = EMPTY_HEADER;
+        assert!(mapping.read_at(pptt_offset, &mut header).is_err());
+
+        let (slit, pptt) = read_acpi_parameters(true, &mapping).unwrap();
+        assert!(slit.is_some());
+        assert!(pptt.is_none());
+
+        let error = read_acpi_parameters(false, &mapping).unwrap_err();
+        assert_eq!(error.to_string(), "reading IGVM PPTT");
+        assert!(matches!(
+            error.downcast_ref::<AcpiParameterError>(),
+            Some(AcpiParameterError::Read(_))
+        ));
+    }
+
+    fn read_table(bytes: &[u8], signature: [u8; 4]) -> Result<Option<Vec<u8>>, AcpiParameterError> {
+        read_acpi_parameter(4096, SLIT_MAX_SIZE, signature, &mut |offset, output| {
+            assert_eq!(offset, 4096);
+            output.copy_from_slice(&bytes[..output.len()]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn signatures_and_changes_between_reads() {
+        assert!(matches!(
+            read_table(&table(b"PPTT", &[]), *b"SLIT"),
+            Err(AcpiParameterError::Signature { .. })
+        ));
+        assert!(matches!(
+            read_table(&slit_bytes(), *b"PPTT"),
+            Err(AcpiParameterError::Signature { .. })
+        ));
+        let valid = slit_bytes();
+        for change in 0..3 {
+            let mut calls = 0;
+            let result = read_acpi_parameter(0, SLIT_MAX_SIZE, *b"SLIT", &mut |_, output| {
+                calls += 1;
+                output.copy_from_slice(&valid[..output.len()]);
+                if calls == 2 {
+                    match change {
+                        0 => {
+                            output[..4].copy_from_slice(b"PPTT");
+                            checksum(output);
+                        }
+                        1 => output[4..8].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes()),
+                        _ => output[9] = output[9].wrapping_add(1),
+                    }
+                }
+                Ok(())
+            });
+            match change {
+                0 => assert!(matches!(result, Err(AcpiParameterError::Signature { .. }))),
+                1 => assert!(matches!(result, Err(AcpiParameterError::ChangedLength))),
+                _ => assert!(matches!(result, Err(AcpiParameterError::Checksum))),
+            }
+            assert_eq!(calls, 2);
+        }
+    }
+
+    #[test]
+    fn bounds_absence_and_read_failures() {
+        for length in [1, HEADER_SIZE - 1, SLIT_MAX_SIZE + 1] {
+            let mut bytes = table(b"SLIT", &[]);
+            bytes[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+            let mut calls = 0;
+            let result = read_acpi_parameter(0, SLIT_MAX_SIZE, *b"SLIT", &mut |_, output| {
+                calls += 1;
+                output.copy_from_slice(&bytes);
+                Ok(())
+            });
+            assert!(matches!(result, Err(AcpiParameterError::Length { .. })));
+            assert_eq!(calls, 1);
+        }
+        for length in [HEADER_SIZE, SLIT_MAX_SIZE] {
+            let bytes = table(b"SLIT", &vec![0; length - HEADER_SIZE]);
+            assert_eq!(read_table(&bytes, *b"SLIT").unwrap().unwrap(), bytes);
+        }
+        assert!(read_table(&EMPTY_HEADER, *b"SLIT").unwrap().is_none());
+        for fail_on in [1, 2] {
+            let bytes = slit_bytes();
+            let mut calls = 0;
+            let result = read_acpi_parameter(0, SLIT_MAX_SIZE, *b"SLIT", &mut |_, output| {
+                calls += 1;
+                anyhow::ensure!(calls != fail_on, "injected read failure");
+                output.copy_from_slice(&bytes[..output.len()]);
+                Ok(())
+            });
+            assert!(matches!(result, Err(AcpiParameterError::Read(_))));
+        }
+        assert!(matches!(
+            read_acpi_parameter(usize::MAX, SLIT_MAX_SIZE, *b"SLIT", &mut |_, _| {
+                panic!("overflow must fail before reading")
+            }),
+            Err(AcpiParameterError::OffsetOverflow)
+        ));
+        assert!(matches!(
+            read_acpi_parameter(0, 35, *b"SLIT", &mut |_, _| {
+                panic!("short region must fail before reading")
+            }),
+            Err(AcpiParameterError::Length { .. })
+        ));
+    }
+
+    #[test]
+    fn table_byte_ownership_and_isolated_pptt() {
+        let isolated = runtime(&slit_bytes(), &[], true).unwrap();
+        assert!(isolated.pptt().is_none());
+        let Some(SlitParameter::Parsed(slit)) = isolated.slit() else {
+            panic!("expected parsed SLIT");
+        };
+        assert_eq!(
+            slit.distances().collect::<Vec<_>>(),
+            [(0, 1, 17), (1, 0, 29)]
+        );
+
+        let nonisolated = runtime(&slit_bytes(), &table(b"PPTT", &[]), false).unwrap();
+        assert!(
+            matches!(nonisolated.slit(), Some(SlitParameter::Passthrough(bytes)) if *bytes == slit_bytes())
+        );
+        assert_eq!(nonisolated.pptt().unwrap(), table(b"PPTT", &[]));
+    }
+
+    #[test]
+    fn slit_parameters_are_inspectable() {
+        let params = runtime(&slit_bytes(), &EMPTY_HEADER, false).unwrap();
+        for (path, expected) in [
+            ("slit/num_nodes", 2u64),
+            ("slit/distance_overrides/0->1", 17),
+            ("slit/distance_overrides/1->0", 29),
+        ] {
+            assert_eq!(
+                inspect::inspect(path, &params).results(),
+                inspect::Node::Value(expected.into())
+            );
+        }
+        assert_eq!(
+            inspect::inspect("slit/host_igvm_parameter", &params).results(),
+            inspect::inspect("", slit_bytes().as_slice()).results()
+        );
+        let isolated = runtime(&slit_bytes(), &[], true).unwrap();
+        assert_eq!(
+            inspect::inspect("slit/host_igvm_parameter", &isolated).results(),
+            inspect::Node::Failed(inspect::Error::NotFound)
+        );
+    }
+
+    #[test]
+    fn supplied_table_length_signature_and_checksum_are_checked() {
+        for length in 0..HEADER_SIZE {
+            assert!(matches!(
+                validate_parameter(&vec![0; length], *b"SLIT", 4096),
+                Err(AcpiParameterError::TruncatedHeader)
+            ));
+        }
+
+        let mut bytes = table(b"PPTT", &[]);
+        assert!(validate_parameter(&bytes, *b"PPTT", HEADER_SIZE).is_ok());
+        assert!(matches!(
+            validate_parameter(&bytes, *b"SLIT", HEADER_SIZE),
+            Err(AcpiParameterError::Signature { .. })
+        ));
+        assert!(matches!(
+            validate_parameter(&bytes, *b"PPTT", HEADER_SIZE - 1),
+            Err(AcpiParameterError::Length { .. })
+        ));
+
+        bytes.push(0);
+        assert!(matches!(
+            validate_parameter(&bytes, *b"PPTT", 4096),
+            Err(AcpiParameterError::ChangedLength)
+        ));
+        bytes.pop();
+        bytes[9] = bytes[9].wrapping_add(1);
+        assert!(matches!(
+            validate_parameter(&bytes, *b"PPTT", 4096),
+            Err(AcpiParameterError::Checksum)
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_supplied_parameters() {
+        let valid_slit = slit_bytes();
+        let valid_pptt = table(b"PPTT", &[]);
+        for signature in [b"SLIT", b"PPTT"] {
+            let mut bad = if signature == b"SLIT" {
+                valid_slit.clone()
+            } else {
+                valid_pptt.clone()
+            };
+            bad[9] = bad[9].wrapping_add(1);
+            let result = if signature == b"SLIT" {
+                runtime(&bad, &valid_pptt, false)
+            } else {
+                runtime(&valid_slit, &bad, false)
+            };
+            assert!(matches!(
+                result.unwrap_err().downcast_ref::<AcpiParameterError>(),
+                Some(AcpiParameterError::Checksum)
+            ));
+        }
+        let mut bad = valid_slit;
+        bad[44] = 9;
+        checksum(&mut bad);
+        // Passthrough checks the ACPI envelope; generation also checks distances.
+        let params = runtime(&bad, &valid_pptt, false).unwrap();
+        assert!(matches!(
+            params.slit().unwrap().to_slit_info(),
+            Err(acpi::slit::ParseSlitError::Distance { distance: 9, .. })
+        ));
+        assert!(matches!(
+            runtime(&bad, &[], true)
+                .unwrap_err()
+                .downcast_ref::<acpi::slit::ParseSlitError>(),
+            Some(acpi::slit::ParseSlitError::Distance { distance: 9, .. })
+        ));
     }
 }

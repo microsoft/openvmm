@@ -3,7 +3,8 @@
 
 //! Test support utilities: in-memory file backing store and I/O interceptors.
 
-use crate::{AsyncFile, AsyncFileExt};
+use crate::AsyncFile;
+use crate::AsyncFileExt;
 use parking_lot::Mutex;
 use std::borrow::Borrow;
 use std::sync::Arc;

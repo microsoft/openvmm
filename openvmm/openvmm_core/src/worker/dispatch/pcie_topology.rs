@@ -8,6 +8,7 @@
 //! root complexes form a consistent bus-number topology before the VM is built.
 
 use cxl_spec::pci_registers::flex_bus_port_dvsec::CxlFlexBusPortDvsecCapability;
+use openvmm_defs::config::PcieHotplugMode;
 use openvmm_defs::config::PciePortConfig;
 use openvmm_defs::config::PcieRootComplexConfig;
 use openvmm_defs::config::PcieSwitchConfig;
@@ -44,32 +45,32 @@ pub(super) fn build_port_definition(port_cfg: &PciePortConfig) -> GenericPciePor
     GenericPciePortDefinition {
         name: port_cfg.name.as_str().into(),
         devfn: port_cfg.devfn,
-        hotplug: port_cfg.hotplug,
+        // Linux uses the slot capability to reserve bridge windows even when
+        // ACPI retains ownership of hotplug via _OSC.
+        hotplug: port_cfg.hotplug.is_some(),
         settings,
     }
 }
 
-pub(super) fn has_acpi_hotplug_port(
+pub(super) fn acpi_hotplug_port_count(
     root_complexes: &[PcieRootComplexConfig],
     switches: &[PcieSwitchConfig],
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<u32> {
     anyhow::ensure!(
-        !switches
-            .iter()
-            .flat_map(|s| &s.ports)
-            .any(|p| p.acpi_hotplug),
+        !switches.iter().flat_map(|s| &s.ports).any(|p| p
+            .hotplug
+            .is_some_and(|h| matches!(h, PcieHotplugMode::Acpi))),
         "ACPI PCIe hotplug is only supported on root ports"
     );
-    let mut ports = root_complexes
+    Ok(root_complexes
         .iter()
         .flat_map(|rc| &rc.ports)
-        .filter(|port| port.acpi_hotplug);
-    let enabled = ports.next().is_some();
-    anyhow::ensure!(
-        ports.next().is_none(),
-        "only one ACPI PCIe hotplug root port is supported per VM"
-    );
-    Ok(enabled)
+        .filter(|port| {
+            port.hotplug
+                .is_some_and(|h| matches!(h, PcieHotplugMode::Acpi))
+        })
+        .count()
+        .try_into()?)
 }
 
 /// Validates that the configured PCIe root complexes form a consistent
@@ -161,11 +162,10 @@ mod tests {
         PciePortConfig {
             name: name.into(),
             devfn: None,
-            hotplug: true,
+            hotplug: Some(PcieHotplugMode::Acpi),
             acs_capabilities_supported: None,
             cxl: false,
             pasid: false,
-            acpi_hotplug: true,
         }
     }
 
@@ -173,21 +173,22 @@ mod tests {
     fn selects_only_the_acpi_root_port() {
         let mut rcs = [rc("rc0", 0, 0, 4), rc("rc1", 0, 5, 9)];
         rcs[0].ports.push(PciePortConfig {
-            acpi_hotplug: false,
+            hotplug: Some(PcieHotplugMode::Native),
             ..acpi_port("rp0")
         });
-        assert!(!has_acpi_hotplug_port(&rcs, &[]).unwrap());
+        assert_eq!(acpi_hotplug_port_count(&rcs, &[]).unwrap(), 0);
 
         rcs[1].ports.push(acpi_port("rp1"));
-        assert!(has_acpi_hotplug_port(&rcs, &[]).unwrap());
+        assert_eq!(acpi_hotplug_port_count(&rcs, &[]).unwrap(), 1);
     }
 
     #[test]
-    fn rejects_acpi_root_ports_on_multiple_bridges() {
+    fn counts_acpi_root_ports_across_bridges() {
         let mut rcs = [rc("rc0", 0, 0, 4), rc("rc1", 0, 5, 9)];
         rcs[0].ports.push(acpi_port("rp0"));
         rcs[1].ports.push(acpi_port("rp1"));
-        assert!(has_acpi_hotplug_port(&rcs, &[]).is_err());
+        rcs[1].ports.push(acpi_port("rp2"));
+        assert_eq!(acpi_hotplug_port_count(&rcs, &[]).unwrap(), 3);
     }
 
     #[test]
@@ -197,6 +198,6 @@ mod tests {
             parent_port: "rp0".into(),
             ports: vec![acpi_port("downstream0")],
         }];
-        assert!(has_acpi_hotplug_port(&[rc("rc0", 0, 0, 4)], &switches).is_err());
+        assert!(acpi_hotplug_port_count(&[rc("rc0", 0, 0, 4)], &switches).is_err());
     }
 }

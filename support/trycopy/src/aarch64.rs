@@ -16,15 +16,15 @@ pub(super) fn get_context_register(ctx: &Context, register: u8) -> usize {
     let index = usize::from(register);
     cfg_select! {
         target_os = "linux" => ctx.regs[index] as usize,
-        target_os = "macos" => {
-            match index {
-                29 => ctx.__ss.__fp as usize,
-                30 => ctx.__ss.__lr as usize,
-                _ => ctx.__ss.__x[index] as usize,
-            }
-        }
+        target_os = "macos" => match index {
+            29 => ctx.__ss.__fp as usize,
+            30 => ctx.__ss.__lr as usize,
+            _ => ctx.__ss.__x[index] as usize,
+        },
         windows => {
-            // SAFETY: CONTEXT contains the saved general-purpose registers.
+            // SAFETY: both views of the union are plain `u64` registers (an
+            // array of X0-X30 or the same registers as named fields), so any
+            // bit pattern is valid. The index is bounds-checked.
             unsafe { ctx.Anonymous.X[index] as usize }
         }
     }
@@ -88,18 +88,23 @@ pub(super) fn set_context_ip_and_result(ctx: &mut Context, ip: usize, result: Op
     {
         ctx.Pc = ip as _;
         if let Some((register, result)) = result {
-            // SAFETY: the union is always valid.
+            // SAFETY: both views of the union are plain `u64` registers, so
+            // writing one register through the array view is valid. The index
+            // is bounds-checked.
             unsafe { ctx.Anonymous.X[usize::from(register)] = result as _ };
         }
     }
 }
 
 /// # Safety
-/// `dest` must be an address that's reserved and can be written to without
-/// violating Rust's aliasing rules. `src` must be an address that's reserved.
+/// `[dest, dest + length)` must be a reserved address range that can be
+/// written without violating Rust's aliasing rules. `[src, src + length)` must
+/// be a reserved address range.
 unsafe fn try_copy_forward(dest: *mut u8, src: *const u8, length: usize) -> Result<(), Fault> {
     fn copy1(dest: *mut u8, src: *const u8, length: usize) -> Result<(), Fault> {
-        // SAFETY: caller ensured.
+        // SAFETY: the caller guarantees both ranges are reserved, and any
+        // fault is recovered via the descriptors by jumping to `bail`.
+        // `length` is nonzero, so the loop ends after exactly `length` bytes.
         unsafe {
             core::arch::asm! {
                 "
@@ -126,7 +131,10 @@ unsafe fn try_copy_forward(dest: *mut u8, src: *const u8, length: usize) -> Resu
     }
 
     fn copy8(dest: *mut u8, src: *const u8, length: usize) -> Result<(), Fault> {
-        // SAFETY: caller ensured.
+        // SAFETY: the caller guarantees both ranges are reserved, and any
+        // fault is recovered via the descriptors by jumping to `bail`.
+        // `length` is a nonzero multiple of 8, so the loop ends after exactly
+        // `length` bytes.
         unsafe {
             core::arch::asm! {
                 "
@@ -153,7 +161,10 @@ unsafe fn try_copy_forward(dest: *mut u8, src: *const u8, length: usize) -> Resu
     }
 
     fn copy32(dest: *mut u8, src: *const u8, length: usize) -> Result<(), Fault> {
-        // SAFETY: caller ensured.
+        // SAFETY: the caller guarantees both ranges are reserved, and any
+        // fault is recovered via the descriptors by jumping to `bail`.
+        // `length` is a nonzero multiple of 32, so the loop ends after exactly
+        // `length` bytes.
         unsafe {
             core::arch::asm! {
                 "
@@ -186,14 +197,17 @@ unsafe fn try_copy_forward(dest: *mut u8, src: *const u8, length: usize) -> Resu
         Ok(())
     }
 
+    // `try_copy_forward_with` only passes subranges of the caller's ranges,
+    // with lengths that are nonzero multiples of each function's chunk size.
     crate::memcpy::try_copy_forward_with(dest, src, length, copy1, copy8, copy32)
 }
 
 /// # Safety
-/// `dest` must be an address that's reserved and can be written to without
-/// violating Rust's aliasing rules. `src` must be an address that's reserved.
+/// Same as for `try_copy_forward`.
 unsafe fn try_copy_backward(dest: *mut u8, src: *const u8, length: usize) -> Result<(), Fault> {
-    // SAFETY: caller ensured.
+    // SAFETY: the caller guarantees both ranges are reserved, and any fault is
+    // recovered via the descriptors by jumping to `bail`. The loop copies
+    // bytes `length - 1` down to 0 (none if `length` is zero).
     unsafe {
         core::arch::asm! {
             "
@@ -223,14 +237,15 @@ unsafe fn try_copy_backward(dest: *mut u8, src: *const u8, length: usize) -> Res
 }
 
 /// # Safety
-/// `dest` must be an address that's reserved and can be written to without
-/// violating Rust's aliasing rules. `src` must be an address that's reserved.
+/// `[dest, dest + length)` must be a reserved address range that can be
+/// written without violating Rust's aliasing rules. `[src, src + length)` must
+/// be a reserved address range.
 pub(crate) unsafe fn try_memmove(
     dest: *mut u8,
     src: *const u8,
     length: usize,
 ) -> Result<(), Fault> {
-    if (dest as usize).wrapping_sub(src as usize) >= length {
+    if dest.addr().wrapping_sub(src.addr()) >= length {
         // SAFETY: caller ensured.
         unsafe { try_copy_forward(dest, src, length) }
     } else {
@@ -241,11 +256,13 @@ pub(crate) unsafe fn try_memmove(
 }
 
 /// # Safety
-/// `dest` must be an address that's reserved and can be written to without
-/// violating Rust's aliasing rules.
+/// `[dest, dest + length)` must be a reserved address range that can be
+/// written without violating Rust's aliasing rules.
 pub(crate) unsafe fn try_memset(dest: *mut u8, c: u8, length: usize) -> Result<(), Fault> {
     fn set1(dest: *mut u8, c: u8, length: usize) -> Result<(), Fault> {
-        // SAFETY: caller ensured.
+        // SAFETY: the caller guarantees the range is reserved, and any fault
+        // is recovered via the descriptor by jumping to `bail`. `length` is
+        // nonzero, so the loop ends after exactly `length` bytes.
         unsafe {
             core::arch::asm! {
                 "
@@ -266,7 +283,9 @@ pub(crate) unsafe fn try_memset(dest: *mut u8, c: u8, length: usize) -> Result<(
     }
 
     fn set8(dest: *mut u8, c: u8, length: usize) -> Result<(), Fault> {
-        // SAFETY: caller ensured.
+        // SAFETY: the caller guarantees the range is reserved, and any fault
+        // is recovered via the descriptor by jumping to `bail`. `length` is a
+        // nonzero multiple of 8, so the loop ends after exactly `length` bytes.
         unsafe {
             core::arch::asm! {
                 "
@@ -287,7 +306,10 @@ pub(crate) unsafe fn try_memset(dest: *mut u8, c: u8, length: usize) -> Result<(
     }
 
     fn set32_zero(dest: *mut u8, length: usize) -> Result<(), Fault> {
-        // SAFETY: caller ensured.
+        // SAFETY: the caller guarantees the range is reserved, and any fault
+        // is recovered via the descriptors by jumping to `bail`. `length` is a
+        // nonzero multiple of 32, so the loop ends after exactly `length`
+        // bytes.
         unsafe {
             core::arch::asm! {
                 "
@@ -311,16 +333,22 @@ pub(crate) unsafe fn try_memset(dest: *mut u8, c: u8, length: usize) -> Result<(
         Ok(())
     }
 
+    // `try_memset_with` only passes subranges of the caller's range, with
+    // lengths that are nonzero multiples of each function's chunk size.
     crate::memcpy::try_memset_with(dest, c, length, set1, set8, set32_zero)
 }
 
 macro_rules! try_read {
     ($vis:vis $func:ident, $ty:ty, $asm:expr) => {
         /// # Safety
-        /// `src` must be an address that's reserved.
+        /// `src` must be the start of a reserved address range covering the
+        /// value. No alignment is required.
         #[inline]
         $vis unsafe fn $func(src: *const $ty) -> Result<$ty, Fault> {
-            // SAFETY: caller ensured.
+            // SAFETY: the caller guarantees the range is reserved. A fault is
+            // recovered via the descriptor by resuming at label 2 with `out`
+            // (narrow loads) or X0 (`result`) set to -1. The asm only reads
+            // memory and does not use the stack.
             unsafe {
                 if const { size_of::<$ty>() < 8 } {
                     let out: u64;
@@ -369,11 +397,14 @@ try_read!(pub(crate) try_read64, u64, "ldr {out:x}, [{src}]");
 macro_rules! try_write {
     ($vis:vis $func:ident, $ty:ty, $asm:expr) => {
         /// # Safety
-        /// `dest` must be an address that's reserved and can be written to without
-        /// violating Rust's aliasing rules.
+        /// `dest` must be the start of a reserved address range covering the
+        /// value, which can be written without violating Rust's aliasing
+        /// rules. No alignment is required.
         #[inline]
         $vis unsafe fn $func(dest: *mut $ty, val: $ty) -> Result<(), Fault> {
-            // SAFETY: caller ensured.
+            // SAFETY: the caller guarantees the range is reserved and
+            // writable. A fault is recovered via the descriptor by jumping to
+            // `bail`. The asm does not use the stack.
             unsafe {
                 core::arch::asm!(
                     "1:",
@@ -400,8 +431,9 @@ try_write!(pub(crate) try_write64, u64, "str {val:x}, [{dest}]");
 macro_rules! try_cmpxchg {
     ($vis:vis $func:ident, $ty:ty, $asm:expr) => {
         /// # Safety
-        /// `dest` must be an address that's reserved and can be written to without
-        /// violating Rust's aliasing rules.
+        /// `dest` must be the start of a reserved address range covering the
+        /// value, which can be written without violating Rust's aliasing
+        /// rules.
         $vis unsafe fn $func(
             dest: *mut $ty,
             expected: &mut $ty,
@@ -409,7 +441,10 @@ macro_rules! try_cmpxchg {
         ) -> Result<bool, Fault> {
             let actual;
             let result: i32;
-            // SAFETY: caller ensured.
+            // SAFETY: the caller guarantees the range is reserved and
+            // writable. A fault is recovered via the descriptor by
+            // resuming at label 2 with X0 (`result`) set to -1. The asm does
+            // not use the stack.
             unsafe {
                 core::arch::asm! {
                     "1:",
@@ -445,8 +480,8 @@ try_cmpxchg!(pub(crate) try_cmpxchg32, u32, "casal {expected:w}, {desired:w}, [{
 try_cmpxchg!(pub(crate) try_cmpxchg64, u64, "casal {expected:x}, {desired:x}, [{dest}]");
 
 /// # Safety
-/// `dest` must be an address that's reserved and can be written to without
-/// violating Rust's aliasing rules.
+/// `[dest, dest + 16)` must be a reserved address range that can be written
+/// without violating Rust's aliasing rules.
 pub(crate) unsafe fn try_cmpxchg128(
     dest: *mut u128,
     expected: &mut u128,
@@ -455,7 +490,10 @@ pub(crate) unsafe fn try_cmpxchg128(
     let low: u64;
     let high: u64;
     let result: i32;
-    // SAFETY: caller ensured. CASPAL requires consecutive even/odd register pairs.
+    // SAFETY: the caller guarantees the range is reserved and writable. A
+    // fault is recovered via the descriptor by resuming at label 2 with X0
+    // (`result`) set to -1. CASPAL requires consecutive even/odd register
+    // pairs, which are allocated explicitly. The asm does not use the stack.
     unsafe {
         core::arch::asm! {
             "1:",

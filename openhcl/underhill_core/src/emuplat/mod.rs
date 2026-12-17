@@ -20,6 +20,7 @@ use crate::servicing::EmuplatSavedState;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use vm_resource::register_static_resolvers;
+use vmcore::save_restore::AsyncSaveRestore;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SaveRestore;
 
@@ -48,11 +49,11 @@ impl EmuplatServicing {
     pub async fn save(&mut self) -> Result<EmuplatSavedState, SaveError> {
         self.flush().await?;
         Ok(EmuplatSavedState {
-            rtc_local_clock: self.rtc_local_clock.0.lock().save()?,
+            rtc_local_clock: self.rtc_local_clock.save().await?,
             get_backed_adjust_gpa_range: {
                 self.get_backed_adjust_gpa_range
                     .as_ref()
-                    .map(|x| x.lock().save())
+                    .map(|x| SaveRestore::save(&mut *x.lock()))
                     .transpose()?
             },
             netvsp_state: self.netvsp_state.iter().map(|x| x.into()).collect(),
