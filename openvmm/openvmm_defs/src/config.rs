@@ -286,6 +286,14 @@ pub struct PcieRootComplexConfig {
     pub preserve_bars: bool,
 }
 
+#[derive(Copy, Clone, Debug, MeshPayload, PartialEq)]
+pub enum PcieHotplugMode {
+    /// Native PCIe hotplug.
+    Native,
+    /// ACPI-based hotplug.
+    Acpi,
+}
+
 /// Configuration for a single PCIe port — either a root-complex root port or a
 /// switch downstream port.
 #[derive(Debug, MeshPayload)]
@@ -301,8 +309,8 @@ pub struct PciePortConfig {
     /// error. Honored for both root-complex root ports and switch downstream
     /// ports.
     pub devfn: Option<u8>,
-    /// Advertises native PCIe slot hotplug capability.
-    pub hotplug: bool,
+    /// Hotplug support.
+    pub hotplug: Option<PcieHotplugMode>,
     /// Optional ACS capability bitmask to expose on this port.
     pub acs_capabilities_supported: Option<u16>,
     /// Marks this port as CXL-capable.
@@ -312,10 +320,6 @@ pub struct PciePortConfig {
     pub cxl: bool,
     /// Enables PASID support for functions downstream of this port.
     pub pasid: bool,
-    /// Routes hotplug through ACPI even if the port advertises native PCIe
-    /// hotplug capability. Only root ports can use ACPI hotplug, and each
-    /// configured port needs a dedicated platform interrupt.
-    pub acpi_hotplug: bool,
 }
 
 #[derive(Debug, MeshPayload)]
