@@ -1298,7 +1298,7 @@ Examples:
     --pcie-root-port rc0:rc0rp0
 
     # Attach root port rc0rp1 to root complex rc0 with hotplug support
-    --pcie-root-port rc0:rc0rp1,hotplug
+    --pcie-root-port rc0:rc0rp1,hotplug=native
 
     # Attach root port rc0rp2 at device 5, function 0
     --pcie-root-port rc0:rc0rp2,addr=5
@@ -1311,10 +1311,8 @@ Syntax: <root_complex_name>:<name>[,opt,opt=arg,...]
 Options:
     `addr=<dev>[.<fn>]`            device/function to place this port at (default:
                                    lowest available); dev 0-31, fn 0-7
-    `hotplug[=native|acpi]`        enable hotplug support for this root port; bare `hotplug`
-                                   selects native mode. ACPI requires UEFI or ACPI Linux
-                                   direct boot, an empty port, and a non-CXL host bridge
-                                   without switches or native hotplug ports.
+    `hotplug=<mode>`               enable hotplug support for this root port
+        `<mode>`: `native` or `acpi`
     `acs=<mask>`                   ACS capability bitmask (u16, decimal or 0x-prefixed hex)
     `cxl`                          configure this root port as CXL-capable
     `pasid`                        configure this port to support PASID for downstream devices
@@ -1339,7 +1337,7 @@ Examples:
     --pcie-switch switch1-downstream-1:switch2
 
     # Enable hotplug on all downstream switch ports of switch0
-    --pcie-switch rp0:switch0,hotplug
+    --pcie-switch rp0:switch0,hotplug=native
 
     # Enable PASID on all downstream switch ports of switch0
     --pcie-switch rp0:switch0,pasid
@@ -1351,7 +1349,7 @@ Syntax: <port_name>:<name>[,opt,opt=arg,...]
         - Downstream port name (e.g., "switch0-downstream-1") to connect to another switch
 
 Options:
-    `hotplug[=native]`              enable native hotplug for all downstream switch ports
+    `hotplug=native`                enable native hotplug for all downstream switch ports
     `num_downstream_ports=<value>`  number of downstream ports, default 4
     `acs=<mask>`                    ACS capability bitmask for downstream switch ports
     `pasid`                         configure this port to support PASID for downstream devices
@@ -3641,38 +3639,17 @@ impl FromStr for AcsMask {
     }
 }
 
-/// The `hotplug[=native|acpi]` option, where a bare `hotplug` selects native
-/// hotplug and omitting the key disables hotplug.
-///
-/// This is hand-implemented because derived `Option<T>` fields always require
-/// a value.
-struct PcieHotplug(Option<PcieHotplugMode>);
+struct PcieHotplug(PcieHotplugMode);
 
-impl vmm_cli::KeyValueFields for PcieHotplug {
-    type Accum = Option<Option<PcieHotplugMode>>;
+impl FromStr for PcieHotplug {
+    type Err = anyhow::Error;
 
-    fn append_keys(keys: &mut Vec<&'static str>) {
-        keys.push("hotplug");
-    }
-
-    fn accept(accum: &mut Self::Accum, key: &str, value: Option<&str>) -> anyhow::Result<bool> {
-        if key != "hotplug" {
-            return Ok(false);
-        }
-        anyhow::ensure!(accum.is_none(), "duplicate option 'hotplug'");
-        *accum = Some(match value {
-            None | Some("native") | Some("on") => Some(PcieHotplugMode::Native),
-            Some("acpi") => Some(PcieHotplugMode::Acpi),
-            Some("off") => None,
-            Some(other) => {
-                anyhow::bail!("invalid value for option 'hotplug': invalid hotplug mode '{other}'")
-            }
-        });
-        Ok(true)
-    }
-
-    fn finish(accum: Self::Accum) -> anyhow::Result<Self> {
-        Ok(PcieHotplug(accum.flatten()))
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        Ok(match s {
+            "native" => Self(PcieHotplugMode::Native),
+            "acpi" => Self(PcieHotplugMode::Acpi),
+            _ => anyhow::bail!("invalid hotplug mode '{s}'"),
+        })
     }
 }
 
@@ -3682,8 +3659,7 @@ struct RootPortArgs {
     #[kv(positional)]
     names: PortNamePair,
     addr: Option<PcieAddr>,
-    #[kv(flatten)]
-    hotplug: PcieHotplug,
+    hotplug: Option<PcieHotplug>,
     acs: Option<AcsMask>,
     #[kv(flag)]
     cxl: bool,
@@ -3700,7 +3676,7 @@ impl FromStr for PcieRootPortCli {
             root_complex_name: args.names.parent,
             name: args.names.child,
             devfn: args.addr.map(|a| a.0),
-            hotplug: args.hotplug.0,
+            hotplug: args.hotplug.map(|h| h.0),
             acs_capabilities_supported: args.acs.map(|a| a.0),
             cxl: args.cxl,
             pasid: args.pasid,
@@ -3755,8 +3731,7 @@ struct SwitchArgs {
     names: PortNamePair,
     #[kv(default = 4)]
     num_downstream_ports: u8,
-    #[kv(flatten)]
-    hotplug: PcieHotplug,
+    hotplug: Option<PcieHotplug>,
     acs: Option<AcsMask>,
     #[kv(flag)]
     pasid: bool,
@@ -3768,14 +3743,14 @@ impl FromStr for GenericPcieSwitchCli {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let args: SwitchArgs = s.parse()?;
         anyhow::ensure!(
-            args.hotplug.0 != Some(PcieHotplugMode::Acpi),
+            args.hotplug.as_ref().map(|h| h.0) != Some(PcieHotplugMode::Acpi),
             "ACPI PCIe hotplug is only supported on root ports"
         );
         Ok(GenericPcieSwitchCli {
             port_name: args.names.parent,
             name: args.names.child,
             num_downstream_ports: args.num_downstream_ports,
-            hotplug: args.hotplug.0,
+            hotplug: args.hotplug.map(|h| h.0),
             acs_capabilities_supported: args.acs.map(|a| a.0),
             pasid: args.pasid,
         })
@@ -5584,19 +5559,7 @@ mod tests {
             }
         );
 
-        // Test with hotplug flag
-        assert_eq!(
-            PcieRootPortCli::from_str("my_rc:port2,hotplug").unwrap(),
-            PcieRootPortCli {
-                root_complex_name: "my_rc".to_string(),
-                name: "port2".to_string(),
-                devfn: None,
-                hotplug: Some(PcieHotplugMode::Native),
-                acs_capabilities_supported: None,
-                cxl: false,
-                pasid: false,
-            }
-        );
+        // Test with hotplug parameter
         assert_eq!(
             PcieRootPortCli::from_str("my_rc:port2,hotplug=native").unwrap(),
             PcieRootPortCli {
@@ -5807,18 +5770,7 @@ mod tests {
             }
         );
 
-        // Test hotplug flag
-        assert_eq!(
-            GenericPcieSwitchCli::from_str("rp0:switch0,hotplug").unwrap(),
-            GenericPcieSwitchCli {
-                port_name: "rp0".to_string(),
-                name: "switch0".to_string(),
-                num_downstream_ports: 4,
-                hotplug: Some(PcieHotplugMode::Native),
-                acs_capabilities_supported: None,
-                pasid: false,
-            }
-        );
+        // Test hotplug parameter
         assert_eq!(
             GenericPcieSwitchCli::from_str("rp0:switch0,hotplug=native").unwrap(),
             GenericPcieSwitchCli {
@@ -5832,7 +5784,8 @@ mod tests {
         );
         // Test hotplug with num_downstream_ports
         assert_eq!(
-            GenericPcieSwitchCli::from_str("rp0:switch0,num_downstream_ports=8,hotplug").unwrap(),
+            GenericPcieSwitchCli::from_str("rp0:switch0,num_downstream_ports=8,hotplug=native")
+                .unwrap(),
             GenericPcieSwitchCli {
                 port_name: "rp0".to_string(),
                 name: "switch0".to_string(),

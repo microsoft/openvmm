@@ -472,7 +472,7 @@ name:
   `0x`-prefixed hex). When omitted, the port is assigned the lowest
   available devfn. Ports are assigned in order, so an explicit `addr` that
   collides with an already-assigned port is an error.
-- `hotplug` or `hotplug=native`: enables native hotplug for that root port.
+- `hotplug=native`: enables native hotplug for that root port.
 - `hotplug=acpi`: configures ACPI hotplug for a root port that is empty at
   boot. Use UEFI or ACPI Linux direct boot (with an IOAPIC on x86). The
   host bridge cannot use CXL, contain switches, or have native hotplug
@@ -492,7 +492,7 @@ name:
 ```
 
 - `num_downstream_ports=<N>`: number of downstream ports for the switch.
-- `hotplug` or `hotplug=native`: enables native hotplug on all downstream
+- `hotplug=native`: enables native hotplug on all downstream
   switch ports. ACPI hotplug is supported only on root ports.
 - `acs=<mask>`: ACS capability mask requested for downstream switch ports.
   The upstream switch port does not expose ACS. Default is `0x005f`.
