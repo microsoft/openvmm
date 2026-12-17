@@ -568,8 +568,11 @@ impl LockedIoSlice<'_> {
 // SAFETY: the private slices are used only while their owning lock guard is held.
 unsafe impl<'a> LockedRange<'a> for LockedIoSlice<'a> {
     fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
-        // SAFETY: Treating AtomicU8 as u8 for vectored IO. The lifetime annotations ensure the
-        // sub_range lives long enough for the IoSlice.
+        // SAFETY: `AtomicU8` has the same size, alignment, and bit validity as
+        // `u8`, and the new slice covers exactly `sub_range`, which is borrowed
+        // for `'a`. N.B. The guest may write this memory concurrently, which a
+        // `&[u8]` does not formally permit; the slices are only passed to socket
+        // I/O or copied, so a racing guest can only cause torn payload data.
         let slice =
             unsafe { std::slice::from_raw_parts(sub_range.as_ptr().cast::<u8>(), sub_range.len()) };
         self.0.push(IoSlice::new(slice));
@@ -588,9 +591,14 @@ impl LockedIoSliceMut<'_> {
 // SAFETY: the private slices are used only while their owning lock guard is held.
 unsafe impl<'a> LockedRange<'a> for LockedIoSliceMut<'a> {
     fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
-        // SAFETY: Treating AtomicU8 as mut u8 for vectored IO. The lifetime annotations ensure the
-        // sub_range lives long enough for the IoSliceMut. Treating the memory as mutable should be
-        // safe because AtomicU8 also provides interior mutability.
+        // SAFETY: `AtomicU8` has the same size, alignment, and bit validity as
+        // `u8`, the new slice covers exactly `sub_range`, which is borrowed for
+        // `'a`, and writes are permitted because `AtomicU8` is an `UnsafeCell`.
+        // N.B. The guest may access this memory concurrently, and a guest
+        // descriptor chain can reference the same page twice, producing
+        // overlapping `&mut [u8]`s; neither is formally permitted. The slices
+        // are only passed to vectored socket reads, so this can only cause torn
+        // payload data.
         let slice = unsafe {
             std::slice::from_raw_parts_mut(sub_range.as_ptr() as *mut u8, sub_range.len())
         };
