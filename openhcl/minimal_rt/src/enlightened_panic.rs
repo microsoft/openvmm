@@ -31,27 +31,24 @@ fn report_raw(tag: [u8; 8], msg: &[u8], msg_pa: Option<usize>) {
         .with_crash_message(!msg.is_empty())
         .with_crash_notify(true);
 
-    // SAFETY: Using the contract established in the Hyper-V TLFS.
-    unsafe {
-        write_crash_reg(0, u64::from_le_bytes(*b"BOOTSHIM"));
-        write_crash_reg(1, u64::from_be_bytes(tag));
-        write_crash_reg(2, u64::MAX);
+    write_crash_reg(0, u64::from_le_bytes(*b"BOOTSHIM"));
+    write_crash_reg(1, u64::from_be_bytes(tag));
+    write_crash_reg(2, u64::MAX);
 
-        match (msg, msg_pa) {
-            (msg @ [_, ..], Some(msg_pa)) => {
-                // There is a non-empty message and a valid physical address.
-                write_crash_reg(3, msg_pa as u64);
-                write_crash_reg(4, msg.len() as u64);
-            }
-            _ => {
-                write_crash_reg(3, 0);
-                write_crash_reg(4, 0);
-            }
+    match (msg, msg_pa) {
+        (msg @ [_, ..], Some(msg_pa)) => {
+            // There is a non-empty message and a valid physical address.
+            write_crash_reg(3, msg_pa as u64);
+            write_crash_reg(4, msg.len() as u64);
         }
-
-        // Report crash to Hyper-V
-        write_crash_reg(5, crash_ctl.into());
+        _ => {
+            write_crash_reg(3, 0);
+            write_crash_reg(4, 0);
+        }
     }
+
+    // Report crash to Hyper-V
+    write_crash_reg(5, crash_ctl.into());
 }
 
 /// Reports the panic.
