@@ -4,10 +4,6 @@
 //! aarch64 specific tests.
 
 #![cfg(target_arch = "aarch64")]
-#![allow(
-    unsafe_code,
-    reason = "naked functions required for AArch64 trampoline code"
-)]
 
 mod irq;
 
