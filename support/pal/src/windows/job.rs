@@ -179,3 +179,22 @@ impl From<Job> for OwnedHandle {
         job.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::windows::process::empty_process;
+    use test_with_tracing::test;
+
+    #[test]
+    fn lists_and_terminates_member() {
+        let child = empty_process().unwrap();
+        let members = child.job.processes().unwrap();
+        assert_eq!(members.len(), 1);
+        let member = &members[0];
+        assert_eq!(member.id(), child.process.id());
+
+        child.job.terminate(42).unwrap();
+        member.wait();
+        assert_eq!(member.exit_code(), 42);
+    }
+}

@@ -1076,8 +1076,29 @@ pub(crate) fn terminate(exit_code: i32) -> ! {
 mod tests {
     use super::Builder;
     use super::EmptyProcess;
+    use super::Stdio;
     use super::empty_process;
+    use std::os::windows::io::AsHandle;
     use test_with_tracing::test;
+
+    const ARGV: [&str; 8] = [
+        "plain",
+        "",
+        "two words",
+        "with\ttab",
+        r#"a"b"#,
+        r"dir\",
+        r"dir with space\",
+        r#"x\"y"#,
+    ];
+    const CHILD_INPUT: &str = "pal-child-input.txt";
+    const CHILD_TEST_ARGS: [&str; 5] = [
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "windows::process::tests::helper_verify_arguments_and_directory",
+        "--",
+    ];
 
     #[test]
     fn test_unicode_environment_block() {
@@ -1113,23 +1134,53 @@ mod tests {
     }
 
     #[test]
-    fn from_args_quotes_arguments() {
-        let builder = Builder::from_args(
-            r"C:\Program Files\tool.exe",
-            [
-                "plain",
-                "",
-                "two words",
-                r#"a"b"#,
-                r"dir\",
-                r"dir with space\",
-                r#"x\"y"#,
-            ],
-        );
+    fn from_args_quotes_program_name_with_spaces() {
+        let builder = Builder::from_args(r"C:\Program Files\tool.exe", ["plain"]);
         assert_eq!(
             builder.command_line.to_string_lossy(),
-            r#""C:\Program Files\tool.exe" plain "" "two words" a\"b dir\ "dir with space\\" x\\\"y"#
+            r#""C:\Program Files\tool.exe" plain"#
         );
+    }
+
+    #[test]
+    fn from_args_passes_arguments_and_directory_to_child() {
+        let working_dir = tempfile::Builder::new()
+            .prefix("pal child ")
+            .tempdir()
+            .unwrap();
+        std::fs::write(working_dir.path().join(CHILD_INPUT), b"child input").unwrap();
+        let output_path = working_dir.path().join("child.log");
+        let output = std::fs::File::create(&output_path).unwrap();
+        let mut builder = Builder::from_args(
+            std::env::current_exe().unwrap(),
+            CHILD_TEST_ARGS.into_iter().chain(ARGV),
+        );
+        builder
+            .current_directory(working_dir.path())
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Handle(output.as_handle()))
+            .stderr(Stdio::Handle(output.as_handle()));
+        let child = builder.spawn().unwrap();
+        child.wait();
+        assert_eq!(
+            child.exit_code(),
+            42,
+            "{}",
+            std::fs::read_to_string(output_path).unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn helper_verify_arguments_and_directory() {
+        // Libtest treats the arguments after `--` as additional exact filters.
+        let args: Vec<_> = std::env::args_os()
+            .skip(1 + CHILD_TEST_ARGS.len())
+            .collect();
+        assert_eq!(args, ARGV);
+        assert_eq!(std::fs::read(CHILD_INPUT).unwrap(), b"child input");
+        // Distinguish running the helper from libtest finding no matching test.
+        std::process::exit(42);
     }
 
     #[test]
