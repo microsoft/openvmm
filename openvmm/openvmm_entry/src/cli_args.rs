@@ -3649,7 +3649,7 @@ impl FromStr for AcsMask {
 struct PcieHotplug(Option<PcieHotplugMode>);
 
 impl vmm_cli::KeyValueFields for PcieHotplug {
-    type Accum = Option<PcieHotplugMode>;
+    type Accum = Option<Option<PcieHotplugMode>>;
 
     fn append_keys(keys: &mut Vec<&'static str>) {
         keys.push("hotplug");
@@ -3661,8 +3661,9 @@ impl vmm_cli::KeyValueFields for PcieHotplug {
         }
         anyhow::ensure!(accum.is_none(), "duplicate option 'hotplug'");
         *accum = Some(match value {
-            None | Some("native") => PcieHotplugMode::Native,
-            Some("acpi") => PcieHotplugMode::Acpi,
+            None | Some("native") | Some("on") => Some(PcieHotplugMode::Native),
+            Some("acpi") => Some(PcieHotplugMode::Acpi),
+            Some("off") => None,
             Some(other) => {
                 anyhow::bail!("invalid value for option 'hotplug': invalid hotplug mode '{other}'")
             }
@@ -3671,7 +3672,7 @@ impl vmm_cli::KeyValueFields for PcieHotplug {
     }
 
     fn finish(accum: Self::Accum) -> anyhow::Result<Self> {
-        Ok(PcieHotplug(accum))
+        Ok(PcieHotplug(accum.flatten()))
     }
 }
 
