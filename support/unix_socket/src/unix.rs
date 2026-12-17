@@ -131,6 +131,8 @@ pub struct ScmReceiver {
     control: Vec<u64>,
     /// Byte length of the control buffer.
     control_len: usize,
+    /// Maximum number of descriptors accepted from one message.
+    max_fds: usize,
     /// Byte offset within `control` of the received `RawFd` array. Meaningful
     /// only when `fd_count > 0`.
     fd_offset: usize,
@@ -141,8 +143,8 @@ pub struct ScmReceiver {
 impl ScmReceiver {
     /// Creates a receiver whose control buffer can hold up to `max_fds`
     /// descriptors per message. A message carrying more than `max_fds`
-    /// descriptors is rejected (the excess is truncated by the kernel; see
-    /// [`recv`](Self::recv)).
+    /// descriptors is rejected, including when ancillary-buffer padding
+    /// allows the excess to fit without kernel truncation.
     pub fn new(max_fds: usize) -> Self {
         let control_len = if max_fds == 0 {
             0
@@ -153,6 +155,7 @@ impl ScmReceiver {
         Self {
             control: vec![0u64; control_len.div_ceil(size_of::<u64>())],
             control_len,
+            max_fds,
             fd_offset: 0,
             fd_count: 0,
         }
@@ -257,6 +260,17 @@ impl ScmReceiver {
                     io::ErrorKind::InvalidData,
                     "control message truncated: sender sent too many file descriptors, \
                      or receiving them would exceed the open file limit (RLIMIT_NOFILE)",
+                ));
+            }
+
+            // CMSG_SPACE includes alignment padding, which can leave room for
+            // more descriptors than max_fds. Reject those too, closing every
+            // descriptor the kernel delivered before returning.
+            if self.fd_count > self.max_fds {
+                self.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "control message contains more file descriptors than allowed",
                 ));
             }
         }
@@ -669,5 +683,27 @@ mod tests {
         assert_read_end_closed(w1);
         assert_read_end_closed(w2);
         assert_read_end_closed(w3);
+    }
+
+    #[test]
+    fn rejects_fds_beyond_max_fds_and_closes_them() {
+        let (a, b) = socketpair();
+        let (r1, w1) = io::pipe().unwrap();
+        let (r2, w2) = io::pipe().unwrap();
+        send_with_fds(
+            a.as_fd(),
+            &[IoSlice::new(b"x")],
+            [r1.as_fd(), r2.as_fd()],
+        )
+        .unwrap();
+        drop((r1, r2));
+
+        let mut rx = ScmReceiver::new(1);
+        let mut buf = [0u8; 1];
+        let err = rx.recv(b.as_fd(), &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(rx.fds().is_empty());
+        assert_read_end_closed(w1);
+        assert_read_end_closed(w2);
     }
 }
