@@ -1467,7 +1467,7 @@ impl VmService {
             .unwrap_or(1);
         let arch = parse_arch_topology_overrides(req_config.processor_config.as_ref())?;
 
-        let memory_node_count = numa.nodes.iter().filter(|node| node.mem.is_some()).count();
+        let memory_node_count = crate::vm_controller::memory_node_count(&numa);
         let mut config = Config {
             // TODO: devices, other stuff
             load_mode,
@@ -3803,6 +3803,26 @@ mod tests {
             assert!(topology.nodes[0].mem.is_none());
             assert_eq!(topology.nodes[1].mem.as_ref().unwrap().mem_size, size);
         }
+    }
+
+    #[test]
+    fn materialize_memory_node_count_ignores_zero_sized_nodes() {
+        let mut config = numa_restore_config(None);
+        config
+            .numa_config
+            .as_mut()
+            .unwrap()
+            .nodes
+            .push(vmservice::NumaNode {
+                memory: Some(vmservice::NodeMemoryConfig {
+                    memory_mb: 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        let (topology, _) = build_numa_topology(config.numa_config.unwrap()).unwrap();
+
+        assert_eq!(crate::vm_controller::memory_node_count(&topology), 1);
     }
 
     #[test]

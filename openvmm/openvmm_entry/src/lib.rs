@@ -3081,12 +3081,7 @@ async fn run_control_inner(
     // spin up the VM
     let (vm_rpc, rpc_recv) = mesh::channel();
     let (notify_send, notify_recv) = mesh::channel();
-    let memory_node_count = vm_config
-        .numa
-        .nodes
-        .iter()
-        .filter(|node| node.mem.is_some())
-        .count();
+    let memory_node_count = vm_controller::memory_node_count(&vm_config.numa);
     let vm_worker = {
         let vm_host = mesh.make_host("vm", opt.log_file.clone()).await?;
 

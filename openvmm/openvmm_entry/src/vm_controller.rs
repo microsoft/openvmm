@@ -158,6 +158,14 @@ pub struct VmController {
     pub(crate) guest_power_actions: GuestPowerActions,
 }
 
+pub(crate) fn memory_node_count(numa: &openvmm_defs::config::NumaTopology) -> usize {
+    numa.nodes
+        .iter()
+        .filter_map(|node| node.mem.as_ref())
+        .filter(|memory| memory.mem_size != 0)
+        .count()
+}
+
 /// The action to take for each guest power event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GuestPowerActions {
