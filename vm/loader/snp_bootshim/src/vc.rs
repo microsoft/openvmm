@@ -123,6 +123,8 @@ pub(crate) use guest::install_exception_handlers;
 mod guest {
     use crate::Failure;
     use crate::terminate;
+    use core::sync::atomic::AtomicU64;
+    use core::sync::atomic::Ordering::Relaxed;
     use x86defs::DescriptorTableRegister;
     use x86defs::Exception;
     use x86defs::IdtAttributes;
@@ -146,7 +148,8 @@ mod guest {
         reserved: 0,
     }; EXCEPTION_COUNT]);
 
-    /// The measured CPUID page. `install` sets it before any `#VC` can occur.
+    /// The measured CPUID page. `install_exception_handlers` sets it before
+    /// any `#VC` can occur.
     static mut CPUID_PAGE: u64 = 0;
 
     core::arch::global_asm! {
@@ -207,11 +210,26 @@ mod guest {
         fn exception_entry();
     }
 
-    extern "C" fn vc_handler(frame: &mut super::VcFrame) {
-        // SAFETY: `install` set this to the measured, accepted CPUID page,
-        // which nothing writes.
+    /// # Safety
+    ///
+    /// Must be called only from `vc_entry`, with `frame` pointing to the
+    /// registers that it saved and the CPU's exception frame, after
+    /// `install_exception_handlers` has set `CPUID_PAGE`.
+    unsafe extern "C" fn vc_handler(frame: &mut super::VcFrame) {
+        // SAFETY: `CPUID_PAGE` is an aligned, initialized static `u64`. The
+        // handler's safety contract guarantees it has been set before this
+        // read, and installation is its only write.
         let page =
-            unsafe { &*(core::ptr::read_volatile(&raw const CPUID_PAGE) as *const HvPspCpuidPage) };
+            unsafe { core::ptr::read_volatile(&raw const CPUID_PAGE) } as *const HvPspCpuidPage;
+        if page.is_null() {
+            terminate(Failure::UnhandledVc);
+        }
+        // SAFETY: The caller guarantees that `install_exception_handlers` set
+        // `CPUID_PAGE` to the measured CPUID page from the validated platform
+        // page, which is non-null (checked above), page aligned, accepted,
+        // identity mapped, and never written. `HvPspCpuidPage` is plain data,
+        // so any contents are valid.
+        let page = unsafe { &*page };
         let handled = super::handle_vc(frame, page, |rip| {
             // SAFETY: RIP points to the code that was running, which is in
             // accepted memory. The shim's identity map covers all guest RAM,
@@ -250,7 +268,7 @@ mod guest {
         }
         let idt = &raw mut IDT;
         // SAFETY: The shim runs on one processor with interrupts disabled,
-        // and nothing else uses these statics until the IDT is loaded.
+        // and nothing else uses this static until the IDT is loaded.
         unsafe {
             core::ptr::write_volatile(&raw mut CPUID_PAGE, cpuid_page);
             for (vector, entry) in (*idt).0.iter_mut().enumerate() {
