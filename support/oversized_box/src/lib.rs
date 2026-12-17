@@ -19,6 +19,10 @@ use std::ptr::NonNull;
 
 /// A `Box` for `T` with an allocation whose size and alignment is the same as
 /// `S`.
+//
+// Invariant: `ptr` is the uniquely owned allocation of a `Box<MaybeUninit<S>>`
+// (from the global allocator), and it holds a valid, owned `T` (which fits in
+// `S` per `AssertFits`) at offset 0.
 pub struct OversizedBox<T: ?Sized, S> {
     ptr: NonNull<T>,
     phantom: PhantomData<*mut S>,
@@ -38,9 +42,11 @@ impl<T, S> AssertFits<T, S> {
     };
 }
 
-// SAFETY: passing through Send from T.
+// SAFETY: `OversizedBox` uniquely owns its `T` like `Box<T>`; `S` only
+// describes the allocation's layout and no `S` value is ever stored, so `Send`
+// depends only on `T`.
 unsafe impl<T: ?Sized + Send, S> Send for OversizedBox<T, S> {}
-// SAFETY: passing through Sync from T.
+// SAFETY: `&OversizedBox` only provides `&T`, so `Sync` depends only on `T`.
 unsafe impl<T: ?Sized + Sync, S> Sync for OversizedBox<T, S> {}
 impl<T: ?Sized, S> Unpin for OversizedBox<T, S> {}
 
@@ -84,18 +90,25 @@ impl<T: ?Sized, S> OversizedBox<T, S> {
     /// Panics if `T2`'s size or alignment is larger than `S`'s.
     pub fn refill<T2>(this: Self, t: T2) -> OversizedBox<T2, S> {
         let _ = AssertFits::<T2, S>::ASSERT;
-        // SAFETY: `ptr` uniquely owns the T we are dropping.
-        unsafe { std::ptr::drop_in_place(this.ptr.as_ptr()) };
-
-        let other = OversizedBox {
-            ptr: this.ptr.cast::<T2>(),
-            phantom: PhantomData,
+        let (ptr, phantom) = Self::into_raw(this);
+        // Transfer ownership of the allocation to an empty box before dropping
+        // the old contents so that, if the destructor panics, the allocation
+        // is freed without dropping the contents again.
+        let empty = OversizedBox::<(), S> {
+            ptr: ptr.cast(),
+            phantom,
         };
-        std::mem::forget(this);
+        // SAFETY: `ptr` holds a valid `T` that is no longer owned by any box,
+        // so this drops it exactly once.
+        unsafe { std::ptr::drop_in_place(ptr.as_ptr()) };
 
-        // SAFETY: `ptr` is now a valid target for writes of T2.
-        unsafe { other.ptr.as_ptr().write(t) };
-        other
+        let (ptr, phantom) = OversizedBox::into_raw(empty);
+        let ptr = ptr.cast::<T2>();
+        // SAFETY: `ptr` is the uniquely owned allocation for `S`, which
+        // `AssertFits` guarantees is large enough and sufficiently aligned for
+        // a `T2`, and its previous contents have been dropped.
+        unsafe { ptr.as_ptr().write(t) };
+        OversizedBox { ptr, phantom }
     }
 
     /// Empties the box, dropping the contents but preserving the allocation.
@@ -136,7 +149,10 @@ impl<T: ?Sized, S> OversizedBox<T, S> {
     ///
     /// # Safety
     ///
-    /// `t` must have been returned from `into_raw`.
+    /// `t` must have been returned from `into_raw` on an `OversizedBox<U, S>`
+    /// (with the same `S`), possibly after an unsizing coercion from `U` to
+    /// `T`, and ownership is transferred: each pointer returned by `into_raw`
+    /// may be passed to `from_raw` at most once.
     pub unsafe fn from_raw(t: NonNull<T>, s: PhantomData<*mut S>) -> Self {
         Self { ptr: t, phantom: s }
     }
@@ -165,13 +181,15 @@ impl<T: ?Sized, S> OversizedBox<T, S> {
 macro_rules! coerce {
     ($e:expr) => {
         {
-            let e: OversizedBox<_, _> = $e;
-            let (t, s) = OversizedBox::into_raw(e);
-            // SAFETY: This will coerce `t` and `s` using normal coercion rules.
-            // Because `s` is a *mut S, it is invariant and will not coerce,
-            // which is what we want. But `t` is a NonNull<T>, so it will coerce
-            // to NonNull<T2> if T coerces to T2, which again is what we want.
-            unsafe { OversizedBox::from_raw(t, s) }
+            let e: $crate::OversizedBox<_, _> = $e;
+            let (t, s) = $crate::OversizedBox::into_raw(e);
+            // SAFETY: `t` and `s` were just returned by `into_raw`, and are
+            // passed to `from_raw` exactly once. This will coerce `t` and `s`
+            // using normal coercion rules. Because `s` is a PhantomData<*mut
+            // S>, it is invariant and will not coerce, so the storage type
+            // cannot change. But `t` is a NonNull<T>, so it will coerce to
+            // NonNull<T2> if T unsize-coerces to T2, which is what we want.
+            unsafe { $crate::OversizedBox::from_raw(t, s) }
         }
     };
 }
@@ -224,6 +242,7 @@ impl<T: ?Sized, S> From<OversizedBox<T, S>> for Pin<OversizedBox<T, S>> {
 #[cfg(test)]
 mod tests {
     use crate::OversizedBox;
+    use std::cell::Cell;
     use std::fmt::Display;
 
     #[test]
@@ -237,5 +256,70 @@ mod tests {
         println!("{}", x.as_ref());
         let x: OversizedBox<dyn Display, _> = coerce!(x);
         println!("dyn {}", x.as_ref());
+    }
+
+    struct CountDrop<'a> {
+        drops: &'a Cell<usize>,
+        panic_on_first_drop: bool,
+    }
+
+    impl Drop for CountDrop<'_> {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+            if self.panic_on_first_drop && self.drops.get() == 1 {
+                panic!("first drop");
+            }
+        }
+    }
+
+    // Test: Move values through new, refill, coerce, pinning, and drop.
+    // Expected: Each value is dropped exactly once, when it is replaced or the
+    //       box is dropped, and the allocation is reused across refills.
+    #[test]
+    fn contents_are_dropped_exactly_once() {
+        let drops = Cell::new(0);
+        let new = |drops| CountDrop {
+            drops,
+            panic_on_first_drop: false,
+        };
+        let x = OversizedBox::<_, [u64; 4]>::new(new(&drops));
+        let ptr = OversizedBox::into_raw(x);
+        // SAFETY: `ptr` was just returned from `into_raw`.
+        let x = unsafe { OversizedBox::from_raw(ptr.0, ptr.1) };
+        let addr = std::ptr::from_ref(x.as_ref()).cast::<u8>();
+        let x = OversizedBox::refill(x, [new(&drops), new(&drops)]);
+        assert_eq!(drops.get(), 1);
+        assert_eq!(std::ptr::from_ref(x.as_ref()).cast::<u8>(), addr);
+        let x: OversizedBox<[CountDrop<'_>], _> = coerce!(x);
+        assert_eq!(x.len(), 2);
+        let x = OversizedBox::into_pin(x);
+        let x = OversizedBox::empty_pinned(x);
+        assert_eq!(drops.get(), 3);
+        let x = OversizedBox::refill(x, new(&drops));
+        drop(x);
+        assert_eq!(drops.get(), 4);
+    }
+
+    // Test: Refill a box whose current contents panic when dropped.
+    // Expected: The panic propagates, the old contents are dropped exactly
+    //       once, and the replacement value is dropped rather than leaked.
+    #[test]
+    fn refill_with_panicking_destructor_drops_once() {
+        let drops = Cell::new(0);
+        let replacement_drops = Cell::new(0);
+        let x = OversizedBox::<_, [u64; 2]>::new(CountDrop {
+            drops: &drops,
+            panic_on_first_drop: true,
+        });
+        let replacement = CountDrop {
+            drops: &replacement_drops,
+            panic_on_first_drop: false,
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            OversizedBox::refill(x, replacement)
+        }));
+        assert!(result.is_err());
+        assert_eq!(drops.get(), 1);
+        assert_eq!(replacement_drops.get(), 1);
     }
 }
