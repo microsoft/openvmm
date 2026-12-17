@@ -84,9 +84,11 @@ pub fn setup_vtl2_memory(
     // Initialize the local_map
     // TODO: Consider moving this to ShimParams to pass around.
     let mut local_map = match shim_params.isolation_type {
-        IsolationType::Snp | IsolationType::Tdx => Some(init_local_map(
-            loader_defs::paravisor::PARAVISOR_LOCAL_MAP_VA,
-        )),
+        IsolationType::Snp | IsolationType::Tdx => {
+            // SAFETY: The local map VA region is reserved at IGVM build time
+            // in the loader-built page tables, for the local map only.
+            Some(unsafe { init_local_map(loader_defs::paravisor::PARAVISOR_LOCAL_MAP_VA) })
+        }
         _ => None,
     };
 
@@ -157,8 +159,12 @@ pub fn setup_vtl2_memory(
         assert_eq!(page_table_region.range.start() % X64_LARGE_PAGE_SIZE, 0);
 
         let mut local_map = local_map.expect("must be present on TDX");
-        let page_table_region_mapping = local_map.map_pages(page_table_region.range, false);
-        page_table_region_mapping.data.fill(0);
+        // SAFETY: The page table region was just allocated for the AP page
+        // tables and is not in use by Rust code. On TDX, private memory is
+        // accessed through mappings without the shared bit.
+        let mut page_table_region_mapping =
+            unsafe { local_map.map_pages(page_table_region.range, false) };
+        page_table_region_mapping.data_mut().fill(0);
 
         const MAX_RANGE_COUNT: usize = 64;
         let mut ranges = off_stack!(
@@ -208,7 +214,7 @@ pub fn setup_vtl2_memory(
         PageTableBuilder::new(
             page_table_region.range.start(),
             page_table_work_buffer.as_mut_slice(),
-            page_table_region_mapping.data,
+            page_table_region_mapping.data_mut(),
             ranges.as_slice(),
         )
         .expect("page table builder must return no error")
@@ -223,7 +229,9 @@ pub fn setup_vtl2_memory(
         let free_buffer = ram_buffer.as_mut_ptr() as u64;
         assert!(free_buffer.is_multiple_of(X64_LARGE_PAGE_SIZE));
         // SAFETY: The bottom 2MB region of the ram_buffer is unused by the shim
-        // The region is aligned to 2MB, and mapped as a large page
+        // from here on. The region is aligned to 2MB, and mapped as a large
+        // page by the loader-built page tables. It is shared with the
+        // hypervisor before being reserved for hypercall I/O.
         let tdx_io_page = unsafe {
             tdx_share_large_page(free_buffer);
             TdxHypercallPage::new(free_buffer)
@@ -303,15 +311,18 @@ fn accept_pending_vtl2_memory(
                         range
                     };
 
-                    let mapping = local_map.map_pages(map_range, false);
-                    ram_buffer.copy_from_slice(mapping.data);
+                    // SAFETY: The pending pages are not yet accepted, so they
+                    // are not in use by Rust code, and they are host visible,
+                    // so they are accessible through this shared mapping.
+                    let mapping = unsafe { local_map.map_pages(map_range, false) };
+                    ram_buffer.copy_from_slice(mapping.data());
 
                     // On SNP, evict the shared (C=0) cache lines for these
                     // pages while the C=0 mapping is still live.
                     if isolation_type == IsolationType::Snp {
-                        let mapping_va = mapping.data.as_ptr() as u64;
+                        let mapping_va = mapping.data().as_ptr() as u64;
                         for page_offset in
-                            (0..mapping.data.len() as u64).step_by(hvdef::HV_PAGE_SIZE as usize)
+                            (0..mapping.data().len() as u64).step_by(hvdef::HV_PAGE_SIZE as usize)
                         {
                             super::snp::cache_lines_flush_page(mapping_va + page_offset);
                         }
@@ -344,7 +355,10 @@ fn accept_pending_vtl2_memory(
 
                 // Copy the buffer back. Use the identity map now that the memory has been accepted.
                 {
-                    // SAFETY: Known memory region that was just accepted.
+                    // SAFETY: The range was just accepted as private memory and
+                    // is identity mapped. It is not otherwise in use until the
+                    // boot loader hands it to the kernel, and no other reference
+                    // to it is live.
                     let mapping = unsafe {
                         core::slice::from_raw_parts_mut(
                             range.start() as *mut u8,

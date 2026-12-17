@@ -3,8 +3,10 @@
 
 use alloc::alloc::alloc;
 use core::alloc::Layout;
-use core::cell::RefCell;
 use core::ops::Range;
+use core::sync::atomic::AtomicPtr;
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::Ordering;
 
 use hvdef::Vtl;
 use nostd_spin_channel::Channel;
@@ -17,24 +19,23 @@ use opentmk_core::context::VirtualProcessorPlatformTrait;
 use opentmk_core::context::VpExecToken;
 use opentmk_core::context::VtlPlatformTrait;
 
-static mut HEAP_ALLOC_PTR: RefCell<*mut u8> = RefCell::new(core::ptr::null_mut());
+static HEAP_ALLOC_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 
-static mut RETURN_VALUE: u8 = 0;
+static RETURN_VALUE: AtomicU8 = AtomicU8::new(0);
 
 // Without inline the compiler may optimize away the call and the VTL switch may
 // distort the architectural registers
 #[inline(never)]
-#[expect(static_mut_refs)]
-// writing to a static generates a warning. we safely handle RETURN_VALUE so ignoring it here.
 /// Violates the heap memory protection by reading a value from the heap allocated in VTL1 while running in VTL0.
 fn violate_heap() {
-    // SAFETY: the test driver guarantees that the heap pointer is valid and points to a
-    // valid memory region before calling this function.
-    unsafe {
-        let alloc_ptr = *HEAP_ALLOC_PTR.borrow();
-        // after a VTL switch we can't trust the value returned by eax
-        RETURN_VALUE = *(alloc_ptr.add(10));
-    }
+    let alloc_ptr = HEAP_ALLOC_PTR.load(Ordering::Acquire);
+    assert!(!alloc_ptr.is_null(), "heap must be allocated first");
+    // SAFETY: `exec` stores a live, never-freed 1 MiB allocation in
+    // `HEAP_ALLOC_PTR`, which is non-null (checked above), so offset 10 is in
+    // bounds and initialized.
+    let value = unsafe { alloc_ptr.add(10).read() };
+    // after a VTL switch we can't trust the value returned by eax
+    RETURN_VALUE.store(value, Ordering::Release);
 }
 create_function_with_restore!(f_violate_heap, violate_heap);
 
@@ -77,15 +78,10 @@ where
         tmk_assert!(!ptr.is_null(), "heap allocation should succeed");
         log::info!("allocated some memory in the heap from vtl1");
 
-        #[expect(static_mut_refs)]
-        // writing to a static generates a warning. we safely handle HEAP_ALLOC_PTR so ignoring it here.
-        // SAFETY: the test at this point is single threaded
-        // and we are writing to a static variable that is only written to once.
-        unsafe {
-            let mut z = HEAP_ALLOC_PTR.borrow_mut();
-            *z = ptr;
-            *ptr.add(10) = 0xA2;
-        }
+        // SAFETY: `ptr` is a non-null, unshared 1 MiB allocation, so offset 10
+        // is in bounds.
+        unsafe { ptr.add(10).write(0xA2) };
+        HEAP_ALLOC_PTR.store(ptr, Ordering::Release);
 
         let size = layout.size();
         let r = ctx.setup_vtl_protection();
@@ -132,21 +128,18 @@ where
                 }));
             tmk_assert!(r.is_ok(), "queue_command_vp should succeed");
 
-            f_violate_heap();
+            // SAFETY: `violate_heap` has no safety requirements.
+            unsafe { f_violate_heap() };
 
-            #[expect(static_mut_refs)]
-            // reading a reference to a shared static reference generates a error. we safely handle RETURN_VALUE so ignoring it here.
-            // SAFETY: we are reading a static variable that is written to only once.
-            unsafe {
-                log::info!(
-                    "reading mutated heap memory from vtl0(it should not be 0xA2): 0x{:x}",
-                    RETURN_VALUE
-                );
-                tmk_assert!(
-                    RETURN_VALUE != 0xA2,
-                    "heap memory should not be accessible from vtl0"
-                );
-            }
+            let return_value = RETURN_VALUE.load(Ordering::Acquire);
+            log::info!(
+                "reading mutated heap memory from vtl0(it should not be 0xA2): 0x{:x}",
+                return_value
+            );
+            tmk_assert!(
+                return_value != 0xA2,
+                "heap memory should not be accessible from vtl0"
+            );
 
             _ = tx.send(());
         }),

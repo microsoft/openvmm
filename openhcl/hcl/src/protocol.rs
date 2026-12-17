@@ -131,6 +131,7 @@ pub struct hcl_intr_offload_flags {
 }
 
 #[repr(C)]
+#[derive(FromBytes)]
 pub struct hcl_run {
     pub cancel: u32,
     pub vtl_ret_action_size: u32,
@@ -172,7 +173,7 @@ pub struct hcl_hvcall {
     pub input_data: *const c_void,
     pub status: hvdef::hypercall::HypercallOutput,
     pub output_size: usize,
-    pub output_data: *const c_void,
+    pub output_data: *mut c_void,
 }
 
 pub const HCL_REG_PAGE_OFFSET: i64 = 1 << 16;
@@ -207,6 +208,7 @@ impl EnterMode {
 
 /// Controls how to enter VTL0.
 #[bitfield(u8)]
+#[derive(FromBytes)]
 pub struct EnterModes {
     /// [`Mode`] used when entering VTL0 the first time.
     #[bits(4)]

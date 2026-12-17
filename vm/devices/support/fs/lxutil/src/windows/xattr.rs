@@ -2,14 +2,17 @@
 // Licensed under the MIT License.
 
 use crate::windows::util;
-use std::mem::{size_of, size_of_val};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::OwnedHandle;
 use windows::Wdk::Storage::FileSystem;
 use windows::Wdk::System::SystemServices::PAGE_SIZE;
 use windows::Win32::Foundation;
 use windows::Win32::System::SystemServices as W32Ss;
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unalign};
+use zerocopy::FromBytes;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
+use zerocopy::KnownLayout;
+use zerocopy::Unalign;
 
 const LX_UTIL_CASE_SENSITIVE: &str = "system.wsl_case_sensitive";
 

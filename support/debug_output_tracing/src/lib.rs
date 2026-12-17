@@ -58,7 +58,8 @@ use tracing::Subscriber;
 use tracing::metadata::LevelFilter;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::layer::Filter;
-use windows_sys::Win32::System::Diagnostics::Debug::{IsDebuggerPresent, OutputDebugStringA};
+use windows_sys::Win32::System::Diagnostics::Debug::IsDebuggerPresent;
+use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringA;
 
 // ---------------------------------------------------------------------------
 // DebugOutputWriter

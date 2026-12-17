@@ -26,6 +26,7 @@ const SIZE_2_GB: u64 = 2 * SIZE_1_GB;
 fn make_mem(size: u64, private_memory: bool) -> MemoryConfig {
     MemoryConfig {
         mem_size: size,
+        max_mem_size: None,
         prefetch_memory: false,
         private_memory,
         transparent_hugepages: false,
@@ -57,7 +58,7 @@ async fn guest_node_cpulist(agent: &PipetteClient, node: u32) -> anyhow::Result<
 }
 
 /// Read the memory size (in bytes) for a given NUMA node from its meminfo.
-async fn guest_node_mem_bytes(agent: &PipetteClient, node: u32) -> anyhow::Result<u64> {
+pub(super) async fn guest_node_mem_bytes(agent: &PipetteClient, node: u32) -> anyhow::Result<u64> {
     let sh = agent.unix_shell();
     let path = format!("/sys/devices/system/node/node{node}/meminfo");
     let output = sh

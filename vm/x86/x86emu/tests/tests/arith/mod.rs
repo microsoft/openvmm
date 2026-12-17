@@ -1,12 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::common::{SingleCellCpu, TestCpu};
+use super::common::SingleCellCpu;
+use super::common::TestCpu;
 use futures::FutureExt;
 use iced_x86::code_asm::*;
 use test_with_tracing::test;
 use x86defs::cpuid::Vendor;
-use x86emu::{Emulator, Gp, ReadKind};
+use x86emu::Emulator;
+use x86emu::Gp;
+use x86emu::ReadKind;
 
 mod adc;
 mod add;

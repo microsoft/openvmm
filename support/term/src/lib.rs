@@ -16,7 +16,10 @@ pub fn enable_vt_and_utf8() {
     use windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE;
     use windows_sys::Win32::System::Console::SetConsoleMode;
     use windows_sys::Win32::System::Console::SetConsoleOutputCP;
-    // SAFETY: calling Windows APIs as documented.
+    // SAFETY: GetStdHandle has no preconditions, and `mode` is a valid out
+    // pointer for GetConsoleMode, which fails without side effects if
+    // `conout` is not a console handle. The remaining calls take no pointers
+    // and only change the console's output mode and code page.
     unsafe {
         let conout = GetStdHandle(STD_OUTPUT_HANDLE);
         let mut mode = 0;
@@ -34,18 +37,12 @@ pub fn enable_vt_and_utf8() {
 pub fn enable_vt_and_utf8() {}
 
 /// Clones `file` into a `File`.
-///
-/// # Safety
-/// The caller must ensure `file` owns a valid file.
 #[cfg(windows)]
 fn clone_file(file: impl std::os::windows::io::AsHandle) -> std::fs::File {
     file.as_handle().try_clone_to_owned().unwrap().into()
 }
 
 /// Clones `file` into a `File`.
-///
-/// # Safety
-/// The caller must ensure `file` owns a valid file.
 #[cfg(unix)]
 fn clone_file(file: impl std::os::unix::io::AsFd) -> std::fs::File {
     file.as_fd().try_clone_to_owned().unwrap().into()
@@ -83,7 +80,8 @@ pub struct Termios(libc::termios);
 #[cfg(unix)]
 pub fn get_termios() -> Termios {
     let mut orig_termios = std::mem::MaybeUninit::<libc::termios>::uninit();
-    // SAFETY: `tcgetattr` has no preconditions, and stderr has been checked to be a tty
+    // SAFETY: `orig_termios` is a valid out pointer for a `termios`; on
+    // failure (e.g. stderr is not a tty) nothing is written and we panic below.
     let ret = unsafe { libc::tcgetattr(libc::STDERR_FILENO, orig_termios.as_mut_ptr()) };
     if ret != 0 {
         panic!(
@@ -99,7 +97,8 @@ pub fn get_termios() -> Termios {
 /// Set the termios settings for stderr.
 #[cfg(unix)]
 pub fn set_termios(termios: Termios) {
-    // SAFETY: stderr is guaranteed to be an open fd, and `termios` is a valid termios struct.
+    // SAFETY: `termios.0` is a valid `termios` (obtained from `tcgetattr`)
+    // that the call only reads; an invalid or non-tty stderr fails cleanly.
     let ret = unsafe { libc::tcsetattr(libc::STDERR_FILENO, libc::TCSAFLUSH, &termios.0) };
     if ret != 0 {
         panic!(
@@ -151,6 +150,8 @@ pub fn open_pty() -> std::io::Result<(std::fs::File, std::fs::File)> {
     // it's very hard to get improvements upstream. So, just define it here.
     #[cfg(not(target_os = "macos"))]
     use libc::ptsname_r;
+    // SAFETY: This matches the declaration of `ptsname_r` in macOS's
+    // <stdlib.h> (available since macOS 10.13.4).
     #[cfg(target_os = "macos")]
     unsafe extern "C" {
         unsafe fn ptsname_r(fd: i32, buf: *mut std::ffi::c_char, buflen: usize) -> i32;
@@ -158,7 +159,8 @@ pub fn open_pty() -> std::io::Result<(std::fs::File, std::fs::File)> {
 
     // Get the secondary device name using ptsname_r (thread-safe).
     let mut name_buf = [0u8; 128];
-    // SAFETY: ptsname_r writes into the provided buffer and null-terminates.
+    // SAFETY: `primary` is an open PTY primary fd, and ptsname_r writes at
+    // most `name_buf.len()` bytes (including the NUL) into `name_buf`.
     let ret = unsafe {
         ptsname_r(
             primary.as_raw_fd(),
@@ -178,4 +180,28 @@ pub fn open_pty() -> std::io::Result<(std::fs::File, std::fs::File)> {
         .open(OsStr::from_bytes(name.to_bytes()))?;
 
     Ok((primary, secondary))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::Read;
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn open_pty_pair_is_connected() {
+        let (mut primary, mut secondary) = super::open_pty().unwrap();
+        // The secondary is a character device distinct from the primary.
+        assert_ne!(
+            primary.metadata().unwrap().rdev(),
+            secondary.metadata().unwrap().rdev()
+        );
+
+        // Bytes written to the primary reach the secondary (line discipline
+        // in canonical mode delivers them on newline).
+        primary.write_all(b"hi\n").unwrap();
+        let mut buf = [0; 3];
+        secondary.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hi\n");
+    }
 }

@@ -80,7 +80,7 @@ rust-version = "1.97"
 edition = "2024"
 # The canonical OpenVMM version. It remains at the most recently released
 # version until a reviewed pull request selects the next release.
-version = "0.6.0"
+version = "0.7.0"
 
 [workspace.dependencies]
 xtask_fuzz = { path = "xtask/xtask_fuzz" }
@@ -408,6 +408,7 @@ virtio_blk = { path = "vm/devices/virtio/virtio_blk" }
 virtio_console = { path = "vm/devices/virtio/virtio_console" }
 virtio_p9 = { path = "vm/devices/virtio/virtio_p9" }
 virtio_net = { path = "vm/devices/virtio/virtio_net" }
+virtio_mem = { path = "vm/devices/virtio/virtio_mem" }
 virtio_pmem = { path = "vm/devices/virtio/virtio_pmem" }
 virtio_resources = { path = "vm/devices/virtio/virtio_resources" }
 virtio_rng = { path = "vm/devices/virtio/virtio_rng" }
@@ -673,8 +674,8 @@ iced-x86 = { version = "1.17", default-features = false, features = [
 igvm = { git = "https://github.com/microsoft/igvm", rev = "e37a238ee043860bd0dfb5867c3422af6727ae2b" }
 igvm_defs = { git = "https://github.com/microsoft/igvm", rev = "e37a238ee043860bd0dfb5867c3422af6727ae2b", default-features = false }
 kvm-bindings = "0.14.0"
-mshv-bindings = "0.7.1"
-mshv-ioctls = "0.7.1"
+mshv-bindings = "0.7.2"
+mshv-ioctls = "0.7.2"
 uart_16550 = "0.9.0"
 uefi = "0.41.0"
 vfio-bindings = "0.4.0"
