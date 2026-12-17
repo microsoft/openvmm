@@ -711,74 +711,81 @@ mod x86 {
                 // This is a mapped GPA that wasn't mapped in the SLAT. Tell the
                 // kernel to populate the SLAT.
                 //
-                // By default only the faulting page is populated. For VTL0 RAM
-                // faults, ask the memory backing's fault resolver whether the
-                // range can be widened to a soft large page (2 MB). The resolver
-                // only knows RAM-region granularity, so `is_uniform_ram`
-                // confirms the widened range holds no per-page exceptions (the
-                // monitor page, a VTL-protected page, or an unaccepted page)
-                // before it is mapped as one, since those are only tracked here.
-                let mut populate = whp::abi::WHV_MEMORY_RANGE_ENTRY {
-                    GuestAddress: access.Gpa,
-                    SizeInBytes: 1,
-                };
-
-                if self.state.active_vtl == Vtl::Vtl0 {
-                    if let Some(resolver) = self.vp.partition.fault_resolver.as_ref() {
-                        let page = access.Gpa & !(hvdef::HV_PAGE_SIZE - 1);
-                        let fault = MemoryRange::new(page..page + hvdef::HV_PAGE_SIZE);
-                        let write =
-                            access.AccessInfo.AccessType() == whp::abi::WHvMemoryAccessWrite;
-                        match resolver.resolve(fault, write) {
-                            Ok(resolved) if resolved.len() > fault.len() => {
-                                // The resolver widened to a soft large page but
-                                // only knows RAM-region granularity, so confirm
-                                // the whole widened range is uniform RAM here (no
-                                // monitor page, VTL protection, or unaccepted page
-                                // hidden inside) before mapping it as one.
-                                let GpaBackingType::Ram { writable } = backing_type else {
-                                    unreachable!("should_populate implies Ram")
-                                };
-                                if self.vp.partition.is_uniform_ram(
-                                    self.state.active_vtl,
-                                    resolved,
-                                    writable,
-                                ) {
-                                    populate.GuestAddress = resolved.start();
-                                    populate.SizeInBytes = resolved.len();
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                tracelimit::warn_ratelimited!(
-                                    gpa = access.Gpa,
-                                    error = ?err,
-                                    "memory fault resolver failed; populating single page"
-                                );
-                            }
+                // By default only the faulting page is populated. For VTL0
+                // faults, ask the memory backing's fault resolver to keep the
+                // backing VA stable across `populate_ranges` (blocking until
+                // any in-flight split/remap completes) and optionally widen the
+                // range to a soft large page (2 MB). The resolver only knows
+                // region-level mappings, so `is_uniform_ram` confirms a widened
+                // range holds no per-page exceptions (the monitor page, a
+                // VTL-protected page, or an unaccepted page) before it is
+                // mapped as one, since those are only tracked here.
+                let page = access.Gpa & !(hvdef::HV_PAGE_SIZE - 1);
+                let fault = MemoryRange::new(page..page + hvdef::HV_PAGE_SIZE);
+                let access_type = access.AccessInfo.AccessType();
+                let write = access_type == whp::abi::WHvMemoryAccessWrite;
+                let mut populated = false;
+                let mut populate_range = |resolved: MemoryRange| {
+                    let mut populate = whp::abi::WHV_MEMORY_RANGE_ENTRY {
+                        GuestAddress: access.Gpa,
+                        SizeInBytes: 1,
+                    };
+                    if resolved.len() > fault.len() {
+                        // The resolver widened to a soft large page but only
+                        // knows RAM-region granularity, so confirm the whole
+                        // widened range is uniform RAM here (no monitor page,
+                        // VTL protection, or unaccepted page hidden inside)
+                        // before mapping it as one.
+                        let GpaBackingType::Ram { writable } = backing_type else {
+                            unreachable!("should_populate implies Ram")
+                        };
+                        if self.vp.partition.is_uniform_ram(
+                            self.state.active_vtl,
+                            resolved,
+                            writable,
+                        ) {
+                            populate.GuestAddress = resolved.start();
+                            populate.SizeInBytes = resolved.len();
                         }
                     }
-                }
-
-                match self.current_vtlp().whp.populate_ranges(
-                    &[populate],
-                    access.AccessInfo.AccessType(),
-                    Default::default(),
-                ) {
-                    Ok(()) => {
-                        // Fault resolved locally.
-                        return Ok(());
+                    match self.current_vtlp().whp.populate_ranges(
+                        &[populate],
+                        access_type,
+                        Default::default(),
+                    ) {
+                        Ok(()) => populated = true,
+                        Err(err) => {
+                            tracelimit::warn_ratelimited!(
+                                gpa = access.Gpa,
+                                access = ?access_type,
+                                error = &err as &dyn std::error::Error,
+                                "failed to resolve gpa fault"
+                            );
+                        }
                     }
-                    Err(err) => {
+                };
+
+                if self.state.active_vtl == Vtl::Vtl0
+                    && let Some(resolver) = self.vp.partition.fault_resolver.as_ref()
+                {
+                    if let Err(err) = resolver.resolve(fault, write, &mut populate_range)
+                        && err.kind != guestmem::GuestMemoryErrorKind::OutOfRange
+                    {
                         tracelimit::warn_ratelimited!(
                             gpa = access.Gpa,
-                            access = ?access.AccessInfo.AccessType(),
-                            error = &err as &dyn std::error::Error,
-                            "failed to resolve gpa fault"
+                            error = ?err,
+                            "memory fault resolver failed; populated single page"
                         );
-                        // Fall through and handle this via emulation.
                     }
+                } else {
+                    populate_range(fault);
                 }
+
+                if populated {
+                    // Fault resolved locally.
+                    return Ok(());
+                }
+                // Fall through and handle this via emulation.
             }
 
             if self.intercept_state().is_some()

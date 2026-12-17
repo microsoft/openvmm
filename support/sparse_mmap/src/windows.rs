@@ -274,6 +274,10 @@ enum MappingInfo {
         /// it was mapped or later protected with a `PAGE_*WRITECOPY`
         /// protection. Such a view can only be unmapped whole.
         copy_on_write: bool,
+        /// Whether [`SparseMapping::protect`] has changed the protection of any
+        /// part of this view, so `protection` no longer reflects the view's
+        /// current page protections.
+        protection_modified: bool,
     },
 }
 
@@ -283,6 +287,16 @@ impl MappingInfo {
             self,
             Self::Section {
                 copy_on_write: true,
+                ..
+            }
+        )
+    }
+
+    fn has_modified_protection(&self) -> bool {
+        matches!(
+            self,
+            Self::Section {
+                protection_modified: true,
                 ..
             }
         )
@@ -298,11 +312,13 @@ impl Clone for MappingInfo {
                 file_offset,
                 protection,
                 copy_on_write,
+                protection_modified,
             } => Self::Section {
                 handle: handle.try_clone().unwrap(),
                 file_offset: *file_offset,
                 protection: *protection,
                 copy_on_write: *copy_on_write,
+                protection_modified: *protection_modified,
             },
         }
     }
@@ -434,6 +450,25 @@ impl MappingList {
         for mapping in &mut self.0[range] {
             if let MappingInfo::Section { copy_on_write, .. } = &mut mapping.info {
                 *copy_on_write = true;
+            }
+        }
+    }
+
+    /// Marks the section views that overlap `offset..end` as having modified
+    /// protections when `new_protection` differs from their original mapping
+    /// protection.
+    fn mark_protection_modified(&mut self, offset: usize, end: usize, new_protection: u32) {
+        let range = self.overlapping(offset, end);
+        for mapping in &mut self.0[range] {
+            if let MappingInfo::Section {
+                protection,
+                protection_modified,
+                ..
+            } = &mut mapping.info
+            {
+                if *protection != new_protection {
+                    *protection_modified = true;
+                }
             }
         }
     }
@@ -605,14 +640,21 @@ impl SparseMapping {
     /// Once any part of a section view is given `PAGE_WRITECOPY` or
     /// `PAGE_EXECUTE_WRITECOPY`, the view may hold private pages, so it can
     /// only be unmapped whole (see [`unmap`](Self::unmap)).
+    ///
+    /// Similarly, modifying a shared section view's protection from its
+    /// original mapping protection prevents subsequent partial splits or
+    /// overlapping remaps (which would otherwise remap using the original
+    /// protection) and will panic if attempted; whole-range unmaps remain
+    /// supported.
     pub fn protect(&self, offset: usize, len: usize, protection: u32) -> Result<(), Error> {
         let end = self.validate_offset_len(offset, len)?;
         if len == 0 {
             return Ok(());
         }
-        // Hold the lock across the change so that a concurrent unmap cannot
-        // split a view that is becoming copy-on-write.
-        let mut mappings = is_copy_on_write_protection(protection).then(|| self.mappings.lock());
+        // Hold the lock across the change so a concurrent unmap/map cannot
+        // split or restore a view whose protection is changing, and only
+        // update metadata if `VirtualProtectEx` succeeds.
+        let mut mappings = self.mappings.lock();
         // SAFETY: `validate_offset_len` confirmed the range lies within the
         // reservation.
         unsafe {
@@ -623,7 +665,8 @@ impl SparseMapping {
                 protection,
             )?;
         }
-        if let Some(mappings) = &mut mappings {
+        mappings.mark_protection_modified(offset, end, protection);
+        if is_copy_on_write_protection(protection) {
             mappings.mark_copy_on_write(offset, end);
         }
         Ok(())
@@ -704,6 +747,57 @@ impl SparseMapping {
         Ok(end)
     }
 
+    /// Restores previously saved non-CoW section slices into the placeholder
+    /// gap at `index` after a failed overlapping `map`.
+    fn restore_sections(&self, mappings: &mut MappingList, mut index: usize, saved: Vec<Mapping>) {
+        for slice in saved {
+            let MappingInfo::Section {
+                handle,
+                file_offset,
+                protection,
+                copy_on_write: false,
+                protection_modified: false,
+            } = &slice.info
+            else {
+                unreachable!("only unmodified shared section slices are saved for restore");
+            };
+            let slice_offset = slice.offset;
+            let slice_len = slice.end - slice.offset;
+            let (gap_start, gap_end) = mappings.previous_gap(index, self.len);
+            let slice_addr = self.address.wrapping_add(slice_offset);
+            if slice_offset > gap_start || slice.end < gap_end {
+                // SAFETY: `slice_addr..slice_addr + slice_len` lies within the
+                // single placeholder reservation `gap_start..gap_end`.
+                unsafe {
+                    virtual_free(
+                        self.process.as_ref(),
+                        slice_addr,
+                        slice_len,
+                        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                    )
+                    .expect("oom splitting placeholder during restore");
+                }
+            }
+            // SAFETY: restoring a previously active section slice into its
+            // matching placeholder.
+            unsafe {
+                map_view_of_file(
+                    self.process.as_ref(),
+                    handle.as_raw_handle(),
+                    slice_addr,
+                    *file_offset,
+                    slice_len,
+                    MEM_REPLACE_PLACEHOLDER,
+                    *protection,
+                    &mut [],
+                )
+                .expect("failed to restore previous section mapping");
+            }
+            mappings.0.insert(index, slice);
+            index += 1;
+        }
+    }
+
     /// Creates a new mapping. `f` returns whether the mapping should be freed
     /// with `VirtualFree` (false) or `UnmapViewOfFile` (true).
     fn map<F>(&self, offset: usize, len: usize, f: F) -> Result<(), Error>
@@ -714,6 +808,54 @@ impl SparseMapping {
         let mut mappings = self.mappings.lock();
         mappings.check_copy_on_write_split(offset, end)?;
 
+        // Snapshot overlapped shared section slices before unmapping so they
+        // can be restored in place under the lock if the replacement fails.
+        // Shared sections whose protection was altered via `protect()` cannot
+        // be safely split or restored with their original `protection`.
+        let saved_sections: Vec<Mapping> = {
+            let overlapped = &mappings.0[mappings.overlapping(offset, end)];
+            assert!(
+                !overlapped.iter().any(|m| {
+                    matches!(
+                        m.info,
+                        MappingInfo::Section {
+                            copy_on_write: false,
+                            protection_modified: true,
+                            ..
+                        }
+                    )
+                }),
+                "cannot map over a shared section whose protection was modified with protect()"
+            );
+            if overlapped.iter().all(|m| {
+                matches!(
+                    m.info,
+                    MappingInfo::Section {
+                        copy_on_write: false,
+                        ..
+                    }
+                )
+            }) {
+                overlapped
+                    .iter()
+                    .map(|m| {
+                        let mut slice = m.clone();
+                        let slice_start = m.offset.max(offset);
+                        let slice_end = m.end.min(end);
+                        if slice_start > slice.offset {
+                            slice.set_offset(slice_start);
+                        }
+                        if slice_end < slice.end {
+                            slice.set_end(slice_end);
+                        }
+                        slice
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
         // Remove the old mappings first. Note that this means the mapping will
         // briefly be missing entirely; accessors need to handle this by
         // retrying.
@@ -723,13 +865,17 @@ impl SparseMapping {
         let address = self.address.wrapping_add(offset);
         let (previous_end, next_begin) = mappings.previous_gap(index, self.len);
         if offset > previous_end || end < next_begin {
-            unsafe {
+            let split_res = unsafe {
                 virtual_free(
                     self.process.as_ref(),
                     address,
                     len,
                     MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-                )?;
+                )
+            };
+            if let Err(err) = split_res {
+                self.restore_sections(&mut mappings, index, saved_sections);
+                return Err(err);
             }
         }
 
@@ -739,12 +885,12 @@ impl SparseMapping {
                 Ok(())
             }
             Err(err) => {
-                // TODO: try to restore the old mappings (not really possible in the generic case)
-
-                // Undo the placeholder split.
+                // Undo the placeholder split, then restore any previously
+                // mapped shared section slices before releasing the lock.
                 if offset > previous_end || end < next_begin {
                     self.coalesce(previous_end, next_begin);
                 }
+                self.restore_sections(&mut mappings, index, saved_sections);
                 Err(err)
             }
         }
@@ -899,6 +1045,7 @@ impl SparseMapping {
                 file_offset,
                 protection: protect,
                 copy_on_write: is_copy_on_write_protection(protect),
+                protection_modified: false,
             })
         })
     }
@@ -911,6 +1058,14 @@ impl SparseMapping {
         assert!(
             !mapping.info.is_copy_on_write() || (offset == mapping.offset && end == mapping.end),
             "cannot split a copy-on-write view"
+        );
+        // Re-mapping surviving edges uses the original `protection`, so
+        // splitting a view after `protect()` would silently lose protection
+        // changes.
+        assert!(
+            !mapping.info.has_modified_protection()
+                || (offset == mapping.offset && end == mapping.end),
+            "cannot split a section whose protection was modified with protect()"
         );
         unsafe {
             match &mapping.info {
@@ -928,6 +1083,7 @@ impl SparseMapping {
                     file_offset,
                     protection,
                     copy_on_write: _,
+                    protection_modified: _,
                 } => {
                     // Windows does not support doing partial unmaps. So do our best
                     // to remap, panicking if anything goes wrong.

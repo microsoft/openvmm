@@ -714,6 +714,116 @@ mod tests {
     }
 
     #[test]
+    fn test_failed_overlapping_map_file_preserves_existing_sections() {
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(6 * page_size).unwrap();
+        let shmem = alloc_shared_memory(3 * page_size, "orig").unwrap();
+        mapping
+            .map_file(page_size, 3 * page_size, &shmem, 0, true)
+            .unwrap();
+        for i in 0..3usize {
+            mapping
+                .write_at((i + 1) * page_size, &[0xA0 + i as u8; 8])
+                .unwrap();
+        }
+
+        // A read-only file backing mapped writable fails in the OS mapper.
+        let ro_temp = tempfile::NamedTempFile::new().unwrap();
+        ro_temp.as_file().set_len(2 * page_size as u64).unwrap();
+        let ro_file = std::fs::File::open(ro_temp.path()).unwrap();
+        let ro_mappable = new_mappable_from_file(&ro_file, false, false).unwrap();
+
+        // Interior overlap failure (page 2 of pages 1..4).
+        mapping
+            .map_file(2 * page_size, page_size, &ro_mappable, 0, true)
+            .unwrap_err();
+        // Overlap + uncovered trailing gap failure (pages 3..5).
+        mapping
+            .map_file(3 * page_size, 2 * page_size, &ro_mappable, 0, true)
+            .unwrap_err();
+
+        let mut buf = [0u8; 8];
+        for i in 0..3usize {
+            mapping.read_at((i + 1) * page_size, &mut buf).unwrap();
+            assert_eq!(buf, [0xA0 + i as u8; 8]);
+        }
+        // Uncovered gap at page 4 must remain unmapped.
+        assert!(mapping.read_at(4 * page_size, &mut buf).is_err());
+        // Restored views must remain writable.
+        mapping.write_at(2 * page_size, &[0x55; 8]).unwrap();
+        mapping.read_at(2 * page_size, &mut buf).unwrap();
+        assert_eq!(buf, [0x55; 8]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[should_panic(expected = "protection was modified")]
+    fn test_overlapping_map_over_protected_section_panics() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(3 * page_size).unwrap();
+        let shmem = alloc_shared_memory(3 * page_size, "orig").unwrap();
+        mapping.map_file(0, 3 * page_size, &shmem, 0, true).unwrap();
+        mapping.protect(0, page_size, PAGE_READONLY).unwrap();
+
+        let _ = mapping.map_file(page_size, page_size, &shmem, 0, true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[should_panic(expected = "protection was modified")]
+    fn test_partial_unmap_of_protected_section_panics() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(3 * page_size).unwrap();
+        let shmem = alloc_shared_memory(3 * page_size, "orig").unwrap();
+        mapping.map_file(0, 3 * page_size, &shmem, 0, true).unwrap();
+        mapping.protect(0, page_size, PAGE_READONLY).unwrap();
+
+        let _ = mapping.unmap(page_size, page_size);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_whole_unmap_of_protected_section_succeeds() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(3 * page_size).unwrap();
+        let shmem = alloc_shared_memory(3 * page_size, "orig").unwrap();
+        mapping.map_file(0, 3 * page_size, &shmem, 0, true).unwrap();
+        mapping.protect(0, page_size, PAGE_READONLY).unwrap();
+        mapping.unmap(0, 3 * page_size).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_failed_protect_does_not_block_split_or_overlap() {
+        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(3 * page_size).unwrap();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        temp.as_file().set_len(3 * page_size as u64).unwrap();
+        let ro_file = std::fs::File::open(temp.path()).unwrap();
+        let ro_mappable = new_mappable_from_file(&ro_file, false, false).unwrap();
+
+        mapping
+            .map_file(0, 3 * page_size, &ro_mappable, 0, false)
+            .unwrap();
+        // Raising a read-only section to read-write fails and must not mark
+        // the view as having modified protections.
+        mapping.protect(0, page_size, PAGE_READWRITE).unwrap_err();
+
+        mapping.unmap(page_size, page_size).unwrap();
+        mapping
+            .map_file(0, page_size, &ro_mappable, 0, false)
+            .unwrap();
+    }
+
+    #[test]
     fn test_decommit_zeros_pages() {
         let page_size = SparseMapping::page_size();
         let mapping = SparseMapping::new(4 * page_size).unwrap();

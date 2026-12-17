@@ -391,21 +391,30 @@ pub struct PartitionConfig<'a> {
 /// range to a large page (soft large pages), while the backend keeps the final
 /// per-page safety decision over the returned range.
 pub trait ResolveMemoryFault: Send + Sync {
-    /// Prepares backing for the faulting range `fault` and returns the GPA range
-    /// the partition should map.
+    /// Prepares backing for the faulting range `fault` and invokes `populate`
+    /// with the GPA range the partition should map while holding the backing
+    /// stable against concurrent virtual-address transitions (such as Windows
+    /// placeholder split/remap).
     ///
     /// The caller passes the range it needs backed (expressed in whatever page
     /// granularity the backend uses), so this layer never needs to know the
-    /// guest page size. The returned range is always a superset of `fault`,
-    /// clamped to a single uniform RAM region. It is widened (e.g. to 2 MB) only
-    /// on the first fault of a large-page-eligible region that fully contains
-    /// `fault`; otherwise `fault` is returned unchanged. Subsequent faults of an
-    /// already-attempted region are not widened.
+    /// guest page size. The range passed to `populate` is always a superset of
+    /// `fault`, clamped to a single uniform mapping. It is widened (e.g. to
+    /// 2 MB) only on the first fault of a large-page-eligible region that fully
+    /// contains `fault`; otherwise `fault` is passed unchanged. Subsequent
+    /// faults of an already-attempted region are not widened.
+    ///
+    /// If `fault` is not backed (or lacks write permission when `write` is
+    /// true), `populate` is not invoked and an error is returned. If an
+    /// optimization such as large-page promotion fails on a backed range,
+    /// `populate` is still invoked with `fault` under the stability guard and
+    /// the optimization error is returned for logging.
     fn resolve(
         &self,
         fault: MemoryRange,
         write: bool,
-    ) -> Result<MemoryRange, GuestMemoryBackingError>;
+        populate: &mut dyn FnMut(MemoryRange),
+    ) -> Result<(), GuestMemoryBackingError>;
 }
 
 /// Trait for a prototype partition, one that is partially created but still
