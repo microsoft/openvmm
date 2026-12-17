@@ -110,7 +110,6 @@ pub struct IgvmLoader<R: VbsRegister + GuestArch> {
     isolation_type: LoaderIsolationType,
     paravisor_present: bool,
     imported_regions_config_page: Option<u64>,
-    expected_page_hashes_config_page: Option<u64>,
     snp_linux_direct: Option<SnpLinuxDirectConfig>,
 }
 
@@ -516,7 +515,6 @@ impl IgvmLoader<X86Register> {
             isolation_type,
             paravisor_present: false,
             imported_regions_config_page: None,
-            expected_page_hashes_config_page: None,
             snp_linux_direct: Some(config),
         }
     }
@@ -569,7 +567,6 @@ impl<R: IgvmLoaderRegister + GuestArch + 'static> IgvmLoader<R> {
             isolation_type,
             paravisor_present: with_paravisor,
             imported_regions_config_page: None,
-            expected_page_hashes_config_page: None,
             snp_linux_direct: None,
         }
     }
@@ -647,27 +644,16 @@ impl<R: IgvmLoaderRegister + GuestArch + 'static> IgvmLoader<R> {
         Ok(())
     }
 
-    /// Compute both the combined SHA-384 over all shared (unmeasured) pages
-    /// (matching the value stored in `ImportedRegionsPageHeader::sha384_hash`)
-    /// and a per-page array of SHA-384s (one entry per 4 KB shared page, in
-    /// ascending-GPA order) suitable for the expected-page-hashes region.
-    ///
-    /// The per-page array is what the boot shim uses to identify which
-    /// individual pages diverged from the measured baseline on a hash
-    /// mismatch.
-    fn generate_cryptographic_hashes_of_shared_pages(
-        &mut self,
-    ) -> (Vec<u8>, Vec<loader_defs::paravisor::ExpectedPageHash>) {
-        // Sort the page data directives by GPA to ensure the hashes are
-        // consistent and that the per-page array is in ascending-GPA order.
+    fn generate_cryptographic_hash_of_shared_pages(&mut self) -> Vec<u8> {
+        // Sort the page data directives by GPA to ensure the hash is consistent.
         self.page_data_directives
             .sort_unstable_by_key(|directive| match directive {
                 IgvmDirectiveHeader::PageData { gpa, .. } => *gpa,
                 _ => unreachable!("all directives should be IgvmDirectiveHeader::PageData"),
             });
 
-        let mut combined = Sha384::new();
-        let mut per_page = Vec::new();
+        // Generate the hash of the unaccepted pages.
+        let mut hasher = Sha384::new();
         self.page_data_directives.iter().for_each(|directive| {
             if let IgvmDirectiveHeader::PageData {
                 gpa: _,
@@ -689,14 +675,11 @@ impl<R: IgvmLoaderRegister + GuestArch + 'static> IgvmLoader<R> {
                         data
                     };
 
-                    combined.update(data_to_hash);
-
-                    let hash = crypto::sha_384::sha_384(data_to_hash);
-                    per_page.push(loader_defs::paravisor::ExpectedPageHash { sha384_hash: hash });
+                    hasher.update(data_to_hash);
                 }
             }
         });
-        (combined.finish().to_vec(), per_page)
+        hasher.finish().to_vec()
     }
 
     /// Finalize the loader state, returning an IGVM file.
@@ -729,76 +712,9 @@ impl<R: IgvmLoaderRegister + GuestArch + 'static> IgvmLoader<R> {
 
         // Put list of accepted pages into the config region, if there
         if let Some(page_base) = self.imported_regions_config_page {
-            // All shared pages have been imported. Generate both the combined
-            // cryptographic hash of the unaccepted (shared) imported pages
-            // (stored in the header) and the per-page hash array (imported
-            // separately below into the expected-page-hashes region).
-            let (combined_hash, per_page_hashes) =
-                self.generate_cryptographic_hashes_of_shared_pages();
-
-            // Emit the per-page expected-hashes region *first* if we have
-            // one, so that when we snapshot `imported_regions_data` below
-            // the descriptor list already covers it. Otherwise the shim
-            // would see this Exclusive region in the RMP (loader-pvalidated)
-            // but not in its imported-regions list, and would try to
-            // PVALIDATE it again -- resulting in `MemorySecurityViolation
-            // { carry_flag: 1 }` at the first page of the region.
-            //
-            // This is a separate measured region rather than an extension
-            // of the imported-regions page header so that older consumers
-            // of `ImportedRegionsPageHeader` see the exact same layout as
-            // before.
-            if let Some(hashes_page_base) = self.expected_page_hashes_config_page {
-                use loader_defs::paravisor::{
-                    EXPECTED_PAGE_HASH_MAX_COUNT, EXPECTED_PAGE_HASHES_MAGIC,
-                    EXPECTED_PAGE_HASHES_VERSION, ExpectedPageHashesHeader,
-                    PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_HASHES_SIZE_PAGES,
-                };
-
-                let count = per_page_hashes.len();
-                if count > EXPECTED_PAGE_HASH_MAX_COUNT {
-                    anyhow::bail!(
-                        "expected-page-hashes region overflow: {} pages > {} max \
-                         (increase PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_HASHES_SIZE_PAGES)",
-                        count,
-                        EXPECTED_PAGE_HASH_MAX_COUNT,
-                    );
-                }
-
-                let hashes_header = ExpectedPageHashesHeader {
-                    magic: EXPECTED_PAGE_HASHES_MAGIC,
-                    version: EXPECTED_PAGE_HASHES_VERSION,
-                    page_hash_count: count as u32,
-                    reserved: 0,
-                };
-
-                let region_bytes_capacity = PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_HASHES_SIZE_PAGES
-                    as usize
-                    * PAGE_SIZE_4K as usize;
-                let mut region = Vec::with_capacity(region_bytes_capacity);
-                region.extend_from_slice(hashes_header.as_bytes());
-                region.extend_from_slice(per_page_hashes.as_bytes());
-                // Zero-pad to fill the whole reserved region so measurement
-                // sees a deterministic image regardless of how many pages
-                // this build ended up with.
-                region.resize(region_bytes_capacity, 0);
-
-                self.import_pages(
-                    hashes_page_base,
-                    PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_HASHES_SIZE_PAGES,
-                    "loader-expected-page-hashes",
-                    BootPageAcceptance::Exclusive,
-                    &region,
-                )
-                .context("failed to import expected-page-hashes region")?;
-            }
-
-            // Snapshot accepted_ranges *after* the hashes region (if any)
-            // has been imported so it appears in the descriptor list.
             let mut imported_regions_data: Vec<_> = self.imported_regions();
 
-            // Add this config page as well (still not in accepted_ranges
-            // until the import_pages below runs).
+            // Add this config page as well
             imported_regions_data.push(loader_defs::paravisor::ImportedRegionDescriptor::new(
                 page_base, 1, true,
             ));
@@ -807,8 +723,11 @@ impl<R: IgvmLoaderRegister + GuestArch + 'static> IgvmLoader<R> {
             // so just sort by the base page number
             imported_regions_data.sort_by_key(|region| region.base_page_number);
 
+            // All shared pages have been imported. Generate the secure cryptographic hash of the unaccepted
+            // imported pages.
+            let hash = self.generate_cryptographic_hash_of_shared_pages();
             let page_header = loader_defs::paravisor::ImportedRegionsPageHeader {
-                sha384_hash: combined_hash
+                sha384_hash: hash
                     .as_bytes()
                     .try_into()
                     .expect("hash should be correct size"),
@@ -1494,10 +1413,6 @@ impl<R: IgvmLoaderRegister + GuestArch + 'static> ImageLoad<R> for IgvmVtlLoader
     fn set_imported_regions_config_page(&mut self, page_base: u64) {
         self.loader.imported_regions_config_page = Some(page_base);
     }
-
-    fn set_expected_page_hashes_config_page(&mut self, page_base: u64) {
-        self.loader.expected_page_hashes_config_page = Some(page_base);
-    }
 }
 
 #[cfg(test)]
@@ -1522,16 +1437,8 @@ mod tests {
                 .import_pages(page, 1, "test", acceptance, &data)
                 .unwrap();
         }
-        let (combined, per_page) = loader.generate_cryptographic_hashes_of_shared_pages();
-        // Independently calculated SHA-384 vectors over two padded 4 KiB pages.
-        let expected = [
-            "b398b181d7903022e085aa325d43b411cf522c3088c17dd9dc2cf54c707bd40cd9505b0b881ad58a816f92e9608f0273",
-            "3c8693ac96bd0500be3bc66c36bd6699f0fb2e7919af54ff0ad34f4850e4121456e80cca102b5e4ead02508828a8a4b6",
-        ];
-        assert_eq!(per_page.len(), expected.len());
-        for (hash, expected) in per_page.iter().zip(expected) {
-            assert_eq!(hex::encode(hash.sha384_hash), expected);
-        }
+        let combined = loader.generate_cryptographic_hash_of_shared_pages();
+        // Independently calculated SHA-384 over two padded 4 KiB pages.
         assert_eq!(
             hex::encode(combined),
             "f87ec8f3cf0a1e32a0fe919b376901c05d54a9a7913fe6aa9e5ee5e8ea18849f247b20612ef02455a48deb3da637bafb"

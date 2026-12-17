@@ -42,6 +42,9 @@ pub struct OpenDiskOptions {
 /// parent-locator walking for differencing chains.
 ///
 /// If the file ends with .vmdk, the VMDK backend is used for all platforms.
+///
+/// On Windows, a path to a whole physical disk, such as `\\.\PhysicalDrive1`,
+/// is opened as a physical disk.
 pub async fn open_disk_type(
     path: &Path,
     options: OpenDiskOptions,
@@ -199,6 +202,13 @@ fn open_raw_disk(
         target_os = "linux" => {
             Resource::new(disk_backend_resources::BlockDeviceDiskHandle { file })
         }
+        windows => {
+            if !create && disk_physical::PhysicalDisk::ensure_physical_disk(&file).is_ok() {
+                Resource::new(disk_backend_resources::PhysicalDiskHandle(file))
+            } else {
+                Resource::new(disk_backend_resources::FileDiskHandle(file))
+            }
+        }
         _ => Resource::new(disk_backend_resources::FileDiskHandle(file)),
     })
 }
@@ -279,5 +289,27 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Regular raw files are opened as `FileDiskHandle`, not `PhysicalDiskHandle`.
+    #[cfg(windows)]
+    #[async_test]
+    async fn opens_raw_file_as_file_disk() {
+        use vm_resource::ResourceId;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("PhysicalDrive1");
+        std::fs::write(&path, [0; 512]).unwrap();
+
+        let disk = open_disk_type(
+            &path,
+            OpenDiskOptions {
+                read_only: true,
+                direct: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(disk.id(), disk_backend_resources::FileDiskHandle::ID);
     }
 }

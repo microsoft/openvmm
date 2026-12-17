@@ -30,15 +30,27 @@ where
         "TPM CMD buffer from vTPM Device: 0x{:x}",
         command_range.start
     );
+    assert!(
+        command_range.start != 0 && response_range.start != 0,
+        "vTPM command and response buffers should be mapped"
+    );
+    assert!(
+        command_range.end <= response_range.start || response_range.end <= command_range.start,
+        "vTPM command and response buffers should not overlap"
+    );
 
-    // SAFETY: UEFI provides valid, non-overlapping shared command and response buffers.
+    // SAFETY: The vTPM control area reports the non-null, disjoint (checked
+    // above) guest physical ranges of the command and response buffers that
+    // UEFI allocated for it. UEFI identity maps them and nothing else in
+    // OpenTMK references them, so these slices are exclusive. The device
+    // writes the response buffer only while a command executes.
     let tpm_command = unsafe {
         core::slice::from_raw_parts_mut(
             command_range.start as *mut u8,
             (command_range.end - command_range.start) as usize,
         )
     };
-    // SAFETY: UEFI provides valid, non-overlapping shared command and response buffers.
+    // SAFETY: As above.
     let tpm_response = unsafe {
         core::slice::from_raw_parts_mut(
             response_range.start as *mut u8,

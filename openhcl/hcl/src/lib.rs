@@ -5,7 +5,7 @@
 //! related kernel functionality.
 
 #![cfg(target_os = "linux")]
-// UNSAFETY: Calling ioctls.
+// UNSAFETY: Calling ioctls and accessing pages shared with the kernel and hypervisor.
 #![expect(unsafe_code)]
 
 use hvdef::Vtl;

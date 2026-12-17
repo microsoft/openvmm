@@ -18,9 +18,6 @@
 //! instead hand-encodes the SignedData using the `cms` crate (already
 //! pulled in for the macOS X.509 backend).
 
-// UNSAFETY: calling Security.framework and CoreFoundation C APIs via FFI.
-#![expect(unsafe_code)]
-
 use super::*;
 use crate::mac::*;
 use std::ptr;
@@ -58,16 +55,14 @@ pub struct Pkcs7SignedDataInner {
     /// Finalized `CMSDecoder`. Used for signer-count and certificate
     /// enumeration.
     decoder: CfHandle,
-    /// CFData wrapping the original DER bytes, kept so `signer_cert_sig`
-    /// can pull the raw SignerInfo signature octets out and so `to_der`
-    /// can return them.
-    raw_der: CfHandle,
+    /// The original DER bytes, kept so `signer_cert_sig` can pull the raw
+    /// SignerInfo signature octets out and so `to_der` can return them.
+    raw_der: Vec<u8>,
 }
 
 impl Pkcs7SignedDataInner {
     pub fn from_der(data: &[u8]) -> Result<Self, Pkcs7Error> {
-        let raw_der = cf_data(data, "creating a CFData for the signed data").map_err(err)?;
-        let decoder = decoder_from_cfdata(&raw_der).map_err(err)?;
+        let decoder = decoder_from_bytes(data).map_err(err)?;
         // Sanity-check that this is a well-formed CMS SignedData with
         // at least one signer; matches the symmetric check done by the
         // other backends in `from_der`.
@@ -85,13 +80,15 @@ impl Pkcs7SignedDataInner {
                 "PKCS#7 SignedData has no signers",
             )));
         }
-        Ok(Self { decoder, raw_der })
+        Ok(Self {
+            decoder,
+            raw_der: data.to_vec(),
+        })
     }
 
     #[cfg(any(test, feature = "test_helpers"))]
     pub fn to_der(&self) -> Result<Vec<u8>, Pkcs7Error> {
-        // SAFETY: raw_der is an owned CFDataRef.
-        Ok(unsafe { cf_data_to_vec(self.raw_der.0) })
+        Ok(self.raw_der.clone())
     }
 
     #[cfg(any(test, feature = "test_helpers"))]
@@ -126,9 +123,7 @@ impl Pkcs7SignedDataInner {
             )));
         }
         let signer = copy_signer_cert(&self.decoder, 0)?;
-        // SAFETY: raw_der is an owned CFDataRef.
-        let raw = unsafe { cf_data_to_vec(self.raw_der.0) };
-        let signature = extract_first_signer_signature(&raw)?;
+        let signature = extract_first_signer_signature(&self.raw_der)?;
         Ok((signer, signature))
     }
 
@@ -139,24 +134,20 @@ impl Pkcs7SignedDataInner {
     }
 }
 
-/// Create a `CMSDecoder`, push the bytes of `data` through, and
-/// finalize. Returns the owned decoder handle.
-fn decoder_from_cfdata(data: &CfHandle) -> Result<CfHandle, crate::BackendError> {
+/// Create a `CMSDecoder`, push `data` through, and finalize. Returns the
+/// owned decoder handle.
+fn decoder_from_bytes(data: &[u8]) -> Result<CfHandle, crate::BackendError> {
     let mut decoder: CMSDecoderRef = ptr::null();
-    // SAFETY: decoder is initialized by CMSDecoderCreate.
+    // SAFETY: `decoder` is a valid out pointer.
     let s = unsafe { CMSDecoderCreate(&mut decoder) };
     if !s.success() {
         return Err(crate::BackendError::OsStatus(s, "creating the CMS decoder"));
     }
     let decoder = CfHandle(decoder);
 
-    // SAFETY: data is a valid owned CFDataRef.
-    let ptr = unsafe { CFDataGetBytePtr(data.0) };
-    // SAFETY: data is a valid owned CFDataRef.
-    let len = unsafe { CFDataGetLength(data.0) } as usize;
-    // SAFETY: ptr is valid for len bytes per CFDataGetBytePtr's
-    // contract; decoder is valid.
-    let s = unsafe { CMSDecoderUpdateMessage(decoder.0, ptr, len) };
+    // SAFETY: `decoder` owns a valid CMSDecoderRef, and `data` is valid for
+    // reads of its length.
+    let s = unsafe { CMSDecoderUpdateMessage(decoder.0, data.as_ptr(), data.len()) };
     if !s.success() {
         return Err(crate::BackendError::OsStatus(
             s,
@@ -190,7 +181,8 @@ fn copy_signer_cert(decoder: &CfHandle, index: usize) -> Result<X509Certificate,
         )));
     }
     let cert = CfHandle(cert);
-    sec_cert_to_x509(cert.0)
+    // SAFETY: `cert` owns a valid SecCertificateRef.
+    unsafe { sec_cert_to_x509(cert.0) }
 }
 
 fn copy_all_certs(decoder: &CfHandle) -> Result<Vec<X509Certificate>, crate::BackendError> {
@@ -218,14 +210,20 @@ fn copy_all_certs(decoder: &CfHandle) -> Result<Vec<X509Certificate>, crate::Bac
         if c.is_null() {
             continue;
         }
-        out.push(sec_cert_to_x509(c).map_err(|e| e.0)?);
+        // SAFETY: the array holds SecCertificateRefs, and `c` stays valid
+        // while `arr` is alive.
+        out.push(unsafe { sec_cert_to_x509(c) }.map_err(|e| e.0)?);
     }
     Ok(out)
 }
 
 /// Re-wrap a `SecCertificate` as our cross-backend `X509Certificate` by
 /// copying its DER bytes and feeding them back through `from_der`.
-fn sec_cert_to_x509(cert: CFTypeRef) -> Result<X509Certificate, Pkcs7Error> {
+///
+/// # Safety
+///
+/// `cert` must be a valid `SecCertificateRef` for the duration of the call.
+unsafe fn sec_cert_to_x509(cert: CFTypeRef) -> Result<X509Certificate, Pkcs7Error> {
     // SAFETY: cert is a valid SecCertificateRef.
     let der = unsafe { SecCertificateCopyData(cert) };
     if der.is_null() {
@@ -234,7 +232,7 @@ fn sec_cert_to_x509(cert: CFTypeRef) -> Result<X509Certificate, Pkcs7Error> {
         )));
     }
     let der = CfHandle(der);
-    // SAFETY: der is a valid owned CFDataRef.
+    // SAFETY: `der` owns a valid CFDataRef that nothing else mutates.
     let bytes = unsafe { cf_data_to_vec(der.0) };
     X509Certificate::from_der(&bytes).map_err(x509_to_pkcs7)
 }

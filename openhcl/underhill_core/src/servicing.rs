@@ -14,6 +14,7 @@ mod state {
     use mesh::payload::Protobuf;
     use openhcl_dma_manager::save_restore::OpenhclDmaManagerState;
     use state_unit::SavedStateUnit;
+    use vmcore::save_restore::AsyncSaveRestore;
     use vmcore::save_restore::SaveRestore;
     use vmcore::save_restore::SavedStateRoot;
 
@@ -33,7 +34,8 @@ mod state {
     #[mesh(package = "underhill")]
     pub struct EmuplatSavedState {
         #[mesh(1)]
-        pub rtc_local_clock: <crate::emuplat::local_clock::UnderhillLocalClock as SaveRestore>::SavedState,
+        pub rtc_local_clock:
+            <crate::emuplat::local_clock::UnderhillLocalClock as AsyncSaveRestore>::SavedState,
         #[mesh(2)]
         pub get_backed_adjust_gpa_range: Option<<crate::emuplat::i440bx_host_pci_bridge::GetBackedAdjustGpaRange as SaveRestore>::SavedState>,
         #[mesh(3)]
@@ -207,6 +209,7 @@ pub mod transposed {
     use super::*;
     use mana_driver::save_restore::ManaSavedState;
     use openhcl_dma_manager::save_restore::OpenhclDmaManagerState;
+    use vmcore::save_restore::AsyncSaveRestore;
     use vmcore::save_restore::SaveRestore;
 
     /// A transposed `Option<ServicingInitState>`, where each field of
@@ -233,7 +236,9 @@ pub mod transposed {
     /// `EmuplatSavedState` gets wrapped in an `Option`
     #[derive(Default)]
     pub struct OptionEmuplatSavedState {
-        pub rtc_local_clock: Option<<crate::emuplat::local_clock::UnderhillLocalClock as SaveRestore>::SavedState>,
+        pub rtc_local_clock: Option<
+            <crate::emuplat::local_clock::UnderhillLocalClock as AsyncSaveRestore>::SavedState,
+        >,
         pub get_backed_adjust_gpa_range: Option<Option<<crate::emuplat::i440bx_host_pci_bridge::GetBackedAdjustGpaRange as SaveRestore>::SavedState>>,
         pub netvsp_state: Option<Vec<crate::emuplat::netvsp::SavedState>>,
         pub network_adapter_index:

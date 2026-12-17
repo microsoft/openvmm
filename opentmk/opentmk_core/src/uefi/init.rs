@@ -51,7 +51,11 @@ fn enable_uefi_vtl_protection() {
     )
     .expect("Failed to get OsLoaderIndications");
 
-    // SAFETY: its safe to exit boot services here
+    // SAFETY: OpenTMK holds no UEFI protocols here: the logger writes to the
+    // serial port directly. `init` switched the global allocator to the capped
+    // heap first, so no live allocation uses the pool allocator. The heap and
+    // the ACPI tables stay in use; boot-services memory becomes free memory,
+    // but OpenTMK is the only software that runs afterwards.
     let _memory_map = unsafe { exit_boot_services(Some(MemoryType::BOOT_SERVICES_DATA)) };
 }
 
