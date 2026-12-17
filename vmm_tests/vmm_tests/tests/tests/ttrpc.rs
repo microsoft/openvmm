@@ -1242,6 +1242,7 @@ async fn test_ttrpc_interface(
                     vmservice::Vm::RemovePcieDevice,
                     vmservice::RemovePcieDeviceRequest {
                         port_name: "rphp".to_string(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1267,6 +1268,7 @@ async fn test_ttrpc_interface(
                     vmservice::Vm::RemovePcieDevice,
                     vmservice::RemovePcieDeviceRequest {
                         port_name: "rphp".to_string(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1312,6 +1314,7 @@ async fn test_ttrpc_interface(
                     vmservice::Vm::RemovePcieDevice,
                     vmservice::RemovePcieDeviceRequest {
                         port_name: "rphp".to_string(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1343,6 +1346,7 @@ async fn test_ttrpc_interface(
                     vmservice::Vm::RemovePcieDevice,
                     vmservice::RemovePcieDeviceRequest {
                         port_name: "rphp".to_string(),
+                        ..Default::default()
                     },
                 )
                 .await

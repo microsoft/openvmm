@@ -72,8 +72,12 @@ service VM {
     // switch downstream port declared in the topology).
     rpc AddPcieDevice(AddPcieDeviceRequest) returns (google.protobuf.Empty);
 
-    // RemovePcieDevice hot-removes the PCIe device behind the named port.
+    // RemovePcieDevice removes a PCIe device. With a mode and request ID,
+    // it queues removal for polling. Without either, it waits for native removal.
     rpc RemovePcieDevice(RemovePcieDeviceRequest) returns (google.protobuf.Empty);
+
+    // Poll an orderly eject or forced removal request by request ID.
+    rpc GetPcieRemovalStatus(GetPcieRemovalStatusRequest) returns (GetPcieRemovalStatusResponse);
 
     // AddVpciDevice hot-adds a PCI device over the Hyper-V VPCI transport.
     rpc AddVpciDevice(AddVpciDeviceRequest) returns (google.protobuf.Empty);
@@ -1341,6 +1345,35 @@ message AddPcieDeviceRequest {
 message RemovePcieDeviceRequest {
     // Name of the PCIe port whose device should be removed.
     string port_name = 1;
+    PcieRemovalMode mode = 2;
+    // Client generated GUID. Retry with the same ID and arguments to recover
+    // the same operation if the start reply is lost.
+    string request_id = 3;
+}
+
+enum PcieRemovalMode {
+    PCIE_REMOVAL_MODE_UNSPECIFIED = 0;
+    // Wait for guest acknowledgment. Only supported on running ACPI guests.
+    PCIE_REMOVAL_MODE_ORDERLY = 1;
+    // Remove without waiting for the guest.
+    PCIE_REMOVAL_MODE_SURPRISE = 2;
+}
+
+message GetPcieRemovalStatusRequest {
+    string request_id = 1;
+}
+
+message GetPcieRemovalStatusResponse {
+    enum Outcome {
+        OUTCOME_UNSPECIFIED = 0;
+        // Host cleanup finished.
+        OUTCOME_REMOVED = 1;
+        OUTCOME_PENDING = 3;
+        OUTCOME_FAILED = 4;
+    }
+    Outcome outcome = 1;
+    // Error details when outcome is OUTCOME_FAILED.
+    string error = 2;
 }
 
 // Request to hot-add a PCI device over VPCI.

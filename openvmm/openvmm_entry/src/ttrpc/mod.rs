@@ -595,6 +595,7 @@ impl VmService {
 
 struct Vm {
     worker_rpc: mesh::Sender<VmRpc>,
+    pcie_removals: parking_lot::Mutex<std::collections::HashMap<Guid, PcieRemoval>>,
     shutdown_rpc: Option<mesh::Sender<ShutdownRpc>>,
     acpi_power_button_rpc: Option<mesh::Sender<PowerButtonRpc>>,
     scsi_rpc: Option<mesh::Sender<ScsiControllerRequest>>,
@@ -602,7 +603,65 @@ struct Vm {
     iommufds: Arc<IommufdContexts>,
 }
 
+struct PcieRemoval {
+    port_name: String,
+    mode: PcieRemovalMode,
+    state: PcieRemovalState,
+}
+
+enum PcieRemovalState {
+    Pending(mesh::rpc::PendingFailableRpc<()>),
+    Complete(vmservice::GetPcieRemovalStatusResponse, std::time::Instant),
+}
+
+impl PcieRemoval {
+    fn refresh(&mut self, now: std::time::Instant) {
+        use vmservice::get_pcie_removal_status_response::Outcome;
+        if let PcieRemovalState::Pending(future) = &mut self.state
+            && let Some(result) = future.now_or_never()
+        {
+            let (outcome, error) = match result {
+                Ok(()) => (Outcome::Removed, String::new()),
+                Err(error) => (Outcome::Failed, format!("{error:#}")),
+            };
+            self.state = PcieRemovalState::Complete(
+                vmservice::GetPcieRemovalStatusResponse {
+                    outcome: outcome as i32,
+                    error,
+                },
+                now,
+            );
+        }
+    }
+}
+
+const PCIE_REMOVAL_RETENTION: Duration = Duration::from_secs(600);
+const MAX_PCIE_REMOVALS: usize = 1024;
+
+fn pcie_removal_request_id(id: &str) -> anyhow::Result<Guid> {
+    id.parse().map_err(|_| {
+        anyhow!(Code::InvalidArgument).context("PCIe removal request ID must be a GUID")
+    })
+}
+
 impl Vm {
+    fn pcie_removals(
+        &self,
+    ) -> parking_lot::MutexGuard<'_, std::collections::HashMap<Guid, PcieRemoval>> {
+        let now = std::time::Instant::now();
+        let mut operations = self.pcie_removals.lock();
+        operations.retain(|_, operation| {
+            operation.refresh(now);
+            match &operation.state {
+                PcieRemovalState::Pending(_) => true,
+                PcieRemovalState::Complete(_, completed) => {
+                    now.duration_since(*completed) < PCIE_REMOVAL_RETENTION
+                }
+            }
+        });
+        operations
+    }
+
     fn consomme_rpc(&self, nic_id: Guid) -> anyhow::Result<mesh::Sender<ConsommeRequest>> {
         self.consomme_rpc
             .get(&nic_id)
@@ -1037,8 +1096,33 @@ impl VmService {
                 self.start_rpc(response, r);
             }
             vmservice::Vm::RemovePcieDevice(request, response) => {
-                let r = self.remove_pcie_device(request);
-                self.start_rpc(response, r);
+                use vmservice::PcieRemovalMode as Mode;
+                let result = match Mode::from_i32(request.mode) {
+                    Some(Mode::Unspecified) if request.request_id.is_empty() => {
+                        let r = self.remove_pcie_device(request.port_name);
+                        self.start_rpc(response, r);
+                        return HandleAction::None;
+                    }
+                    Some(Mode::Unspecified) => Err(anyhow!(Code::InvalidArgument)
+                        .context("PCIe removal mode is required with a request ID")),
+                    Some(mode @ (Mode::Orderly | Mode::Surprise)) => self.start_pcie_removal(
+                        ctx,
+                        &request.request_id,
+                        request.port_name,
+                        if mode == Mode::Orderly {
+                            PcieRemovalMode::Orderly
+                        } else {
+                            PcieRemovalMode::Surprise
+                        },
+                    ),
+                    None => {
+                        Err(anyhow!(Code::InvalidArgument).context("invalid PCIe removal mode"))
+                    }
+                };
+                response.send(map_grpc(result));
+            }
+            vmservice::Vm::GetPcieRemovalStatus(request, response) => {
+                response.send(map_grpc(self.get_pcie_removal_status(request)));
             }
             vmservice::Vm::AddVpciDevice(request, response) => {
                 let r = self.add_vpci_device(request);
@@ -1753,6 +1837,7 @@ impl VmService {
             scsi_rpc,
             consomme_rpc,
             worker_rpc: send,
+            pcie_removals: Default::default(),
             iommufds: Arc::new(iommufds),
         }));
         self.snapshot_saved = false;
@@ -2148,7 +2233,7 @@ impl VmService {
 
     fn remove_pcie_device(
         &self,
-        request: vmservice::RemovePcieDeviceRequest,
+        port_name: String,
     ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
         let recv = self
             .vm
@@ -2157,9 +2242,72 @@ impl VmService {
             .worker_rpc
             .call_failable(
                 VmRpc::RemovePcieDevice,
-                (request.port_name, PcieRemovalMode::Legacy),
+                (port_name, PcieRemovalMode::Legacy),
             );
         Ok(async move { recv.await.map_err(anyhow::Error::from) })
+    }
+
+    fn start_pcie_removal(
+        &self,
+        mut ctx: mesh::CancelContext,
+        request_id: &str,
+        port_name: String,
+        mode: PcieRemovalMode,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !port_name.is_empty(),
+            anyhow!(Code::InvalidArgument).context("PCIe port name must not be empty")
+        );
+        let id = pcie_removal_request_id(request_id)?;
+        let vm = self.vm.as_ref().context("VM not created yet")?;
+        let mut operations = vm.pcie_removals();
+        if let Some(reason) = ctx.cancelled().now_or_never() {
+            return Err(anyhow!(reason).context("PCIe removal request cancelled or timed out"));
+        }
+        if let Some(operation) = operations.get(&id) {
+            anyhow::ensure!(
+                operation.port_name == port_name && operation.mode == mode,
+                anyhow!(Code::AlreadyExists)
+                    .context("PCIe removal request ID has different arguments")
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(
+            operations.len() < MAX_PCIE_REMOVALS,
+            anyhow!(Code::ResourceExhausted).context("too many retained PCIe removal requests")
+        );
+        let state = vm
+            .worker_rpc
+            .call_failable(VmRpc::RemovePcieDevice, (port_name.clone(), mode));
+        operations.insert(
+            id,
+            PcieRemoval {
+                port_name,
+                mode,
+                state: PcieRemovalState::Pending(state),
+            },
+        );
+        Ok(())
+    }
+
+    fn get_pcie_removal_status(
+        &self,
+        request: vmservice::GetPcieRemovalStatusRequest,
+    ) -> anyhow::Result<vmservice::GetPcieRemovalStatusResponse> {
+        use vmservice::get_pcie_removal_status_response::Outcome;
+        let id = pcie_removal_request_id(&request.request_id)?;
+        let vm = self.vm.as_ref().context("VM not created yet")?;
+        let operations = vm.pcie_removals();
+        let operation = operations
+            .get(&id)
+            .ok_or_else(|| anyhow!(Code::NotFound).context("PCIe removal request ID not found"))?;
+        Ok(match &operation.state {
+            PcieRemovalState::Pending(_) => vmservice::GetPcieRemovalStatusResponse {
+                outcome: Outcome::Pending as i32,
+                ..Default::default()
+            },
+            PcieRemovalState::Complete(response, _) => response.clone(),
+        })
     }
 
     fn add_vpci_device(
@@ -4499,6 +4647,7 @@ mod tests {
             driver,
             vm: Some(Arc::new(Vm {
                 worker_rpc,
+                pcie_removals: Default::default(),
                 shutdown_rpc,
                 acpi_power_button_rpc: None,
                 scsi_rpc: None,
