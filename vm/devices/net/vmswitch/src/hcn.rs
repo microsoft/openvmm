@@ -39,6 +39,8 @@ pub struct Network(NonNull<c_void>);
 impl Network {
     pub fn open(id: &Guid) -> Result<Self, Error> {
         let mut network = null_mut();
+        // SAFETY: `id` and `network` are valid for the duration of the call,
+        // and a null error record pointer is permitted.
         chk("open", unsafe {
             HcnOpenNetwork(id, &mut network, null_mut())
         })?;
@@ -50,6 +52,8 @@ impl Network {
 
 impl Drop for Network {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is a network handle owned by `self` that is not
+        // used again after this point.
         if let Err(e) = chk("close", unsafe { HcnCloseNetwork(self.0) }) {
             tracing::error!(
                 error = &e as &dyn std::error::Error,
@@ -72,6 +76,8 @@ pub const DEFAULT_SWITCH: Guid = guid::guid!("c08cb7b8-9b3c-408e-8e30-5e16a3aeb4
 /// cannot be loaded, this returns an error.
 pub fn enumerate_networks() -> Result<Vec<Guid>, Error> {
     let mut raw: *mut u16 = null_mut();
+    // SAFETY: a null query and error record are permitted, and `raw` is a
+    // valid out pointer.
     chk("enumerate", unsafe {
         HcnEnumerateNetworks(null_mut(), &mut raw, null_mut())
     })?;
