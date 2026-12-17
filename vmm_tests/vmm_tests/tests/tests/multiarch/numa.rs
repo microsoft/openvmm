@@ -3,6 +3,10 @@
 
 //! NUMA topology integration tests.
 
+use acpi_spec::Header;
+use acpi_spec::slit::SlitHeader;
+use acpi_spec::srat;
+use acpi_spec::srat::SratType;
 use anyhow::Context;
 use openvmm_defs::config::MemoryConfig;
 use openvmm_defs::config::NumaDistance;
@@ -19,6 +23,9 @@ use pipette_client::PipetteClient;
 use pipette_client::cmd;
 use vm_resource::IntoResource;
 use vmm_test_macros::openvmm_test;
+use zerocopy::FromBytes;
+use zerocopy::FromZeros;
+use zerocopy::IntoBytes;
 
 const SIZE_1_GB: u64 = 1024 * 1024 * 1024;
 const SIZE_2_GB: u64 = 2 * SIZE_1_GB;
@@ -93,6 +100,249 @@ async fn guest_node_distances(agent: &PipetteClient, node: u32) -> anyhow::Resul
         .split_whitespace()
         .map(|s| s.parse().context("parsing distance"))
         .collect()
+}
+
+fn check_acpi_header<'a>(
+    table: &'a [u8],
+    signature: &[u8; 4],
+) -> anyhow::Result<(Header, &'a [u8])> {
+    let (header, body) = Header::read_from_prefix(table).map_err(|_| {
+        anyhow::anyhow!(
+            "truncated ACPI header: expected at least {} bytes, actual {}",
+            size_of::<Header>(),
+            table.len()
+        )
+    })?;
+    anyhow::ensure!(
+        &header.signature == signature,
+        "unexpected ACPI signature: expected {:?}, actual {:?}",
+        String::from_utf8_lossy(signature),
+        String::from_utf8_lossy(&header.signature)
+    );
+    let length = header.length.get() as usize;
+    anyhow::ensure!(
+        length == table.len(),
+        "incorrect ACPI length: declared {length} bytes, actual {}",
+        table.len()
+    );
+    anyhow::ensure!(
+        table.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)) == 0,
+        "invalid ACPI checksum"
+    );
+    Ok((header, body))
+}
+
+petri::test_sync!(acpi_header_diagnostics, |_| Some(()));
+
+fn acpi_header_diagnostics(_: petri::PetriTestParams<'_>, _: ()) -> anyhow::Result<()> {
+    let mut table = Header::new_zeroed();
+    table.signature = *b"SLIT";
+    table.length = (size_of::<Header>() as u32).into();
+    table.checksum = 0u8.wrapping_sub(
+        table
+            .as_bytes()
+            .iter()
+            .fold(0u8, |sum, &byte| sum.wrapping_add(byte)),
+    );
+    assert!(check_acpi_header(table.as_bytes(), b"SLIT")?.1.is_empty());
+    for length in [0, 35] {
+        assert_eq!(
+            check_acpi_header(&table.as_bytes()[..length], b"SLIT")
+                .unwrap_err()
+                .to_string(),
+            format!("truncated ACPI header: expected at least 36 bytes, actual {length}")
+        );
+    }
+    assert_eq!(
+        check_acpi_header(table.as_bytes(), b"SRAT")
+            .unwrap_err()
+            .to_string(),
+        "unexpected ACPI signature: expected \"SRAT\", actual \"SLIT\""
+    );
+    for length in [0u32, 35, 37] {
+        let mut invalid = table;
+        invalid.length = length.into();
+        assert_eq!(
+            check_acpi_header(invalid.as_bytes(), b"SLIT")
+                .unwrap_err()
+                .to_string(),
+            format!("incorrect ACPI length: declared {length} bytes, actual 36")
+        );
+    }
+    table.checksum = table.checksum.wrapping_add(1);
+    assert_eq!(
+        check_acpi_header(table.as_bytes(), b"SLIT")
+            .unwrap_err()
+            .to_string(),
+        "invalid ACPI checksum"
+    );
+    Ok(())
+}
+
+/// Checks the guest's two-locality SLIT, SRAT domain and memory coverage, and
+/// Linux NUMA placement and distances against the configured topology.
+/// Matching bytes alone do not prove which generation path was used.
+async fn check_openhcl_slit(agent: &PipetteClient) -> anyhow::Result<()> {
+    let sh = agent.unix_shell();
+    let slit = sh.read_file_raw("/sys/firmware/acpi/tables/SLIT").await?;
+    let (header, body) = check_acpi_header(&slit, b"SLIT")?;
+    anyhow::ensure!(
+        &header.oem_id == b"HVLITE"
+            && &header.oem_tableid == b"HVLITETB"
+            && header.creator_id.get().to_le_bytes() == *b"MSHV",
+        "SLIT does not have the generated ACPI identity"
+    );
+    anyhow::ensure!(
+        header.revision == acpi_spec::slit::SLIT_REVISION,
+        "unexpected SLIT revision"
+    );
+    let (slit, matrix) =
+        SlitHeader::read_from_prefix(body).map_err(|_| anyhow::anyhow!("truncated SLIT header"))?;
+    anyhow::ensure!(
+        slit.number_of_system_localities.get() == 2,
+        "expected two SLIT localities"
+    );
+    anyhow::ensure!(matrix == [10, 17, 29, 10], "SLIT distances changed");
+
+    let srat = sh.read_file_raw("/sys/firmware/acpi/tables/SRAT").await?;
+    let (_, body) = check_acpi_header(&srat, b"SRAT")?;
+    let (_, mut entries) = srat::SratHeader::read_from_prefix(body)
+        .map_err(|_| anyhow::anyhow!("truncated SRAT header"))?;
+    let mut cpu_domains = std::collections::BTreeSet::new();
+    let mut memory_domains = std::collections::BTreeSet::new();
+    let mut memory_bytes = [0u64; 2];
+    while !entries.is_empty() {
+        let [typ, length, ..] = *entries else {
+            anyhow::bail!("truncated SRAT record");
+        };
+        let (record, rest) = entries
+            .split_at_checked(length.into())
+            .context("invalid SRAT record length")?;
+        entries = rest;
+        let (domain, enabled, memory_size) = match SratType(typ) {
+            SratType::APIC => {
+                let apic = srat::SratApic::read_from_bytes(record)
+                    .map_err(|_| anyhow::anyhow!("invalid SRAT APIC record"))?;
+                let domain = u32::from_le_bytes([
+                    apic.proximity_domain_byte1,
+                    apic.proximity_domain_byte2,
+                    apic.proximity_domain_byte3,
+                    apic.proximity_domain_byte4,
+                ]);
+                (
+                    domain,
+                    apic.flags.get() & srat::SRAT_APIC_ENABLED != 0,
+                    None,
+                )
+            }
+            SratType::MEMORY => {
+                let mem = srat::SratMemory::read_from_bytes(record)
+                    .map_err(|_| anyhow::anyhow!("invalid SRAT memory record"))?;
+                let size =
+                    u64::from(mem.low_length.get()) | (u64::from(mem.high_length.get()) << 32);
+                (
+                    mem.proximity_domain.get(),
+                    mem.flags.get() & srat::SratMemoryFlags::ENABLED.0 != 0,
+                    Some(size),
+                )
+            }
+            SratType::X2APIC => {
+                let apic = srat::SratX2Apic::read_from_bytes(record)
+                    .map_err(|_| anyhow::anyhow!("invalid SRAT x2APIC record"))?;
+                (
+                    apic.proximity_domain.get(),
+                    apic.flags.get() & srat::SRAT_APIC_ENABLED != 0,
+                    None,
+                )
+            }
+            other => anyhow::bail!("unexpected SRAT record {other:?}"),
+        };
+        if enabled {
+            anyhow::ensure!(domain < 2, "SRAT domain exceeds SLIT");
+            if let Some(size) = memory_size {
+                memory_domains.insert(domain);
+                memory_bytes[domain as usize] = memory_bytes[domain as usize]
+                    .checked_add(size)
+                    .context("SRAT memory size overflow")?;
+            } else {
+                cpu_domains.insert(domain);
+            }
+        }
+    }
+    anyhow::ensure!(
+        cpu_domains == [0, 1].into() && memory_domains == [0, 1].into(),
+        "missing SRAT domains"
+    );
+    assert_eq!(guest_numa_node_count(agent).await?, 2);
+    assert_eq!(guest_node_cpulist(agent, 0).await?, "0-1");
+    assert_eq!(guest_node_cpulist(agent, 1).await?, "2-3");
+    assert_eq!(guest_node_distances(agent, 0).await?, vec![10, 17]);
+    assert_eq!(guest_node_distances(agent, 1).await?, vec![29, 10]);
+    let mut total_memory = 0;
+    for node in 0..2 {
+        let memory = guest_node_mem_bytes(agent, node).await?;
+        let expected = memory_bytes[node as usize];
+        anyhow::ensure!(
+            expected > 0 && expected <= SIZE_2_GB,
+            "unexpected SRAT memory on node {node}: {expected}"
+        );
+        anyhow::ensure!(
+            memory > 0 && memory <= expected,
+            "unexpected memory on node {node}: {memory}, SRAT bytes: {expected}"
+        );
+        total_memory += memory;
+    }
+    // Linux can reserve the entire VM's SWIOTLB buffer on one NUMA node.
+    let total_srat = memory_bytes.iter().sum::<u64>();
+    anyhow::ensure!(
+        total_memory > total_srat * 85 / 100,
+        "unexpected total memory: {total_memory}, SRAT bytes: {total_srat}"
+    );
+    Ok(())
+}
+
+/// Verify IGVM SLIT distances reach Linux through Linux-direct, UEFI
+/// passthrough, and VBS-isolated UEFI reconstruction.
+#[openvmm_test(
+    openhcl_linux_direct_x64,
+    openhcl_uefi_x64(vhd(alpine_3_23_x64)),
+    openhcl_uefi_x64[vbs](vhd(ubuntu_2504_server_x64))
+)]
+async fn openhcl_acpi_slit(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
+    let (vm, agent) = config
+        .with_memory(petri::MemoryConfig {
+            startup_bytes: SIZE_2_GB * 2,
+            numa_mem_sizes: Some(vec![SIZE_2_GB, SIZE_2_GB]),
+            ..Default::default()
+        })
+        .with_processor_topology(petri::ProcessorTopology {
+            vp_count: 4,
+            vps_per_socket: Some(2),
+            enable_smt: Some(false),
+            ..Default::default()
+        })
+        .modify_backend(|backend| {
+            backend.with_custom_config(|config| {
+                config.numa.distances = vec![
+                    NumaDistance {
+                        src: 0,
+                        dst: 1,
+                        distance: 17,
+                    },
+                    NumaDistance {
+                        src: 1,
+                        dst: 0,
+                        distance: 29,
+                    },
+                ];
+            })
+        })
+        .run()
+        .await?;
+    let result = check_openhcl_slit(&agent).await;
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+    result
 }
 
 /// Boot a 2-node NUMA VM and verify the guest sees the correct topology.
