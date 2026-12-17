@@ -4,7 +4,6 @@
 use crate::SetAttributes;
 use crate::SetTime;
 use std::ffi;
-use std::mem;
 use std::os::unix::prelude::*;
 use std::path::Path;
 use std::path::PathBuf;
@@ -151,18 +150,20 @@ fn set_errno(error: i32) {
 }
 
 pub fn stat_fs(file: &std::fs::File) -> lx::Result<lx::StatFs> {
-    // SAFETY: libc::statfs consists only of integers, so all-zero is valid.
-    // The descriptor is owned by `file`, and `stat_fs` is a valid, writable
-    // statfs buffer.
-    let stat_fs = unsafe {
-        let mut stat_fs = mem::zeroed();
-        check_lx_errno(libc::fstatfs(file.as_raw_fd(), &mut stat_fs))?;
-        stat_fs
-    };
+    // lx::StatFs has the same layout as libc's version.
+    const _: () = assert!(size_of::<lx::StatFs>() == size_of::<libc::statfs>());
 
-    // SAFETY: lx::StatFs is identical to libc's version, and padding bytes are not exposed, so just transmute it.
-    // N.B. This call won't compile if the two aren't the same size.
-    Ok(unsafe { mem::transmute::<libc::statfs, lx::StatFs>(stat_fs) })
+    let mut stat_fs = lx::StatFs::new_zeroed();
+    // SAFETY: The descriptor is owned by `file`, and `stat_fs` is a valid,
+    // writable buffer with the layout of libc::statfs, whose fields are all
+    // integers, so any contents are valid.
+    unsafe {
+        check_lx_errno(libc::fstatfs(
+            file.as_raw_fd(),
+            ptr::from_mut(&mut stat_fs).cast(),
+        ))?
+    };
+    Ok(stat_fs)
 }
 
 #[repr(C)]

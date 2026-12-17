@@ -1360,35 +1360,33 @@ impl LxFile {
         offset: lx::off_t,
         thread_uid: lx::uid_t,
     ) -> lx::Result<usize> {
+        // When metadata is enabled, the Linux behavior of clearing set-user-ID and set-group-ID
+        // on write must be emulated. This should actually be based on CAP_FSETID, but that
+        // information is not available so simply check for the root user instead.
+        // For performance, this is not checked every time, so if the mode is changed external
+        // to this LxFile, it will not be reset.
+        if self.state.options.metadata
+            && thread_uid != 0
+            && self.kill_priv.swap(false, Ordering::AcqRel)
+        {
+            let stat = self.fstat()?;
+            if stat.mode as u32 & (lx::S_ISUID | lx::S_ISGID) != 0 {
+                let mut attr = SetAttributes::default();
+                attr.mode = Some(stat.mode as u32 & !(lx::S_ISUID | lx::S_ISGID));
+                self.set_attr(attr)?;
+            }
+        }
+
+        let mut iosb = Default::default();
+        let buffer_len = buffer.len().try_into().map_err(|_| lx::Error::EINVAL)?;
+        let nt_offset: i64 = offset;
+
         // SAFETY: The handle is owned by `self` and was opened for synchronous
         // I/O, so the write completes before the call returns. `iosb` and
         // `nt_offset` are valid, and `buffer` is readable for `buffer_len`
         // bytes (the API does not write to it, despite the mutable pointer
         // type).
         unsafe {
-            // When metadata is enabled, the Linux behavior of clearing set-user-ID and set-group-ID
-            // on write must be emulated. This should actually be based on CAP_FSETID, but that
-            // information is not available so simply check for the root user instead.
-            // For performance, this is not checked every time, so if the mode is changed external
-            // to this LxFile, it will not be reset.
-            if self.state.options.metadata
-                && thread_uid != 0
-                && self.kill_priv.swap(false, Ordering::AcqRel)
-            {
-                let stat = self.fstat()?;
-                if stat.mode as u32 & (lx::S_ISUID | lx::S_ISGID) != 0 {
-                    let mut attr = SetAttributes::default();
-                    attr.mode = Some(stat.mode as u32 & !(lx::S_ISUID | lx::S_ISGID));
-                    self.set_attr(attr)?;
-                }
-            }
-
-            let mut iosb = Default::default();
-            let buffer_ptr = buffer.as_ptr() as *mut ffi::c_void;
-            let buffer_len = buffer.len().try_into().map_err(|_| lx::Error::EINVAL)?;
-
-            let nt_offset: i64 = offset;
-
             // TODO: Async I/O.
             let _ = util::check_status_rw(FileSystem::NtWriteFile(
                 Foundation::HANDLE(self.handle.as_raw_handle()),
@@ -1396,14 +1394,14 @@ impl LxFile {
                 None,
                 None,
                 &mut iosb,
-                buffer_ptr,
+                buffer.as_ptr().cast_mut().cast(),
                 buffer_len,
                 Some(&nt_offset),
                 None,
             ))?;
-
-            Ok(iosb.Information)
         }
+
+        Ok(iosb.Information)
     }
 
     pub fn read_dir<F>(&mut self, offset: lx::off_t, mut callback: F) -> lx::Result<()>

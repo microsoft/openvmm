@@ -54,13 +54,18 @@ struct FileGetEaInformation {
 /// This matches the Windows API structure layout but allows safe zerocopy operations.
 #[repr(C, packed)]
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Clone, Copy)]
-struct FileFullEaInformation {
-    next_entry_offset: Unalign<u32>,
-    flags: u8,
-    ea_name_length: u8,
-    ea_value_length: Unalign<u16>,
+pub(crate) struct FileFullEaInformation {
+    pub next_entry_offset: Unalign<u32>,
+    pub flags: u8,
+    pub ea_name_length: u8,
+    pub ea_value_length: Unalign<u16>,
     // EaName[1]
 }
+
+static_assertions::const_assert_eq!(
+    size_of::<FileFullEaInformation>(),
+    std::mem::offset_of!(FileSystem::FILE_FULL_EA_INFORMATION, EaName)
+);
 
 /// Get the value of the case sensitivity attribute.
 fn get_case_sensitive(handle: &OwnedHandle) -> lx::Result<bool> {

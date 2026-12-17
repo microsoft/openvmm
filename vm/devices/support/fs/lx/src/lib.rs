@@ -456,7 +456,7 @@ impl From<StatEx> for Stat {
 }
 
 #[repr(C)]
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, FromBytes)]
 pub struct StatFs {
     pub fs_type: usize,
     pub block_size: usize,

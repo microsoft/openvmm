@@ -20,7 +20,6 @@ use ::windows::core::PCWSTR;
 use headervec::HeaderVec;
 use pal::windows;
 use std::ffi;
-use std::mem::offset_of;
 use std::os::windows::prelude::*;
 use std::path::Path;
 use std::ptr;
@@ -661,59 +660,35 @@ pub fn create_nt_link_reparse_buffer(target: &ffi::OsStr, flags: u32) -> lx::Res
 
     // The buffer contains the target name twice, once for the actual target name
     // and once for the display name.
-    let local_size = offset_of!(
-        FileSystem::REPARSE_DATA_BUFFER,
-        Anonymous.SymbolicLinkReparseBuffer.PathBuffer
-    ) + (link_target.length() * 2);
+    let local_size = size_of::<fs::SymbolicLinkReparseHeader>() + (link_target.length() * 2);
 
     if local_size > u16::MAX as usize {
         return Err(lx::Error::ENAMETOOLONG);
     }
 
-    let mut reparse = vec![0; local_size];
-
-    let header = FileSystem::REPARSE_DATA_BUFFER {
-        ReparseTag: W32Ss::IO_REPARSE_TAG_SYMLINK,
-        ReparseDataLength: ((local_size - offset_of!(FileSystem::REPARSE_DATA_BUFFER, Anonymous))
-            as u16),
-        Reserved: 0,
-        Anonymous: FileSystem::REPARSE_DATA_BUFFER_0 {
-            SymbolicLinkReparseBuffer: FileSystem::REPARSE_DATA_BUFFER_0_0 {
-                SubstituteNameOffset: link_target.length() as u16,
-                SubstituteNameLength: link_target.length() as u16,
-                PrintNameOffset: 0,
-                PrintNameLength: link_target.length() as u16,
-                Flags: FileSystem::SYMLINK_FLAG_RELATIVE,
-                PathBuffer: [0; 1], // Actual data follows
-            },
+    let header = fs::SymbolicLinkReparseHeader {
+        header: fs::ReparseDataHeader {
+            reparse_tag: W32Ss::IO_REPARSE_TAG_SYMLINK,
+            reparse_data_length: (local_size - size_of::<fs::ReparseDataHeader>()) as u16,
+            reserved: 0,
         },
+        substitute_name_offset: link_target.length() as u16,
+        substitute_name_length: link_target.length() as u16,
+        print_name_offset: 0,
+        print_name_length: link_target.length() as u16,
+        flags: FileSystem::SYMLINK_FLAG_RELATIVE,
     };
-
-    // Copy the fixed fields into the buffer, which is not suitably aligned
-    // (or, for short targets, large enough) to write the Windows type in place.
-    let header_len = offset_of!(
-        FileSystem::REPARSE_DATA_BUFFER,
-        Anonymous.SymbolicLinkReparseBuffer.PathBuffer
-    );
-    // SAFETY: The first `header_len` bytes of `header` are its fixed fields
-    // followed by the SymbolicLinkReparseBuffer fields before PathBuffer, which
-    // were all just initialized and are integers with no padding between them.
-    let header_bytes =
-        unsafe { std::slice::from_raw_parts(ptr::from_ref(&header).cast::<u8>(), header_len) };
-    reparse[..header_len].copy_from_slice(header_bytes);
 
     if flags & LX_UTIL_NT_SYMLINK_ESCAPE_TARGET != 0 {
         path::unescape_path_in_place(link_target.as_mut_slice());
     }
 
-    let path_buffer = &mut reparse[offset_of!(
-        FileSystem::REPARSE_DATA_BUFFER,
-        Anonymous.SymbolicLinkReparseBuffer.PathBuffer
-    )..];
-
     let link_bytes = link_target.as_slice().as_bytes();
-    path_buffer[..link_bytes.len()].copy_from_slice(link_bytes);
-    path_buffer[link_bytes.len()..(link_bytes.len() * 2)].copy_from_slice(link_bytes);
+    let mut reparse = Vec::with_capacity(local_size);
+    reparse.extend_from_slice(header.as_bytes());
+    reparse.extend_from_slice(link_bytes);
+    reparse.extend_from_slice(link_bytes);
+    assert_eq!(reparse.len(), local_size);
 
     Ok(reparse)
 }
@@ -1531,6 +1506,7 @@ pub fn is_self_relative_unicode_path(path: &windows::UnicodeString) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::offset_of;
     use std::time::Duration;
     use std::time::UNIX_EPOCH;
 
