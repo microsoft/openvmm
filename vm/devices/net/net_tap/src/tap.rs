@@ -82,9 +82,10 @@ pub fn open_tap(name: &str) -> Result<OwnedFd, Error> {
         (gen_if_tun::IFF_TAP | gen_if_tun::IFF_NO_PI | gen_if_tun::IFF_VNET_HDR) as c_short;
 
     // SAFETY: `tap_file` is an open /dev/net/tun fd that outlives the call,
-    // and `ifreq` is a fully initialized `ifreq` that TUNSETIFF only reads.
+    // and `ifreq` is a fully initialized, exclusively borrowed `ifreq` that
+    // TUNSETIFF reads and then writes back.
     unsafe {
-        tun_set_iff(tap_file.as_raw_fd(), &ifreq)
+        tun_set_iff(tap_file.as_raw_fd(), &mut ifreq)
             .map_err(|_e| Error::SetTapAttributes(io::Error::last_os_error()))?;
     };
 

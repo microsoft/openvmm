@@ -8,6 +8,7 @@
 #![cfg(unix)]
 
 use nix::ioctl_read_bad;
+use nix::ioctl_readwrite_bad;
 use nix::ioctl_write_int_bad;
 use nix::ioctl_write_ptr_bad;
 use std::os::raw::c_int;
@@ -25,23 +26,29 @@ use std::os::raw::c_int;
 #[expect(non_camel_case_types)]
 pub mod gen_if;
 
-// bindgen $COMMON $DERIVE --allowlist-file '.*/linux/if_(tun|ether)\.h' /usr/include/linux/if_tun.h
+// The TUN ioctl request codes are defined with function-like macros (_IOW,
+// ...) that bindgen cannot evaluate itself, so --clang-macro-fallback has
+// clang evaluate them. if_tun.h does not include linux/ioctl.h, which defines
+// those macros, so it is force-included.
+//
+// bindgen $COMMON $DERIVE --clang-macro-fallback
+//     --allowlist-file '.*/linux/if_(tun|ether)\.h' /usr/include/linux/if_tun.h
+//     -- -include linux/ioctl.h
 #[expect(non_camel_case_types)]
 pub mod gen_if_tun;
 
-// bindgen $COMMON --allowlist-file '.*tun_ioctl\.h' --blocklist-item 'tmp_.*' src/tun_ioctl.h
-pub mod gen_tun_ioctl;
-
-ioctl_write_ptr_bad!(
+ioctl_readwrite_bad!(
     /// Issues `TUNSETIFF`, attaching `fd` to the TUN/TAP interface
-    /// described by `*data`.
+    /// described by `*data`. On success, the kernel writes the resulting
+    /// interface name and flags back to `*data`.
     ///
     /// # Safety
     ///
     /// `data` must point to an initialized `ifreq` that is valid for reads
-    /// for the duration of the call (the kernel copies the whole `ifreq`).
+    /// and writes, and not accessed through any other pointer, for the
+    /// duration of the call (the kernel copies the whole `ifreq` in and out).
     tun_set_iff,
-    gen_tun_ioctl::TUNSETIFF,
+    gen_if_tun::TUNSETIFF,
     gen_if::ifreq
 );
 
@@ -55,7 +62,7 @@ ioctl_write_int_bad!(
     /// `fd` must refer to a TUN/TAP device, so that the kernel interprets
     /// `data` as offload flags rather than as a pointer.
     tun_set_offload,
-    gen_tun_ioctl::TUNSETOFFLOAD
+    gen_if_tun::TUNSETOFFLOAD
 );
 
 ioctl_read_bad!(
@@ -67,7 +74,7 @@ ioctl_read_bad!(
     /// `data` must point to an `ifreq` that is valid for writes for the
     /// duration of the call (the kernel writes the whole `ifreq`).
     tun_get_iff,
-    gen_tun_ioctl::TUNGETIFF,
+    gen_if_tun::TUNGETIFF,
     gen_if::ifreq
 );
 
@@ -79,7 +86,7 @@ ioctl_read_bad!(
     /// `data` must point to a `c_int` that is valid for writes for the
     /// duration of the call.
     tun_get_vnet_hdr_sz,
-    gen_tun_ioctl::TUNGETVNETHDRSZ,
+    gen_if_tun::TUNGETVNETHDRSZ,
     c_int
 );
 
@@ -91,6 +98,6 @@ ioctl_write_ptr_bad!(
     /// `data` must point to an initialized `c_int` that is valid for reads
     /// for the duration of the call.
     tun_set_vnet_hdr_sz,
-    gen_tun_ioctl::TUNSETVNETHDRSZ,
+    gen_if_tun::TUNSETVNETHDRSZ,
     c_int
 );
