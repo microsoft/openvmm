@@ -247,32 +247,32 @@ impl ScmReceiver {
             for fd in self.fds() {
                 set_cloexec(fd);
             }
+        }
 
-            // If ancillary data was truncated the kernel discarded the
-            // descriptors that did not fit; the ones we did get are useless
-            // without the full set, so close them and fail. Besides a control
-            // buffer too small for the sender's descriptors, this happens when
-            // installing them would exceed this process's RLIMIT_NOFILE
-            // (unix(7)).
-            if hdr.msg_flags & libc::MSG_CTRUNC != 0 {
-                self.clear();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "control message truncated: sender sent too many file descriptors, \
-                     or receiving them would exceed the open file limit (RLIMIT_NOFILE)",
-                ));
-            }
+        // If ancillary data was truncated the kernel discarded the descriptors
+        // that did not fit; the ones we did get are useless without the full
+        // set, so close them and fail. Besides a control buffer too small (or
+        // absent, when `max_fds == 0`) for the sender's descriptors, this
+        // happens when installing them would exceed this process's
+        // RLIMIT_NOFILE (unix(7)).
+        if hdr.msg_flags & libc::MSG_CTRUNC != 0 {
+            self.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "control message truncated: sender sent too many file descriptors, \
+                 or receiving them would exceed the open file limit (RLIMIT_NOFILE)",
+            ));
+        }
 
-            // CMSG_SPACE includes alignment padding, which can leave room for
-            // more descriptors than max_fds. Reject those too, closing every
-            // descriptor the kernel delivered before returning.
-            if self.fd_count > self.max_fds {
-                self.clear();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "control message contains more file descriptors than allowed",
-                ));
-            }
+        // CMSG_SPACE includes alignment padding, which can leave room for more
+        // descriptors than max_fds. Reject those too, closing every descriptor
+        // the kernel delivered before returning.
+        if self.fd_count > self.max_fds {
+            self.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "control message contains more file descriptors than allowed",
+            ));
         }
 
         if n == 0 {
@@ -365,8 +365,10 @@ impl Iterator for ScmDrainIter<'_> {
         // `offset` to lie within the control buffer that `base` points to, which
         // the iterator's exclusive borrow keeps alive and unmodified. Each
         // slot holds an aligned, valid `RawFd` delivered by `recvmsg` whose
-        // ownership `drain` transferred to this iterator; advancing `pos`
-        // ensures each is taken (and thus closed) exactly once.
+        // ownership `drain` transferred to this iterator (and away from the
+        // receiver); advancing `pos` ensures each is taken at most once, so no
+        // two `OwnedFd`s ever own the same descriptor. Leaking the iterator
+        // merely leaks the untaken descriptors, which is sound.
         let fd = unsafe {
             let p = self.base.add(self.offset).cast::<RawFd>().add(self.pos);
             OwnedFd::from_raw_fd(p.read())
@@ -705,5 +707,20 @@ mod tests {
         assert!(rx.fds().is_empty());
         assert_read_end_closed(w1);
         assert_read_end_closed(w2);
+    }
+
+    #[test]
+    fn zero_max_fds_rejects_fds() {
+        let (a, b) = socketpair();
+        let (r, w) = io::pipe().unwrap();
+        send_with_fds(a.as_fd(), &[IoSlice::new(b"x")], [r.as_fd()]).unwrap();
+        drop(r);
+
+        let mut rx = ScmReceiver::new(0);
+        let mut buf = [0u8; 1];
+        let err = rx.recv(b.as_fd(), &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(rx.fds().is_empty());
+        assert_read_end_closed(w);
     }
 }
