@@ -13,10 +13,6 @@
 //!   separate `Vec` of fds).
 
 #![cfg(unix)]
-// UNSAFETY: Calls to libc send/recvmsg fns and the work to prepare their inputs
-// and handle their outputs (mem::zeroed, cmsg pointer math, from_raw_fds).
-#![expect(unsafe_code)]
-
 use std::io;
 use std::io::IoSlice;
 use std::io::IoSliceMut;
@@ -224,7 +220,13 @@ impl ScmReceiver {
                     // `strict_sub` to fail loudly rather than silently if that
                     // assumption is ever violated.
                     let data_len = (c.cmsg_len as usize).strict_sub(data.addr() - cmsg.addr());
-                    self.fd_offset = data.addr() - self.control.as_ptr().addr();
+                    let fd_offset = data.addr() - self.control.as_ptr().addr();
+                    // `fds`/`drain` rely on the fd array lying within
+                    // `control`, so never trust `cmsg_len` beyond the buffer
+                    // (some kernels may report the untruncated length when
+                    // setting MSG_CTRUNC, which is handled below).
+                    let data_len = data_len.min(self.control_len.saturating_sub(fd_offset));
+                    self.fd_offset = fd_offset;
                     self.fd_count = data_len / size_of::<RawFd>();
                     break;
                 }
@@ -272,11 +274,14 @@ impl ScmReceiver {
         if self.fd_count == 0 {
             return &[];
         }
-        // SAFETY: `OwnedFd` is `repr(transparent)` over `RawFd` and never holds
-        // `-1`; the `fd_count` descriptors at `fd_offset` were delivered by
-        // `recvmsg` (each a valid, non-negative fd), so the region is a valid
-        // `[OwnedFd]`. The returned borrow keeps ownership with `self`, so the
-        // descriptors are not closed while it is live.
+        // SAFETY: `recv` bounded the `fd_count` descriptors at `fd_offset` to
+        // lie within `control`, and they are aligned for `RawFd`
+        // (`control` is 8-byte aligned and `CMSG_DATA` is aligned for
+        // `RawFd`). `OwnedFd` is `repr(transparent)` over `RawFd` and never
+        // holds `-1`; these values were delivered by `recvmsg`, so each is a
+        // valid, non-negative fd owned by `self`. The returned borrow keeps
+        // ownership with `self`, so the descriptors are neither closed nor
+        // overwritten while it is live.
         unsafe {
             let ptr = self
                 .control
@@ -337,9 +342,12 @@ impl Iterator for ScmDrainIter<'_> {
         if self.pos >= self.count {
             return None;
         }
-        // SAFETY: the `pos`-th slot holds a valid `RawFd` delivered by
-        // `recvmsg`; advancing `pos` ensures each is taken (and thus closed)
-        // exactly once.
+        // SAFETY: `pos < count`, and `recv` bounded the `count` slots at
+        // `offset` to lie within the control buffer that `base` points to, which
+        // the iterator's exclusive borrow keeps alive and unmodified. Each
+        // slot holds an aligned, valid `RawFd` delivered by `recvmsg` whose
+        // ownership `drain` transferred to this iterator; advancing `pos`
+        // ensures each is taken (and thus closed) exactly once.
         let fd = unsafe {
             let p = self.base.add(self.offset).cast::<RawFd>().add(self.pos);
             OwnedFd::from_raw_fd(p.read())
@@ -365,7 +373,8 @@ impl Drop for ScmDrainIter<'_> {
 
 #[cfg(not(target_os = "linux"))]
 fn set_cloexec(fd: impl AsFd) {
-    // SAFETY: using fcntl as documented.
+    // SAFETY: `fd` is a valid descriptor borrowed for this call; F_GETFD and
+    // F_SETFD take no pointers and only query/update its descriptor flags.
     unsafe {
         let flags = libc::fcntl(fd.as_fd().as_raw_fd(), libc::F_GETFD);
         assert!(flags >= 0);
@@ -499,6 +508,95 @@ mod tests {
         let n = rx.recv(b.as_fd(), &mut buf).unwrap();
         assert_eq!(n, 2);
         assert!(rx.fds().is_empty());
+    }
+
+    /// Asserts that every read end of the pipe whose write end is `w` has
+    /// been closed, by observing `EPIPE` on write.
+    fn assert_read_end_closed(mut w: io::PipeWriter) {
+        let err = w.write(b"x").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
+    }
+
+    #[test]
+    fn partial_drain_closes_remaining_fds() {
+        let (a, b) = socketpair();
+        let (r1, w1) = io::pipe().unwrap();
+        let (r2, w2) = io::pipe().unwrap();
+        send_with_fds(a.as_fd(), &[IoSlice::new(b"x")], [r1.as_fd(), r2.as_fd()]).unwrap();
+        drop((r1, r2));
+
+        let mut rx = ScmReceiver::new(4);
+        let mut buf = [0u8; 1];
+        rx.recv(b.as_fd(), &mut buf).unwrap();
+
+        // Take only the first descriptor; dropping the iterator must close the
+        // second, and the receiver must not close (or expose) either again.
+        let mut drain = rx.drain();
+        assert_eq!(drain.len(), 2);
+        let first = drain.next().unwrap();
+        drop(drain);
+        assert!(rx.fds().is_empty());
+        assert_read_end_closed(w2);
+
+        // The taken descriptor is still open and owned by the caller.
+        let mut w1 = w1;
+        w1.write_all(b"ok").unwrap();
+        drop(w1);
+        let mut data = Vec::new();
+        std::fs::File::from(first).read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"ok");
+    }
+
+    #[test]
+    fn dropping_receiver_closes_held_fds() {
+        let (a, b) = socketpair();
+        let (r, w) = io::pipe().unwrap();
+        send_with_fds(a.as_fd(), &[IoSlice::new(b"x")], [r.as_fd()]).unwrap();
+        drop(r);
+
+        let mut rx = ScmReceiver::new(1);
+        let mut buf = [0u8; 1];
+        rx.recv(b.as_fd(), &mut buf).unwrap();
+        assert_eq!(rx.fds().len(), 1);
+        drop(rx);
+        assert_read_end_closed(w);
+    }
+
+    #[test]
+    fn send_tolerates_iterator_shorter_than_reported() {
+        /// Reports `len` items but yields only the first descriptor.
+        struct ShortIter<'a> {
+            fd: Option<BorrowedFd<'a>>,
+            len: usize,
+        }
+        impl<'a> Iterator for ShortIter<'a> {
+            type Item = BorrowedFd<'a>;
+            fn next(&mut self) -> Option<Self::Item> {
+                self.fd.take()
+            }
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (self.len, Some(self.len))
+            }
+        }
+        impl ExactSizeIterator for ShortIter<'_> {}
+
+        let (a, b) = socketpair();
+        let (r, _w) = io::pipe().unwrap();
+        send_with_fds(
+            a.as_fd(),
+            &[IoSlice::new(b"x")],
+            ShortIter {
+                fd: Some(r.as_fd()),
+                len: 3,
+            },
+        )
+        .unwrap();
+
+        // Only the descriptor actually yielded is sent.
+        let mut rx = ScmReceiver::new(4);
+        let mut buf = [0u8; 1];
+        rx.recv(b.as_fd(), &mut buf).unwrap();
+        assert_eq!(rx.fds().len(), 1);
     }
 
     #[test]
