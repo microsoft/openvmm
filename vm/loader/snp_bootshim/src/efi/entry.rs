@@ -219,7 +219,8 @@ extern "efiapi" fn free_pages(memory: u64, pages: usize) -> usize {
 /// # Safety
 ///
 /// Each pointer must be null or valid for reads and writes of its type, and a
-/// non-null `map` must be valid for writes of `*map_size` bytes.
+/// non-null `map` must be valid for writes of the number of bytes in
+/// `*map_size` on entry.
 unsafe extern "efiapi" fn get_memory_map(
     map_size: *mut usize,
     map: *mut u8,
@@ -234,16 +235,19 @@ unsafe extern "efiapi" fn get_memory_map(
         let memory_map = &state.map;
         let needed = memory_map.descriptors().len() * DESCRIPTOR_SIZE;
         // SAFETY: Each pointer is written only if it is non-null, so the caller
-        // guarantees that it is valid. `map` is written only if `*map_size`
-        // is at least the `needed` bytes that the loop copies.
+        // guarantees that it is valid. The capacity is read before any output
+        // is written, so an output that overlaps `map_size` cannot change it.
+        // `map` is written only if that capacity is at least the `needed`
+        // bytes that the loop copies.
         unsafe {
+            let capacity = map_size.read();
             if !descriptor_size.is_null() {
                 descriptor_size.write(DESCRIPTOR_SIZE);
             }
             if !descriptor_version.is_null() {
                 descriptor_version.write(EFI_MEMORY_DESCRIPTOR_VERSION);
             }
-            if map.is_null() || map_size.read() < needed {
+            if map.is_null() || capacity < needed {
                 map_size.write(needed);
                 return code(EfiStatus::BUFFER_TOO_SMALL);
             }
@@ -933,6 +937,29 @@ mod tests {
         // SAFETY: `buffer` is a local pointer.
         let result = unsafe { allocate_pool(EfiMemoryType::EFI_LOADER_DATA.0, 1, &mut buffer) };
         assert_eq!(result, status(EfiStatus::UNSUPPORTED));
+    }
+
+    #[test]
+    fn memory_map_outputs_do_not_change_the_capacity() {
+        let _guest = Guest::new();
+        let mut buffer = vec![0u8; 16 * DESCRIPTOR_SIZE];
+        let mut size = 1usize;
+        let mut key = 0;
+        let size_ptr = &raw mut size;
+        // Writing the version into the upper half of `size` would turn a
+        // capacity of 1 into more than 4 GiB if it were read afterward.
+        let version_ptr = size_ptr.cast::<u32>().wrapping_add(1);
+        // SAFETY: All pointers are to locals. The outputs may overlap `size`.
+        let result = unsafe {
+            get_memory_map(
+                size_ptr,
+                buffer.as_mut_ptr(),
+                &mut key,
+                size_ptr,
+                version_ptr,
+            )
+        };
+        assert_eq!(result, status(EfiStatus::BUFFER_TOO_SMALL));
     }
 
     #[test]
