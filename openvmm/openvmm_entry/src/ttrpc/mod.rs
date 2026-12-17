@@ -104,6 +104,7 @@ use openvmm_defs::config::VmbusConfig;
 use openvmm_defs::config::VpAssignment;
 use openvmm_defs::config::VpciDeviceConfig;
 use openvmm_defs::config::Vtl2BaseAddressType;
+use openvmm_defs::rpc::PcieRemovalMode;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
@@ -2154,7 +2155,10 @@ impl VmService {
             .as_ref()
             .context("VM not created yet")?
             .worker_rpc
-            .call_failable(VmRpc::RemovePcieDevice, request.port_name);
+            .call_failable(
+                VmRpc::RemovePcieDevice,
+                (request.port_name, PcieRemovalMode::Legacy),
+            );
         Ok(async move { recv.await.map_err(anyhow::Error::from) })
     }
 
