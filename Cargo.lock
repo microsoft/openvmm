@@ -7841,7 +7841,6 @@ version = "0.0.0"
 dependencies = [
  "event-listener",
  "guestmem",
- "safeatomic",
  "smallvec",
  "sparse_mmap",
  "test_with_tracing",
