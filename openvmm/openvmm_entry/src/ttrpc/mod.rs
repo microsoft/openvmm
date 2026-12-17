@@ -125,6 +125,7 @@ use std::time::Duration;
 use storvsp_resources::ScsiControllerHandle;
 use storvsp_resources::ScsiControllerRequest;
 use storvsp_resources::ScsiDeviceAndPath;
+use unicycle::FuturesUnordered;
 use unix_socket::UnixListener;
 use virtio_resources::VirtioPciDeviceHandle;
 use vm_manifest_builder::VmManifestBuilder;
@@ -408,7 +409,7 @@ impl Worker for TtrpcWorker {
                 lifecycle: VmLifecycle::Uninitialized,
                 snapshot_saved: false,
                 memory_backing_file: None,
-                rpc_tasks: Vec::new(),
+                rpc_tasks: FuturesUnordered::new(),
                 transport: self.transport,
                 registry: ResourceRegistry::default(),
             };
@@ -475,6 +476,7 @@ impl VmService {
                 WorkerRpc(Result<WorkerRpc<()>, mesh::RecvError>),
                 ControllerEvent(Option<VmControllerEvent>),
                 WaitVmCancelled(CancelReason),
+                RpcCompleted,
             }
 
             let action = futures::select! { // merge semantics
@@ -483,6 +485,7 @@ impl VmService {
                 r = recv.recv().fuse() => Action::WorkerRpc(r),
                 e = ctrl_fut.fuse() => Action::ControllerEvent(e),
                 reason = wait_cancel_fut.fuse() => Action::WaitVmCancelled(reason.unwrap()),
+                _ = self.rpc_tasks.next() => Action::RpcCompleted,
             };
 
             // Restore controller events (unless the channel closed).
@@ -539,6 +542,7 @@ impl VmService {
                         response.send(Err(grpc_error(anyhow::Error::new(reason))));
                     }
                 }
+                Action::RpcCompleted => {}
             }
         };
 
@@ -558,7 +562,7 @@ impl VmService {
         }
 
         // Drain any remaining RPCs.
-        futures::future::join_all(self.rpc_tasks.drain(..)).await;
+        while self.rpc_tasks.next().await.is_some() {}
         if let Some(vm) = self.vm.take() {
             let _ = Arc::try_unwrap(vm).ok().expect("no more VM references");
         }
@@ -760,10 +764,18 @@ struct RestoreParameters {
     /// The opened snapshot, whose manifest was already validated against the
     /// caller's expectations.
     snapshot: openvmm_helpers::snapshot::restore::OpenedSnapshot,
+    population: RestoreMemoryPopulation,
+}
+
+#[derive(Clone, Copy)]
+enum RestoreMemoryPopulation {
+    SharedInPlace,
+    CopyOnWrite,
 }
 
 struct PreparedRestore {
-    shared_memory: openvmm_defs::worker::SharedMemoryFd,
+    guest_ram: GuestRamSource,
+    active_memory_backing_file: Option<PathBuf>,
     saved_state: mesh::payload::message::ProtobufMessage,
     snapshot_id: Guid,
 }
@@ -789,14 +801,79 @@ fn prepare_snapshot_restore(
     let memory_file = snapshot
         .duplicate_memory_file()
         .map_err(|err| anyhow!(Code::FailedPrecondition).context(format!("{err:#}")))?;
-    let shared_memory = openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file)?;
+    let (guest_ram, active_memory_backing_file) = match restore.population {
+        RestoreMemoryPopulation::SharedInPlace => (
+            GuestRamSource::MapShared(openvmm_helpers::shared_memory::file_to_shared_memory_fd(
+                memory_file,
+            )?),
+            Some(restore.source_dir.join("memory.bin")),
+        ),
+        RestoreMemoryPopulation::CopyOnWrite => (
+            GuestRamSource::MapPrivate(
+                openvmm_helpers::shared_memory::file_to_copy_on_write_memory_fd(memory_file)?,
+            ),
+            // memory.bin lacks the VM's private writes, so SaveVM can't use it.
+            None,
+        ),
+    };
     let saved_state = mesh::payload::decode(snapshot.state_bytes())
         .context("failed to decode saved state from snapshot")?;
     Ok(PreparedRestore {
-        shared_memory,
+        guest_ram,
+        active_memory_backing_file,
         saved_state,
         snapshot_id: manifest.snapshot_id,
     })
+}
+
+fn parse_restore_memory_population(
+    config: &mut vmservice::VmConfig,
+) -> anyhow::Result<RestoreMemoryPopulation> {
+    let Some(numa) = &mut config.numa_config else {
+        return Ok(RestoreMemoryPopulation::SharedInPlace);
+    };
+    if config.memory_config.is_some() {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("memory_config and numa_config are mutually exclusive"));
+    }
+    let mut memory_nodes = numa
+        .nodes
+        .iter_mut()
+        .filter_map(|node| node.memory.as_mut())
+        .filter(|memory| memory.memory_mb != 0 || memory.source.is_some());
+    let Some(memory) = memory_nodes.next() else {
+        return Ok(RestoreMemoryPopulation::SharedInPlace);
+    };
+    if memory_nodes.next().is_some() {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("snapshot restore supports only one memory-bearing NUMA node"));
+    }
+    if memory.memory_mb == 0 {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("snapshot memory source requires a non-zero node memory size"));
+    }
+    if memory.private_memory || memory.hugepages || memory.hugepage_size_bytes.is_some() {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("snapshot memory is incompatible with private memory or explicit hugepages"));
+    }
+    let Some(source) = memory.source.take() else {
+        return Ok(RestoreMemoryPopulation::SharedInPlace);
+    };
+    let vmservice::memory_source::Kind::Snapshot(snapshot) = source
+        .kind
+        .ok_or_else(|| anyhow!(Code::InvalidArgument).context("missing memory source kind"))?;
+    match snapshot.population {
+        value if value == vmservice::SnapshotMemoryPopulation::SharedInPlace as i32 => {
+            Ok(RestoreMemoryPopulation::SharedInPlace)
+        }
+        value if value == vmservice::SnapshotMemoryPopulation::CopyOnWrite as i32 => {
+            Ok(RestoreMemoryPopulation::CopyOnWrite)
+        }
+        _ => Err(anyhow!(Code::InvalidArgument).context(format!(
+            "invalid snapshot memory population {}",
+            snapshot.population
+        ))),
+    }
 }
 
 impl From<&VmLifecycle> for vmservice::VmState {
@@ -822,7 +899,7 @@ struct VmService {
     /// The current VM's guest memory backing file, if any. SaveVM requires
     /// one.
     memory_backing_file: Option<PathBuf>,
-    rpc_tasks: Vec<Task<()>>,
+    rpc_tasks: FuturesUnordered<Task<()>>,
     transport: ResolvedTransport,
     /// Registry of OS resources passed in over the fd-passing or
     /// handle-passing protocol, resolvable by name (e.g. for tap NIC backends
@@ -889,8 +966,9 @@ impl VmService {
             vmservice::Vm::CapabilitiesVm((), response) => {
                 response.send(Ok(self.build_capabilities()));
             }
-            vmservice::Vm::PropertiesVm(_request, response) => {
-                response.send(Ok(self.build_properties()));
+            vmservice::Vm::PropertiesVm(request, response) => {
+                let r = self.properties_vm(request);
+                self.start_rpc(response, r);
             }
             vmservice::Vm::PauseVm((), response) => {
                 response.send(map_grpc(self.pause_vm().await));
@@ -965,6 +1043,10 @@ impl VmService {
             }
             vmservice::Vm::RemoveVpciDevice(request, response) => {
                 let r = self.remove_vpci_device(request);
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::ResizeRam(request, response) => {
+                let r = self.resize_ram(ctx, request);
                 self.start_rpc(response, r);
             }
         }
@@ -1054,17 +1136,25 @@ impl VmService {
                 })
             })
             .transpose()?;
-        let config = request
+        let mut config = request
             .config
             .ok_or_else(|| anyhow!(Code::InvalidArgument).context("missing configuration"))?;
         if self.vm.is_some() {
             return Err(anyhow!(Code::FailedPrecondition).context("VM already created"));
         }
+        let population = parse_restore_memory_population(&mut config)?;
 
         // Open the snapshot and check its ID before doing any expensive VM
         // construction, so a wrong snapshot fails fast. The rest of the
         // manifest is validated against the VM configuration later.
-        let snapshot = openvmm_helpers::snapshot::restore::OpenedSnapshot::open(&source_dir)?;
+        let snapshot = match population {
+            RestoreMemoryPopulation::SharedInPlace => {
+                openvmm_helpers::snapshot::restore::OpenedSnapshot::open(&source_dir)?
+            }
+            RestoreMemoryPopulation::CopyOnWrite => {
+                openvmm_helpers::snapshot::restore::OpenedSnapshot::open_read_only(&source_dir)?
+            }
+        };
         openvmm_helpers::snapshot::validate_expectations(
             snapshot.manifest(),
             &openvmm_helpers::snapshot::SnapshotExpectations {
@@ -1079,6 +1169,7 @@ impl VmService {
                 Some(RestoreParameters {
                     source_dir,
                     snapshot,
+                    population,
                 }),
             )
             .await?
@@ -1100,6 +1191,18 @@ impl VmService {
         }
 
         validate_platform_config(&req_config)?;
+
+        // RestoreVM consumes the memory source before calling here.
+        if req_config.numa_config.as_ref().is_some_and(|numa| {
+            numa.nodes
+                .iter()
+                .filter_map(|node| node.memory.as_ref())
+                .any(|memory| memory.source.is_some())
+        }) {
+            return Err(
+                anyhow!(Code::InvalidArgument).context("memory source is only valid for RestoreVM")
+            );
+        }
 
         let vmgs = build_vmgs(req_config.vmgs.take()).await?;
         let iommufds = IommufdContexts::new(std::mem::take(&mut req_config.iommufds))?;
@@ -1339,36 +1442,20 @@ impl VmService {
                 .context("memory backing file cannot be specified when restoring a snapshot"));
         }
 
-        let (numa, config_mem_size) = if let Some(numa_config) = req_config.numa_config.take() {
-            if req_config.memory_config.is_some() {
-                bail!("memory_config and numa_config are mutually exclusive");
-            }
-            build_numa_topology(numa_config)?
-        } else {
-            let mem_size = req_config
-                .memory_config
-                .as_ref()
-                .context("missing memory configuration")?
-                .memory_mb
-                .checked_mul(0x100000)
-                .context("invalid memory configuration")?;
-            let numa = NumaTopology {
-                nodes: vec![NumaNode {
-                    mem: Some(MemoryConfig {
-                        mem_size,
-                        prefetch_memory: false,
-                        private_memory: false,
-                        transparent_hugepages: true,
-                        hugepages: false,
-                        hugepage_size: None,
-                        host_numa_node: None,
-                    }),
-                    vps: VpAssignment::FromTopology,
-                }],
-                distances: vec![],
-            };
-            (numa, mem_size)
-        };
+        let (numa, config_mem_size) = build_vm_memory(
+            req_config.memory_config.as_ref(),
+            req_config.numa_config.take(),
+        )?;
+        if restore.is_some() || memory_backing_file.is_some() {
+            anyhow::ensure!(
+                !numa
+                    .nodes
+                    .iter()
+                    .filter_map(|n| n.mem)
+                    .any(|m| m.max_mem_size.is_some_and(|max| max > m.mem_size)),
+                "memory growth does not support existing RAM files or restore"
+            );
+        }
 
         let config_proc_count = req_config
             .processor_config
@@ -1569,27 +1656,28 @@ impl VmService {
             .await
             .context("spawning vm process failed")?;
 
-        let (shared_memory, saved_state, active_memory_backing_file, snapshot_id) =
+        let (guest_ram, saved_state, active_memory_backing_file, snapshot_id) =
             if let Some(restore) = &restore {
                 let prepared =
                     prepare_snapshot_restore(restore, config_mem_size, config_proc_count)?;
                 (
-                    Some(prepared.shared_memory),
+                    Some(prepared.guest_ram),
                     Some(prepared.saved_state),
-                    Some(restore.source_dir.join("memory.bin")),
+                    prepared.active_memory_backing_file,
                     Some(prepared.snapshot_id),
                 )
             } else {
-                let shared_memory = memory_backing_file
+                let guest_ram = memory_backing_file
                     .as_ref()
                     .map(|path| {
                         openvmm_helpers::shared_memory::open_memory_backing_file(
                             path,
                             config_mem_size,
                         )
+                        .map(GuestRamSource::MapShared)
                     })
                     .transpose()?;
-                (shared_memory, None, memory_backing_file, None)
+                (guest_ram, None, memory_backing_file, None)
             };
 
         let worker = vm_host
@@ -1599,7 +1687,7 @@ impl VmService {
                     hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
                     cfg: config,
                     saved_state,
-                    guest_ram: shared_memory.map(GuestRamSource::MapShared),
+                    guest_ram,
                     rpc: recv,
                     notify: notify_send,
                 },
@@ -1679,6 +1767,45 @@ impl VmService {
         Ok(())
     }
 
+    fn properties_vm(
+        &self,
+        request: vmservice::PropertiesVmRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<vmservice::PropertiesVmResponse>> + use<>>
+    {
+        let mut properties = self.build_properties();
+        let memory = if request
+            .types
+            .contains(&(vmservice::properties_vm_request::PropertiesType::Memory as i32))
+        {
+            Some(
+                self.vm
+                    .as_ref()
+                    .context("VM not created yet")?
+                    .worker_rpc
+                    .call_failable(VmRpc::QueryMemory, ()),
+            )
+        } else {
+            None
+        };
+        Ok(async move {
+            if let Some(memory) = memory {
+                let nodes = memory
+                    .await?
+                    .into_iter()
+                    .map(|state| vmservice::NodeMemoryState {
+                        node: state.node,
+                        startup_bytes: state.startup_bytes,
+                        maximum_bytes: state.maximum_bytes,
+                        requested_bytes: state.requested_bytes,
+                        plugged_bytes: state.plugged_bytes,
+                    })
+                    .collect();
+                properties.memory = nodes;
+            }
+            Ok(properties)
+        })
+    }
+
     fn build_properties(&self) -> vmservice::PropertiesVmResponse {
         let halt_reason = match &self.lifecycle {
             VmLifecycle::Halted(reason) => Some(reason.clone()),
@@ -1689,6 +1816,7 @@ impl VmService {
             processor_stats: None,
             state: vmservice::VmState::from(&self.lifecycle) as i32,
             halt_reason,
+            memory: vec![],
         }
     }
 
@@ -1962,6 +2090,24 @@ impl VmService {
             }
         }
         None
+    }
+
+    fn resize_ram(
+        &self,
+        mut ctx: mesh::CancelContext,
+        request: vmservice::ResizeRamRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
+        let worker_rpc = &self.vm.as_ref().context("VM not created yet")?.worker_rpc;
+        if let Some(reason) = ctx.cancelled().now_or_never() {
+            return Err(anyhow!(reason).context("RAM resize request cancelled or timed out"));
+        }
+        let recv = worker_rpc.call_failable(VmRpc::ResizeRam, (request.node, request.memory_bytes));
+        Ok(async move {
+            ctx.until_cancelled(recv)
+                .await
+                .context("RAM resize request cancelled or timed out")?
+                .map_err(anyhow::Error::from)
+        })
     }
 
     fn add_pcie_device(
@@ -2566,6 +2712,43 @@ fn apply_mmio_overrides(
     Ok(layout)
 }
 
+fn build_vm_memory(
+    memory: Option<&vmservice::MemoryConfig>,
+    numa: Option<vmservice::NumaConfig>,
+) -> anyhow::Result<(NumaTopology, u64)> {
+    if let Some(numa) = numa {
+        anyhow::ensure!(
+            memory.is_none(),
+            "memory_config and numa_config are mutually exclusive"
+        );
+        return build_numa_topology(numa);
+    }
+    let memory = memory.context("missing memory configuration")?;
+    build_numa_topology(vmservice::NumaConfig {
+        nodes: vec![vmservice::NumaNode {
+            memory: Some(vmservice::NodeMemoryConfig {
+                memory_mb: memory.memory_mb,
+                ..Default::default()
+            }),
+            vps: None,
+        }],
+        distances: vec![],
+    })
+}
+
+fn max_memory_bytes(startup_mb: u64, max_mb: Option<u64>) -> anyhow::Result<Option<u64>> {
+    max_mb
+        .map(|max| {
+            anyhow::ensure!(
+                max >= startup_mb,
+                "max_memory_mb must be at least memory_mb"
+            );
+            max.checked_mul(0x100000)
+                .context("maximum memory size overflows")
+        })
+        .transpose()
+}
+
 /// Builds a [`NumaTopology`] from the proto `NumaConfig`, returning the
 /// topology and the total guest memory in bytes (summed across the nodes).
 fn build_numa_topology(numa: vmservice::NumaConfig) -> anyhow::Result<(NumaTopology, u64)> {
@@ -2580,13 +2763,19 @@ fn build_numa_topology(numa: vmservice::NumaConfig) -> anyhow::Result<(NumaTopol
         let mem = if let Some(mem) = memory {
             let vmservice::NodeMemoryConfig {
                 memory_mb,
+                max_memory_mb,
                 host_numa_node,
                 prefetch,
                 private_memory,
                 transparent_hugepages,
                 hugepages,
                 hugepage_size_bytes,
+                source,
             } = mem;
+            if source.is_some() {
+                return Err(anyhow!(Code::InvalidArgument)
+                    .context("memory source is only valid for RestoreVM"));
+            }
             let mem_size = memory_mb
                 .checked_mul(0x100000)
                 .context("invalid node memory size")?;
@@ -2595,6 +2784,7 @@ fn build_numa_topology(numa: vmservice::NumaConfig) -> anyhow::Result<(NumaTopol
                 .context("total memory overflow")?;
             Some(MemoryConfig {
                 mem_size,
+                max_mem_size: max_memory_bytes(memory_mb, max_memory_mb)?,
                 prefetch_memory: prefetch,
                 private_memory,
                 transparent_hugepages: transparent_hugepages.unwrap_or(true),
@@ -3014,12 +3204,9 @@ async fn build_nvme_controller(
             backend,
             read_only,
         } = ns;
-        let disk = build_disk_backend(
-            backend.context("missing namespace backend")?,
-            read_only,
-            registry,
-        )
-        .await?;
+        let disk = DeviceDiskBackend::try_from(backend.context("missing namespace backend")?)?
+            .into_resource(read_only, registry)
+            .await?;
         namespaces.push(nvme_resources::NamespaceDefinition {
             nsid,
             read_only,
@@ -3050,9 +3237,9 @@ async fn build_virtio_device(
             read_only,
             serial,
         }) => {
-            let disk =
-                build_disk_backend(backend.context("missing blk backend")?, read_only, registry)
-                    .await?;
+            let disk = DeviceDiskBackend::try_from(backend.context("missing blk backend")?)?
+                .into_resource(read_only, registry)
+                .await?;
             virtio_resources::blk::VirtioBlkHandle {
                 disk,
                 read_only,
@@ -3086,6 +3273,10 @@ async fn build_virtio_device(
         Kind::Rtc(vmservice::VirtioRtc {}) => {
             virtio_resources::rtc::VirtioRtcHandle.into_resource()
         }
+        Kind::Mem(vmservice::VirtioMem { node }) => virtio_resources::mem::VirtioMemHandle {
+            memory: openvmm_defs::config::NumaRamControlHandle { vnode: node }.into_resource(),
+        }
+        .into_resource(),
         Kind::Vsock(vmservice::VirtioVsock {
             socket_path,
             guest_cid,
@@ -3144,6 +3335,7 @@ fn build_virtio_fs(
         root_path,
         mount_options,
         windows_options,
+        num_queues,
     } = config;
     let windows_options = windows_options
         .map(|options| build_virtio_fs_windows_options(options, registry))
@@ -3155,6 +3347,7 @@ fn build_virtio_fs(
             mount_options,
             windows_options,
         },
+        num_request_queues: num_queues,
     })
 }
 
@@ -3193,60 +3386,128 @@ fn build_virtio_fs_windows_options(
     }
 }
 
-/// Builds a disk backend resource from the proto `DiskBackend`.
-async fn build_disk_backend(
-    backend: vmservice::DiskBackend,
-    read_only: bool,
-    registry: &ResourceRegistry,
-) -> anyhow::Result<Resource<DiskHandleKind>> {
-    if let Some(vmservice::disk_backend::Kind::VirtualDisk(disk)) = &backend.kind {
-        return virtual_disk_backend(&disk.handle_name, registry);
-    }
-    crate::disk_open(&disk_backend_from_proto(backend)?, read_only).await
+/// The disk backend of a storage device, such as a virtio-blk device or an NVMe
+/// namespace, parsed from the proto `DiskBackend`.
+#[derive(Debug)]
+enum DeviceDiskBackend {
+    /// A disk that OpenVMM opens itself, as for the equivalent `--disk`
+    /// argument.
+    Open(DiskCliKind),
+    /// The name of a disk resource registered with the resource-passing
+    /// protocol.
+    Registered(String),
 }
 
-/// Resolves the VHD or VHDX handle registered as `handle_name`.
-fn virtual_disk_backend(
-    handle_name: &str,
-    registry: &ResourceRegistry,
-) -> anyhow::Result<Resource<DiskHandleKind>> {
-    #[cfg(windows)]
-    {
-        let file: File = registry
-            .resolve(handle_name)
-            .with_context(|| format!("failed to resolve virtual disk '{handle_name}'"))?
-            .into();
-        Ok(disk_vhdmp::OpenVhdmpDiskConfig(disk_vhdmp::Vhd::from_file(file)).into_resource())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (handle_name, registry);
-        anyhow::bail!("virtual disk backends are only supported on Windows")
-    }
-}
+impl TryFrom<vmservice::FileDisk> for DeviceDiskBackend {
+    type Error = anyhow::Error;
 
-fn disk_backend_from_proto(backend: vmservice::DiskBackend) -> anyhow::Result<DiskCliKind> {
-    let vmservice::DiskBackend { kind } = backend;
-    Ok(match kind.context("missing disk backend kind")? {
-        vmservice::disk_backend::Kind::File(vmservice::FileDisk {
-            path,
+    fn try_from(disk: vmservice::FileDisk) -> anyhow::Result<Self> {
+        let vmservice::FileDisk {
+            source,
             direct,
             create_size_bytes,
-        }) => DiskCliKind::File {
-            path: path.into(),
-            create_with_len: create_size_bytes,
-            direct,
-        },
-        vmservice::disk_backend::Kind::Memory(vmservice::MemoryDisk { size_bytes }) => {
-            DiskCliKind::Memory(size_bytes)
+        } = disk;
+        Ok(match source.context("missing file disk source")? {
+            vmservice::file_disk::Source::Path(path) => Self::Open(DiskCliKind::File {
+                path: path.into(),
+                create_with_len: create_size_bytes,
+                direct,
+            }),
+            vmservice::file_disk::Source::ResourceName(name) => {
+                anyhow::ensure!(
+                    !direct && create_size_bytes.is_none(),
+                    "direct and create_size_bytes require a file disk path"
+                );
+                Self::Registered(name)
+            }
+        })
+    }
+}
+
+impl TryFrom<vmservice::DiskBackend> for DeviceDiskBackend {
+    type Error = anyhow::Error;
+
+    fn try_from(backend: vmservice::DiskBackend) -> anyhow::Result<Self> {
+        match backend.kind {
+            Some(vmservice::disk_backend::Kind::File(disk)) => disk.try_into(),
+            kind => Ok(Self::Open(vmservice::DiskBackend { kind }.try_into()?)),
         }
-        vmservice::disk_backend::Kind::VirtualDisk(_) => {
-            anyhow::bail!("virtual disk backends must be a storage device's own backend")
+    }
+}
+
+/// Parses a disk backend that OpenVMM opens itself, such as a VMGS backend or
+/// the lower disk of a memory diff overlay, which cannot name a disk resource.
+impl TryFrom<vmservice::DiskBackend> for DiskCliKind {
+    type Error = anyhow::Error;
+
+    fn try_from(backend: vmservice::DiskBackend) -> anyhow::Result<Self> {
+        use vmservice::disk_backend::Kind;
+        Ok(match backend.kind.context("missing disk backend kind")? {
+            Kind::File(disk) => match DeviceDiskBackend::try_from(disk)? {
+                DeviceDiskBackend::Open(kind) => kind,
+                DeviceDiskBackend::Registered(_) => {
+                    anyhow::bail!("disk resources must be a storage device's own backend")
+                }
+            },
+            Kind::Memory(vmservice::MemoryDisk { size_bytes }) => DiskCliKind::Memory(size_bytes),
+            Kind::MemoryDiff(overlay) => DiskCliKind::MemoryDiff(Box::new(
+                (*overlay.lower.context("missing memory diff lower disk")?).try_into()?,
+            )),
+        })
+    }
+}
+
+impl DeviceDiskBackend {
+    /// Builds the disk resource, opening the disk or resolving the registered
+    /// disk resource.
+    async fn into_resource(
+        self,
+        read_only: bool,
+        registry: &ResourceRegistry,
+    ) -> anyhow::Result<Resource<DiskHandleKind>> {
+        match self {
+            Self::Open(kind) => crate::disk_open(&kind, read_only).await,
+            Self::Registered(name) => {
+                let file: File = registry
+                    .resolve(&name)
+                    .with_context(|| format!("failed to resolve disk resource '{name}'"))?
+                    .into();
+                Self::identify_registered(file)
+                    .with_context(|| format!("invalid disk resource '{name}'"))
+            }
         }
-        vmservice::disk_backend::Kind::MemoryDiff(overlay) => DiskCliKind::MemoryDiff(Box::new(
-            disk_backend_from_proto(*overlay.lower.context("missing memory diff lower disk")?)?,
-        )),
-    })
+    }
+
+    /// Returns the disk resource for a registered disk resource's file.
+    ///
+    /// The file must be positively identified as a kind of disk; anything
+    /// else, including a regular file, is rejected.
+    fn identify_registered(file: File) -> anyhow::Result<Resource<DiskHandleKind>> {
+        cfg_select! {
+            windows => {{
+                let file = match disk_vhdmp::Vhd::try_from(file) {
+                    Ok(vhd) => return Ok(disk_vhdmp::OpenVhdmpDiskConfig(vhd).into_resource()),
+                    Err(file) => file,
+                };
+                disk_physical::PhysicalDisk::ensure_physical_disk(&file)
+                    .context("expected an attached virtual disk or a whole physical disk")?;
+                Ok(disk_backend_resources::PhysicalDiskHandle(file).into_resource())
+            }}
+            target_os = "linux" => {{
+                use std::os::unix::fs::FileTypeExt;
+                let file_type = file
+                    .metadata()
+                    .context("failed to query file type")?
+                    .file_type();
+                anyhow::ensure!(file_type.is_block_device(), "expected a block device");
+                Ok(disk_backend_resources::BlockDeviceDiskHandle { file }.into_resource())
+            }}
+            _ => {{
+                let _ = file;
+                anyhow::bail!("disk resources are only supported on Windows and Linux")
+            }}
+        }
+    }
 }
 
 async fn build_vmgs(config: Option<vmservice::VmgsConfig>) -> anyhow::Result<Option<VmgsResource>> {
@@ -3267,7 +3528,7 @@ async fn build_vmgs(config: Option<vmservice::VmgsConfig>) -> anyhow::Result<Opt
         vmservice::vmgs_config::ProvisionCondition::OnFailure => ProvisionCondition::OnFailure,
         vmservice::vmgs_config::ProvisionCondition::Single => ProvisionCondition::Single,
     };
-    let kind = disk_backend_from_proto(config.backend.context("missing VMGS backend")?)
+    let kind = DiskCliKind::try_from(config.backend.context("missing VMGS backend")?)
         .context("failed to open VMGS disk")?;
     Ok(Some(
         crate::open_vmgs(&kind, provision, GuestStateEncryptionPolicy::None(true))
@@ -3450,6 +3711,251 @@ mod tests {
     #[cfg(target_os = "linux")]
     use vmservice::vfio_bar_address::Source;
 
+    fn numa_restore_config(source: Option<vmservice::MemorySource>) -> vmservice::VmConfig {
+        vmservice::VmConfig {
+            numa_config: Some(vmservice::NumaConfig {
+                nodes: vec![vmservice::NumaNode {
+                    memory: Some(vmservice::NodeMemoryConfig {
+                        memory_mb: 256,
+                        source,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn snapshot_memory_source(population: i32) -> vmservice::MemorySource {
+        vmservice::MemorySource {
+            kind: Some(vmservice::memory_source::Kind::Snapshot(
+                vmservice::SnapshotMemorySource { population },
+            )),
+        }
+    }
+
+    #[test]
+    fn restore_memory_population_uses_numa_source() {
+        let mut flat = vmservice::VmConfig {
+            memory_config: Some(vmservice::MemoryConfig::default()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            parse_restore_memory_population(&mut flat).unwrap(),
+            RestoreMemoryPopulation::SharedInPlace
+        ));
+        for (population, copy_on_write) in [
+            (None, false),
+            (
+                Some(vmservice::SnapshotMemoryPopulation::SharedInPlace as i32),
+                false,
+            ),
+            (
+                Some(vmservice::SnapshotMemoryPopulation::CopyOnWrite as i32),
+                true,
+            ),
+        ] {
+            let mut config = numa_restore_config(population.map(snapshot_memory_source));
+            // A CPU-only node must not be mistaken for the memory source.
+            config
+                .numa_config
+                .as_mut()
+                .unwrap()
+                .nodes
+                .insert(0, vmservice::NumaNode::default());
+            assert_eq!(
+                matches!(
+                    parse_restore_memory_population(&mut config).unwrap(),
+                    RestoreMemoryPopulation::CopyOnWrite
+                ),
+                copy_on_write
+            );
+            let (topology, size) = build_numa_topology(config.numa_config.unwrap()).unwrap();
+            assert_eq!(size, 256 * 1024 * 1024);
+            assert!(topology.nodes[0].mem.is_none());
+            assert_eq!(topology.nodes[1].mem.as_ref().unwrap().mem_size, size);
+        }
+    }
+
+    #[test]
+    fn prepared_copy_on_write_restore_maps_snapshot_privately() {
+        use openvmm_helpers::snapshot::restore::OpenedSnapshot;
+        use sparse_mmap::SparseMapping;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source_dir = dir.path().join("snapshot");
+        let page_size = SparseMapping::page_size();
+        let original = vec![0x5a; page_size];
+        let memory_path = dir.path().join("memory.bin");
+        std::fs::write(&memory_path, &original).unwrap();
+        let manifest = openvmm_helpers::snapshot::SnapshotManifest {
+            version: openvmm_helpers::snapshot::MANIFEST_VERSION,
+            created_at: mesh::payload::Timestamp {
+                seconds: 0,
+                nanos: 0,
+            },
+            openvmm_version: "test".into(),
+            memory_size_bytes: page_size as u64,
+            vp_count: 1,
+            page_size: crate::system_page_size(),
+            architecture: crate::GUEST_ARCH.into(),
+            snapshot_id: Guid::new_random(),
+            ..Default::default()
+        };
+        let state = mesh::payload::encode(mesh::payload::message::ProtobufMessage::new(()));
+        openvmm_helpers::snapshot::write_snapshot(&source_dir, &manifest, &state, &memory_path)
+            .unwrap();
+
+        let restore = RestoreParameters {
+            snapshot: OpenedSnapshot::open_read_only(&source_dir).unwrap(),
+            source_dir: source_dir.clone(),
+            population: RestoreMemoryPopulation::CopyOnWrite,
+        };
+        let prepared = prepare_snapshot_restore(&restore, page_size as u64, 1).unwrap();
+        // SaveVM must not use memory.bin, which lacks the VM's writes.
+        assert!(prepared.active_memory_backing_file.is_none());
+        let GuestRamSource::MapPrivate(fd) = prepared.guest_ram else {
+            panic!("expected copy-on-write guest RAM");
+        };
+        let mapping = SparseMapping::new(page_size).unwrap();
+        mapping
+            .map_file_copy_on_write(0, page_size, &fd, 0, true)
+            .unwrap();
+        let mut bytes = vec![0; page_size];
+        mapping.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, original);
+        mapping.fill_at(0, 0xa5, page_size).unwrap();
+        assert_eq!(
+            std::fs::read(source_dir.join("memory.bin")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn restore_rejects_invalid_snapshot_memory_source() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            service.vm = None;
+            let dir = tempfile::tempdir().unwrap();
+            // The source is validated before the snapshot is opened, so a
+            // missing snapshot directory would fail differently if a malformed
+            // source fell back to shared-in-place restore.
+            for source in [
+                vmservice::MemorySource::default(),
+                snapshot_memory_source(vmservice::SnapshotMemoryPopulation::Unspecified as i32),
+                snapshot_memory_source(3),
+                snapshot_memory_source(-1),
+            ] {
+                let error = service
+                    .restore_vm(vmservice::RestoreVmRequest {
+                        source_dir: dir.path().join("missing").to_string_lossy().into_owned(),
+                        config: Some(numa_restore_config(Some(source))),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.downcast_ref::<Code>(), Some(&Code::InvalidArgument));
+            }
+        });
+    }
+
+    #[test]
+    fn restore_rejects_unsupported_numa_snapshot_configurations() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            service.vm = None;
+            let dir = tempfile::tempdir().unwrap();
+            let base = numa_restore_config(Some(snapshot_memory_source(
+                vmservice::SnapshotMemoryPopulation::CopyOnWrite as i32,
+            )));
+            let mut multiple = base.clone();
+            multiple
+                .numa_config
+                .as_mut()
+                .unwrap()
+                .nodes
+                .push(vmservice::NumaNode {
+                    memory: Some(vmservice::NodeMemoryConfig {
+                        memory_mb: 256,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            let mut conflicting = base.clone();
+            conflicting.memory_config = Some(vmservice::MemoryConfig::default());
+            let mut invalid = vec![
+                (multiple, "only one memory-bearing NUMA node"),
+                (conflicting, "mutually exclusive"),
+            ];
+            for setting in 0..4 {
+                let mut config = base.clone();
+                let memory = config.numa_config.as_mut().unwrap().nodes[0]
+                    .memory
+                    .as_mut()
+                    .unwrap();
+                let expected = match setting {
+                    0 => {
+                        memory.private_memory = true;
+                        "incompatible with private memory or explicit hugepages"
+                    }
+                    1 => {
+                        memory.hugepages = true;
+                        "incompatible with private memory or explicit hugepages"
+                    }
+                    2 => {
+                        memory.hugepage_size_bytes = Some(2 * 1024 * 1024);
+                        "incompatible with private memory or explicit hugepages"
+                    }
+                    _ => {
+                        memory.memory_mb = 0;
+                        "non-zero node memory size"
+                    }
+                };
+                invalid.push((config, expected));
+            }
+            for (config, expected) in invalid {
+                let error = service
+                    .restore_vm(vmservice::RestoreVmRequest {
+                        source_dir: dir.path().join("missing").to_string_lossy().into_owned(),
+                        config: Some(config),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.downcast_ref::<Code>(), Some(&Code::InvalidArgument));
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+            }
+        });
+    }
+
+    #[test]
+    fn create_rejects_snapshot_source_on_any_numa_node() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            service.vm = None;
+            let mut config = numa_restore_config(Some(snapshot_memory_source(
+                vmservice::SnapshotMemoryPopulation::CopyOnWrite as i32,
+            )));
+            config
+                .numa_config
+                .as_mut()
+                .unwrap()
+                .nodes
+                .insert(0, vmservice::NumaNode::default());
+            let error = service
+                .create_vm(vmservice::CreateVmRequest {
+                    config: Some(config),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.downcast_ref::<Code>(), Some(&Code::InvalidArgument));
+            assert!(format!("{error:#}").contains("memory source is only valid for RestoreVM"));
+        });
+    }
+
     fn pmem_config(kind: vmservice::pmem_backend::Kind, read_only: bool) -> vmservice::VirtioPmem {
         vmservice::VirtioPmem {
             backend: Some(vmservice::PmemBackend { kind: Some(kind) }),
@@ -3486,6 +3992,240 @@ mod tests {
                 assert_eq!(std::fs::read(file.path()).unwrap(), b"host data!");
             }
         }
+    }
+
+    #[test]
+    fn maximum_ram_does_not_inflate_rpc_startup_memory() {
+        let memory = vmservice::MemoryConfig {
+            memory_mb: 512,
+            ..Default::default()
+        };
+        let (topology, boot) = build_vm_memory(Some(&memory), None).unwrap();
+        assert_eq!(boot, 512 << 20);
+        assert_eq!(topology.nodes[0].mem.unwrap().max_mem_size, None);
+        let node = |size, max| vmservice::NumaNode {
+            memory: Some(vmservice::NodeMemoryConfig {
+                memory_mb: size,
+                max_memory_mb: max,
+                ..Default::default()
+            }),
+            vps: None,
+        };
+        let numa = |nodes| vmservice::NumaConfig {
+            nodes,
+            distances: vec![],
+        };
+        let (topology, boot) =
+            build_vm_memory(None, Some(numa(vec![node(512, None), node(0, Some(1024))]))).unwrap();
+        assert_eq!(boot, 512 << 20);
+        assert_eq!(topology.nodes[0].mem.unwrap().max_mem_size, None);
+        assert_eq!(
+            topology.nodes[1].mem.unwrap().max_mem_size,
+            Some(1024 << 20)
+        );
+        for max in [511, u64::MAX] {
+            assert!(build_vm_memory(None, Some(numa(vec![node(512, Some(max))]))).is_err());
+        }
+    }
+
+    #[cfg(feature = "ttrpc")]
+    #[test]
+    fn resize_ram_deadline_over_ttrpc() {
+        DefaultPool::run_with(async |driver| {
+            mesh::CancelContext::new()
+                .with_timeout(Duration::from_secs(5))
+                .until_cancelled(async {
+                    let (client_socket, server_socket) = unix_socket::UnixStream::pair().unwrap();
+                    let mut server = mesh_rpc::Server::new();
+                    let mut requests = server.add_service::<vmservice::Vm>();
+                    let server_driver = driver.clone();
+                    let server_task = driver.spawn("resize-test-server", async move {
+                        server.run_single(&server_driver, server_socket).await
+                    });
+                    let client = mesh_rpc::Client::new(
+                        &driver,
+                        mesh_rpc::client::ExistingConnection::new(
+                            pal_async::socket::PolledSocket::new(&driver, client_socket).unwrap(),
+                        ),
+                    );
+                    let (send, mut recv) = mesh::channel();
+                    let mut service = service(driver.clone(), None);
+                    Arc::get_mut(service.vm.as_mut().unwrap())
+                        .unwrap()
+                        .worker_rpc = send;
+                    let request = client.call().timeout(Some(Duration::from_secs(1))).start(
+                        vmservice::Vm::ResizeRam,
+                        vmservice::ResizeRamRequest {
+                            node: 3,
+                            memory_bytes: 4096,
+                        },
+                    );
+                    let (ctx, rpc) = requests.next().await.unwrap();
+                    service.handle(ctx, rpc).await;
+                    let VmRpc::ResizeRam(rpc) = recv.recv().await.unwrap() else {
+                        panic!("expected resize RPC");
+                    };
+                    let (input, response) = rpc.split();
+                    assert_eq!(input, (3, 4096));
+
+                    // Retain the worker reply so only the server deadline can
+                    // finish the call.
+                    service.rpc_tasks.next().await.unwrap();
+                    let status = request.await.unwrap_err();
+                    assert_eq!(status.code, Code::DeadlineExceeded as i32);
+                    assert!(
+                        status
+                            .message
+                            .contains("RAM resize request cancelled or timed out")
+                    );
+                    response.complete(Ok(()));
+                    client.shutdown().await;
+                    server_task.await.unwrap();
+                })
+                .await
+                .expect("ResizeRAM did not honor the one-second RPC deadline");
+        });
+    }
+
+    #[test]
+    fn resize_ram_cancellation_does_not_retract_dispatched_request() {
+        DefaultPool::run_with(async |driver| {
+            let (send, mut recv) = mesh::channel();
+            let mut service = service(driver, None);
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+            let (ctx, mut cancel) = mesh::CancelContext::new().with_cancel();
+            let mut resize = std::pin::pin!(
+                service
+                    .resize_ram(
+                        ctx,
+                        vmservice::ResizeRamRequest {
+                            node: 3,
+                            memory_bytes: 4096,
+                        }
+                    )
+                    .unwrap()
+            );
+            assert!(futures::poll!(&mut resize).is_pending());
+            let VmRpc::ResizeRam(rpc) = recv.recv().await.unwrap() else {
+                panic!("expected resize RPC");
+            };
+            let (input, response) = rpc.split();
+            assert_eq!(input, (3, 4096));
+            cancel.cancel();
+            let error = mesh::CancelContext::new()
+                .with_timeout(Duration::from_secs(5))
+                .until_cancelled(resize)
+                .await
+                .expect("ResizeRAM did not honor cancellation")
+                .unwrap_err();
+            assert_eq!(grpc_error(error).code, Code::Cancelled as i32);
+            response.complete(Ok(()));
+            assert!(recv.next().now_or_never().is_none());
+        });
+    }
+
+    #[test]
+    fn resize_ram_cancelled_before_dispatch_does_not_send() {
+        DefaultPool::run_with(async |driver| {
+            let (send, mut recv) = mesh::channel();
+            let mut service = service(driver, None);
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+            let (ctx, mut cancel) = mesh::CancelContext::new().with_cancel();
+            cancel.cancel();
+            for (ctx, code) in [
+                (ctx, Code::Cancelled),
+                (
+                    mesh::CancelContext::new().with_timeout(Duration::ZERO),
+                    Code::DeadlineExceeded,
+                ),
+            ] {
+                let error = service
+                    .resize_ram(ctx, vmservice::ResizeRamRequest::default())
+                    .err()
+                    .unwrap();
+                assert_eq!(grpc_error(error).code, code as i32);
+                assert!(recv.next().now_or_never().is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn node_memory_management_uses_typed_worker_rpcs() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            let (send, mut recv) = mesh::channel();
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+            let resize = service
+                .resize_ram(
+                    mesh::CancelContext::new(),
+                    vmservice::ResizeRamRequest {
+                        node: 3,
+                        memory_bytes: 4096,
+                    },
+                )
+                .unwrap();
+            let worker = async {
+                let VmRpc::ResizeRam(rpc) = recv.recv().await.unwrap() else {
+                    panic!("expected resize RPC")
+                };
+                let (input, response) = rpc.split();
+                assert_eq!(input, (3, 4096));
+                response.complete(Ok(()));
+            };
+            let (result, ()) = futures::join!(resize, worker);
+            result.unwrap();
+
+            let properties = service
+                .properties_vm(vmservice::PropertiesVmRequest {
+                    types: vec![vmservice::properties_vm_request::PropertiesType::Memory as i32],
+                })
+                .unwrap();
+            let worker = async {
+                let VmRpc::QueryMemory(rpc) = recv.recv().await.unwrap() else {
+                    panic!("expected memory query RPC")
+                };
+                rpc.complete(Ok(vec![openvmm_defs::rpc::NodeMemoryState {
+                    node: 3,
+                    startup_bytes: 1024,
+                    maximum_bytes: 8192,
+                    requested_bytes: 4096,
+                    plugged_bytes: 2048,
+                }]));
+            };
+            let (result, ()) = futures::join!(properties, worker);
+            let nodes = result.unwrap().memory;
+            assert_eq!(nodes[0].requested_bytes, 4096);
+            assert_eq!(nodes[0].plugged_bytes, 2048);
+
+            let query = service
+                .properties_vm(vmservice::PropertiesVmRequest {
+                    types: vec![vmservice::properties_vm_request::PropertiesType::Memory as i32],
+                })
+                .unwrap();
+            let worker = async {
+                let VmRpc::QueryMemory(rpc) = recv.recv().await.unwrap() else {
+                    panic!("expected memory query RPC")
+                };
+                rpc.complete(Err(RemoteError::new("backing service failed")));
+            };
+            let (result, ()) = futures::join!(query, worker);
+            assert!(result.is_err());
+            service.vm = None;
+            assert!(
+                service
+                    .resize_ram(
+                        mesh::CancelContext::new(),
+                        vmservice::ResizeRamRequest::default()
+                    )
+                    .is_err()
+            );
+        });
     }
 
     #[test]
@@ -3587,6 +4327,7 @@ mod tests {
                             shared_mem,
                         }
                     }),
+                    num_queues: None,
                 },
                 &ResourceRegistry::default(),
             )
@@ -3602,6 +4343,58 @@ mod tests {
                 shared_mem,
             );
         }
+    }
+
+    #[test]
+    fn virtio_fs_request_queue_count() {
+        for num_queues in [None, Some(4)] {
+            let resource = build_virtio_fs(
+                vmservice::VirtioFs {
+                    tag: "tag".into(),
+                    root_path: "root".into(),
+                    num_queues,
+                    ..Default::default()
+                },
+                &ResourceRegistry::default(),
+            )
+            .unwrap();
+            assert_eq!(resource.num_request_queues, num_queues);
+        }
+    }
+
+    #[test]
+    fn virtio_mem_uses_an_explicit_pcie_attachment() {
+        DefaultPool::run_with(async |_| {
+            let topology = build_pcie_topology(
+                vmservice::PcieTopologyConfig {
+                    root_complexes: vec![vmservice::PcieRootComplex {
+                        name: "rc0".into(),
+                        end_bus: 255,
+                        root_ports: vec![vmservice::PciePort {
+                            name: "mem0".into(),
+                            attached: Some(vmservice::PcieAttachment {
+                                kind: Some(vmservice::pcie_attachment::Kind::Device(virtio_pci(
+                                    vmservice::virtio_device::Kind::Mem(vmservice::VirtioMem {
+                                        node: 1,
+                                    }),
+                                ))),
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                &ResourceRegistry::default(),
+                &IommufdContexts::default(),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(topology.devices.len(), 1);
+            assert_eq!(topology.devices[0].port_name, "mem0");
+            assert_eq!(topology.devices[0].resource.id(), "virtio");
+        });
     }
 
     #[test]
@@ -3674,10 +4467,95 @@ mod tests {
             lifecycle: VmLifecycle::Running,
             snapshot_saved: false,
             memory_backing_file: None,
-            rpc_tasks: Vec::new(),
+            rpc_tasks: FuturesUnordered::new(),
             transport: ResolvedTransport::Auto,
             registry: ResourceRegistry::default(),
         }
+    }
+
+    #[test]
+    fn properties_polling_tasks_are_reaped_without_cancelling_pending_replies() {
+        DefaultPool::run_with(async |driver| {
+            let (send, mut recv) = mesh::channel();
+            let mut service = service(driver, Some(send));
+            let (response, shutdown_result) = mesh::oneshot();
+            service
+                .handle(
+                    mesh::CancelContext::new(),
+                    vmservice::Vm::ShutdownVm(shutdown_request(), response),
+                )
+                .await;
+            let ShutdownRpc::Shutdown(pending) = recv.next().await.unwrap() else {
+                panic!("expected shutdown request");
+            };
+            for _ in 0..64 {
+                let (response, result) = mesh::oneshot();
+                service
+                    .handle(
+                        mesh::CancelContext::new(),
+                        vmservice::Vm::PropertiesVm(
+                            vmservice::PropertiesVmRequest::default(),
+                            response,
+                        ),
+                    )
+                    .await;
+                assert_eq!(
+                    result.await.unwrap().unwrap().state,
+                    vmservice::VmState::Running as i32
+                );
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let listener = UnixListener::bind(dir.path().join("rpc.sock")).unwrap();
+            let (_send, worker_recv) = mesh::channel();
+            {
+                let run = std::pin::pin!(service.run(listener, worker_recv));
+                assert!(futures::poll!(run).is_pending());
+            }
+            assert_eq!(
+                service.rpc_tasks.len(),
+                1,
+                "completed status polls must be reaped while idle"
+            );
+            pending.complete(ShutdownResult::Ok);
+            shutdown_result.await.unwrap().unwrap();
+            let listener = UnixListener::bind(dir.path().join("idle.sock")).unwrap();
+            let (_send, worker_recv) = mesh::channel();
+            {
+                let run = std::pin::pin!(service.run(listener, worker_recv));
+                assert!(futures::poll!(run).is_pending());
+            }
+            assert!(service.rpc_tasks.is_empty());
+        });
+    }
+
+    #[test]
+    fn service_shutdown_drains_pending_rpc_replies() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            let (release, wait) = mesh::oneshot();
+            let (response, mut result) = mesh::oneshot();
+            service.start_rpc(
+                response,
+                Ok(async move {
+                    wait.await?;
+                    Ok::<_, anyhow::Error>(())
+                }),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let listener = UnixListener::bind(dir.path().join("rpc.sock")).unwrap();
+            let (send, worker_recv) = mesh::channel();
+            send.send(WorkerRpc::Stop);
+            let (exit, reply) = {
+                let mut run = std::pin::pin!(service.run(listener, worker_recv));
+                assert!(futures::poll!(&mut run).is_pending());
+                assert!(futures::poll!(&mut result).is_pending());
+                release.send(());
+                futures::join!(run, result)
+            };
+            assert_eq!(exit.unwrap(), 0);
+            reply.unwrap().unwrap();
+            assert!(service.rpc_tasks.is_empty());
+        });
     }
 
     fn shutdown_request() -> vmservice::ShutdownVmRequest {
@@ -3891,7 +4769,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("guest.vmgs");
             let mut backend = vmservice::FileDisk {
-                path: path.to_str().unwrap().into(),
+                source: Some(vmservice::file_disk::Source::Path(
+                    path.to_str().unwrap().into(),
+                )),
                 ..Default::default()
             };
             let config = |file| vmservice::VmgsConfig {
@@ -3943,7 +4823,9 @@ mod tests {
                             lower: Some(Box::new(vmservice::DiskBackend {
                                 kind: Some(vmservice::disk_backend::Kind::File(
                                     vmservice::FileDisk {
-                                        path: "guest.vmgs".into(),
+                                        source: Some(vmservice::file_disk::Source::Path(
+                                            "guest.vmgs".into(),
+                                        )),
                                         create_size_bytes: Some(vmgs_format::VMGS_DEFAULT_CAPACITY),
                                         ..Default::default()
                                     },
@@ -3957,7 +4839,7 @@ mod tests {
             (
                 vmservice::DiskBackend {
                     kind: Some(vmservice::disk_backend::Kind::File(vmservice::FileDisk {
-                        path: "disk.img".into(),
+                        source: Some(vmservice::file_disk::Source::Path("disk.img".into())),
                         direct: true,
                         ..Default::default()
                     })),
@@ -3968,36 +4850,52 @@ mod tests {
             let backend =
                 vmservice::DiskBackend::decode(backend.encode_to_vec().as_slice()).unwrap();
             assert_eq!(
-                disk_backend_from_proto(backend).unwrap(),
+                DiskCliKind::try_from(backend).unwrap(),
                 cli.parse::<DiskCliKind>().unwrap()
             );
         }
     }
 
-    fn virtual_disk(name: &str) -> vmservice::DiskBackend {
+    fn disk_resource(name: &str) -> vmservice::DiskBackend {
         vmservice::DiskBackend {
-            kind: Some(vmservice::disk_backend::Kind::VirtualDisk(
-                vmservice::VirtualDisk {
-                    handle_name: name.into(),
-                },
-            )),
+            kind: Some(vmservice::disk_backend::Kind::File(vmservice::FileDisk {
+                source: Some(vmservice::file_disk::Source::ResourceName(name.into())),
+                ..Default::default()
+            })),
         }
     }
 
+    async fn build_disk_resource(
+        name: &str,
+        registry: &ResourceRegistry,
+    ) -> anyhow::Result<Resource<DiskHandleKind>> {
+        DeviceDiskBackend::try_from(disk_resource(name))?
+            .into_resource(false, registry)
+            .await
+    }
+
+    /// A virtual disk handle is identified as a VHDMP disk, whether a device
+    /// uses it as a virtio-blk or NVMe backend.
     #[cfg(windows)]
     #[test]
-    fn registered_virtual_disk_backends() {
+    fn disk_resource_identifies_virtual_disk() {
         DefaultPool::run_with(async |_driver| {
+            let dir = tempfile::tempdir().unwrap();
+            let vhd =
+                disk_vhdmp::Vhd::create_dynamic(&dir.path().join("disk.vhdx"), 64, true).unwrap();
+            let file = File::from(
+                std::os::windows::io::AsHandle::as_handle(&vhd)
+                    .try_clone_to_owned()
+                    .unwrap(),
+            );
             let registry = ResourceRegistry::default();
-            let file = tempfile::tempfile().unwrap();
             registry.register("disk".into(), file.into()).unwrap();
-            let backend = || virtual_disk("disk");
 
             build_nvme_controller(
                 vmservice::NvmeConfig {
                     namespaces: vec![vmservice::NvmeNamespace {
                         nsid: 1,
-                        backend: Some(backend()),
+                        backend: Some(disk_resource("disk")),
                         read_only: true,
                     }],
                     ..Default::default()
@@ -4009,7 +4907,7 @@ mod tests {
             build_virtio_device(
                 vmservice::VirtioDevice {
                     kind: Some(vmservice::virtio_device::Kind::Blk(vmservice::VirtioBlk {
-                        backend: Some(backend()),
+                        backend: Some(disk_resource("disk")),
                         read_only: true,
                         ..Default::default()
                     })),
@@ -4018,50 +4916,84 @@ mod tests {
             )
             .await
             .unwrap();
-            // Registered handles are resolved as VHDMP disks, not files.
-            let disk = build_disk_backend(backend(), true, &registry)
-                .await
-                .unwrap();
+            let disk = build_disk_resource("disk", &registry).await.unwrap();
             assert_eq!(disk.id(), "vhdmp");
 
             // Names are resolved when the device is built, so a deregistered
             // name no longer resolves.
             registry.deregister("disk");
-            let error = build_disk_backend(backend(), true, &registry)
-                .await
-                .unwrap_err();
+            let error = build_disk_resource("disk", &registry).await.unwrap_err();
             assert_eq!(
                 format!("{error:#}"),
-                "failed to resolve virtual disk 'disk': no handle registered under name 'disk'"
+                "failed to resolve disk resource 'disk': no handle registered under name 'disk'"
             );
         });
     }
 
-    /// Virtual disks can only be a storage device's own backend, not, for
-    /// example, a VMGS backend or the lower disk of a memory diff overlay.
+    /// A regular file is not a disk resource, so it is rejected rather than
+    /// exposed as raw bytes, which for a VHDX would be its container format.
     #[test]
-    fn virtual_disk_backend_must_be_used_directly() {
+    fn disk_resource_rejects_regular_file() {
         DefaultPool::run_with(async |_driver| {
             let registry = ResourceRegistry::default();
-            let diff = vmservice::DiskBackend {
-                kind: Some(vmservice::disk_backend::Kind::MemoryDiff(Box::new(
-                    vmservice::MemoryDiffDisk {
-                        lower: Some(Box::new(virtual_disk("disk"))),
-                    },
-                ))),
+            registry
+                .register("disk".into(), tempfile::tempfile().unwrap().into())
+                .unwrap();
+            let error = build_disk_resource("disk", &registry).await.unwrap_err();
+            let expected = cfg_select! {
+                windows => {
+                    "invalid disk resource 'disk': expected an attached virtual disk or a whole physical disk: handle is not a whole physical disk"
+                }
+                target_os = "linux" => "invalid disk resource 'disk': expected a block device",
+                _ => "invalid disk resource 'disk': disk resources are only supported on Windows and Linux",
             };
-            for error in [
-                disk_backend_from_proto(virtual_disk("disk")).unwrap_err(),
-                build_disk_backend(diff, false, &registry)
-                    .await
-                    .unwrap_err(),
-            ] {
-                assert_eq!(
-                    error.to_string(),
-                    "virtual disk backends must be a storage device's own backend"
-                );
-            }
+            assert_eq!(format!("{error:#}"), expected);
         });
+    }
+
+    /// Disk resources can only be a storage device's own backend, not, for
+    /// example, a VMGS backend or the lower disk of a memory diff overlay, and
+    /// they cannot be combined with options that apply to paths.
+    #[test]
+    fn disk_resource_must_be_used_directly() {
+        let diff = vmservice::DiskBackend {
+            kind: Some(vmservice::disk_backend::Kind::MemoryDiff(Box::new(
+                vmservice::MemoryDiffDisk {
+                    lower: Some(Box::new(disk_resource("disk"))),
+                },
+            ))),
+        };
+        for error in [
+            DiskCliKind::try_from(disk_resource("disk")).unwrap_err(),
+            DeviceDiskBackend::try_from(diff).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "disk resources must be a storage device's own backend"
+            );
+        }
+
+        let with_path_option = |update: fn(&mut vmservice::FileDisk)| {
+            let mut disk = vmservice::FileDisk {
+                source: Some(vmservice::file_disk::Source::ResourceName("disk".into())),
+                ..Default::default()
+            };
+            update(&mut disk);
+            vmservice::DiskBackend {
+                kind: Some(vmservice::disk_backend::Kind::File(disk)),
+            }
+        };
+        for backend in [
+            with_path_option(|disk| disk.direct = true),
+            with_path_option(|disk| disk.create_size_bytes = Some(1024 * 1024)),
+        ] {
+            assert_eq!(
+                DeviceDiskBackend::try_from(backend)
+                    .unwrap_err()
+                    .to_string(),
+                "direct and create_size_bytes require a file disk path"
+            );
+        }
     }
 
     #[test]
@@ -4128,7 +5060,7 @@ mod tests {
                 assert!(futures::poll!(&mut result).is_pending());
                 rpc.complete(());
                 result.await.unwrap().unwrap();
-                service.rpc_tasks.pop().unwrap().await;
+                service.rpc_tasks.next().await.unwrap();
                 assert!(matches!(service.lifecycle, VmLifecycle::Running));
                 assert!(service.vm.is_some());
                 if with_ic {
@@ -4618,7 +5550,7 @@ mod tests {
                     // rather than a client-side timeout or a closed IC channel.
                     let pending_rpc = recv.next().await.unwrap();
                     assert!(matches!(&pending_rpc, ShutdownRpc::Shutdown(_)));
-                    service.rpc_tasks.pop().unwrap().await;
+                    service.rpc_tasks.next().await.unwrap();
                     let status = request.await.unwrap_err();
                     assert_eq!(status.code, Code::DeadlineExceeded as i32);
                     assert!(
@@ -4815,7 +5747,8 @@ mod tests {
                     lifecycle: VmLifecycle::Running,
                     snapshot_saved: false,
                     memory_backing_file: None,
-                    rpc_tasks: vec![driver.spawn("pending-rpc", std::future::pending())],
+                    rpc_tasks: std::iter::once(driver.spawn("pending-rpc", std::future::pending()))
+                        .collect(),
                     transport: ResolvedTransport::Auto,
                     registry: ResourceRegistry::default(),
                 };
@@ -4879,7 +5812,7 @@ mod tests {
         vmservice::VirtioBlk {
             backend: Some(vmservice::DiskBackend {
                 kind: Some(vmservice::disk_backend::Kind::File(vmservice::FileDisk {
-                    path: path.into(),
+                    source: Some(vmservice::file_disk::Source::Path(path.into())),
                     direct,
                     create_size_bytes: None,
                 })),

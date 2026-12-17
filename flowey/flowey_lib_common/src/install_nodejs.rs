@@ -4,6 +4,7 @@
 //! Globally install `nodejs`
 
 use flowey::node::prelude::*;
+use std::io::BufRead;
 
 flowey_config! {
     /// Config for the install_nodejs node.
@@ -96,7 +97,7 @@ impl FlowNodeWithConfig for Node {
                             );
                             log::warn!("  ensure you have nodejs version {version} installed");
                             log::warn!("press <enter> to continue");
-                            let _ = std::io::stdin().read_line(&mut String::new());
+                            let _ = std::io::stdin().lock().skip_until(b'\n');
 
                             check_nodejs_install(rt)?;
                             Ok(())

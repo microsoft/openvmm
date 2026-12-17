@@ -11,6 +11,8 @@ use windows::Win32::Security::Cryptography::BCryptDestroyHash;
 use windows::Win32::Security::Cryptography::BCryptFinishHash;
 use windows::Win32::Security::Cryptography::BCryptHashData;
 
+/// Invariant: `.0` is a hash object created by `BCryptCreateHash` and owned by
+/// this value.
 pub struct Sha256(BCRYPT_HASH_HANDLE);
 
 impl Sha256 {
@@ -26,10 +28,13 @@ impl Sha256 {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        // SAFETY: handle is valid and owned; data slice is valid for the call.
-        // The call cannot fail for a valid SHA-256 hash handle.
-        unsafe {
-            BCryptHashData(self.0, data, 0).unwrap();
+        // The `windows` wrapper requires each call's length to fit in a u32.
+        for chunk in data.chunks(u32::MAX as usize) {
+            // SAFETY: handle is valid and owned; chunk is valid for the call.
+            // The call cannot fail for a valid SHA-256 hash handle.
+            unsafe {
+                BCryptHashData(self.0, chunk, 0).unwrap();
+            }
         }
     }
 

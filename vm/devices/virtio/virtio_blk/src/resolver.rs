@@ -49,6 +49,7 @@ impl AsyncResolveResource<VirtioDeviceHandle, VirtioBlkHandle> for VirtioBlkReso
             resource.read_only,
             resource.serial,
             resource.options,
+            input.control.clone(),
         )?;
         Ok(device.into())
     }

@@ -35,7 +35,7 @@ use vmcore::vm_task::VmTaskDriverSource;
 #[derive(InspectMut)]
 pub struct NvmeWorkers {
     #[inspect(skip)]
-    _task: Task<()>,
+    task: Task<()>,
     #[inspect(flatten, send = "CoordinatorRequest::Inspect")]
     send: mesh::Sender<CoordinatorRequest>,
     #[inspect(skip)]
@@ -87,7 +87,7 @@ impl NvmeWorkers {
         let (send, recv) = mesh::mpsc_channel();
         let task = driver.spawn("nvme-coord", coordinator.run(recv));
         Self {
-            _task: task,
+            task,
             send,
             doorbells,
             state: EnableState::Disabled,
@@ -146,7 +146,7 @@ impl NvmeWorkers {
 
     pub fn poll_controller_reset(&mut self) -> bool {
         let Self {
-            _task: _,
+            task: _,
             send: _,
             doorbells,
             state,
@@ -208,6 +208,12 @@ impl NvmeWorkers {
     pub fn start(&mut self) {
         self.send.send(CoordinatorRequest::Start);
     }
+
+    pub async fn teardown(mut self) {
+        self.reset().await;
+        self.send.send(CoordinatorRequest::Teardown);
+        self.task.await;
+    }
 }
 
 /// Client for modifying the NVMe controller state at runtime.
@@ -222,15 +228,14 @@ impl NvmeControllerClient {
         self.send
             .call(CoordinatorRequest::AddNamespace, (nsid, disk))
             .await
-            .unwrap()
+            .map_err(AddNamespaceError::ControllerStopped)?
     }
 
     /// Removes a namespace.
-    pub async fn remove_namespace(&self, nsid: u32) -> bool {
+    pub async fn remove_namespace(&self, nsid: u32) -> Result<bool, mesh::rpc::RpcError> {
         self.send
             .call(CoordinatorRequest::RemoveNamespace, nsid)
             .await
-            .unwrap()
     }
 }
 
@@ -256,6 +261,7 @@ enum CoordinatorRequest {
     Start,
     /// A device reset is about to run on the stopped device.
     DeviceReset,
+    Teardown,
 }
 
 struct EnableAdminParams {
@@ -281,7 +287,6 @@ impl Coordinator {
                     self.admin.stop().await;
                     if let Some(state) = self.admin.state_mut() {
                         state.drain().await;
-                        self.admin.remove();
                     }
                 } else {
                     pending().await
@@ -374,9 +379,14 @@ impl Coordinator {
                         self.paused = false;
                     }
                     CoordinatorRequest::Inspect(req) => req.inspect(&self),
+                    CoordinatorRequest::Teardown => break,
                 },
                 Event::Request(None) => break,
                 Event::ResetComplete => {
+                    if let Some(state) = self.admin.state_mut() {
+                        state.stop_namespace_notifiers().await;
+                        self.admin.remove();
+                    }
                     self.reset.take().unwrap().complete(());
                 }
             }

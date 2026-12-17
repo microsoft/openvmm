@@ -235,8 +235,10 @@ impl ShimParams {
     /// Get the [`ParavisorCommandLine`] structure that describes the command
     /// line information.
     pub fn command_line(&self) -> &'static ParavisorCommandLine {
-        // SAFETY: cmdline_base is a valid address pointing to a valid instance
-        // of a ParavisorCommandLine struct.
+        // SAFETY: cmdline_base is set at file build time to the address of the
+        // identity-mapped, suitably aligned measured command line page, which
+        // is never written by the boot loader. `ParavisorCommandLine` is valid
+        // for any bit pattern.
         unsafe {
             (self.cmdline_base as *const ParavisorCommandLine)
                 .as_ref()
@@ -290,50 +292,14 @@ impl ShimParams {
             + (loader_defs::paravisor::PARAVISOR_MEASURED_VTL2_CONFIG_ACCEPTED_MEMORY_PAGE_INDEX
                 * hvdef::HV_PAGE_SIZE);
 
-        // SAFETY: header_start is a valid address pointing to a valid instance
-        // of an imported region page header.
+        // SAFETY: header_start is the page-aligned address of the imported
+        // regions page in the identity-mapped parameter region, generated at
+        // IGVM file build time and never written by the boot loader. The
+        // header is valid for any bit pattern.
         unsafe {
             let header =
                 &*(header_start as *const loader_defs::paravisor::ImportedRegionsPageHeader);
             &header.sha384_hash
         }
-    }
-
-    /// Expected SHA-384 hashes for each 4 KB unmeasured (shared) page in the
-    /// IGVM, in the same order the shim walks
-    /// `imported_regions().filter(!already_accepted)` pages in ascending GPA
-    /// order. Populated by the IGVM file loader and measured; used by the
-    /// boot shim's `verify_imported_regions_hash` diagnostic path to
-    /// identify which specific pages diverged on a hash mismatch.
-    ///
-    /// Returns an empty slice if the region header magic/version don't match
-    /// (older IGVM without the region, or a future incompatible layout);
-    /// callers should treat that as "no per-page baseline available" and
-    /// fall back to the combined-hash check.
-    #[cfg(target_arch = "x86_64")]
-    pub fn expected_page_hashes(&self) -> &'static [loader_defs::paravisor::ExpectedPageHash] {
-        use loader_defs::paravisor::{
-            EXPECTED_PAGE_HASH_MAX_COUNT, EXPECTED_PAGE_HASHES_MAGIC, EXPECTED_PAGE_HASHES_VERSION,
-            ExpectedPageHash, ExpectedPageHashesHeader,
-            PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_HASHES_PAGE_INDEX,
-        };
-
-        let header_start = self.parameter_region_start
-            + (PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_HASHES_PAGE_INDEX * hvdef::HV_PAGE_SIZE);
-
-        // SAFETY: header_start is a measured address inside the parameter
-        // region reserved for this purpose at IGVM build time.
-        let header = unsafe { &*(header_start as *const ExpectedPageHashesHeader) };
-        if header.magic != EXPECTED_PAGE_HASHES_MAGIC
-            || header.version != EXPECTED_PAGE_HASHES_VERSION
-        {
-            return &[];
-        }
-        let count = (header.page_hash_count as usize).min(EXPECTED_PAGE_HASH_MAX_COUNT);
-        let entries_start = header_start + size_of::<ExpectedPageHashesHeader>() as u64;
-
-        // SAFETY: `count` is bounded above by the measured region capacity;
-        // the region is contiguous and identity-mapped.
-        unsafe { slice::from_raw_parts(entries_start as *const ExpectedPageHash, count) }
     }
 }
