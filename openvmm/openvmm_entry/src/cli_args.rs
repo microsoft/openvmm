@@ -1587,7 +1587,7 @@ impl Options {
     /// vs. legacy RAM, etc.) are enforced by the membacking builder at VM
     /// build time; those are not duplicated here.
     pub fn validate_memory_options(&self) -> anyhow::Result<()> {
-        if self.memory_backing_file().is_some() || self.restore_snapshot.is_some() {
+        if self.memory_backing_file().is_some() || self.restore.is_some() {
             anyhow::ensure!(
                 !std::iter::once(&self.memory)
                     .chain(self.numa.iter().flatten().map(|n| &n.memory))
