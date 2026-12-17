@@ -36,7 +36,8 @@ cargo build -p sandbox_profiler
 ## Collecting worker traces
 
 Tracing is a debug-only feature on Linux. It requires separate worker processes
-and is unavailable in single-process mode.
+and is unavailable in single-process mode. RPC servers require `--multi-process`
+to launch separate workers.
 
 ```shell
 target/debug/openvmm \
@@ -49,9 +50,9 @@ target/debug/openvmm \
     --com1 console
 ```
 
-Passing `--trace-dir` automatically disables sandbox confinement for traced
-workers so their unrestricted resource usage can be recorded. OpenVMM logs a
-warning when doing so.
+Tracing records unrestricted worker resource usage. Sandboxing is disabled by
+default, and `--trace-dir` conflicts with `--sandbox` rather than silently
+disabling an explicit request for confinement.
 
 `--trace-dir <TRACE_DIR>` enables worker tracing and selects the output
 directory. Each worker writes one trace file named

@@ -1,9 +1,11 @@
 # sandbox
 
 Worker-process confinement with a Linux backend and optional PAL/Mesh launch
-integration. OpenVMM enables the VM and TPM worker profiles for separate Linux
-workers and calls `sandbox::apply` before worker initialization. Single-process
-mode runs workers in the control process.
+integration. OpenVMM's `--sandbox` option enables the VM and TPM worker profiles
+for separate Linux workers and calls `sandbox::apply` before worker
+initialization. Sandboxing is disabled by default. RPC servers also require
+`--multi-process`; without it, their workers run in-process. Sandboxing conflicts
+with single-process mode and worker tracing.
 
 - [Architecture overview](../../Guide/src/reference/architecture/sandbox.md):
   trust boundary, component responsibilities, launch lifecycle, and limits.

@@ -79,6 +79,31 @@ fn worker_trace_config(trace_dir: Option<PathBuf>) -> anyhow::Result<Option<Trac
     }
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, mesh::MeshPayload)]
+pub enum WorkerMode {
+    SingleProcess,
+    MultiProcess,
+    Sandboxed,
+}
+
+impl WorkerMode {
+    pub(crate) fn validate(self, trace_dir: Option<&std::path::Path>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self != Self::SingleProcess || trace_dir.is_none(),
+            "worker tracing requires separate worker processes"
+        );
+        anyhow::ensure!(
+            self != Self::Sandboxed || trace_dir.is_none(),
+            "--sandbox cannot be combined with worker tracing"
+        );
+        anyhow::ensure!(
+            self != Self::Sandboxed || cfg!(target_os = "linux"),
+            "--sandbox is only supported on Linux"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Inspect)]
 pub(crate) struct VmmMesh {
     #[inspect(flatten)]
@@ -89,19 +114,18 @@ pub(crate) struct VmmMesh {
     _task: Task<()>,
     #[inspect(skip)]
     worker_trace: Option<TraceConfig>,
+    #[inspect(debug)]
+    worker_mode: WorkerMode,
 }
 
 impl VmmMesh {
     pub fn new(
         spawn: &impl Spawn,
-        single_process: bool,
+        worker_mode: WorkerMode,
         trace_dir: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            !single_process || trace_dir.is_none(),
-            "worker tracing requires separate worker processes"
-        );
-        let mesh = if single_process {
+        worker_mode.validate(trace_dir.as_deref())?;
+        let mesh = if worker_mode == WorkerMode::SingleProcess {
             None
         } else {
             Some(Mesh::new("openvmm".to_string())?)
@@ -114,6 +138,7 @@ impl VmmMesh {
             local_host,
             _task: task,
             worker_trace,
+            worker_mode,
         })
     }
 
@@ -125,12 +150,13 @@ impl VmmMesh {
         self.make_host_inner(name.into(), log_file, None).await
     }
 
-    pub async fn make_sandboxed_host(
+    pub async fn make_worker_host(
         &self,
         role: SandboxRole,
         log_file: Option<PathBuf>,
     ) -> anyhow::Result<WorkerHost> {
-        self.make_host_inner(role.name().to_string(), log_file, Some(role))
+        let sandbox_role = (self.worker_mode == WorkerMode::Sandboxed).then_some(role);
+        self.make_host_inner(role.name().to_string(), log_file, sandbox_role)
             .await
     }
 
@@ -151,12 +177,6 @@ impl VmmMesh {
 
         let host = if let Some(mesh) = &self.mesh {
             let (host, runner) = mesh_worker::worker_host();
-            let sandbox_role = if self.worker_trace.is_some() {
-                tracing::warn!(worker = %name, "worker tracing enabled; sandbox confinement disabled");
-                None
-            } else {
-                sandbox_role
-            };
             #[cfg(not(target_os = "linux"))]
             let _ = sandbox_role;
             #[cfg(target_os = "linux")]
@@ -199,12 +219,12 @@ mod tests {
     #[test]
     fn single_process_worker_host_selection() {
         pal_async::DefaultPool::run_with(async |driver| {
-            for single_process in [false, true] {
-                let mesh = VmmMesh::new(&driver, single_process, None).unwrap();
-                assert_eq!(mesh.mesh.is_none(), single_process);
-                if single_process {
+            for mode in [WorkerMode::MultiProcess, WorkerMode::SingleProcess] {
+                let mesh = VmmMesh::new(&driver, mode, None).unwrap();
+                assert_eq!(mesh.mesh.is_none(), mode == WorkerMode::SingleProcess);
+                if mode == WorkerMode::SingleProcess {
                     for role in [SandboxRole::Vm, SandboxRole::Tpm] {
-                        mesh.make_sandboxed_host(role, None).await.unwrap();
+                        mesh.make_worker_host(role, None).await.unwrap();
                     }
                 }
                 mesh.shutdown().await;

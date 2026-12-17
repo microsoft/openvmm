@@ -5,9 +5,13 @@ provides process-confinement mechanisms for worker hosts. It separates the
 policy describing a worker's authority from the process-launch code that
 establishes it.
 
-**Integration status:** OpenVMM enables Linux confinement for separate VM and TPM
-worker processes through PAL/Mesh launch support and early worker-side
-`sandbox::apply` calls. Single-process mode runs workers in the control process.
+**Integration status:** OpenVMM provides opt-in Linux confinement for separate VM
+and TPM worker processes through `--sandbox`, PAL/Mesh launch support, and early
+worker-side `sandbox::apply` calls. Sandboxing is disabled by default.
+RPC servers run workers in-process by default and require `--multi-process`
+alongside `--sandbox`. Single-process mode runs workers in the control process
+and cannot be combined with sandboxing. Worker tracing also conflicts with
+sandboxing.
 Windows preparation data exists, but neither PAL's sandboxed Windows launch nor
 the worker-side backend is implemented. Requesting those paths returns an error.
 

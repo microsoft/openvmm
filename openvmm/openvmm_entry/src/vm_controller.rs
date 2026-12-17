@@ -421,7 +421,7 @@ impl VmController {
     async fn handle_restart(&mut self) -> anyhow::Result<()> {
         let vm_host = self
             .mesh
-            .make_sandboxed_host(SandboxRole::Vm, self.log_file.clone())
+            .make_worker_host(SandboxRole::Vm, self.log_file.clone())
             .await
             .context("spawning vm process failed")?;
         self.vm_worker.restart(&vm_host);

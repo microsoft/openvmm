@@ -36,6 +36,7 @@ use crate::cli_args::DiskCliKind;
 use crate::cli_args::GuestPowerAction;
 use crate::cli_args::ProvisionCondition;
 use crate::meshworker::VmmMesh;
+use crate::meshworker::WorkerMode;
 use crate::serial_io::bind_serial;
 use crate::serial_io::connect_serial;
 use crate::serial_io::file_serial;
@@ -200,7 +201,7 @@ pub struct Parameters {
     pub listener: UnixListener,
     pub transport: RpcTransport,
     pub exit_code: mesh::OneshotSender<i32>,
-    pub single_process: bool,
+    pub worker_mode: WorkerMode,
     pub trace_dir: Option<Vec<u8>>,
     pub tpm_version: Option<TpmVersion>,
 }
@@ -378,7 +379,7 @@ pub struct TtrpcWorker {
     listener: UnixListener,
     transport: ResolvedTransport,
     exit_code: mesh::OneshotSender<i32>,
-    single_process: bool,
+    worker_mode: WorkerMode,
     trace_dir: Option<PathBuf>,
     tpm_version: Option<TpmVersion>,
 }
@@ -404,7 +405,7 @@ impl Worker for TtrpcWorker {
                 #[allow(unreachable_patterns)]
                 transport => bail!("unsupported transport {transport}"),
             },
-            single_process: parameters.single_process,
+            worker_mode: parameters.worker_mode,
             trace_dir: cfg_select! {
                 target_os = "linux" => {{
                     use std::os::unix::ffi::OsStringExt;
@@ -435,7 +436,7 @@ impl Worker for TtrpcWorker {
                 rpc_tasks: FuturesUnordered::new(),
                 transport: self.transport,
                 registry: ResourceRegistry::default(),
-                single_process: self.single_process,
+                worker_mode: self.worker_mode,
                 trace_dir: self.trace_dir,
                 tpm_version: self.tpm_version,
             };
@@ -975,7 +976,7 @@ impl From<&VmLifecycle> for vmservice::VmState {
 
 struct VmService {
     driver: DefaultDriver,
-    single_process: bool,
+    worker_mode: WorkerMode,
     trace_dir: Option<PathBuf>,
     tpm_version: Option<TpmVersion>,
     vm: Option<Arc<Vm>>,
@@ -1774,7 +1775,7 @@ impl VmService {
         let (send, recv) = mesh::channel();
         let (notify_send, notify_recv) = mesh::channel();
 
-        let mesh = VmmMesh::new(&self.driver, self.single_process, self.trace_dir.clone())?;
+        let mesh = VmmMesh::new(&self.driver, self.worker_mode, self.trace_dir.clone())?;
         if let Some(version) = self.tpm_version {
             config.chipset_devices.push(ChipsetDeviceHandle {
                 name: "tpm".to_string(),
@@ -1797,13 +1798,13 @@ impl VmService {
                         bios_guid: Guid::new_random(),
                     }
                     .into_resource(),
-                    worker_host: mesh.make_sandboxed_host(SandboxRole::Tpm, None).await?,
+                    worker_host: mesh.make_worker_host(SandboxRole::Tpm, None).await?,
                 }
                 .into_resource(),
             });
         }
         let vm_host = mesh
-            .make_sandboxed_host(SandboxRole::Vm, None)
+            .make_worker_host(SandboxRole::Vm, None)
             .await
             .context("spawning vm process failed")?;
 
@@ -4717,7 +4718,7 @@ mod tests {
             rpc_tasks: FuturesUnordered::new(),
             transport: ResolvedTransport::Auto,
             registry: ResourceRegistry::default(),
-            single_process: false,
+            worker_mode: WorkerMode::SingleProcess,
             trace_dir: None,
             tpm_version: None,
         }
@@ -5924,7 +5925,7 @@ mod tests {
                 listener: UnixListener::bind(&socket_path).unwrap(),
                 transport: RpcTransport::Ttrpc,
                 exit_code,
-                single_process: true,
+                worker_mode: WorkerMode::SingleProcess,
                 trace_dir: Some(dir.path().as_os_str().as_encoded_bytes().to_vec()),
                 tpm_version: None,
             }),
@@ -6212,7 +6213,7 @@ mod tests {
                         .collect(),
                     transport: ResolvedTransport::Auto,
                     registry: ResourceRegistry::default(),
-                    single_process: false,
+                    worker_mode: WorkerMode::SingleProcess,
                     trace_dir: None,
                     tpm_version: None,
                 };
