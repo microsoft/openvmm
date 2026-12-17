@@ -15,27 +15,35 @@ use windows_sys::Win32::Foundation::E_OUTOFMEMORY;
 use windows_sys::Win32::Foundation::E_POINTER;
 use windows_sys::Win32::Foundation::S_OK;
 use windows_sys::Win32::System::Rpc::RPC_S_SERVER_UNAVAILABLE;
+use windows_sys::Win32::System::Rpc::RPC_STATUS;
 use windows_sys::Win32::System::Rpc::RpcRaiseException;
 use windows_sys::core::HRESULT;
 
-#[unsafe(no_mangle)]
 /// Allocator shim invoked by the generated MIDL stubs.
-/// # SAFETY
-/// Define FFI to fullfil the linker requirement
-pub unsafe extern "C" fn MIDL_user_allocate(size: usize) -> *mut c_void {
+// SAFETY: No other symbol in the final binary defines `MIDL_user_allocate`,
+// and the signature matches the MIDL-generated declaration.
+#[unsafe(no_mangle)]
+pub extern "C" fn MIDL_user_allocate(size: usize) -> *mut c_void {
     use windows_sys::Win32::System::Com::CoTaskMemAlloc;
-    // SAFETY: make an FFI call
+    // SAFETY: CoTaskMemAlloc has no preconditions; it returns null on failure,
+    // which the MIDL stubs handle.
     unsafe { CoTaskMemAlloc(size) }
 }
 
-#[unsafe(no_mangle)]
 /// Deallocator shim invoked by the generated MIDL stubs.
-/// # SAFETY
-/// Define FFI to fullfil the linker requirement
+///
+/// # Safety
+///
+/// `ptr` must be null or a pointer returned by [`MIDL_user_allocate`] that has
+/// not already been freed.
+// SAFETY: No other symbol in the final binary defines `MIDL_user_free`, and
+// the signature matches the MIDL-generated declaration.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn MIDL_user_free(ptr: *mut c_void) {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     if !ptr.is_null() {
-        // SAFETY: make an FFI call
+        // SAFETY: The caller guarantees `ptr` came from `MIDL_user_allocate`
+        // (i.e. `CoTaskMemAlloc`) and has not been freed.
         unsafe {
             CoTaskMemFree(ptr);
         }
@@ -90,38 +98,18 @@ const _: () = assert!(size_of::<GspRequestInfo>() == 1104);
 // GspResponseInfo: 516 (GspCipher) + 136 (2 x GspClear) + 4 (flags) = 656 bytes
 const _: () = assert!(size_of::<GspResponseInfo>() == 656);
 
-fn write_response_size(ptr: *mut u32, value: u32) -> Result<(), HRESULT> {
+/// Writes `value` to the `[out]` size parameter `ptr`.
+///
+/// # Safety
+///
+/// `ptr` must be null or valid and aligned for a `u32` write.
+unsafe fn write_response_size(ptr: *mut u32, value: u32) -> Result<(), HRESULT> {
     if ptr.is_null() {
         Err(E_POINTER)
     } else {
-        // SAFETY: memory access
-        unsafe {
-            *ptr = value;
-        }
+        // SAFETY: The caller guarantees non-null `ptr` is valid for writes.
+        unsafe { ptr.write(value) };
         Ok(())
-    }
-}
-
-/// Copies `buffer` to the destination pointer `dest`.
-///
-/// # Safety Requirements
-/// The caller must ensure:
-/// - `dest` is valid for writes of `buffer.len()` bytes
-/// - `dest` does not overlap with `buffer`
-fn copy_to_buffer(buffer: &[u8], dest: *mut u8, dest_size: usize) {
-    debug_assert!(
-        buffer.len() <= dest_size,
-        "buffer length {} exceeds destination size {}",
-        buffer.len(),
-        dest_size
-    );
-    debug_assert!(!dest.is_null() || buffer.is_empty());
-
-    if !buffer.is_empty() {
-        // SAFETY: Caller guarantees dest has sufficient space (verified by debug_assert above).
-        unsafe {
-            ptr::copy_nonoverlapping(buffer.as_ptr(), dest, buffer.len());
-        }
     }
 }
 
@@ -129,16 +117,12 @@ fn format_hresult(hr: HRESULT) -> String {
     format!("{:#010x}", hr as u32)
 }
 
-fn read_guid(ptr: *const Guid) -> Option<Guid> {
-    if ptr.is_null() {
-        None
-    } else {
-        // SAFETY: memory access
-        Some(unsafe { *ptr })
-    }
-}
-
-fn read_utf16(ptr: *const u16) -> Option<String> {
+/// Reads a `[string]` UTF-16 parameter, truncating at 1023 code units.
+///
+/// # Safety
+///
+/// `ptr` must be null or point to a readable, NUL-terminated UTF-16 string.
+unsafe fn read_utf16(ptr: *const u16) -> Option<String> {
     const MAX_LEN: usize = 1024;
 
     if ptr.is_null() {
@@ -147,8 +131,9 @@ fn read_utf16(ptr: *const u16) -> Option<String> {
 
     // Truncate if no null terminator is found within MAX_LEN.
     //
-    // SAFETY: The caller (RPC runtime) is responsible for providing valid pointers.
-    // This is a test server, so we trust the RPC infrastructure to provide valid data.
+    // SAFETY: The caller guarantees `ptr` is NUL-terminated, so both reading up
+    // to the first NUL (bounded by `MAX_LEN - 1`) and, when no NUL occurs
+    // within that bound, reading exactly `MAX_LEN - 1` units stay in bounds.
     let s = unsafe {
         U16CStr::from_ptr_truncate(ptr, MAX_LEN - 1)
             .map(U16CStr::as_ustr)
@@ -158,12 +143,21 @@ fn read_utf16(ptr: *const u16) -> Option<String> {
 }
 
 /// Entry point that services `RpcIGVmAttest` requests for the test agent.
-// SAFETY: FFI
+///
+/// # Safety
+///
+/// Must only be called by the MIDL-generated server stub, which guarantees the
+/// pointer parameters satisfy the IDL: `vm_name` is a NUL-terminated string,
+/// `report` is readable for `report_size` bytes, `response_written_size` is
+/// writable, and `response` is writable for `response_buffer_size` bytes.
+// SAFETY: No other symbol in the final binary is named `RpcIGVmAttest`, and
+// the signature matches the MIDL-generated server prototype (the by-value
+// `GUID`s use the same ABI as `Guid`, which is `repr(C)` with GUID's layout).
 #[unsafe(export_name = "RpcIGVmAttest")]
-pub extern "system" fn rpc_igvm_attest(
+pub unsafe extern "system" fn rpc_igvm_attest(
     _binding_handle: *mut c_void,
-    vm_id: *const Guid,
-    request_id: *const Guid,
+    vm_id: Guid,
+    request_id: Guid,
     vm_name: *const u16,
     agent_data_size: u32,
     _agent_data: *const u8,
@@ -173,13 +167,12 @@ pub extern "system" fn rpc_igvm_attest(
     response_written_size: *mut u32,
     response: *mut u8,
 ) -> HRESULT {
-    let vm_id_str = read_guid(vm_id).map(|g| g.to_string());
-    let request_id_str = read_guid(request_id).map(|g| g.to_string());
-    let vm_name_str = read_utf16(vm_name);
+    // SAFETY: The stub passes a NUL-terminated `[string]` (or null).
+    let vm_name_str = unsafe { read_utf16(vm_name) };
 
     tracing::info!(
-        vm_id = vm_id_str.as_deref().unwrap_or("<null>"),
-        request_id = request_id_str.as_deref().unwrap_or("<null>"),
+        vm_id = %vm_id,
+        request_id = %request_id,
         vm_name = vm_name_str.as_deref().unwrap_or("<unknown>"),
         agent_data_size,
         report_size,
@@ -187,7 +180,8 @@ pub extern "system" fn rpc_igvm_attest(
         "RpcIGVmAttest request received"
     );
 
-    if let Err(err) = write_response_size(response_written_size, 0) {
+    // SAFETY: The stub passes a writable `[out]` pointer (or null).
+    if let Err(err) = unsafe { write_response_size(response_written_size, 0) } {
         tracing::error!(
             hresult = format_hresult(err),
             "failed to clear response size"
@@ -195,16 +189,16 @@ pub extern "system" fn rpc_igvm_attest(
         return err;
     }
 
-    // SAFETY: memory access
-    let report_slice = unsafe {
-        if report_size == 0 {
-            &[][..]
-        } else if report.is_null() {
-            tracing::error!("report pointer is null while report_size > 0");
-            return E_INVALIDARG;
-        } else {
-            slice::from_raw_parts(report, report_size as usize)
-        }
+    let report_slice = if report_size == 0 {
+        &[][..]
+    } else if report.is_null() {
+        tracing::error!("report pointer is null while report_size > 0");
+        return E_INVALIDARG;
+    } else {
+        // SAFETY: The stub guarantees the non-null `report` is readable for
+        // `report_size` bytes (`size_is(ReportSize)`) for the duration of the
+        // call, and nothing writes to it meanwhile.
+        unsafe { slice::from_raw_parts(report, report_size as usize) }
     };
 
     tracing::debug!(
@@ -213,8 +207,7 @@ pub extern "system" fn rpc_igvm_attest(
     );
 
     let vm_name_ref = vm_name_str.as_deref().unwrap_or("");
-    let payload = match igvm_agent::process_igvm_attest(read_guid(vm_id), vm_name_ref, report_slice)
-    {
+    let payload = match igvm_agent::process_igvm_attest(Some(vm_id), vm_name_ref, report_slice) {
         Ok(payload) => payload,
         Err(err) => {
             tracing::error!(?err, "igvm_agent::process_igvm_attest failed");
@@ -222,26 +215,32 @@ pub extern "system" fn rpc_igvm_attest(
         }
     };
 
-    let payload_len = payload.len() as u32;
-
-    if payload_len > response_buffer_size {
-        tracing::warn!(
-            required = payload_len,
-            available = response_buffer_size,
-            "response buffer too small for attest payload"
-        );
-        return E_OUTOFMEMORY;
-    }
+    let payload_len = match u32::try_from(payload.len()) {
+        Ok(len) if len <= response_buffer_size => len,
+        _ => {
+            tracing::warn!(
+                required = payload.len(),
+                available = response_buffer_size,
+                "response buffer too small for attest payload"
+            );
+            return E_OUTOFMEMORY;
+        }
+    };
 
     if payload_len > 0 {
         if response.is_null() {
             tracing::error!("response buffer pointer is null while payload_len > 0");
             return E_INVALIDARG;
         }
-        copy_to_buffer(&payload, response, response_buffer_size as usize);
+        // SAFETY: The stub guarantees the non-null `response` is writable for
+        // `response_buffer_size` bytes (`size_is(ResponseBufferSize)`), which
+        // is at least `payload.len()` as checked above, and it cannot overlap
+        // the newly allocated `payload`.
+        unsafe { ptr::copy_nonoverlapping(payload.as_ptr(), response, payload.len()) };
     }
 
-    if let Err(err) = write_response_size(response_written_size, payload_len) {
+    // SAFETY: As above.
+    if let Err(err) = unsafe { write_response_size(response_written_size, payload_len) } {
         tracing::error!(hresult = format_hresult(err), "failed to set response size");
         return err;
     }
@@ -274,36 +273,46 @@ pub extern "system" fn rpc_igvm_attest(
 /// "GSP-by-key unavailable" (`no_gsp_available = encrypted_gsp.length == 0`),
 /// which would both drop the `state_refresh_request` flag from the GSP-by-key
 /// response and prevent the VMGS from being unlocked across boots.
-// SAFETY: FFI
+///
+/// # Safety
+///
+/// Must only be called by the MIDL-generated server stub, which guarantees the
+/// pointer parameters satisfy the IDL: `vm_name` is a NUL-terminated string,
+/// `request_data` points to an initialized `GspRequestInfo`, and
+/// `response_data` is writable for a `GspResponseInfo`.
+///
+/// The function uses the `system-unwind` ABI because it raises an SEH
+/// exception that must unwind back into the RPC runtime.
+// SAFETY: No other symbol in the final binary is named `RpcVmGspRequest`, and
+// the signature matches the MIDL-generated server prototype (the by-value
+// `GUID` uses the same ABI as `Guid`, which is `repr(C)` with GUID's layout).
 #[unsafe(export_name = "RpcVmGspRequest")]
-pub extern "system" fn rpc_vm_gsp_request(
+pub unsafe extern "system-unwind" fn rpc_vm_gsp_request(
     _binding_handle: *mut c_void,
-    _vm_id: *const Guid,
-    _vm_name: *const u16,
+    vm_id: Guid,
+    vm_name: *const u16,
     request_data: *const GspRequestInfo,
     response_data: *mut GspResponseInfo,
 ) -> HRESULT {
-    // Log the request parameters
-    let vm_id = read_guid(_vm_id);
-    let vm_id_str = vm_id.map(|g| g.to_string());
-    let vm_name_str = read_utf16(_vm_name);
+    // SAFETY: The stub passes a NUL-terminated `[string]` (or null).
+    let vm_name_str = unsafe { read_utf16(vm_name) };
 
-    // Now we can safely dereference the structures since they match the IDL definitions
-    let (new_gsp_len, encrypted_gsp_count, supported_flags) = if !request_data.is_null() {
-        // SAFETY: memory access
-        let request = unsafe { &*request_data };
-        let encrypted_count = request
-            .encrypted_gsp
-            .iter()
-            .filter(|gsp| gsp.length > 0)
-            .count();
-        (
+    // SAFETY: The stub passes either null or a pointer to an initialized
+    // `GspRequestInfo` (whose layout matches the IDL) that is not written
+    // during the call.
+    let request = unsafe { request_data.as_ref() };
+
+    let (new_gsp_len, encrypted_gsp_count, supported_flags) = match request {
+        Some(request) => (
             request.new_gsp.length,
-            encrypted_count,
+            request
+                .encrypted_gsp
+                .iter()
+                .filter(|gsp| gsp.length > 0)
+                .count(),
             request.supported_status_flags,
-        )
-    } else {
-        (0, 0, 0)
+        ),
+        None => (0, 0, 0),
     };
 
     // Determine whether the resolved test config wants a state refresh.
@@ -311,13 +320,11 @@ pub extern "system" fn rpc_vm_gsp_request(
     // The GSP RPC's `VmName` is the VM's runtime GUID rather than the
     // descriptive Hyper-V name, so the config is looked up by `VmId` (recorded
     // by the IGVM attest path, which runs earlier in the same boot).
-    let gsp_state_refresh = vm_id
-        .as_ref()
-        .is_some_and(igvm_agent::gsp_state_refresh_requested);
+    let gsp_state_refresh = igvm_agent::gsp_state_refresh_requested(&vm_id);
 
     if !gsp_state_refresh {
         tracing::warn!(
-            vm_id = vm_id_str.as_deref().unwrap_or("<null>"),
+            vm_id = %vm_id,
             vm_name = vm_name_str.as_deref().unwrap_or("<unknown>"),
             new_gsp_length = new_gsp_len,
             encrypted_gsp_count = encrypted_gsp_count,
@@ -325,73 +332,33 @@ pub extern "system" fn rpc_vm_gsp_request(
             "RpcVmGspRequest called but support is disabled - raising RPC_S_SERVER_UNAVAILABLE"
         );
 
-        // Raise RPC_S_SERVER_UNAVAILABLE exception
-        // SAFETY: Make an FFI call
-        unsafe {
-            RpcRaiseException(RPC_S_SERVER_UNAVAILABLE);
-        }
+        // SAFETY: Raising an RPC exception from a manager routine is the
+        // documented way to fail the call; the exception unwinds (running
+        // destructors) through this `system-unwind` frame to the RPC runtime.
+        unsafe { RpcRaiseException(RPC_S_SERVER_UNAVAILABLE) };
 
         // This line is never reached due to RpcRaiseException
         unreachable!();
     }
 
-    if request_data.is_null() {
+    let Some(request) = request else {
         tracing::error!("request_data pointer is null");
         return E_POINTER;
-    }
+    };
 
     if response_data.is_null() {
         tracing::error!("response_data pointer is null");
         return E_POINTER;
     }
 
-    // Build a self-consistent GSP-by-key response using an identity cipher so
-    // that OpenHCL sees GSP-by-key as available, carries the state-refresh flag
-    // through the GSP-by-key response, and can unlock the VMGS across boots.
-    //
-    // A real IGVM agent encrypts the request's `new_gsp` seed and decrypts the
-    // request's stored `encrypted_gsp` blobs. Here we use an identity transform
-    // (ciphertext == cleartext), which round-trips correctly because this stub
-    // is the only entity that produces and consumes these blobs.
-    //
-    // SAFETY: The RPC runtime provides valid, correctly-sized `request_data`
-    // and `response_data` pointers (both verified non-null above) matching the
-    // IDL `GspRequestInfo` / `GspResponseInfo` layouts.
-    unsafe {
-        let request = &*request_data;
-        let response = &mut *response_data;
-
-        response.encrypted_gsp.length = 0;
-        response.encrypted_gsp.buffer = [0; GSP_MAX_CIPHER_SIZE];
-        for clear in response.decrypted_gsp.iter_mut() {
-            clear.length = 0;
-            clear.buffer = [0; GSP_MAX_CLEAR_SIZE];
-        }
-
-        // "Encrypt" the new cleartext seed: echo it back verbatim as the
-        // ciphertext blob that OpenHCL persists and replays next boot.
-        let new_gsp_copy_len = (request.new_gsp.length as usize).min(GSP_MAX_CLEAR_SIZE);
-        response.encrypted_gsp.length = new_gsp_copy_len as u32;
-        response.encrypted_gsp.buffer[..new_gsp_copy_len]
-            .copy_from_slice(&request.new_gsp.buffer[..new_gsp_copy_len]);
-
-        // "Decrypt" each previously-stored ciphertext back into its
-        // cleartext seed (identity transform).
-        for (clear, cipher) in response
-            .decrypted_gsp
-            .iter_mut()
-            .zip(request.encrypted_gsp.iter())
-        {
-            let len = (cipher.length as usize).min(GSP_MAX_CLEAR_SIZE);
-            clear.length = len as u32;
-            clear.buffer[..len].copy_from_slice(&cipher.buffer[..len]);
-        }
-
-        response.response_status_flags = STATUS_FLAG_STATE_REFRESH_REQUEST;
-    }
+    let response = build_gsp_response(request);
+    // SAFETY: The stub guarantees the non-null `response_data` is valid and
+    // aligned for writing a `GspResponseInfo` (whose layout matches the IDL).
+    // The write does not read the possibly-uninitialized previous contents.
+    unsafe { response_data.write(response) };
 
     tracing::info!(
-        vm_id = vm_id_str.as_deref().unwrap_or("<null>"),
+        vm_id = %vm_id,
         vm_name = vm_name_str.as_deref().unwrap_or("<unknown>"),
         new_gsp_length = new_gsp_len,
         encrypted_gsp_count = encrypted_gsp_count,
@@ -400,4 +367,123 @@ pub extern "system" fn rpc_vm_gsp_request(
     );
 
     S_OK
+}
+
+/// Builds a self-consistent GSP-by-key response using an identity cipher so
+/// that OpenHCL sees GSP-by-key as available, carries the state-refresh flag
+/// through the GSP-by-key response, and can unlock the VMGS across boots.
+///
+/// A real IGVM agent encrypts the request's `new_gsp` seed and decrypts the
+/// request's stored `encrypted_gsp` blobs. Here we use an identity transform
+/// (ciphertext == cleartext), which round-trips correctly because this stub is
+/// the only entity that produces and consumes these blobs.
+fn build_gsp_response(request: &GspRequestInfo) -> GspResponseInfo {
+    let mut response = GspResponseInfo {
+        encrypted_gsp: GspCipher {
+            length: 0,
+            buffer: [0; GSP_MAX_CIPHER_SIZE],
+        },
+        decrypted_gsp: std::array::from_fn(|_| GspClear {
+            length: 0,
+            buffer: [0; GSP_MAX_CLEAR_SIZE],
+        }),
+        response_status_flags: STATUS_FLAG_STATE_REFRESH_REQUEST,
+    };
+
+    // "Encrypt" the new cleartext seed: echo it back verbatim as the
+    // ciphertext blob that OpenHCL persists and replays next boot.
+    let new_gsp_copy_len = (request.new_gsp.length as usize).min(GSP_MAX_CLEAR_SIZE);
+    response.encrypted_gsp.length = new_gsp_copy_len as u32;
+    response.encrypted_gsp.buffer[..new_gsp_copy_len]
+        .copy_from_slice(&request.new_gsp.buffer[..new_gsp_copy_len]);
+
+    // "Decrypt" each previously-stored ciphertext back into its cleartext seed
+    // (identity transform).
+    for (clear, cipher) in response
+        .decrypted_gsp
+        .iter_mut()
+        .zip(request.encrypted_gsp.iter())
+    {
+        let len = (cipher.length as usize).min(GSP_MAX_CLEAR_SIZE);
+        clear.length = len as u32;
+        clear.buffer[..len].copy_from_slice(&cipher.buffer[..len]);
+    }
+
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    fn clear(data: &[u8]) -> GspClear {
+        let mut buffer = [0; GSP_MAX_CLEAR_SIZE];
+        buffer[..data.len()].copy_from_slice(data);
+        GspClear {
+            length: data.len() as u32,
+            buffer,
+        }
+    }
+
+    fn cipher(length: u32, fill: u8) -> GspCipher {
+        GspCipher {
+            length,
+            buffer: [fill; GSP_MAX_CIPHER_SIZE],
+        }
+    }
+
+    #[test]
+    fn gsp_response_is_identity_cipher() {
+        let request = GspRequestInfo {
+            new_gsp: clear(b"new seed"),
+            encrypted_gsp: [cipher(3, 0xaa), cipher(0, 0xbb)],
+            supported_status_flags: 0,
+        };
+        let response = build_gsp_response(&request);
+
+        assert_eq!(response.encrypted_gsp.length, 8);
+        assert_eq!(&response.encrypted_gsp.buffer[..8], b"new seed");
+        assert!(response.encrypted_gsp.buffer[8..].iter().all(|&b| b == 0));
+
+        assert_eq!(response.decrypted_gsp[0].length, 3);
+        assert_eq!(response.decrypted_gsp[0].buffer[..3], [0xaa; 3]);
+        assert!(
+            response.decrypted_gsp[0].buffer[3..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert_eq!(response.decrypted_gsp[1].length, 0);
+        assert!(response.decrypted_gsp[1].buffer.iter().all(|&b| b == 0));
+
+        assert_eq!(
+            response.response_status_flags,
+            STATUS_FLAG_STATE_REFRESH_REQUEST
+        );
+    }
+
+    #[test]
+    fn gsp_response_clamps_oversized_lengths() {
+        let mut request = GspRequestInfo {
+            new_gsp: clear(&[0x11; GSP_MAX_CLEAR_SIZE]),
+            encrypted_gsp: [
+                cipher(u32::MAX, 0x22),
+                cipher(GSP_MAX_CIPHER_SIZE as u32, 0x33),
+            ],
+            supported_status_flags: 0,
+        };
+        // A length beyond the buffer must be clamped, not trusted.
+        request.new_gsp.length = u32::MAX;
+        let response = build_gsp_response(&request);
+
+        assert_eq!(response.encrypted_gsp.length, GSP_MAX_CLEAR_SIZE as u32);
+        assert_eq!(
+            response.encrypted_gsp.buffer[..GSP_MAX_CLEAR_SIZE],
+            [0x11; GSP_MAX_CLEAR_SIZE]
+        );
+        for (clear, fill) in response.decrypted_gsp.iter().zip([0x22, 0x33]) {
+            assert_eq!(clear.length, GSP_MAX_CLEAR_SIZE as u32);
+            assert_eq!(clear.buffer, [fill; GSP_MAX_CLEAR_SIZE]);
+        }
+    }
 }
