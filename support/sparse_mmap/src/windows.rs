@@ -99,10 +99,14 @@ impl ProcessExt for Option<&Process> {
 ///
 /// # Safety
 ///
-/// If `base_address` is non-null, `base_address..base_address + size` must be
-/// within a reservation in `process` (or the current process if `None`) that is
-/// owned by the caller and whose current contents may be replaced or
-/// committed. Any pointers in `extended_parameters` must be valid for the call.
+/// If `base_address` is non-null and `allocation_type` creates a new
+/// reservation (`MEM_RESERVE` without `MEM_REPLACE_PLACEHOLDER`), the call
+/// fails rather than affecting existing memory if the range is in use, so no
+/// further requirement applies. Otherwise, if `base_address` is non-null,
+/// `base_address..base_address + size` must be within a reservation in
+/// `process` (or the current process if `None`) that is owned by the caller and
+/// whose current contents may be replaced or committed. Any pointers in
+/// `extended_parameters` must be valid for the call.
 unsafe fn virtual_alloc(
     process: Option<&Process>,
     base_address: *mut c_void,
@@ -144,10 +148,14 @@ unsafe fn virtual_alloc(
 /// # Safety
 ///
 /// `address..address + size` must be within a reservation in `process` (or
-/// the current process if `None`) that is owned by the caller, and any memory
-/// it releases or decommits must no longer be in use other than through
-/// accesses that tolerate faults (trycopy or atomic slices of a
-/// `SparseMapping`).
+/// the current process if `None`) that is owned by the caller.
+///
+/// If `flags` keeps the range reserved (`MEM_DECOMMIT`,
+/// `MEM_PRESERVE_PLACEHOLDER`, or `MEM_COALESCE_PLACEHOLDERS`), any memory it
+/// releases or decommits must no longer be in use other than through accesses
+/// that tolerate faults (trycopy or atomic slices of a `SparseMapping`).
+/// Otherwise the address range may be reused by other allocations, so there
+/// must be no remaining borrows of or accesses to it at all.
 unsafe fn virtual_free(
     process: Option<&Process>,
     address: *mut c_void,
@@ -262,9 +270,13 @@ fn numa_extended_param(numa_node: Option<u32>) -> Option<Memory::MEM_EXTENDED_PA
 /// # Safety
 ///
 /// `address` must be the base of a view in `process` (or the current process
-/// if `None`) owned by the caller, whose memory is no longer in use other than
-/// through accesses that tolerate faults (trycopy or atomic slices of a
-/// `SparseMapping`).
+/// if `None`) owned by the caller.
+///
+/// If `flags` includes `MEM_PRESERVE_PLACEHOLDER`, the view's memory must no
+/// longer be in use other than through accesses that tolerate faults (trycopy
+/// or atomic slices of a `SparseMapping`). Otherwise the address range may be
+/// reused by other allocations, so there must be no remaining borrows of or
+/// accesses to it at all.
 unsafe fn unmap_view_of_file(
     process: Option<&Process>,
     address: *mut c_void,
