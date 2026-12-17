@@ -1,20 +1,21 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Page-granular filtering and RCU publication for guest-memory write observation.
+//! Invalidate cached results when the guest memory they depend on may have changed.
 //!
-//! [`WriteTracker`] filters write attempts through a sparse bitmap before calling
-//! [`WriteObserver`]. The bitmap records observation interest, not access
-//! permissions or dirty state; observers own their invalidation targets.
+//! A consumer registers the source bytes with a [`WriteTracker`] and gives its
+//! [`WriteObserver`] a way to invalidate the result. The tracker remembers
+//! which 4 KiB pages to watch, not which bytes changed or who may write them.
 //!
-//! Mediated writers mutate memory first, then check interest and notify before
-//! completing, all within one guest-memory RCU scope. Registration publishes
-//! page interest and the observer's target, then waits for a grace period before
-//! callers may read bytes and validate the observation. This closes publication
-//! races without a registration lock on the write path; it does not exclude
-//! concurrent writes or provide an atomic snapshot.
+//! A writer can race with registration. Ordinary and cached writes stay in one
+//! guest-memory RCU scope while they attempt the write, check the page bitmap,
+//! and notify the observer, in that order. Registration marks the pages and
+//! publishes the target, then waits for a grace period. By the time it returns,
+//! any writer that could have missed either step has finished.
 //!
-//! This module is enabled by the optional `write-observation` feature.
+//! Writers can still run while the consumer reads. Read only after registration
+//! returns and check the result's validity afterward. This is not an atomic
+//! snapshot.
 
 use crate::cached::AccessScope;
 use parking_lot::Mutex;
@@ -28,17 +29,18 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use thiserror::Error;
 
-/// Observes completed external write attempts, including attempts that fail
-/// after modifying memory or unwind. The range is conservative, not an exact
-/// written prefix.
+/// Invalidates results that depend on bytes a writer may have changed.
 ///
-/// Callbacks run inside the guest-memory RCU domain, before the writer returns.
-/// They are called only when an attempted write intersects a registered 4 KiB
-/// page. They must not reenter writes or registration, perform remote
-/// transport, or block on work waiting for this RCU reader. Callbacks must not
-/// panic, including when invoked while a backing operation is unwinding.
+/// The callback runs synchronously inside the writer's guest-memory RCU
+/// scope. It must not start another write, register pages, communicate with
+/// a remote process, or wait for work that depends on this reader exiting.
+/// It must not panic, even when the writer is already unwinding.
 pub trait WriteObserver: Send + Sync {
-    /// Invalidates observations of the supplied range before the writer returns.
+    /// Invalidate observations that overlap `range` before returning.
+    ///
+    /// If the attempt touches a watched page, `range` covers the entire
+    /// attempt in the observer's address space, not just the watched bytes
+    /// or the bytes actually written. Even a failed write can change memory.
     fn notify_write(&self, range: Range<u64>);
 }
 
@@ -48,18 +50,16 @@ struct Inner {
     state: Mutex<BitmapState>,
 }
 
-/// External-write observation and an address-space translation.
+/// Tracks writes to registered pages on behalf of one [`WriteObserver`].
 ///
-/// Mediated writes and their callbacks run in the guest-memory RCU domain,
-/// without acquiring a registration lock. [`Self::register`] publishes an
-/// invalidation target and waits for a grace period before returning it.
-/// A sparse, RCU-protected bitmap filters unwatched pages before any observer
-/// call. Observers own validity tokens and retain a [`WriteRegistration`] until
-/// the corresponding observations have been invalidated.
+/// Use [`Self::with_offset`] to translate a view's addresses into the
+/// observer's address space. All views share a sparse bitmap. Writers check
+/// it after attempting the write, without taking the registration lock, and
+/// skip the callback if no watched page overlaps the attempt.
 ///
-/// RCU can span backing fault handling. Callbacks, registration, and backing
-/// fault handlers must not form wait cycles. Initial integrations should use
-/// eager, local mappings rather than remote or blocking fault resolution.
+/// A write can fault inside the guest-memory RCU scope. Prefer eager local
+/// mappings: a fault handler that waits for [`Self::register`] to finish
+/// would deadlock because registration waits for the writer.
 #[derive(Clone)]
 pub struct WriteTracker {
     inner: Arc<Inner>,
@@ -130,23 +130,20 @@ impl WriteTracker {
         }
     }
 
-    /// Registers pages, publishes their target, then waits for a grace period.
+    /// Watches every 4 KiB page that overlaps `range`, relative to this view.
     ///
-    /// `range` is relative to this descriptor. Every intersecting 4 KiB page is
-    /// registered, but callbacks still report the conservative write range.
+    /// Once the pages are marked, `publish` must store the [`WriteRegistration`]
+    /// with the target to invalidate and make that target visible to the
+    /// observer before returning. Synchronize publication with the observer's
+    /// lookup. Do not hold locks the callback needs across `register`.
     ///
-    /// `publish` must retain the supplied registration with its invalidation
-    /// target and make that target visible to callbacks before returning.
-    /// Do not hold locks needed by callbacks across this call or expose the
-    /// observation for use until this method returns.
-    /// The observer must also synchronize publication with its callback's
-    /// lookup; the grace period does not make an unsynchronized registry safe.
+    /// After `publish` returns, `register` waits one guest-memory RCU grace
+    /// period for writes and callbacks that might have missed the new target.
+    /// Other writers can invalidate it even before `register` returns.
     ///
-    /// The grace period drains writes and callbacks that could have missed
-    /// publication. Later writes may invalidate the target during or after
-    /// registration, so callers must check its validity. This does not exclude
-    /// writes or capture an atomic snapshot: read bytes only after registration
-    /// and validate the observation after reading.
+    /// Wait for `register` to return before reading the source bytes. Check
+    /// that the target is still valid after reading, before using the result.
+    /// Registration neither excludes writers nor captures an atomic snapshot.
     ///
     /// # Panics
     ///
@@ -200,11 +197,12 @@ impl WriteTracker {
         Arc::ptr_eq(&self.inner, &other.inner) && self.offset == other.offset
     }
 
-    /// Notifies after a mapping change, inside the guest-memory RCU domain.
+    /// Reports a mapping change that has already taken place.
     ///
-    /// Empty ranges do not notify. Overflow is rejected without a callback.
-    /// This does not protect a preceding mapping change. Mediated writes
-    /// instead keep both the memory operation and callback in one RCU scope.
+    /// Only the notification runs under this method's RCU guard. It cannot
+    /// protect the earlier change. To make registration wait for a backing
+    /// write, wrap both the write and this call in one outer RCU scope.
+    /// Empty ranges are ignored and overflow returns an error without notifying.
     pub fn notify_write(&self, address: u64, len: usize) -> Result<(), WriteTrackerError> {
         if len != 0 {
             self.validate_end(

@@ -1,15 +1,16 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Optional write-observation state behind a feature-independent mapping interface.
+//! Guest bytes can change without a write through `GuestMemory`. Replacing or
+//! removing a mapping changes what a guest physical address refers to. Discarding
+//! pages can change their contents even when the mapping stays in place.
 //!
-//! This helper keeps tracker feature gates out of ordinary construction and
-//! mapping paths. Without `write-observation`, it is empty and notifications are
-//! no-ops; public tracker configuration remains feature-gated.
+//! Report both kinds of change using the canonical GPA range, after the change
+//! and outside the mapping index lock. For a synchronous backing write, enter
+//! guest-memory RCU before touching the bytes and stay there through notification
+//! so that registration waits for the whole operation. Never await in that scope.
 //!
-//! Mapping changes and backing discards notify in canonical GPA coordinates
-//! after the change and outside mapping-index locks. Synchronous raw mutations
-//! and their notifications share one guest-memory RCU scope, never an await.
+//! Without `write-observation`, this type holds no state and sends no notifications.
 
 use crate::MemoryObservationError;
 use memory_range::MemoryRange;
@@ -43,8 +44,8 @@ impl WriteObservation {
         Ok(())
     }
 
-    /// Keep a synchronous raw-backing mutation and its notification in one
-    /// RCU scope, including a failed or unwinding attempt. Never await here.
+    /// Run `during` and notify before leaving the RCU scope. The drop guard
+    /// covers partial changes even if `during` returns an error or unwinds.
     pub(crate) fn modify<T>(&self, range: MemoryRange, during: impl FnOnce() -> T) -> T {
         if self.tracker.is_none() {
             return during();

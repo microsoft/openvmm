@@ -68,8 +68,10 @@
 //!
 //! # Optional features
 //!
-//! The `write-observation` feature enables local write tracking and forwards that
-//! feature to guestmem. It is disabled by default.
+//! The `write-observation` feature lets a local memory manager report writes,
+//! mapping changes, and discarded pages to a `guestmem` observer. It enables
+//! the matching `guestmem` feature and is off by default. Observation does not
+//! stop native VPs, track their stores, or keep a mapping alive.
 
 // UNSAFETY: Mapping guest and device memory and implementing raw memory access traits.
 #![expect(unsafe_code)]

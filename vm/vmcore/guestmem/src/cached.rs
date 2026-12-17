@@ -370,8 +370,8 @@ impl CachedAccess<'_> {
     #[inline]
     fn write_attempt(&self, offset: usize, len: usize) -> crate::write_tracker::WriteAttempt<'_> {
         match self.write_observation.filter(|_| len != 0) {
-            // Cache admission validated the full observer range; range() checked
-            // this operation lies inside it before constructing the attempt.
+            // MemoryRegion checked that the tracker can translate the whole
+            // backing. range() confined this write to the cached part of it.
             Some((tracker, base)) => tracker.begin_write(base + offset as u64, len),
             None => crate::write_tracker::WriteAttempt::unobserved(),
         }

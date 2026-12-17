@@ -3,9 +3,10 @@
 
 //! Interfaces to read and write guest memory.
 //!
-//! The optional `write-observation` feature enables registered-page write
-//! notifications independently of the `bitmap` permission-checking feature.
-//! It is disabled by default.
+//! Enable `write-observation` to invalidate cached results when writes touch
+//! registered pages. This feature is off by default and independent of the
+//! `bitmap` permission checks. Enabling it puts ordinary writes in an RCU
+//! scope even without a tracker. Reads do no extra work for observation.
 
 // UNSAFETY: This crate's whole purpose is manual memory mapping and management.
 #![expect(unsafe_code)]
@@ -496,14 +497,15 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
         None
     }
 
-    /// Returns the external-write tracker, captured when a GuestMemory is built.
+    /// Returns the tracker that [`GuestMemory`] captures at construction.
     ///
-    /// Attach observation before exposing any writable pointers or sharing
-    /// handles. This descriptor must remain stable; it cannot enable tracking
-    /// retroactively for pointers already exposed by an unobserved view.
-    /// Addresses are relative to this backing, with translation in the tracker.
-    /// The translation must represent the entire backing up to
-    /// [`Self::max_address`]. GuestMemory construction panics if it overflows.
+    /// Choose a tracker before exposing writable pointers or sharing handles
+    /// and keep it stable. Attaching one later cannot intercept writes through
+    /// pointers that callers already hold.
+    ///
+    /// The tracker translates backing-relative addresses into the observer's
+    /// address space. Construction panics if adding the tracker's offset to
+    /// [`Self::max_address`] overflows.
     #[cfg(feature = "write-observation")]
     fn write_tracker(&self) -> Option<WriteTracker> {
         None
@@ -1420,11 +1422,11 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
 /// A wrapper around a `GuestMemoryAccess` that provides methods for safely
 /// reading and writing guest memory.
 ///
-/// With `write-observation`, backings with a `WriteTracker` notify after
-/// nonempty mediated write attempts intersecting registered pages, including
-/// failures that may have modified memory. Such views and their subranges
-/// disallow page locks, sharing, and raw mapping/IOVA exposure, since stores
-/// through those interfaces would bypass observation.
+/// With `write-observation`, a backing can attach a `WriteTracker`. A nonempty
+/// write through this view that touches a watched page notifies the observer
+/// after the attempt, even on failure. The view and its subranges reject page
+/// locks, sharing, and access to raw mappings or IOVAs because writes through
+/// those interfaces would bypass the tracker.
 // NOTE: this type uses `inspect(skip)`, as it end up being a dependency of
 // _many_ objects, and littering the inspect graph with references to the same
 // node would be silly.

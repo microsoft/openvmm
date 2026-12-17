@@ -558,15 +558,17 @@ impl GuestMemoryBuilder {
         self
     }
 
-    /// Enables registered-page observation through every guest-memory view.
+    /// Reports writes and backing changes to `tracker` using guest physical
+    /// addresses. Clones and subranges report the same GPA for the same byte.
     ///
-    /// Observation is local-only and eager: the original cached mapper must
-    /// remain alive. Clones and subranges preserve canonical GPA observation;
-    /// alternate backing aliases, VTL0 aliases, existing backing, device-memory
-    /// mappings, DMA targets and fault-driven access are unsupported. Shared
-    /// backing export, raw guest-memory access and page locking are disabled.
-    /// Mesh clients retain this restriction, not the callback: a client in
-    /// another process fails instead of creating an unobserved mapper.
+    /// Keep the original local mapper alive and map memory eagerly. Mesh
+    /// clients carry the requirement to notify, not the callback itself.
+    /// A client that cannot reuse the original mapper fails rather than
+    /// creating a second mapper that could bypass the tracker.
+    ///
+    /// Observation does not support backing or VTL0 aliases, existing backing,
+    /// device mappings, DMA targets, or fault-driven access. It also disables
+    /// shared backing export, raw guest-memory access, and page locking.
     #[cfg(feature = "write-observation")]
     pub fn write_tracker(mut self, tracker: Option<guestmem::WriteTracker>) -> Self {
         self.observation = WriteObservation::new(tracker);

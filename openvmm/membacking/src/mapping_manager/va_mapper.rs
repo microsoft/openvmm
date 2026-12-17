@@ -1416,11 +1416,11 @@ impl VaMapper {
         self.inner.mappings.install_host_access(host_access);
     }
 
-    /// Returns the length of the VA reservation in bytes.
     pub(crate) fn modify_backing<T>(&self, range: MemoryRange, during: impl FnOnce() -> T) -> T {
         self.inner.observation.modify(range, during)
     }
 
+    /// Returns the length of the VA reservation in bytes.
     pub fn len(&self) -> usize {
         self.inner.mapping.len()
     }

@@ -181,8 +181,8 @@ pub struct MappingManagerClient {
     supports_reclaim: bool,
     /// Resolves reader faults independently while structural updates await RCU.
     fault_send: mesh::Sender<(MapperId, MemoryRange)>,
-    // Serialize the restriction, never the callback. A cache miss must fail
-    // closed even after this client has crossed a mesh process boundary.
+    // The callback stays in the owning process. Send this flag over mesh so
+    // a remote client cannot create a mapper without the callback.
     observed: bool,
 }
 
@@ -267,8 +267,8 @@ impl MappingManagerClient {
             .await
     }
 
-    /// Obtain the owning process's primary observer before entering the
-    /// synchronous write scope. Observed remote/cache-miss paths fail closed.
+    /// Find the primary mapper before entering RCU. If observation is required
+    /// and the local cache has no such mapper, reject the write.
     pub(crate) async fn modify_backing<T>(
         &self,
         range: MemoryRange,
