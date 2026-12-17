@@ -221,11 +221,14 @@ impl ScmReceiver {
                     // assumption is ever violated.
                     let data_len = (c.cmsg_len as usize).strict_sub(data.addr() - cmsg.addr());
                     let fd_offset = data.addr() - self.control.as_ptr().addr();
-                    // `fds`/`drain` rely on the fd array lying within
-                    // `control`, so never trust `cmsg_len` beyond the buffer
-                    // (some kernels may report the untruncated length when
-                    // setting MSG_CTRUNC, which is handled below).
-                    let data_len = data_len.min(self.control_len.saturating_sub(fd_offset));
+                    // `fds`/`drain` rely on the fd array lying within the
+                    // ancillary data `recvmsg` actually wrote, so never trust
+                    // `cmsg_len` beyond the returned `msg_controllen` (itself
+                    // capped at the buffer size); some kernels may report the
+                    // untruncated length when setting MSG_CTRUNC, which is
+                    // handled below.
+                    let returned_len = (hdr.msg_controllen as usize).min(self.control_len);
+                    let data_len = data_len.min(returned_len.saturating_sub(fd_offset));
                     self.fd_offset = fd_offset;
                     self.fd_count = data_len / size_of::<RawFd>();
                     break;
@@ -538,7 +541,9 @@ mod tests {
         assert!(rx.fds().is_empty());
         assert_read_end_closed(w2);
 
-        // The taken descriptor is still open and owned by the caller.
+        // The taken descriptor is still open and owned by the caller, even
+        // after the receiver is destroyed.
+        drop(rx);
         let mut w1 = w1;
         w1.write_all(b"ok").unwrap();
         drop(w1);
@@ -564,7 +569,10 @@ mod tests {
 
     #[test]
     fn send_tolerates_iterator_shorter_than_reported() {
-        /// Reports `len` items but yields only the first descriptor.
+        /// Reports `len` items but yields only the first descriptor. `len`
+        /// must be large enough that an unshrunk `msg_controllen` would leave
+        /// room for another (zeroed, hence invalid) `cmsghdr`, so the kernel
+        /// rejects the send unless both length fields are fixed up.
         struct ShortIter<'a> {
             fd: Option<BorrowedFd<'a>>,
             len: usize,
@@ -587,7 +595,7 @@ mod tests {
             &[IoSlice::new(b"x")],
             ShortIter {
                 fd: Some(r.as_fd()),
-                len: 3,
+                len: 8,
             },
         )
         .unwrap();
@@ -602,9 +610,9 @@ mod tests {
     #[test]
     fn ctrunc_cleans_up_fds() {
         let (a, b) = socketpair();
-        let (r1, _w1) = io::pipe().unwrap();
-        let (r2, _w2) = io::pipe().unwrap();
-        let (r3, _w3) = io::pipe().unwrap();
+        let (r1, w1) = io::pipe().unwrap();
+        let (r2, w2) = io::pipe().unwrap();
+        let (r3, w3) = io::pipe().unwrap();
 
         // The receiver has room for only two descriptors; send three.
         send_with_fds(
@@ -613,12 +621,17 @@ mod tests {
             [r1.as_fd(), r2.as_fd(), r3.as_fd()],
         )
         .unwrap();
+        drop((r1, r2, r3));
 
         let mut rx = ScmReceiver::new(2);
         let mut buf = [0u8; 64];
         let err = rx.recv(b.as_fd(), &mut buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        // All partially-received descriptors must have been dropped.
+        // All partially-received descriptors must have been closed, not
+        // merely forgotten, and none may leak.
         assert!(rx.fds().is_empty());
+        assert_read_end_closed(w1);
+        assert_read_end_closed(w2);
+        assert_read_end_closed(w3);
     }
 }
