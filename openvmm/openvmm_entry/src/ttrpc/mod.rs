@@ -6625,6 +6625,71 @@ mod tests {
     }
 
     #[test]
+    fn pcie_topology_acpi_hotplug_requires_empty_root_port() {
+        let acpi_port = vmservice::PciePort {
+            name: "rp0".into(),
+            hotplug_mode: vmservice::PcieHotplugMode::Acpi as i32,
+            ..Default::default()
+        };
+        let build = |port| {
+            futures::executor::block_on(build_pcie_topology(
+                vmservice::PcieTopologyConfig {
+                    root_complexes: vec![vmservice::PcieRootComplex {
+                        name: "rc0".into(),
+                        root_ports: vec![port],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                &ResourceRegistry::default(),
+                &IommufdContexts::default(),
+                false,
+            ))
+        };
+        let topology = build(acpi_port.clone()).unwrap();
+        let port = &topology.root_complexes[0].ports[0];
+        assert_eq!(port.hotplug, Some(PcieHotplugMode::Acpi));
+        let legacy = build(vmservice::PciePort {
+            name: "rp0".into(),
+            hotplug: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            legacy.root_complexes[0].ports[0].hotplug,
+            Some(PcieHotplugMode::Native)
+        );
+
+        let switch = vmservice::PcieAttachment {
+            kind: Some(vmservice::pcie_attachment::Kind::Switch(
+                vmservice::PcieSwitch {
+                    name: "sw0".into(),
+                    downstream_ports: vec![acpi_port.clone()],
+                },
+            )),
+        };
+        for (port, expected) in [
+            (
+                vmservice::PciePort {
+                    attached: Some(switch.clone()),
+                    ..acpi_port
+                },
+                "must be empty at boot",
+            ),
+            (
+                vmservice::PciePort {
+                    attached: Some(switch),
+                    ..Default::default()
+                },
+                "requires a root port",
+            ),
+        ] {
+            let error = build(port).err().unwrap();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
     fn pcie_topology_pasid() {
         for pasid in [None, Some(false), Some(true)] {
             let mut attached = None;
