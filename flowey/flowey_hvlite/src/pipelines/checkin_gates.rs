@@ -248,11 +248,6 @@ impl IntoPipeline for CheckinGatesCli {
             .as_triple()
         };
 
-        let (pub_vmfirmwareigvm_cvm_x64, use_vmfirmwareigvm_cvm_x64) =
-            pipeline.new_typed_artifact("x64-vmfirmwareigvm-cvm");
-        let (pub_vmfirmwareigvm_cvm_mi_secure_x64, use_vmfirmwareigvm_cvm_mi_secure_x64) =
-            pipeline.new_typed_artifact("x64-vmfirmwareigvm-cvm-mi-secure");
-
         // initialize the various "VmmTestsArtifactsBuilder" containers, which
         // are used to "skim off" various artifacts that the VMM test jobs
         // require.
@@ -261,10 +256,7 @@ impl IntoPipeline for CheckinGatesCli {
         let mut vmm_tests_artifacts_linux_musl_x86 =
             vmm_tests_artifact_builders::VmmTestsArtifactsBuilderLinuxMuslX86::default();
         let mut vmm_tests_artifacts_windows_x86 =
-            vmm_tests_artifact_builders::VmmTestsArtifactsBuilderWindowsX86 {
-                use_vmfirmwareigvm_cvm_x64: Some(use_vmfirmwareigvm_cvm_x64),
-                ..Default::default()
-            };
+            vmm_tests_artifact_builders::VmmTestsArtifactsBuilderWindowsX86::default();
         let mut vmm_tests_artifacts_windows_aarch64 =
             vmm_tests_artifact_builders::VmmTestsArtifactsBuilderWindowsAarch64::default();
 
@@ -1174,8 +1166,7 @@ impl IntoPipeline for CheckinGatesCli {
         }
 
         let mut use_openhcl_igvm_files_mi_secure_x86 = BTreeMap::new();
-        let mut pub_vmfirmwareigvm_cvm_x64 = Some(pub_vmfirmwareigvm_cvm_x64);
-        let mut pub_vmfirmwareigvm_cvm_mi_secure_x64 = Some(pub_vmfirmwareigvm_cvm_mi_secure_x64);
+        let mut use_vmfirmwareigvm_cvm_mi_secure_x64 = None;
 
         // emit openhcl build job
         for (arch, mi_secure) in [
@@ -1235,8 +1226,10 @@ impl IntoPipeline for CheckinGatesCli {
                     .then(|| pipeline.new_typed_artifact(artifact_name_openhcl_baseline(arch)))
                     .unzip();
             // skim off interesting artifacts required by the VMM tests job
-            match (arch, mi_secure) {
+            let mut pub_vmfirmwareigvm_cvm = match (arch, mi_secure) {
                 (CommonArch::X86_64, false) => {
+                    let (pub_dll, use_dll) = pipeline.new_typed_artifact("x64-vmfirmwareigvm-cvm");
+                    vmm_tests_artifacts_windows_x86.use_vmfirmwareigvm_cvm_x64 = Some(use_dll);
                     vmm_tests_artifacts_windows_x86.use_openhcl_standard_x64 =
                         use_openhcl_igvms.get(&OpenhclIgvmRecipe::X64).cloned();
                     vmm_tests_artifacts_windows_x86.use_openhcl_cvm_x64 =
@@ -1248,18 +1241,24 @@ impl IntoPipeline for CheckinGatesCli {
                     vmm_tests_artifacts_windows_x86.use_openhcl_sivm_x64 = use_openhcl_igvms
                         .get(&OpenhclIgvmRecipe::X64TestSivm)
                         .cloned();
+                    Some(pub_dll)
                 }
                 (CommonArch::X86_64, true) => {
+                    let (pub_dll, use_dll) =
+                        pipeline.new_typed_artifact("x64-vmfirmwareigvm-cvm-mi-secure");
                     // we'll skim these off later so we can reuse most of the
                     // standard x64 builder
+                    use_vmfirmwareigvm_cvm_mi_secure_x64 = Some(use_dll);
                     use_openhcl_igvm_files_mi_secure_x86 = use_openhcl_igvms;
+                    Some(pub_dll)
                 }
                 (CommonArch::Aarch64, false) => {
                     vmm_tests_artifacts_windows_aarch64.use_openhcl_standard_aarch64 =
                         use_openhcl_igvms.get(&OpenhclIgvmRecipe::Aarch64).cloned();
+                    None
                 }
                 _ => unreachable!(),
-            }
+            };
 
             let build_openhcl_job_tag = |arch_tag, mi_secure| {
                 format!(
@@ -1285,16 +1284,9 @@ impl IntoPipeline for CheckinGatesCli {
                                 let pub_openhcl_igvm = pub_openhcl_igvms.remove(&recipe).unwrap();
                                 let pub_openhcl_igvm_extras =
                                     pub_openhcl_igvms_extras.remove(&recipe).unwrap();
-                                let vmfirmwareigvm_dll = if recipe == OpenhclIgvmRecipe::X64Cvm
-                                    && arch == CommonArch::X86_64
-                                {
-                                    if mi_secure {
-                                        pub_vmfirmwareigvm_cvm_mi_secure_x64.take()
-                                    } else {
-                                        pub_vmfirmwareigvm_cvm_x64.take()
-                                    }
-                                } else {
-                                    None
+                                let vmfirmwareigvm_dll = match recipe {
+                                    OpenhclIgvmRecipe::X64Cvm => pub_vmfirmwareigvm_cvm.take(),
+                                    _ => None,
                                 };
                                 // The size baseline always uses the standard recipe,
                                 let baseline_artifact = match recipe {
@@ -1563,7 +1555,7 @@ impl IntoPipeline for CheckinGatesCli {
             })?;
         let vmm_tests_artifacts_windows_intel_mi_secure_x86 = {
             let mut builder = vmm_tests_artifacts_windows_x86.clone();
-            builder.use_vmfirmwareigvm_cvm_x64 = Some(use_vmfirmwareigvm_cvm_mi_secure_x64);
+            builder.use_vmfirmwareigvm_cvm_x64 = use_vmfirmwareigvm_cvm_mi_secure_x64;
             builder.use_openhcl_standard_x64 = use_openhcl_igvm_files_mi_secure_x86
                 .get(&OpenhclIgvmRecipe::X64)
                 .cloned();
