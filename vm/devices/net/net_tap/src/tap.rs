@@ -28,6 +28,7 @@ use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 use thiserror::Error;
+use zerocopy::FromZeros;
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -63,27 +64,25 @@ pub fn open_tap(name: &str) -> Result<OwnedFd, Error> {
         .open("/dev/net/tun")
         .map_err(Error::OpenTunFailed)?;
 
-    let mut ifreq: gen_if::ifreq = Default::default();
+    let mut ifreq = gen_if::ifreq::new_zeroed();
 
     let tap_name_cstr = CString::new(name.as_bytes()).map_err(Error::TapNameConversion)?;
     let tap_name_bytes = tap_name_cstr.into_bytes_with_nul();
     let tap_name_length = tap_name_bytes.len();
 
-    // SAFETY: the ifr_ifrn union has a single member, and using
-    // ifr_ifrn is consistent with issuing the TUNSETIFF ioctl below.
-    let name_slice = unsafe { ifreq.ifr_ifrn.ifrn_name.as_mut() };
-
-    if name_slice.len() < tap_name_length {
+    let mut ifrn_name = [0; libc::IF_NAMESIZE];
+    if ifrn_name.len() < tap_name_length {
         return Err(Error::TapNameTooLong(tap_name_length));
     }
-
-    for i in 0..tap_name_length {
-        name_slice[i] = tap_name_bytes[i] as libc::c_char;
+    for (dst, &src) in ifrn_name.iter_mut().zip(&tap_name_bytes) {
+        *dst = src as libc::c_char;
     }
+    ifreq.ifr_ifrn = gen_if::ifreq__bindgen_ty_1 { ifrn_name };
     ifreq.ifr_ifru.ifru_flags =
         (gen_if_tun::IFF_TAP | gen_if_tun::IFF_NO_PI | gen_if_tun::IFF_VNET_HDR) as c_short;
 
-    // SAFETY: calling the ioctl according to implementation requirements.
+    // SAFETY: `tap_file` is an open /dev/net/tun fd that outlives the call,
+    // and `ifreq` is a fully initialized `ifreq` that TUNSETIFF only reads.
     unsafe {
         tun_set_iff(tap_file.as_raw_fd(), &ifreq)
             .map_err(|_e| Error::SetTapAttributes(io::Error::last_os_error()))?;
@@ -114,7 +113,7 @@ impl Tap {
         let tap: File = fd.into();
 
         // Verify IFF_VNET_HDR is set.
-        let mut ifreq: gen_if::ifreq = Default::default();
+        let mut ifreq = gen_if::ifreq::new_zeroed();
         // SAFETY: calling the ioctl with a valid fd and zeroed ifreq.
         unsafe {
             tun_get_iff(tap.as_raw_fd(), &mut ifreq)
@@ -155,7 +154,9 @@ impl Tap {
     ///
     /// `flags` is a bitmask of `TUN_F_*` constants (e.g., `TUN_F_CSUM | TUN_F_TSO4`).
     pub fn set_offloads(&self, flags: u32) -> Result<(), Error> {
-        // SAFETY: calling the ioctl with a valid fd and correct argument type.
+        // SAFETY: `self.tap` is an open TAP fd (validated with TUNGETIFF in
+        // `new`), so the kernel interprets the argument as flags, not as a
+        // pointer.
         unsafe {
             tun_set_offload(self.tap.as_raw_fd(), flags as std::os::raw::c_int)
                 .map_err(|_e| Error::SetOffload(io::Error::last_os_error()))?;
