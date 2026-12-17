@@ -286,8 +286,6 @@ pub struct Manifest {
 pub struct SavedState {
     #[mesh(1)]
     pub units: Vec<SavedStateUnit>,
-    #[mesh(2)]
-    pub ram: Option<membacking::SavedRamState>,
 }
 
 async fn open_simple_disk(
@@ -336,6 +334,9 @@ impl Worker for VmWorker {
     const ID: WorkerId<Self::Parameters> = VM_WORKER;
 
     fn new(parameters: Self::Parameters) -> anyhow::Result<Self> {
+        if parameters.saved_state.is_some() {
+            super::memory::ensure_save_restore_supported(&parameters.cfg.numa)?;
+        }
         let (device_thread, device_driver) = new_device_thread();
 
         let manifest = Manifest::from_config(parameters.cfg);
@@ -376,6 +377,7 @@ impl Worker for VmWorker {
             rpc,
             notify,
         } = state;
+        super::memory::ensure_save_restore_supported(&manifest.numa)?;
         let (device_thread, device_driver) = new_device_thread();
 
         let hypervisor = block_on(ResourceResolver::new().resolve(hypervisor, ()))
@@ -4126,6 +4128,7 @@ impl LoadedVm {
                     }
                     VmRpc::PulseSaveRestore(rpc) => {
                         rpc.handle(async |()| {
+                            super::memory::ensure_save_restore_supported(&self.inner.numa_cfg)?;
                             if !self.inner.partition.supports_reset() {
                                 return Err(PulseSaveRestoreError::ResetNotSupported);
                             }
@@ -4593,30 +4596,17 @@ impl LoadedVm {
 
     /// Saves the VM's processor, partition, and device state.
     async fn save(&mut self) -> anyhow::Result<SavedState> {
+        super::memory::ensure_save_restore_supported(&self.inner.numa_cfg)?;
         self.ensure_acpi_pcie_slots_idle_for_save()?;
-        let ram = match self.inner.memory_manager.dynamic_ram() {
-            Some(ram) => Some(ram.save().await.context("failed to save dynamic RAM")?),
-            None => None,
-        };
         Ok(SavedState {
             units: self.state_units.save().await?,
-            ram,
         })
     }
 
     /// Restore state on the VM.
     async fn restore(&mut self, state: SavedState) -> anyhow::Result<()> {
-        let SavedState { units, ram } = state;
-        match (self.inner.memory_manager.dynamic_ram(), ram) {
-            (Some(control), Some(ram)) => {
-                control
-                    .restore(ram)
-                    .await
-                    .context("failed to restore dynamic RAM")?;
-            }
-            (None, None) => {}
-            _ => anyhow::bail!("saved dynamic RAM configuration differs from this VM"),
-        }
+        super::memory::ensure_save_restore_supported(&self.inner.numa_cfg)?;
+        let SavedState { units } = state;
         self.state_units.restore(units).await?;
         Ok(())
     }
@@ -4624,8 +4614,7 @@ impl LoadedVm {
     /// Do a save, reset, restore.
     async fn save_reset_restore(&mut self) -> anyhow::Result<()> {
         let state = self.save().await?;
-        // Reset device state, not the retained RAM contents being restored.
-        self.state_units.reset().await?;
+        self.reset(false).await?;
         self.restore(state).await?;
         Ok(())
     }

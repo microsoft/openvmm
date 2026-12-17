@@ -48,29 +48,9 @@ impl PetriVmConfigOpenVmm {
     }
 
     async fn run_core_inner(
-        mut self,
+        self,
         saved_state: Option<ProtobufMessage>,
     ) -> anyhow::Result<(PetriVmOpenVmm, PetriVmRuntimeConfig)> {
-        let is_restoring = saved_state.is_some();
-        // The bootstrap device must be offered by both cold and restoring workers.
-        if self.resources.properties.using_vtl0_pipette
-            && !self.resources.properties.external_pipette
-            && matches!(self.resources.properties.os_flavor, OsFlavor::Windows)
-            && !self.resources.properties.is_isolated
-            && !self.resources.properties.no_vmbus
-        {
-            let mut imc_hive_file = tempfile::tempfile().context("failed to create temp file")?;
-            imc_hive_file
-                .write_all(include_bytes!("../../../guest-bootstrap/imc.hiv"))
-                .context("failed to write imc hive")?;
-            self.config.vmbus_devices.push((
-                DeviceVtl::Vtl0,
-                vmbfs_resources::VmbfsImcDeviceHandle {
-                    file: imc_hive_file,
-                }
-                .into_resource(),
-            ));
-        }
         let has_guest_shares = !self.guest_shares.is_empty();
         let Self {
             guest_shares: _,
@@ -181,7 +161,13 @@ impl PetriVmConfigOpenVmm {
         let shared_memory = memory_backing_file
             .as_ref()
             .map(|mem_path| {
-                let total_mem_size = config.numa.memory_backing_file_size()?;
+                let total_mem_size: u64 = config
+                    .numa
+                    .nodes
+                    .iter()
+                    .filter_map(|n| n.mem.as_ref())
+                    .map(|m| m.mem_size)
+                    .sum();
                 openvmm_helpers::shared_memory::open_memory_backing_file(mem_path, total_mem_size)
             })
             .transpose()?;
@@ -247,10 +233,9 @@ impl PetriVmConfigOpenVmm {
         tracing::info!("Resuming VM");
         vm.resume().await?;
 
-        // Do not insert additional resets between a cold restore and the
-        // caller's first guest operation. Relaunch tests explicitly save the
-        // restored worker again to validate that path.
-        if supports_save_restore && !is_minimal && !is_restoring {
+        // Run the basic save/restore pulse if supported. This also verifies
+        // that a restored VM can be saved and restored again.
+        if supports_save_restore && !is_minimal {
             tracing::info!("Testing save/restore");
             vm.verify_save_restore().await?;
         }
@@ -261,7 +246,30 @@ impl PetriVmConfigOpenVmm {
 
     /// Run the VM, configuring pipette to automatically start if it is
     /// included in the config
-    pub async fn run(self) -> anyhow::Result<(PetriVmOpenVmm, PetriVmRuntimeConfig)> {
+    pub async fn run(mut self) -> anyhow::Result<(PetriVmOpenVmm, PetriVmRuntimeConfig)> {
+        // Set up the IMC hive for Windows guests that use pipette in VTL0.
+        // Skip when VMBus is disabled — the no-vmbus prepped image has
+        // pipette pre-configured via offline registry injection.
+        if self.resources.properties.using_vtl0_pipette
+            && !self.resources.properties.external_pipette
+            && matches!(self.resources.properties.os_flavor, OsFlavor::Windows)
+            && !self.resources.properties.is_isolated
+            && !self.resources.properties.no_vmbus
+        {
+            let mut imc_hive_file = tempfile::tempfile().context("failed to create temp file")?;
+            imc_hive_file
+                .write_all(include_bytes!("../../../guest-bootstrap/imc.hiv"))
+                .context("failed to write imc hive")?;
+
+            self.config.vmbus_devices.push((
+                DeviceVtl::Vtl0,
+                vmbfs_resources::VmbfsImcDeviceHandle {
+                    file: imc_hive_file,
+                }
+                .into_resource(),
+            ));
+        }
+
         // On non-pipette-as-init Linux direct, launch pipette via the serial
         // agent. (When pipette is PID 1, it auto-starts on boot and the
         // serial agent is not present.)

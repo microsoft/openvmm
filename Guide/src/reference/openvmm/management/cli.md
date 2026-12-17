@@ -61,30 +61,6 @@ describes the source definitions.
   * `file=<PATH>` - use an existing file as the guest RAM backing file.
     This is used by snapshots.
 
-  `--hyperv-dynamic-memory` explicitly attaches one Hyper-V dynamic-memory
-  device over VMBus. It controls all memory nodes and cannot be combined with
-  virtio-mem. Modern Windows guests must advertise both hot-add and true
-  hot-remove; ballooning and Linux grow-only compatibility are unsupported.
-  Startup RAM is the minimum total target, but the guest can select startup
-  pages for removal. Use the existing `ResizeRAM` and memory-query interfaces
-  to control and observe each node. Resizing is cooperative and does not
-  guarantee immediate reclamation.
-
-  Hyper-V dynamic memory supports Linux hosts with shared or private
-  backing. VM checkpoints retain targets, plug state, and protocol progress.
-  File-backed snapshots include the reserved growth capacity; restore with
-  the same startup size, maximum size, and device configuration.
-  Isolation/VTL2, device assignment, external
-  memory sharing, and guest hibernation are unsupported. Resize increments
-  follow each node's backing granularity: 2 MiB normally, or 1 GiB for 1 GiB
-  hugepage backing. The latter requires the guest's huge-page allocation
-  capability so hot-remove can request whole backing pages.
-
-  A channel close with a sent but unacknowledged memory operation requires
-  a VM reset: the host retains backing rather than guessing whether the guest
-  applied the request. Stopping or checkpointing the VM does not close the
-  channel.
-
   Examples:
 
   ```bash
@@ -93,6 +69,10 @@ describes the source definitions.
   --memory size=4G,file=path/to/memory.bin
   --memory size=4G,thp=off
   ```
+* `--hyperv-dynamic-memory`: Enable cooperative Hyper-V memory hot-add/remove
+  for supported Windows guests. Requires VMBus and cannot be combined with
+  virtio-mem. Reserve capacity with `--memory size=...,max=...`; ballooning
+  is not implemented.
 * `--force-guest-memory-bounce`: Disable guest-memory locking and backing
   exports, using copying paths where supported. Intended for testing; defaults
   to off. MSHV SNP applies this restriction automatically. This option does not

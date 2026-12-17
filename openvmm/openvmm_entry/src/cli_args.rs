@@ -1594,6 +1594,16 @@ impl Options {
     /// vs. legacy RAM, etc.) are enforced by the membacking builder at VM
     /// build time; those are not duplicated here.
     pub fn validate_memory_options(&self) -> anyhow::Result<()> {
+        if self.memory_backing_file().is_some() || self.restore_snapshot.is_some() {
+            anyhow::ensure!(
+                !std::iter::once(&self.memory)
+                    .chain(self.numa.iter().flatten().map(|n| &n.memory))
+                    .any(|m| m.max.is_some_and(
+                        |max| max.0 > m.size.map_or(DEFAULT_MEMORY_SIZE, |size| size.0)
+                    )),
+                "memory growth does not support existing RAM files or restore"
+            );
+        }
         if self.memory.file.is_some() && self.deprecated_memory_backing_file.is_some() {
             anyhow::bail!("--memory file=... conflicts with --memory-backing-file");
         }
@@ -4326,29 +4336,6 @@ mod tests {
 
     use std::path::Path;
     use test_with_tracing::test;
-
-    #[test]
-    fn dynamic_memory_accepts_file_backing_and_snapshot_restore() {
-        for args in [
-            vec![
-                "openvmm",
-                "--hyperv-dynamic-memory",
-                "--memory",
-                "size=4G,max=6G,file=memory.bin",
-            ],
-            vec![
-                "openvmm",
-                "--hyperv-dynamic-memory",
-                "--memory",
-                "size=4G,max=6G",
-                "--restore-snapshot",
-                "snapshot",
-            ],
-        ] {
-            let options = Options::try_parse_from(args).unwrap();
-            options.validate_memory_options().unwrap();
-        }
-    }
 
     #[test]
     fn hyperv_dynamic_memory_requires_exclusive_vmbus_transport() {

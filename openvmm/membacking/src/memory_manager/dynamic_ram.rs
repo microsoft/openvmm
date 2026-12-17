@@ -5,14 +5,12 @@
 //! VA mappers retire access before the owner can discard any storage.
 
 mod client;
-mod save_restore;
 mod window;
 
 pub use client::DynamicRamClient;
 pub use client::RamError;
 pub use client::RamRangeState;
 pub(crate) use client::RamRequest;
-pub use save_restore::SavedRamState;
 
 use crate::mapping_manager::MappingBacking;
 use crate::mapping_manager::MappingManagerClient;
@@ -157,17 +155,6 @@ impl DynamicRam {
                 rpc.handle(async |()| self.reset(mappings, &mut parts).await)
                     .await
             }
-            RamRequest::Save(rpc) => {
-                rpc.handle_sync(|()| self.save(&parts).map_err(RemoteError::new))
-            }
-            RamRequest::Restore(rpc) => {
-                rpc.handle(async |state| {
-                    self.restore(mappings, &mut parts, state)
-                        .await
-                        .map_err(RemoteError::new)
-                })
-                .await;
-            }
             RamRequest::WatchFailure(rpc) => rpc.handle_sync(|send| {
                 if let Some(error) = &self.failed {
                     send.send(RemoteError::new(error.clone()));
@@ -226,15 +213,6 @@ impl DynamicRam {
         }
     }
 
-    fn fail(&mut self, error: RemoteError) -> RamError {
-        let cause = Arc::new(error);
-        self.failed = Some(cause.clone());
-        for watcher in self.failure_watchers.drain(..) {
-            watcher.send(RemoteError::new(cause.clone()));
-        }
-        RamError::failed(cause)
-    }
-
     async fn change(
         &mut self,
         mappings: &MappingManagerClient,
@@ -260,7 +238,12 @@ impl DynamicRam {
             Self::discard(mappings, parts, range).await
         };
         if let Err(RamError::Failed(error)) = result {
-            return Err(self.fail(error));
+            let cause = Arc::new(error);
+            self.failed = Some(cause.clone());
+            for watcher in self.failure_watchers.drain(..) {
+                watcher.send(RemoteError::new(cause.clone()));
+            }
+            return Err(RamError::failed(cause));
         }
         result?;
         for part in parts {
