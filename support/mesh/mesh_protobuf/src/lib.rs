@@ -1157,7 +1157,7 @@ mod tests {
 
     #[test]
     fn test_character_and_integer_width_boundaries() {
-        let chars = vec!['\0', 'a', '\u{1f600}', char::MAX];
+        let chars = vec![char::MIN, 'a', '\u{1f600}', char::MAX];
         assert_eq!(
             decode::<(Vec<char>,)>(&encode((chars.clone(),))).unwrap().0,
             chars

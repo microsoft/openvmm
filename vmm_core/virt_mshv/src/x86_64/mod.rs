@@ -1328,11 +1328,12 @@ impl EmulatorSupport for MshvEmulationState<'_> {
     }
 
     fn is_gpa_mapped(&self, gpa: u64, _write: bool) -> bool {
-        self.partition
-            .mem_layout
-            .ram()
-            .iter()
-            .any(|r| r.range.contains_addr(gpa))
+        use vm_topology::memory::AddressType;
+
+        matches!(
+            self.partition.mem_layout.probe_address(gpa),
+            Some(AddressType::Ram | AddressType::HotplugRam)
+        )
     }
 
     fn lapic_base_address(&self) -> Option<u64> {

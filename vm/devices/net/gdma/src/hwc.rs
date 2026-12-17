@@ -165,7 +165,7 @@ impl HwControl {
             (HWC_INIT_DATA_QUEUE_DEPTH, 1),
             (HWC_INIT_DATA_MAX_REQUEST, 0x1000),
             (HWC_INIT_DATA_MAX_RESPONSE, 0x1000),
-            (HWC_INIT_DATA_MAX_NUM_CQS, queues.max_cqs()),
+            (HWC_INIT_DATA_MAX_NUM_CQS, queues.max_cq_id()),
             (HWC_INIT_DATA_PDID, 0),
             (HWC_INIT_DATA_GPA_MKEY, 0),
         ];
@@ -206,11 +206,18 @@ impl HwControl {
         tracing::info!("starting hwc");
 
         loop {
-            let (sqe, rqe) = stop.until_stopped(self.next_request()).await?;
-            // A stop waits for the request instead of cancelling it, so the
-            // guest gets its completion and an endpoint call is never dropped
-            // partway. NETVSP does not cancel these endpoint calls either.
-            if let Err(err) = self.process_request(devices, sqe, rqe).await {
+            if self.pending_sqe.is_none() {
+                self.pending_sqe = Some(
+                    stop.until_stopped(poll_fn(|cx| self.state.queues.poll_sq(self.sq_id, cx)))
+                        .await?,
+                );
+            }
+            let (rqe_offset, rqe) = stop
+                .until_stopped(poll_fn(|cx| self.state.queues.poll_rq(self.rq_id, cx)))
+                .await?;
+            let sqe = self.pending_sqe.take().unwrap();
+            // Do not cancel after backend changes begin.
+            if let Err(err) = self.process_request(devices, sqe, rqe_offset, rqe).await {
                 tracing::error!(
                     error = err.as_ref() as &dyn std::error::Error,
                     "hwc failure"
@@ -220,21 +227,12 @@ impl HwControl {
         }
     }
 
-    /// Waits for a request and a buffer for its response.
-    async fn next_request(&mut self) -> (Wqe, (u32, Wqe)) {
-        // Retain accepted work if cancellation interrupts the wait for an RQE.
-        if self.pending_sqe.is_none() {
-            self.pending_sqe = Some(poll_fn(|cx| self.state.queues.poll_sq(self.sq_id, cx)).await);
-        }
-        let rqe = poll_fn(|cx| self.state.queues.poll_rq(self.rq_id, cx)).await;
-        (self.pending_sqe.take().unwrap(), rqe)
-    }
-
     async fn process_request(
         &mut self,
         devices: &mut Devices,
         sqe: Wqe,
-        (rqe_offset, rqe): (u32, Wqe),
+        rqe_offset: u32,
+        rqe: Wqe,
     ) -> anyhow::Result<()> {
         let queues = self.state.queues.clone();
         let tx_oob = HwcTxOob::read_from_prefix(sqe.oob())
@@ -603,6 +601,50 @@ mod tests {
             })
             .await
         }
+    }
+
+    #[test]
+    fn advertised_cq_id_limit_bounds_all_allocated_cqs() {
+        let pool = DefaultPool::new();
+        let queues = helper::queues(&pool, None);
+        let hwc = HwControl::new(
+            queues.clone(),
+            helper::SQ,
+            helper::RQ,
+            helper::CQ,
+            helper::EQ,
+            0,
+        )
+        .unwrap();
+
+        let mut cq_id_limit = None;
+        for offset in (0..PAGE_SIZE64).step_by(size_of::<Eqe>()) {
+            let eqe: Eqe = queues.gm.read_plain(helper::EQ + offset).unwrap();
+            if eqe.params.event_type() == GDMA_EQE_HWC_INIT_DONE {
+                break;
+            }
+            if eqe.params.event_type() == GDMA_EQE_HWC_INIT_DATA {
+                let (data, _) = HwcInitTypeData::read_from_prefix(&eqe.data).unwrap();
+                if data.ty() == HWC_INIT_DATA_MAX_NUM_CQS {
+                    cq_id_limit = Some(data.value());
+                }
+            }
+        }
+        let cq_id_limit = cq_id_limit.expect("HWC init must advertise a CQ ID limit");
+        assert!(hwc.cq_id < cq_id_limit);
+
+        let mut last_id = hwc.cq_id;
+        for _ in 1..queues.max_cqs() {
+            last_id = queues
+                .alloc_cq(helper::region(helper::CQ), hwc._eq_id)
+                .unwrap();
+            assert!(last_id < cq_id_limit);
+        }
+        assert_eq!(last_id + 1, cq_id_limit);
+        assert!(matches!(
+            queues.alloc_cq(helper::region(helper::CQ), hwc._eq_id),
+            Err(QueueAllocError::NoMoreQueues)
+        ));
     }
 
     #[test]
