@@ -972,7 +972,8 @@ mod tests {
     use scsi_buffers::OwnedRequestBuffers;
     use std::io::Write;
     use std::os::windows::io::AsRawHandle;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    use std::path::PathBuf;
     use tempfile::TempPath;
     use windows_sys::Win32::Storage::Vhd as native;
 

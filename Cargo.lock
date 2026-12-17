@@ -12763,6 +12763,7 @@ dependencies = [
  "serde_json",
  "syn 3.0.4",
  "tempfile",
+ "test_with_tracing",
  "toml_edit",
  "walkdir",
  "which 8.0.0",

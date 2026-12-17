@@ -5,13 +5,19 @@
 //! Preparation, validation and scratch I/O are outside measured intervals.
 
 use anyhow::Context as _;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::Deserialize;
+use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::{Component, Path};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::path::Component;
+use std::path::Path;
+use std::process::Child;
+use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]

@@ -17,16 +17,29 @@ use x86defs::snp::GhcbMsr;
 use x86defs::snp::GhcbPageStateChangeData;
 use x86defs::snp::GhcbPageStateOperation;
 
-#[cfg(feature = "cvm_boot_log")]
-use {
-    super::address_space::PAGE_TABLE_ENTRY_COUNT, super::address_space::X64_PAGE_SHIFT,
-    crate::arch::x86_64::address_space::X64_PTE_CONFIDENTIAL,
-    crate::single_threaded::SingleThreaded, bitfield_struct::bitfield, core::cell::Cell,
-    core::cell::UnsafeCell, core::sync::atomic::compiler_fence, hvdef::HvRegisterValue,
-    hvdef::HvX64RegisterName, hvdef::hypercall::HvInputVtl, hvdef::hypercall::HypercallOutput,
-    x86defs::Pte, x86defs::snp::GhcbProtocolVersion, x86defs::snp::GhcbUsage,
-    x86defs::snp::SevExitCode, x86defs::snp::SevIoAccessInfo, zerocopy::IntoBytes,
-};
+cfg_select! {
+    feature = "cvm_boot_log" => {
+        use super::address_space::PAGE_TABLE_ENTRY_COUNT;
+        use super::address_space::X64_PAGE_SHIFT;
+        use crate::arch::x86_64::address_space::X64_PTE_CONFIDENTIAL;
+        use crate::single_threaded::SingleThreaded;
+        use bitfield_struct::bitfield;
+        use core::cell::Cell;
+        use core::cell::UnsafeCell;
+        use core::sync::atomic::compiler_fence;
+        use hvdef::HvRegisterValue;
+        use hvdef::HvX64RegisterName;
+        use hvdef::hypercall::HvInputVtl;
+        use hvdef::hypercall::HypercallOutput;
+        use x86defs::Pte;
+        use x86defs::snp::GhcbProtocolVersion;
+        use x86defs::snp::GhcbUsage;
+        use x86defs::snp::SevExitCode;
+        use x86defs::snp::SevIoAccessInfo;
+        use zerocopy::IntoBytes;
+    }
+    _ => {}
+}
 
 /// Flush all cache lines covering a single page-sized region starting at the
 /// given virtual address.
