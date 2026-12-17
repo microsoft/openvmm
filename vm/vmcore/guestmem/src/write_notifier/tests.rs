@@ -270,6 +270,52 @@ fn invalid_ranges_do_not_arm_or_notify() {
 }
 
 #[test]
+fn replacement_backings_can_share_the_owners_fixed_bitmap() {
+    struct Shared {
+        bitmap: WriteBitmap,
+        writes: Mutex<Vec<Range<u64>>>,
+    }
+    impl WriteObserver for Shared {
+        fn write_bitmap(&self, _: Range<u64>) -> Result<WriteBitmap, WriteNotifierError> {
+            Ok(self.bitmap.clone())
+        }
+        fn notify_write(&self, range: Range<u64>) {
+            self.writes.lock().push(range);
+        }
+    }
+    let observer = Arc::new(Shared {
+        bitmap: WriteBitmap::new(0..8192).unwrap(),
+        writes: Mutex::default(),
+    });
+    let first = WriteNotifier::new(0..4096, observer.clone()).unwrap();
+    let replacement = WriteNotifier::new(0..4096, observer.clone()).unwrap();
+    first.arm(0..1).unwrap();
+    replacement.notify_write(0, 1).unwrap();
+    first.notify_write(0, 1).unwrap();
+    replacement.arm(0..1).unwrap();
+    first.notify_write(0, 1).unwrap();
+    assert_eq!(*observer.writes.lock(), [0..4096, 0..4096]);
+}
+
+#[test]
+fn supplied_bitmaps_must_cover_the_requested_backing_and_origin() {
+    struct Fixed(WriteBitmap);
+    impl WriteObserver for Fixed {
+        fn write_bitmap(&self, _: Range<u64>) -> Result<WriteBitmap, WriteNotifierError> {
+            Ok(self.0.clone())
+        }
+        fn notify_write(&self, _: Range<u64>) {}
+    }
+    for range in [0..4095, 4096..8192] {
+        let observer = Arc::new(Fixed(WriteBitmap::new(range).unwrap()));
+        assert!(matches!(
+            WriteNotifier::new(0..4096, observer),
+            Err(WriteNotifierError::OutOfRange)
+        ));
+    }
+}
+
+#[test]
 fn partial_mapped_faults_notify_before_returning_and_consume_the_bit() {
     struct Faulting {
         mapping: sparse_mmap::SparseMapping,

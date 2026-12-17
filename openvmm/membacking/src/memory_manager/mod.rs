@@ -558,13 +558,14 @@ impl GuestMemoryBuilder {
         self
     }
 
-    /// Reports writes and backing changes to `tracker` using guest physical
-    /// addresses. Clones and subranges report the same GPA for the same byte.
+    /// Reports armed writes and backing changes using guest physical addresses.
+    /// The fixed bitmap is allocated with the primary mapper; clones and
+    /// subranges share its bits and report the same GPA for the same byte.
     ///
     /// Keep the original local mapper alive and map memory eagerly. Mesh
     /// clients carry the requirement to notify, not the callback itself.
     /// A client that cannot reuse the original mapper fails rather than
-    /// creating a second mapper that could bypass the tracker.
+    /// creating a second mapper that could bypass notification.
     ///
     /// Observation does not support backing or VTL0 aliases, existing backing,
     /// device mappings, DMA targets, or fault-driven access. It also disables

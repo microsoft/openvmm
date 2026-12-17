@@ -22,15 +22,20 @@ use thiserror::Error;
 
 /// Receives one-shot page invalidations after writes or backing changes.
 pub trait WriteObserver: Send + Sync {
-    /// Supplies the fixed bitmap so the backing owner can arm notifications.
-    /// Owners that arm through `GuestMemory` need not retain this handle.
-    fn attach_bitmap(&self, _bitmap: WriteBitmap) {}
+    /// Supply the fixed bitmap for this backing's observer address range.
+    /// Aliases or replacement backings can return a shared bitmap, but all
+    /// views sharing its bits must notify the same invalidation domain.
+    fn write_bitmap(&self, range: Range<u64>) -> Result<WriteBitmap, WriteNotifierError> {
+        WriteBitmap::new(range)
+    }
 
     /// Invalidate all observations on every page touched by `range`.
     ///
     /// The range is page-wide, clipped to the notifier's extent, and can include
     /// bytes that did not change. The callback runs before the write returns,
     /// including after partial failure, and must not panic during unwind.
+    /// It can run inside an existing cached-memory RCU scope and must not wait
+    /// for that domain or for work that requires this access to finish.
     fn notify_write(&self, range: Range<u64>);
 }
 
@@ -119,10 +124,6 @@ impl WriteBitmap {
         })
     }
 
-    pub fn same_domain(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner) && self.offset == other.offset
-    }
-
     pub(crate) fn validate_end(&self, end: u64) -> Result<(), WriteNotifierError> {
         self.offset
             .checked_add(end)
@@ -182,8 +183,14 @@ impl WriteNotifier {
         range: Range<u64>,
         observer: Arc<dyn WriteObserver>,
     ) -> Result<Self, WriteNotifierError> {
-        let bitmap = WriteBitmap::new(range)?;
-        observer.attach_bitmap(bitmap.clone());
+        if range.start > range.end {
+            return Err(WriteNotifierError::InvalidRange);
+        }
+        let bitmap = observer.write_bitmap(range.clone())?;
+        if bitmap.offset != range.start {
+            return Err(WriteNotifierError::OutOfRange);
+        }
+        bitmap.validate_end(range.end - range.start)?;
         Ok(Self { bitmap, observer })
     }
 
@@ -196,10 +203,6 @@ impl WriteNotifier {
             bitmap: self.bitmap.with_offset(offset)?,
             observer: self.observer.clone(),
         })
-    }
-
-    pub fn same_domain(&self, other: &Self) -> bool {
-        self.bitmap.same_domain(&other.bitmap)
     }
 
     pub(crate) fn validate_end(&self, end: u64) -> Result<(), WriteNotifierError> {
