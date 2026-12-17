@@ -1,46 +1,54 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use crate::windows::fs;
+use crate::windows::fs::SymlinkReparse;
 use crate::windows::path;
 use crate::windows::util;
+use headervec::HeaderVec;
 use pal::windows::UnicodeString;
+use std::mem::offset_of;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::OwnedHandle;
 use windows::Wdk::Storage::FileSystem;
 use windows::Win32::Foundation;
 use windows::Win32::System::SystemServices as W32Ss;
+use zerocopy::FromBytes;
 
-// TODO: Remove the need for `unsafe` by enlightening this function of the full
-// size of the reparse buffer
 /// Get the symlink substitute name and flags from the reparse data.
-/// # Safety
-/// The caller must guarantee that the reparse data buffer is well-formed,
-/// with contains a valid wstring of length `length` at the end of the buffer.
-unsafe fn get_substitute_name(
-    reparse: &FileSystem::REPARSE_DATA_BUFFER,
-) -> lx::Result<(&[u16], u32)> {
-    // SAFETY: Caller must guarantee that the reparse data buffer is well-formed.
-    let (buffer, offset, length, flags) = unsafe {
-        match reparse.ReparseTag {
+fn get_substitute_name(reparse: &HeaderVec<SymlinkReparse, u8, 1>) -> lx::Result<(&[u16], u32)> {
+    // SAFETY: Any field of a `SymlinkReparse` can be read (see its docs).
+    let header = unsafe { &reparse.head.header };
+    // SAFETY: Every variant of the REPARSE_DATA_BUFFER union is plain integer
+    // data, and all of its bytes are initialized (see `SymlinkReparse`), so any
+    // of them can be read.
+    let (path_buffer, offset, length, flags) = unsafe {
+        match header.ReparseTag {
             W32Ss::IO_REPARSE_TAG_SYMLINK => (
-                &reparse.Anonymous.SymbolicLinkReparseBuffer.PathBuffer,
-                reparse
+                offset_of!(
+                    FileSystem::REPARSE_DATA_BUFFER,
+                    Anonymous.SymbolicLinkReparseBuffer.PathBuffer
+                ),
+                header
                     .Anonymous
                     .SymbolicLinkReparseBuffer
                     .SubstituteNameOffset,
-                reparse
+                header
                     .Anonymous
                     .SymbolicLinkReparseBuffer
                     .SubstituteNameLength,
-                reparse.Anonymous.SymbolicLinkReparseBuffer.Flags,
+                header.Anonymous.SymbolicLinkReparseBuffer.Flags,
             ),
             W32Ss::IO_REPARSE_TAG_MOUNT_POINT => (
-                &reparse.Anonymous.MountPointReparseBuffer.PathBuffer,
-                reparse
+                offset_of!(
+                    FileSystem::REPARSE_DATA_BUFFER,
+                    Anonymous.MountPointReparseBuffer.PathBuffer
+                ),
+                header
                     .Anonymous
                     .MountPointReparseBuffer
                     .SubstituteNameOffset,
-                reparse
+                header
                     .Anonymous
                     .MountPointReparseBuffer
                     .SubstituteNameLength,
@@ -50,14 +58,12 @@ unsafe fn get_substitute_name(
         }
     };
 
-    // SAFETY: The validity of the reparse buffer is provided by the caller. If the buffer is valid,
-    // the area pointed to by `buffer + offset` is a valid wstring of length `length`, and this operation is safe.
-    let substitute_name = unsafe {
-        std::slice::from_raw_parts(
-            buffer.as_ptr().byte_offset(offset as _),
-            (length as usize) / size_of::<u16>(),
-        )
-    };
+    // The offset and length come from the reparse data, so check them against the buffer.
+    let start = path_buffer + offset as usize;
+    let name = fs::reparse_bytes(reparse)
+        .get(start..start + (length as usize & !1))
+        .ok_or(lx::Error::EIO)?;
+    let substitute_name = <[u16]>::ref_from_bytes(name).map_err(|_| lx::Error::EIO)?;
 
     Ok((substitute_name, flags))
 }
@@ -114,12 +120,11 @@ fn translate_absolute_target(
 }
 
 /// Determine the target of an NT symlink. Only relative links are supported.
-/// The caller must guarantee that the reparse buffer is well-formed.
-pub unsafe fn read_nt_symlink(
-    reparse: &FileSystem::REPARSE_DATA_BUFFER,
+pub fn read_nt_symlink(
+    reparse: &HeaderVec<SymlinkReparse, u8, 1>,
     state: &super::VolumeState,
 ) -> lx::Result<lx::LxString> {
-    let (substitute_name, flags) = unsafe { get_substitute_name(reparse)? };
+    let (substitute_name, flags) = get_substitute_name(reparse)?;
 
     if flags & FileSystem::SYMLINK_FLAG_RELATIVE == 0 {
         translate_absolute_target(substitute_name, state)
@@ -131,14 +136,12 @@ pub unsafe fn read_nt_symlink(
 }
 
 /// Determine the length of an NT symlink.
-/// The caller must guarantee that the reparse buffer is well-formed.
-pub unsafe fn read_nt_symlink_length(
-    reparse: &FileSystem::REPARSE_DATA_BUFFER,
+pub fn read_nt_symlink_length(
+    reparse: &HeaderVec<SymlinkReparse, u8, 1>,
     state: &super::VolumeState,
 ) -> lx::Result<u32> {
     // The length is just the target's UTF-8 length.
-    // SAFETY: The validity of the reparse buffer is guaranteed by the caller.
-    Ok(unsafe { read_nt_symlink(reparse, state) }?.len() as _)
+    Ok(read_nt_symlink(reparse, state)?.len() as _)
 }
 
 pub fn read(link_file: &OwnedHandle) -> lx::Result<lx::LxString> {
@@ -154,7 +157,9 @@ pub fn read(link_file: &OwnedHandle) -> lx::Result<lx::LxString> {
     let mut iosb = Default::default();
     let byte_offset = 0;
 
-    // SAFETY: Calling Win32 API with valid parameters.
+    // SAFETY: The handle is owned by `link_file` (and opened synchronously),
+    // `iosb` and `byte_offset` are valid, and `lx_target` is writable for its
+    // length, which fits in u32 (checked above).
     let status = unsafe {
         FileSystem::NtReadFile(
             Foundation::HANDLE(link_file.as_raw_handle()),
@@ -163,7 +168,7 @@ pub fn read(link_file: &OwnedHandle) -> lx::Result<lx::LxString> {
             None,
             &mut iosb,
             lx_target.as_mut_ptr().cast(),
-            lx_target.capacity() as u32,
+            lx_target.len() as u32,
             Some(&byte_offset),
             None,
         )
@@ -176,4 +181,58 @@ pub fn read(link_file: &OwnedHandle) -> lx::Result<lx::LxString> {
     }
 
     Ok(lx::LxString::from_vec(lx_target))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a reparse buffer holding `bytes`, as returned by the file system.
+    fn reparse_buffer_from_bytes(bytes: &[u8]) -> HeaderVec<SymlinkReparse, u8, 1> {
+        let head_len = bytes.len().min(size_of::<SymlinkReparse>());
+        let mut reparse = HeaderVec::new(SymlinkReparse::zeroed());
+        // SAFETY: The head is a `SymlinkReparse`, which is plain integer data
+        // valid for any initialized bytes, and at most its size is written.
+        unsafe {
+            reparse
+                .as_mut_ptr()
+                .cast::<u8>()
+                .copy_from_nonoverlapping(bytes.as_ptr(), head_len);
+        }
+        reparse.extend_tail_from_slice(&bytes[head_len..]);
+        reparse
+    }
+
+    #[test]
+    fn substitute_name_round_trip() {
+        // Short targets produce reparse buffers smaller than REPARSE_DATA_BUFFER.
+        for target in ["", "a", "dir\\file"] {
+            let reparse = util::create_nt_link_reparse_buffer(target.as_ref(), 0).unwrap();
+            let reparse = reparse_buffer_from_bytes(&reparse);
+            let (name, flags) = get_substitute_name(&reparse).unwrap();
+            assert_eq!(name, target.encode_utf16().collect::<Vec<_>>());
+            assert_eq!(flags, FileSystem::SYMLINK_FLAG_RELATIVE);
+        }
+    }
+
+    #[test]
+    fn substitute_name_must_be_in_bounds() {
+        type ReparseData = FileSystem::REPARSE_DATA_BUFFER;
+        let mut reparse = util::create_nt_link_reparse_buffer("target".as_ref(), 0).unwrap();
+        let length = offset_of!(
+            ReparseData,
+            Anonymous.SymbolicLinkReparseBuffer.SubstituteNameLength
+        );
+        let substitute_name = |reparse: &[u8]| {
+            get_substitute_name(&reparse_buffer_from_bytes(reparse))
+                .map(|(name, flags)| (name.to_vec(), flags))
+        };
+        reparse[length..length + 2].copy_from_slice(&u16::MAX.to_ne_bytes());
+        assert_eq!(substitute_name(&reparse).err(), Some(lx::Error::EIO));
+
+        // Truncated data and unknown tags are also rejected.
+        assert_eq!(substitute_name(&reparse[..12]).err(), Some(lx::Error::EIO));
+        reparse[..4].copy_from_slice(&0u32.to_ne_bytes());
+        assert_eq!(substitute_name(&reparse).err(), Some(lx::Error::EIO));
+    }
 }

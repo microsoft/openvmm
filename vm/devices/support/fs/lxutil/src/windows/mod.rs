@@ -1,10 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// UNSAFETY: Calling Windows API.
-#![expect(unsafe_code)]
-#![expect(clippy::undocumented_unsafe_blocks, clippy::missing_safety_doc)]
-
 mod macros;
 
 mod fs;
@@ -1335,6 +1331,10 @@ impl LxFile {
         if *self.is_app_exec_alias.lock() {
             Ok(fs::read_app_exec_link(offset, buffer))
         } else {
+            // SAFETY: The handle is owned by `self` and was opened for
+            // synchronous I/O, so the read completes before the call returns.
+            // `iosb` and `offset` are valid, and `buffer` is writable for
+            // `buffer_len` bytes.
             unsafe {
                 // TODO: Async I/O.
                 let _ = util::check_status_rw(FileSystem::NtReadFile(
@@ -1360,6 +1360,11 @@ impl LxFile {
         offset: lx::off_t,
         thread_uid: lx::uid_t,
     ) -> lx::Result<usize> {
+        // SAFETY: The handle is owned by `self` and was opened for synchronous
+        // I/O, so the write completes before the call returns. `iosb` and
+        // `nt_offset` are valid, and `buffer` is readable for `buffer_len`
+        // bytes (the API does not write to it, despite the mutable pointer
+        // type).
         unsafe {
             // When metadata is enabled, the Linux behavior of clearing set-user-ID and set-group-ID
             // on write must be emulated. This should actually be based on CAP_FSETID, but that
@@ -1461,6 +1466,8 @@ impl LxFile {
         };
 
         let mut iosb = Default::default();
+        // SAFETY: The handle is owned by `self.handle` or `_reopened`, there
+        // are no flush parameters, and `iosb` is a valid out pointer.
         unsafe {
             let _ = util::check_status(FileSystem::NtFlushBuffersFileEx(
                 Foundation::HANDLE(handle.as_raw_handle()),

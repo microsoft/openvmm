@@ -182,6 +182,10 @@ fn query_ea(
     let mut out_buf = vec![0u8; PAGE_SIZE as usize];
     loop {
         let mut io_status = Default::default();
+        // SAFETY: The handle is owned by `handle` (and opened synchronously),
+        // `io_status` is a valid out pointer, `out_buf` is writable for its
+        // length, the optional EA name list is readable for its length, and the
+        // optional EA index is omitted.
         let status = unsafe {
             FileSystem::NtQueryEaFile(
                 Foundation::HANDLE(handle.as_raw_handle()),
@@ -301,6 +305,8 @@ fn check_exists(handle: &OwnedHandle, name: &str) -> lx::Result<bool> {
 /// Set an extended attribute on a file
 fn set_ea(handle: &OwnedHandle, buffer: &[u8]) -> lx::Result<()> {
     let mut io_status = Default::default();
+    // SAFETY: The handle is owned by `handle`, `io_status` is a valid out
+    // pointer, and `buffer` is readable for its length.
     let status = unsafe {
         FileSystem::NtSetEaFile(
             Foundation::HANDLE(handle.as_raw_handle()),
