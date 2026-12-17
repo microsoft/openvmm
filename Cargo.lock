@@ -4548,6 +4548,7 @@ name = "linux_net_bindings"
 version = "0.0.0"
 dependencies = [
  "nix 0.30.1",
+ "zerocopy",
 ]
 
 [[package]]
