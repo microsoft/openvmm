@@ -15,8 +15,12 @@ use windows::Win32::Foundation;
 use windows::Win32::System::SystemServices as W32Ss;
 use zerocopy::FromBytes;
 
-/// Get the symlink substitute name and flags from the reparse data.
-fn get_substitute_name(reparse: &HeaderVec<SymlinkReparse, u8, 1>) -> lx::Result<(&[u16], u32)> {
+/// Get the symlink substitute name and flags from the reparse data, of which
+/// the file system returned the first `len` bytes.
+fn get_substitute_name(
+    reparse: &HeaderVec<SymlinkReparse, u8, 1>,
+    len: usize,
+) -> lx::Result<(&[u16], u32)> {
     // SAFETY: Any field of a `SymlinkReparse` can be read (see its docs).
     let header = unsafe { &reparse.head.header };
     // SAFETY: Every variant of the REPARSE_DATA_BUFFER union is plain integer
@@ -58,10 +62,21 @@ fn get_substitute_name(reparse: &HeaderVec<SymlinkReparse, u8, 1>) -> lx::Result
         }
     };
 
-    // The offset and length come from the reparse data, so check them against the buffer.
+    // The fixed fields must have been returned by the file system, rather than
+    // being zero fill.
+    if len < path_buffer {
+        return Err(lx::Error::EIO);
+    }
+
+    // The offset and length come from the reparse data, so check them against
+    // the returned bytes.
     let start = path_buffer + offset as usize;
+    let end = start + (length as usize & !1);
+    if end > len {
+        return Err(lx::Error::EIO);
+    }
     let name = fs::reparse_bytes(reparse)
-        .get(start..start + (length as usize & !1))
+        .get(start..end)
         .ok_or(lx::Error::EIO)?;
     let substitute_name = <[u16]>::ref_from_bytes(name).map_err(|_| lx::Error::EIO)?;
 
@@ -119,12 +134,14 @@ fn translate_absolute_target(
     Ok(target.into())
 }
 
-/// Determine the target of an NT symlink. Only relative links are supported.
+/// Determine the target of an NT symlink from reparse data, of which the file
+/// system returned the first `len` bytes. Only relative links are supported.
 pub fn read_nt_symlink(
     reparse: &HeaderVec<SymlinkReparse, u8, 1>,
+    len: usize,
     state: &super::VolumeState,
 ) -> lx::Result<lx::LxString> {
-    let (substitute_name, flags) = get_substitute_name(reparse)?;
+    let (substitute_name, flags) = get_substitute_name(reparse, len)?;
 
     if flags & FileSystem::SYMLINK_FLAG_RELATIVE == 0 {
         translate_absolute_target(substitute_name, state)
@@ -135,13 +152,15 @@ pub fn read_nt_symlink(
     }
 }
 
-/// Determine the length of an NT symlink.
+/// Determine the length of an NT symlink from reparse data, of which the file
+/// system returned the first `len` bytes.
 pub fn read_nt_symlink_length(
     reparse: &HeaderVec<SymlinkReparse, u8, 1>,
+    len: usize,
     state: &super::VolumeState,
 ) -> lx::Result<u32> {
     // The length is just the target's UTF-8 length.
-    Ok(read_nt_symlink(reparse, state)?.len() as _)
+    Ok(read_nt_symlink(reparse, len, state)?.len() as _)
 }
 
 pub fn read(link_file: &OwnedHandle) -> lx::Result<lx::LxString> {
@@ -186,30 +205,31 @@ pub fn read(link_file: &OwnedHandle) -> lx::Result<lx::LxString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::fs::reparse_buffer_from_bytes;
 
-    /// Builds a reparse buffer holding `bytes`, as returned by the file system.
-    fn reparse_buffer_from_bytes(bytes: &[u8]) -> HeaderVec<SymlinkReparse, u8, 1> {
-        let head_len = bytes.len().min(size_of::<SymlinkReparse>());
-        let mut reparse = HeaderVec::new(SymlinkReparse::zeroed());
-        // SAFETY: The head is a `SymlinkReparse`, which is plain integer data
-        // valid for any initialized bytes, and at most its size is written.
-        unsafe {
-            reparse
-                .as_mut_ptr()
-                .cast::<u8>()
-                .copy_from_nonoverlapping(bytes.as_ptr(), head_len);
-        }
-        reparse.extend_tail_from_slice(&bytes[head_len..]);
-        reparse
+    /// Returns the substitute name of an NT link reparse buffer for `target`,
+    /// as if the file system returned only its first `len` bytes, after
+    /// applying `modify` to it.
+    fn substitute_name(
+        target: &str,
+        len: Option<usize>,
+        modify: impl FnOnce(&mut FileSystem::REPARSE_DATA_BUFFER),
+    ) -> lx::Result<(Vec<u16>, u32)> {
+        let bytes = util::create_nt_link_reparse_buffer(target.as_ref(), 0).unwrap();
+        let len = len.unwrap_or(bytes.len());
+        let mut reparse = reparse_buffer_from_bytes(&bytes[..len]);
+        // SAFETY: Any field of a `SymlinkReparse` can be read (see its docs).
+        let mut header = unsafe { reparse.head.header };
+        modify(&mut header);
+        reparse.head.header = header;
+        get_substitute_name(&reparse, len).map(|(name, flags)| (name.to_vec(), flags))
     }
 
     #[test]
     fn substitute_name_round_trip() {
         // Short targets produce reparse buffers smaller than REPARSE_DATA_BUFFER.
         for target in ["", "a", "dir\\file"] {
-            let reparse = util::create_nt_link_reparse_buffer(target.as_ref(), 0).unwrap();
-            let reparse = reparse_buffer_from_bytes(&reparse);
-            let (name, flags) = get_substitute_name(&reparse).unwrap();
+            let (name, flags) = substitute_name(target, None, |_| {}).unwrap();
             assert_eq!(name, target.encode_utf16().collect::<Vec<_>>());
             assert_eq!(flags, FileSystem::SYMLINK_FLAG_RELATIVE);
         }
@@ -217,22 +237,34 @@ mod tests {
 
     #[test]
     fn substitute_name_must_be_in_bounds() {
-        type ReparseData = FileSystem::REPARSE_DATA_BUFFER;
-        let mut reparse = util::create_nt_link_reparse_buffer("target".as_ref(), 0).unwrap();
-        let length = offset_of!(
-            ReparseData,
-            Anonymous.SymbolicLinkReparseBuffer.SubstituteNameLength
-        );
-        let substitute_name = |reparse: &[u8]| {
-            get_substitute_name(&reparse_buffer_from_bytes(reparse))
-                .map(|(name, flags)| (name.to_vec(), flags))
-        };
-        reparse[length..length + 2].copy_from_slice(&u16::MAX.to_ne_bytes());
-        assert_eq!(substitute_name(&reparse).err(), Some(lx::Error::EIO));
+        let result = substitute_name("target", None, |header| {
+            header
+                .Anonymous
+                .SymbolicLinkReparseBuffer
+                .SubstituteNameLength = u16::MAX;
+        });
+        assert_eq!(result.err(), Some(lx::Error::EIO));
 
         // Truncated data and unknown tags are also rejected.
-        assert_eq!(substitute_name(&reparse[..12]).err(), Some(lx::Error::EIO));
-        reparse[..4].copy_from_slice(&0u32.to_ne_bytes());
-        assert_eq!(substitute_name(&reparse).err(), Some(lx::Error::EIO));
+        assert_eq!(
+            substitute_name("target", Some(12), |_| {}).err(),
+            Some(lx::Error::EIO)
+        );
+        let result = substitute_name("target", None, |header| header.ReparseTag = 0);
+        assert_eq!(result.err(), Some(lx::Error::EIO));
+    }
+
+    #[test]
+    fn substitute_name_must_be_in_returned_bytes() {
+        // A response that ends right after the fixed fields, while still
+        // declaring a short target, must not use the zero fill after it.
+        let path_buffer = offset_of!(
+            FileSystem::REPARSE_DATA_BUFFER,
+            Anonymous.SymbolicLinkReparseBuffer.PathBuffer
+        );
+        assert_eq!(
+            substitute_name("a", Some(path_buffer), |_| {}).err(),
+            Some(lx::Error::EIO)
+        );
     }
 }

@@ -141,6 +141,23 @@ pub(crate) fn reparse_bytes(reparse_buffer: &HeaderVec<SymlinkReparse, u8, 1>) -
     }
 }
 
+/// Builds a reparse buffer holding `bytes`, as returned by the file system.
+#[cfg(test)]
+pub(crate) fn reparse_buffer_from_bytes(bytes: &[u8]) -> HeaderVec<SymlinkReparse, u8, 1> {
+    let head_len = bytes.len().min(size_of::<SymlinkReparse>());
+    let mut reparse = HeaderVec::new(SymlinkReparse::zeroed());
+    // SAFETY: The head is a `SymlinkReparse`, which is plain integer data
+    // valid for any initialized bytes, and at most its size is written.
+    unsafe {
+        reparse
+            .as_mut_ptr()
+            .cast::<u8>()
+            .copy_from_nonoverlapping(bytes.as_ptr(), head_len);
+    }
+    reparse.extend_tail_from_slice(&bytes[head_len..]);
+    reparse
+}
+
 #[bitfield(u32)]
 pub struct FsCompatibilityFlags {
     pub supports_query_by_name: bool,
@@ -887,8 +904,8 @@ pub fn query_stat_lx_information_by_name(
 
 /// Queries the reparse data of a file. On success, `iosb.Information` is the
 /// number of bytes returned by the file system, which is at least the header
-/// size and at most the length of `reparse_bytes` of the buffer, and the tail
-/// holds only the returned bytes past the head.
+/// size and at most the size of the buffer passed to the file system, and the
+/// tail holds only the returned bytes past the head.
 fn query_reparse_data(
     file_handle: &OwnedHandle,
 ) -> lx::Result<(
@@ -927,7 +944,7 @@ fn query_reparse_data(
     };
 
     if iosb.Information < REPARSE_DATA_BUFFER_HEADER_SIZE
-        || iosb.Information > reparse_bytes(&reparse_buffer).len()
+        || iosb.Information > reparse_buffer.total_byte_len()
     {
         Err(lx::Error::EIO)
     } else {
@@ -966,7 +983,7 @@ pub fn read_link_length(file_handle: &OwnedHandle, state: &VolumeState) -> lx::R
             }
         }
         W32Ss::IO_REPARSE_TAG_SYMLINK | W32Ss::IO_REPARSE_TAG_MOUNT_POINT => {
-            symlink::read_nt_symlink_length(&reparse_buffer, state)
+            symlink::read_nt_symlink_length(&reparse_buffer, iosb.Information, state)
         }
         _ => Err(lx::Error::EIO),
     }
@@ -1007,13 +1024,21 @@ pub fn read_reparse_link(
                     {
                         Err(lx::Error::EIO)
                     } else {
-                        // The checks above ensure the target is the rest of the returned data.
-                        let target = &reparse_bytes(&reparse_buffer)
-                            [LX_UTIL_SYMLINK_REPARSE_BASE_SIZE as usize..iosb.Information];
-                        if target.len() > LX_PATH_MAX as usize {
+                        // The checks above ensure the target is the rest of
+                        // the returned data: the end of the head's target
+                        // field, followed by the tail.
+                        let target_len =
+                            iosb.Information - LX_UTIL_SYMLINK_REPARSE_BASE_SIZE as usize;
+                        if target_len > LX_PATH_MAX as usize {
                             Err(lx::Error::EIO)
                         } else {
-                            Ok(Some(lx::LxString::from_vec(target.to_vec())))
+                            // SAFETY: Any field of a `SymlinkReparse` can be read (see its docs).
+                            let head_target = unsafe { &reparse_buffer.head.data.symlink.target };
+                            let mut target =
+                                head_target[..target_len.min(head_target.len())].to_vec();
+                            target.extend_from_slice(&reparse_buffer.tail);
+                            assert_eq!(target.len(), target_len);
+                            Ok(Some(lx::LxString::from_vec(target)))
                         }
                     }
                 }
@@ -1021,7 +1046,7 @@ pub fn read_reparse_link(
             }
         }
         W32Ss::IO_REPARSE_TAG_SYMLINK | W32Ss::IO_REPARSE_TAG_MOUNT_POINT => {
-            symlink::read_nt_symlink(&reparse_buffer, state).map(Some)
+            symlink::read_nt_symlink(&reparse_buffer, iosb.Information, state).map(Some)
         }
         _ => Err(lx::Error::EIO),
     }
@@ -1387,26 +1412,21 @@ mod tests {
                 buf.len(),
                 LX_UTIL_SYMLINK_REPARSE_BASE_SIZE as usize + target.len()
             );
-            assert_eq!(
-                util::read_u32(
-                    &buf,
-                    offset_of!(FileSystem::REPARSE_DATA_BUFFER, ReparseTag)
+            let reparse = reparse_buffer_from_bytes(&buf);
+            // SAFETY: Any field of a `SymlinkReparse` can be read (see its docs).
+            let (tag, data_length, version) = unsafe {
+                (
+                    reparse.head.header.ReparseTag,
+                    reparse.head.header.ReparseDataLength,
+                    reparse.head.data.symlink.version,
                 )
-                .unwrap(),
-                FileSystem::IO_REPARSE_TAG_LX_SYMLINK as u32
-            );
+            };
+            assert_eq!(tag, FileSystem::IO_REPARSE_TAG_LX_SYMLINK as u32);
             assert_eq!(
-                util::read_u16(
-                    &buf,
-                    offset_of!(FileSystem::REPARSE_DATA_BUFFER, ReparseDataLength)
-                )
-                .unwrap() as usize,
+                data_length as usize,
                 buf.len() - REPARSE_DATA_BUFFER_HEADER_SIZE
             );
-            assert_eq!(
-                util::read_u32(&buf, offset_of!(SymlinkReparseData, symlink.version)).unwrap(),
-                LX_UTIL_SYMLINK_DATA_VERSION_2
-            );
+            assert_eq!(version, LX_UTIL_SYMLINK_DATA_VERSION_2);
             assert_eq!(
                 &buf[LX_UTIL_SYMLINK_REPARSE_BASE_SIZE as usize..],
                 target.as_bytes()
