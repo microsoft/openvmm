@@ -2864,6 +2864,18 @@ struct BuiltPcieTopology {
     legacy_pci_config_io_for_pcie: bool,
 }
 
+fn pcie_hotplug_mode(hotplug: bool, mode: i32) -> anyhow::Result<Option<PcieHotplugMode>> {
+    use vmservice::PcieHotplugMode as Mode;
+    Ok(
+        match Mode::from_i32(mode).context("invalid PCIe hotplug mode")? {
+            Mode::Unspecified => hotplug.then_some(PcieHotplugMode::Native),
+            Mode::Disabled => None,
+            Mode::Native => Some(PcieHotplugMode::Native),
+            Mode::Acpi => Some(PcieHotplugMode::Acpi),
+        },
+    )
+}
+
 async fn build_pcie_topology(
     topology: vmservice::PcieTopologyConfig,
     registry: &ResourceRegistry,
@@ -2905,13 +2917,19 @@ async fn build_pcie_topology(
                 devfn,
                 acs_capabilities_supported,
                 pasid,
+                hotplug_mode,
             } = root_port;
+            let hotplug = pcie_hotplug_mode(native_hotplug, hotplug_mode)?;
+            anyhow::ensure!(
+                hotplug != Some(PcieHotplugMode::Acpi) || attached.is_none(),
+                "ACPI PCIe hotplug port '{port_name}' must be empty at boot"
+            );
             ports.push(PciePortConfig {
                 name: port_name.clone(),
                 devfn: devfn
                     .map(|d| d.try_into().context("devfn out of range"))
                     .transpose()?,
-                hotplug: native_hotplug.then_some(PcieHotplugMode::Native),
+                hotplug,
                 acs_capabilities_supported: acs_capabilities_supported
                     .map(|acs| acs.try_into().context("ACS capability mask out of range"))
                     .transpose()?,
@@ -3042,13 +3060,19 @@ fn walk_pcie_attachment(
                     devfn,
                     acs_capabilities_supported,
                     pasid,
+                    hotplug_mode,
                 } = downstream;
+                let hotplug = pcie_hotplug_mode(native_hotplug, hotplug_mode)?;
+                anyhow::ensure!(
+                    hotplug != Some(PcieHotplugMode::Acpi),
+                    "ACPI PCIe hotplug requires a root port, not switch port '{downstream_name}'"
+                );
                 ports.push(PciePortConfig {
                     name: downstream_name.clone(),
                     devfn: devfn
                         .map(|d| d.try_into().context("devfn out of range"))
                         .transpose()?,
-                    hotplug: native_hotplug.then_some(PcieHotplugMode::Native),
+                    hotplug,
                     acs_capabilities_supported: acs_capabilities_supported
                         .map(|acs| acs.try_into().context("ACS capability mask out of range"))
                         .transpose()?,

@@ -811,6 +811,7 @@ async fn test_ttrpc_interface(
                     vmservice::PciePort {
                         name: "sw0-dp0".to_string(),
                         hotplug: false,
+                        hotplug_mode: 0,
                         attached: Some(attachment_device(virtio_device(
                             vmservice::virtio_device::Kind::Blk(vmservice::VirtioBlk {
                                 backend: Some(file_disk(&blk_disk_path)),
@@ -825,6 +826,7 @@ async fn test_ttrpc_interface(
                     vmservice::PciePort {
                         name: "sw0-dp1".to_string(),
                         hotplug: false,
+                        hotplug_mode: 0,
                         attached: None,
                         devfn: None,
                         acs_capabilities_supported: None,
@@ -2467,6 +2469,7 @@ fn pcie_root_port(
     vmservice::PciePort {
         name: name.to_string(),
         hotplug,
+        hotplug_mode: 0,
         attached,
         devfn: None,
         acs_capabilities_supported: None,

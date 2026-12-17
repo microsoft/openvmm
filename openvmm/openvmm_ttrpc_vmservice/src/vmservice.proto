@@ -789,7 +789,7 @@ message SmmuConfig {
 message PciePort {
     // Port name, used to target runtime hot-add (AddPcieDevice).
     string name = 1;
-    // Allow runtime hot-plug into this port.
+    // Legacy native hotplug flag. Used only when hotplug_mode is unspecified.
     bool   hotplug = 2;
     // What is attached behind this port. Absent => empty port (available for
     // hotplug if `hotplug` is set).
@@ -802,6 +802,15 @@ message PciePort {
     // Advertise End-to-End TLP Prefix support for downstream PASID use.
     // Defaults to false. All downstream ports of a switch must agree.
     bool pasid = 6;
+    PcieHotplugMode hotplug_mode = 8;
+}
+
+enum PcieHotplugMode {
+    PCIE_HOTPLUG_MODE_UNSPECIFIED = 0;
+    PCIE_HOTPLUG_MODE_DISABLED = 1;
+    PCIE_HOTPLUG_MODE_NATIVE = 2;
+    // Only valid on root ports that start empty.
+    PCIE_HOTPLUG_MODE_ACPI = 3;
 }
 
 // A PCIe switch: a set of downstream ports, each of which may have its own
