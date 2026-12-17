@@ -221,16 +221,18 @@ impl ScmReceiver {
                     // assumption is ever violated.
                     let data_len = (c.cmsg_len as usize).strict_sub(data.addr() - cmsg.addr());
                     let fd_offset = data.addr() - self.control.as_ptr().addr();
-                    // `fds`/`drain` rely on the fd array lying within the
-                    // ancillary data `recvmsg` actually wrote, so never trust
-                    // `cmsg_len` beyond the returned `msg_controllen` (itself
-                    // capped at the buffer size); some kernels may report the
-                    // untruncated length when setting MSG_CTRUNC, which is
-                    // handled below.
-                    let returned_len = (hdr.msg_controllen as usize).min(self.control_len);
-                    let data_len = data_len.min(returned_len.saturating_sub(fd_offset));
+                    // `msg_controllen` is a value-result field: use the
+                    // returned control-sequence length, capped to the offered
+                    // buffer, rather than assuming either length field alone
+                    // bounds the descriptor array.
+                    let fd_count = bounded_fd_count(
+                        data_len,
+                        fd_offset,
+                        hdr.msg_controllen as usize,
+                        self.control_len,
+                    );
                     self.fd_offset = fd_offset;
-                    self.fd_count = data_len / size_of::<RawFd>();
+                    self.fd_count = fd_count;
                     break;
                 }
                 // SAFETY: iterating per the `CMSG_NXTHDR` contract.
@@ -372,6 +374,16 @@ impl Drop for ScmDrainIter<'_> {
         // Close any descriptors not taken by the caller.
         self.for_each(drop);
     }
+}
+
+fn bounded_fd_count(
+    data_len: usize,
+    fd_offset: usize,
+    returned_len: usize,
+    control_len: usize,
+) -> usize {
+    let returned_len = returned_len.min(control_len);
+    data_len.min(returned_len.saturating_sub(fd_offset)) / size_of::<RawFd>()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -518,6 +530,30 @@ mod tests {
     fn assert_read_end_closed(mut w: io::PipeWriter) {
         let err = w.write(b"x").unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
+    }
+
+    #[test]
+    fn received_fd_count_respects_control_lengths() {
+        let fd_size = size_of::<RawFd>();
+        let fd_offset = 8;
+        let data_len = 3 * fd_size;
+
+        // The cmsg advertises three fds, but only two complete fds fit in the
+        // returned control sequence.
+        let returned_len = fd_offset + 2 * fd_size + fd_size / 2;
+        assert_eq!(
+            bounded_fd_count(data_len, fd_offset, returned_len, returned_len + fd_size),
+            2
+        );
+
+        // A returned msg_controllen larger than the allocation cannot expose
+        // bytes beyond the buffer; count only complete fds within its bound.
+        let control_len = fd_offset + fd_size + fd_size / 2;
+        let returned_len = fd_offset + 2 * fd_size;
+        assert_eq!(
+            bounded_fd_count(data_len, fd_offset, returned_len, control_len),
+            1
+        );
     }
 
     #[test]
