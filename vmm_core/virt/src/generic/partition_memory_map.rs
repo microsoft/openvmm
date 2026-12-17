@@ -24,9 +24,10 @@ pub trait PartitionMemoryMap: Send + Sync {
     /// The caller must ensure that the VA region (data..data+size) remains
     /// reserved (though not necessarily backed) and is not reused for the
     /// lifetime of this mapping (until it is unmapped with
-    /// [`unmap_range`](Self::unmap_range) or the partition is destroyed). The partition may read and, if `writable`, write this
-    /// memory at any time while it is mapped, so the caller must not rely on
-    /// Rust references to it having exclusive or immutable access.
+    /// [`unmap_range`](Self::unmap_range) or the partition is destroyed). The
+    /// partition may read and, if `writable`, write this memory at any time
+    /// while it is mapped, so the caller must not rely on Rust references to
+    /// it having exclusive or immutable access.
     unsafe fn map_range(
         &self,
         data: *mut u8,
