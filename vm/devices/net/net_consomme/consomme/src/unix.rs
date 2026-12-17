@@ -243,12 +243,11 @@ pub fn host_has_ipv6_address() -> Result<bool, std::io::Error> {
     Ok(found)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use test_with_tracing::test;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn udp_gso_segments_and_clears() {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
