@@ -590,6 +590,9 @@ pub(super) mod tests {
     use test_with_tracing::test;
     use zerocopy::FromZeros;
 
+    const HEADER_SIZE: usize = size_of::<acpi_spec::Header>();
+    pub(crate) const EMPTY_HEADER: [u8; HEADER_SIZE] = [0; HEADER_SIZE];
+
     const SLIT_MAX_SIZE: usize =
         (paravisor::PARAVISOR_CONFIG_SLIT_SIZE_PAGES * HV_PAGE_SIZE) as usize;
 
@@ -606,7 +609,7 @@ pub(super) mod tests {
     pub(crate) fn table(signature: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let header = acpi_spec::Header {
             signature: *signature,
-            length: ((size_of::<acpi_spec::Header>() + body.len()) as u32).into(),
+            length: ((HEADER_SIZE + body.len()) as u32).into(),
             revision: 1,
             oem_id: *b"HOST  ",
             oem_tableid: *b"HOSTIGVM",
@@ -695,7 +698,7 @@ pub(super) mod tests {
     fn isolated_parameters_skip_inaccessible_pptt() {
         let mapping = acpi_mapping(&slit_bytes(), None).unwrap();
         let pptt_offset = (paravisor::PARAVISOR_CONFIG_PPTT_PAGE_INDEX * HV_PAGE_SIZE) as usize;
-        let mut header = [0; size_of::<acpi_spec::Header>()];
+        let mut header = EMPTY_HEADER;
         assert!(mapping.read_at(pptt_offset, &mut header).is_err());
 
         let (slit, pptt) = read_acpi_parameters(true, &mapping).unwrap();
@@ -740,7 +743,7 @@ pub(super) mod tests {
                             output[..4].copy_from_slice(b"PPTT");
                             checksum(output);
                         }
-                        1 => output[4..8].copy_from_slice(&36u32.to_le_bytes()),
+                        1 => output[4..8].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes()),
                         _ => output[9] = output[9].wrapping_add(1),
                     }
                 }
@@ -757,7 +760,7 @@ pub(super) mod tests {
 
     #[test]
     fn bounds_absence_and_read_failures() {
-        for length in [1, 35, SLIT_MAX_SIZE + 1] {
+        for length in [1, HEADER_SIZE - 1, SLIT_MAX_SIZE + 1] {
             let mut bytes = table(b"SLIT", &[]);
             bytes[4..8].copy_from_slice(&(length as u32).to_le_bytes());
             let mut calls = 0;
@@ -769,11 +772,11 @@ pub(super) mod tests {
             assert!(matches!(result, Err(AcpiParameterError::Length { .. })));
             assert_eq!(calls, 1);
         }
-        for length in [36, SLIT_MAX_SIZE] {
-            let bytes = table(b"SLIT", &vec![0; length - 36]);
+        for length in [HEADER_SIZE, SLIT_MAX_SIZE] {
+            let bytes = table(b"SLIT", &vec![0; length - HEADER_SIZE]);
             assert_eq!(read_table(&bytes, *b"SLIT").unwrap().unwrap(), bytes);
         }
-        assert!(read_table(&[0; 36], *b"SLIT").unwrap().is_none());
+        assert!(read_table(&EMPTY_HEADER, *b"SLIT").unwrap().is_none());
         for fail_on in [1, 2] {
             let bytes = slit_bytes();
             let mut calls = 0;
@@ -820,7 +823,7 @@ pub(super) mod tests {
 
     #[test]
     fn slit_parameters_are_inspectable() {
-        let params = runtime(&slit_bytes(), &[0; 36], false).unwrap();
+        let params = runtime(&slit_bytes(), &EMPTY_HEADER, false).unwrap();
         for (path, expected) in [
             ("slit/num_nodes", 2u64),
             ("slit/distance_overrides/0->1", 17),
@@ -844,7 +847,7 @@ pub(super) mod tests {
 
     #[test]
     fn supplied_table_length_signature_and_checksum_are_checked() {
-        for length in 0..size_of::<acpi_spec::Header>() {
+        for length in 0..HEADER_SIZE {
             assert!(matches!(
                 validate_parameter(&vec![0; length], *b"SLIT", 4096),
                 Err(AcpiParameterError::TruncatedHeader)
@@ -852,13 +855,13 @@ pub(super) mod tests {
         }
 
         let mut bytes = table(b"PPTT", &[]);
-        assert!(validate_parameter(&bytes, *b"PPTT", 36).is_ok());
+        assert!(validate_parameter(&bytes, *b"PPTT", HEADER_SIZE).is_ok());
         assert!(matches!(
-            validate_parameter(&bytes, *b"SLIT", 36),
+            validate_parameter(&bytes, *b"SLIT", HEADER_SIZE),
             Err(AcpiParameterError::Signature { .. })
         ));
         assert!(matches!(
-            validate_parameter(&bytes, *b"PPTT", 35),
+            validate_parameter(&bytes, *b"PPTT", HEADER_SIZE - 1),
             Err(AcpiParameterError::Length { .. })
         ));
 

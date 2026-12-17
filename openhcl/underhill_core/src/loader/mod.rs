@@ -885,6 +885,7 @@ fn determine_memory_protection_mode(general: &General, isolated: bool) -> config
 
 #[cfg(all(test, guest_arch = "x86_64"))]
 mod tests {
+    use super::vtl2_config::tests::EMPTY_HEADER;
     use super::vtl2_config::tests::checksum;
     use super::vtl2_config::tests::runtime;
     use super::vtl2_config::tests::slit_bytes;
@@ -1071,7 +1072,10 @@ mod tests {
     fn signatures(tables: &[Vec<u8>]) -> Vec<[u8; 4]> {
         tables
             .iter()
-            .map(|table| table[..4].try_into().unwrap())
+            .map(|table| {
+                let (header, _) = acpi_spec::Header::read_from_prefix(table).unwrap();
+                header.signature
+            })
             .collect()
     }
 
@@ -1098,7 +1102,9 @@ mod tests {
         );
         assert_eq!(output[get.len()], bytes);
         assert_eq!(output[get.len() + 1], pptt);
-        assert_eq!(&output[get.len()][10..24], b"HOST  HOSTIGVM");
+        let (header, _) = acpi_spec::Header::read_from_prefix(&output[get.len()]).unwrap();
+        assert_eq!(header.oem_id, *b"HOST  ");
+        assert_eq!(header.oem_tableid, *b"HOSTIGVM");
     }
 
     /// Prefers host overrides and rejects duplicate singleton ACPI tables.
@@ -1157,7 +1163,7 @@ mod tests {
     #[test]
     fn nonisolated_uefi_preserves_slit_with_local_topology_tables() {
         let bytes = slit_bytes();
-        let params = runtime(&bytes, &[0; 36], false).unwrap();
+        let params = runtime(&bytes, &EMPTY_HEADER, false).unwrap();
         for get in [vec![], vec![get_table(b"APIC")], vec![get_table(b"SRAT")]] {
             let output = emit(get, &params, false, 2).unwrap();
             assert_eq!(output.len(), 3);
@@ -1173,7 +1179,7 @@ mod tests {
         let mut bytes = slit_bytes();
         bytes[8] = 2;
         checksum(&mut bytes);
-        let params = runtime(&bytes, &[0; 36], false).unwrap();
+        let params = runtime(&bytes, &EMPTY_HEADER, false).unwrap();
         assert_eq!(emit(vec![], &params, false, 0).unwrap()[2], bytes);
         let get = get_table(b"SLIT");
         let output = emit(vec![get.clone()], &params, false, 0).unwrap();
@@ -1200,9 +1206,13 @@ mod tests {
         ];
         let output = emit(get, &params, true, 0).unwrap();
         assert_eq!(signatures(&output), [*b"APIC", *b"SRAT", *b"SLIT"]);
-        assert_eq!(&output[2][10..24], b"HVLITEHVLITETB");
-        assert_ne!(output[2], slit_bytes());
-        assert_eq!(&output[2][36..], &slit_bytes()[36..]);
+        let host = slit_bytes();
+        let (_, host_body) = acpi_spec::Header::read_from_prefix(&host).unwrap();
+        let (header, body) = acpi_spec::Header::read_from_prefix(&output[2]).unwrap();
+        assert_eq!(header.oem_id, *b"HVLITE");
+        assert_eq!(header.oem_tableid, *b"HVLITETB");
+        assert_ne!(output[2], host);
+        assert_eq!(body, host_body);
         let isolated = runtime(&slit_bytes(), &[], true).unwrap();
         assert_eq!(emit(vec![], &isolated, true, 0).unwrap(), output);
     }
@@ -1210,7 +1220,7 @@ mod tests {
     /// Omits SLIT and PPTT when IGVM supplies neither table.
     #[test]
     fn absent_igvm_tables_emit_only_required_local_tables() {
-        let params = runtime(&[0; 36], &[0; 36], false).unwrap();
+        let params = runtime(&EMPTY_HEADER, &EMPTY_HEADER, false).unwrap();
         let output = emit(vec![], &params, false, 0).unwrap();
         assert_eq!(signatures(&output), [*b"APIC", *b"SRAT"]);
         let get = vec![get_table(b"APIC"), get_table(b"SRAT")];

@@ -1549,6 +1549,7 @@ mod test {
     use vm_topology::memory::MemoryRangeWithNode;
     use vm_topology::processor::TopologyBuilder;
     use vm_topology::processor::x86::X86VpInfo;
+    use zerocopy::FromBytes;
 
     const LIMIT: usize = 20 * 4096;
 
@@ -1610,15 +1611,16 @@ mod test {
     }
 
     fn assert_wire(table: &[u8], count: u64, matrix: &[u8]) {
-        assert_eq!(&table[..4], b"SLIT");
-        assert_eq!(&table[4..8], &(table.len() as u32).to_le_bytes());
-        assert_eq!(table[8], 1);
-        assert_eq!(table.len(), 44 + matrix.len());
-        assert_eq!(&table[10..16], b"HVLITE");
-        assert_eq!(&table[16..24], b"HVLITETB");
-        assert_eq!(&table[28..32], b"MSHV");
-        assert_eq!(&table[36..44], &count.to_le_bytes());
-        assert_eq!(&table[44..], matrix);
+        let (header, body) = acpi_spec::Header::read_from_prefix(table).unwrap();
+        let (slit, distances) = acpi_spec::slit::SlitHeader::read_from_prefix(body).unwrap();
+        assert_eq!(header.signature, *b"SLIT");
+        assert_eq!(header.length.get() as usize, table.len());
+        assert_eq!(header.revision, 1);
+        assert_eq!(header.oem_id, *b"HVLITE");
+        assert_eq!(header.oem_tableid, *b"HVLITETB");
+        assert_eq!(header.creator_id.get().to_le_bytes(), *b"MSHV");
+        assert_eq!(slit.number_of_system_localities.get(), count);
+        assert_eq!(distances, matrix);
         assert_eq!(table.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)), 0);
     }
 
