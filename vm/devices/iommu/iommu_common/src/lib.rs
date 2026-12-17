@@ -718,6 +718,18 @@ mod tests {
             .ok_or_else(|| GuestMemoryBackingError::other(addr, OutOfRange))
     }
 
+    /// Views a caller-provided fallback buffer as atomics, since the fallback
+    /// contracts allow it to be concurrently accessed by others.
+    ///
+    /// # Safety
+    /// `ptr[..len]` must be valid for the accesses made through the returned
+    /// slice for its lifetime.
+    unsafe fn shared_buffer<'a>(ptr: *const u8, len: usize) -> &'a [AtomicU8] {
+        // SAFETY: `AtomicU8` has the same layout as `u8` and permits shared
+        // mutation; validity is guaranteed by the caller.
+        unsafe { std::slice::from_raw_parts(ptr.cast::<AtomicU8>(), len) }
+    }
+
     // SAFETY: `mapping()` returns `None` and no bitmaps or cache backings are
     // provided, so only the fallback contracts apply; `read_fallback`
     // initializes all of `dest[..len]` whenever it succeeds.
@@ -738,9 +750,11 @@ mod tests {
         ) -> Result<(), GuestMemoryBackingError> {
             let mem = self.0.lock();
             let range = checked_range(&mem, addr, len)?;
-            // SAFETY: The caller guarantees `dest[..len]` is valid for writes,
-            // and it cannot overlap the privately owned `Vec`.
-            unsafe { std::ptr::copy_nonoverlapping(mem[range].as_ptr(), dest, len) };
+            // SAFETY: The caller guarantees `dest[..len]` is valid for writes.
+            let dest = unsafe { shared_buffer(dest, len) };
+            for (d, &s) in dest.iter().zip(&mem[range]) {
+                d.store(s, Ordering::Relaxed);
+            }
             Ok(())
         }
 
@@ -754,6 +768,11 @@ mod tests {
             let range = checked_range(&mem, addr, len)?;
             // SAFETY: The caller guarantees `src[..len]` is valid for reads,
             // and it cannot overlap the privately owned `Vec`.
+            //
+            // Unlike `read_fallback`, this cannot view `src` as atomics: for
+            // `write_at` it is derived from a `&[u8]`, and Stacked Borrows
+            // rejects retagging that as `&[AtomicU8]`. These tests never
+            // mutate a source buffer concurrently, so a plain copy is race-free.
             unsafe { std::ptr::copy_nonoverlapping(src, mem[range].as_mut_ptr(), len) };
             Ok(())
         }
