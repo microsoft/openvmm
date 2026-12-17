@@ -129,6 +129,7 @@ mod tests {
     fn mem(size: u64) -> Option<MemoryConfig> {
         Some(MemoryConfig {
             mem_size: size,
+            max_mem_size: None,
             prefetch_memory: false,
             private_memory: false,
             transparent_hugepages: false,

@@ -80,10 +80,10 @@ impl<const N: usize> MultiWaker<N> {
         // - All functions passed in the vtable expect a pointer to a Ref.
         // - All functions passed in the vtable perform only thread-safe operations.
         let waker = unsafe {
-            Waker::from_raw(RawWaker::new(
+            Waker::new(
                 std::ptr::from_ref(&waker_ref).cast(),
                 &RawWakerVTable::new(ref_clone::<N>, ref_wake::<N>, ref_wake::<N>, ref_drop),
-            ))
+            )
         };
         let mut cx = Context::from_waker(&waker);
         f(&mut cx)

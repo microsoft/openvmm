@@ -96,12 +96,13 @@ enum RlimitSetError {
 impl Inspect for RlimitResource {
     fn inspect(&self, req: inspect::Request<'_>) {
         let pid = self.pid.unwrap_or(0);
-        let mut rlimit;
-        // SAFETY: calling according to syscall documentation.
-        let r = unsafe {
-            rlimit = std::mem::zeroed();
-            libc::prlimit(pid, self.resource, std::ptr::null(), &mut rlimit)
+        let mut rlimit = rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
         };
+        // SAFETY: A null new limit means "query only", and `rlimit` is a valid
+        // out pointer for the old limit. `prlimit` affects no memory otherwise.
+        let r = unsafe { libc::prlimit(pid, self.resource, std::ptr::null(), &mut rlimit) };
         if r != 0 {
             req.value(std::io::Error::last_os_error().to_string());
             return;
@@ -114,7 +115,8 @@ impl Inspect for RlimitResource {
                 } else {
                     new.parse().map_err(RlimitSetError::Parse)?
                 };
-                // SAFETY: calling according to syscall documentation.
+                // SAFETY: `rlimit` points to an initialized `rlimit` that the
+                // call only reads, and a null old-limit pointer is permitted.
                 let r = unsafe { libc::prlimit(pid, self.resource, rlimit, std::ptr::null_mut()) };
                 if r != 0 {
                     return Err(RlimitSetError::Os(std::io::Error::last_os_error()));

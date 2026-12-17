@@ -635,9 +635,7 @@ impl<'a> SendOperation<'a> {
                 handle_attr.u3.HandleCount = self.handles.len().try_into().unwrap();
             }
 
-            attributes
-                .get_or_insert_with(Default::default)
-                .set_handle(handle_attr);
+            attributes.get_or_insert_default().set_handle(handle_attr);
         }
 
         let mut unmap_old_view = false;
@@ -658,13 +656,11 @@ impl<'a> SendOperation<'a> {
             if unmap_old_view {
                 attr.Flags |= ALPC_VIEWFLG_UNMAP_EXISTING;
             }
-            attributes
-                .get_or_insert_with(Default::default)
-                .set_view(attr);
+            attributes.get_or_insert_default().set_view(attr);
             view.unmap = false;
         } else if unmap_old_view {
             attributes
-                .get_or_insert_with(Default::default)
+                .get_or_insert_default()
                 .set_view(ALPC_DATA_VIEW_ATTR {
                     Flags: ALPC_VIEWFLG_UNMAP_EXISTING,
                     SectionHandle: null_mut(),

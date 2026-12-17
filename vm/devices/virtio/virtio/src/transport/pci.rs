@@ -6,8 +6,10 @@
 use self::capabilities::*;
 use super::core::QueueDoorbell;
 use super::core::TransportOps;
+use super::core::VIRTIO_MSI_NO_VECTOR;
 use super::core::VirtioTransportCore;
 use super::task::ConfigReadCompletion;
+use super::task::DeviceCommand;
 use super::task::defer_config_read;
 use super::task::defer_config_write;
 use crate::DynVirtioDevice;
@@ -39,12 +41,13 @@ use guestmem::GuestMemory;
 use guestmem::MemoryMapper;
 use inspect::Inspect;
 use inspect::InspectMut;
-use pal_async::task::Spawn;
+use pal_async::driver::SpawnDriver;
 use parking_lot::Mutex;
 use pci_core::PciInterruptPin;
 use pci_core::capabilities::PciCapability;
 use pci_core::capabilities::ReadOnlyCapability;
 use pci_core::capabilities::msix::MsixEmulator;
+use pci_core::capabilities::msix::MsixInterrupt;
 use pci_core::cfg_space_emu::BarMemoryKind;
 use pci_core::cfg_space_emu::ConfigSpaceType0Emulator;
 use pci_core::cfg_space_emu::DeviceBars;
@@ -162,6 +165,8 @@ struct PciTransport {
     interrupt_kind: InterruptKind,
     #[inspect(skip)]
     interrupt_status: Arc<Mutex<u32>>,
+    #[inspect(skip)]
+    queue_interrupts: Vec<MsixInterrupt>,
     msix_config_vector: u16,
     #[inspect(hex)]
     shared_memory_size: u64,
@@ -180,16 +185,24 @@ struct PciTransport {
     notify_length: u32,
 }
 
+impl PciTransport {
+    fn set_queue_msix_vector(&mut self, idx: usize, vector: u16) -> u16 {
+        if let InterruptKind::Msix(_) = &self.interrupt_kind {
+            let index = (vector != VIRTIO_MSI_NO_VECTOR).then_some(vector);
+            if !self.queue_interrupts[idx].set_vector(index) {
+                tracelimit::warn_ratelimited!(vector, "invalid MSI-X vector specified");
+                return VIRTIO_MSI_NO_VECTOR;
+            }
+        }
+        vector
+    }
+}
+
 impl TransportOps for PciTransport {
-    fn create_queue_interrupt(&mut self, _idx: usize, msix_vector: u16) -> Interrupt {
+    fn create_queue_interrupt(&mut self, idx: usize, msix_vector: u16) -> Interrupt {
+        self.set_queue_msix_vector(idx, msix_vector);
         match &self.interrupt_kind {
-            InterruptKind::Msix(msix) if let Some(interrupt) = msix.interrupt(msix_vector) => {
-                interrupt
-            }
-            InterruptKind::Msix(_) => {
-                tracelimit::warn_ratelimited!(msix_vector, "invalid MSIx vector specified");
-                Interrupt::null()
-            }
+            InterruptKind::Msix(_) => self.queue_interrupts[idx].interrupt(),
             InterruptKind::IntX(line) => {
                 let interrupt_status = self.interrupt_status.clone();
                 let line = line.clone();
@@ -215,11 +228,14 @@ impl TransportOps for PciTransport {
     }
 
     fn reset_interrupts(&mut self) {
+        for interrupt in &self.queue_interrupts {
+            interrupt.reset();
+        }
         *self.interrupt_status.lock() = 0;
         if let InterruptKind::IntX(line) = &self.interrupt_kind {
             line.set_level(false);
         }
-        self.msix_config_vector = 0;
+        self.msix_config_vector = VIRTIO_MSI_NO_VECTOR;
     }
 
     fn queue_doorbell(&mut self, index: u16) -> Option<QueueDoorbell> {
@@ -243,6 +259,8 @@ pub struct VirtioPciDevice {
     pci: PciTransport,
     #[inspect(skip)]
     stalled_io: VecDeque<StalledAccess>,
+    #[inspect(skip)]
+    pending_mapping: Option<MsixInterrupt>,
 }
 
 impl VirtioPciDevice {
@@ -259,10 +277,16 @@ impl VirtioPciDevice {
         result
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_interrupt(&mut self, idx: usize) -> Interrupt {
+        self.pci
+            .create_queue_interrupt(idx, self.core.queues[idx].msix_vector)
+    }
+
     pub fn new(
         mut device: Box<dyn DynVirtioDevice>,
         control: crate::VirtioDeviceControl,
-        driver: &impl Spawn,
+        driver: &impl SpawnDriver,
         guest_memory: GuestMemory,
         interrupt_model: PciInterruptModel<'_>,
         doorbell_registration: Option<Arc<dyn DoorbellRegistration>>,
@@ -424,17 +448,31 @@ impl VirtioPciDevice {
             }
         };
 
-        let core =
-            VirtioTransportCore::new(device, control, driver, guest_memory, doorbell_registration)?;
+        let queue_interrupts = match &interrupt_kind {
+            InterruptKind::Msix(msix) => (0..traits.max_queues)
+                .map(|_| msix.new_interrupt(driver))
+                .collect::<io::Result<Vec<_>>>()?,
+            InterruptKind::IntX(_) => Vec::new(),
+        };
+        let core = VirtioTransportCore::new(
+            device,
+            control,
+            driver,
+            guest_memory,
+            doorbell_registration,
+            queue_interrupts.clone(),
+        )?;
 
         Ok(VirtioPciDevice {
             core,
             stalled_io: VecDeque::new(),
+            pending_mapping: None,
             pci: PciTransport {
                 config_space,
                 interrupt_kind,
                 interrupt_status: Arc::new(Mutex::new(0)),
-                msix_config_vector: 0,
+                queue_interrupts,
+                msix_config_vector: VIRTIO_MSI_NO_VECTOR,
                 shared_memory_size,
                 pci_cfg_access,
                 pci_cfg_data_offset,
@@ -557,15 +595,16 @@ impl VirtioPciDevice {
             }
             VirtioPciCommonCfg::QUEUE_SIZE => {
                 let msix_vector = (val >> 16) as u16;
-                if !queues_locked && queue_select < self.core.queues.len() {
-                    let val = val as u16;
-                    let qd = &mut self.core.queues[queue_select];
-                    if val > MAX_QUEUE_SIZE {
-                        qd.params.size = MAX_QUEUE_SIZE;
-                    } else {
-                        qd.params.size = val;
+                if let Some(qd) = self.core.queues.get_mut(queue_select) {
+                    if !queues_locked {
+                        qd.params.size = (val as u16).min(MAX_QUEUE_SIZE);
                     }
-                    qd.msix_vector = msix_vector;
+                    qd.msix_vector = self.pci.set_queue_msix_vector(queue_select, msix_vector);
+                    if let Some(interrupt) = self.pci.queue_interrupts.get(queue_select)
+                        && interrupt.mapping_pending()
+                    {
+                        self.pending_mapping = Some(interrupt.clone());
+                    }
                 }
             }
             VirtioPciCommonCfg::QUEUE_ENABLE => {
@@ -665,6 +704,28 @@ impl VirtioPciDevice {
             Err(err) => return IoResult::Err(err),
         }
         IoResult::Ok
+    }
+
+    fn complete_transport_write(&mut self, deferred: DeferredWrite) {
+        if let Some(interrupt) = self.pending_mapping.take() {
+            let status = if self.core.state.is_busy() && self.core.pending_status_deferred.is_none()
+            {
+                let (status, token) = defer_write();
+                self.core.pending_status_deferred = Some(status);
+                Some(token)
+            } else {
+                None
+            };
+            self.core.device_sender.send(DeviceCommand::MapInterrupt {
+                interrupt,
+                status,
+                deferred,
+            });
+        } else if self.core.state.is_busy() && self.core.pending_status_deferred.is_none() {
+            self.core.pending_status_deferred = Some(deferred);
+        } else {
+            deferred.complete();
+        }
     }
 
     /// Validate a guest-programmed `pci_cfg_data` access against the selected
@@ -823,14 +884,7 @@ impl VirtioPciDevice {
                 });
                 return IoResult::Defer(token);
             }
-            0 => {
-                self.write_transport(offset, data);
-                if self.core.state.is_busy() {
-                    let (deferred, token) = defer_write();
-                    self.core.pending_status_deferred = Some(deferred);
-                    return IoResult::Defer(token);
-                }
-            }
+            0 => self.write_transport(offset, data),
             2 => {
                 write_as_u32_chunks(offset, data, |offset, request_type| match request_type {
                     ReadWriteRequestType::Write(value) => {
@@ -849,6 +903,11 @@ impl VirtioPciDevice {
                 });
             }
             _ => return IoResult::Err(IoError::InvalidRegister),
+        }
+        if bar == 0 && (self.core.state.is_busy() || self.pending_mapping.is_some()) {
+            let (deferred, token) = defer_write();
+            self.complete_transport_write(deferred);
+            return IoResult::Defer(token);
         }
         IoResult::Ok
     }
@@ -881,11 +940,10 @@ impl VirtioPciDevice {
                         deferred.complete_error(IoError::InvalidRegister);
                     } else {
                         self.write_transport(access.offset, &data);
+                        self.complete_transport_write(deferred);
                         if self.core.state.is_busy() {
-                            self.core.pending_status_deferred = Some(deferred);
                             break;
                         }
-                        deferred.complete();
                     }
                 }
             }
@@ -1058,6 +1116,12 @@ mod saved_state {
                 line.set_level(state.interrupt_status != 0);
             }
             self.pci.msix_config_vector = state.msix_config_vector;
+            for (idx, qd) in self.core.queues.iter_mut().enumerate() {
+                qd.msix_vector = self.pci.set_queue_msix_vector(idx, qd.msix_vector);
+                if let Some(interrupt) = self.pci.queue_interrupts.get(idx) {
+                    std::future::poll_fn(|cx| interrupt.poll_mapping(cx)).await;
+                }
+            }
 
             Ok(())
         }

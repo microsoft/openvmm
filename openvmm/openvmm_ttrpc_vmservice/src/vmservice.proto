@@ -27,6 +27,11 @@ service VM {
     // has had PauseVM called on it, or to start a VM that was created with CreateVM.
     rpc ResumeVM(google.protobuf.Empty) returns (google.protobuf.Empty);
 
+    // Sets a node's desired total RAM, including its fixed startup RAM.
+    // Success means the target was accepted, not that the guest has converged.
+    // Cancellation stops waiting but an accepted target may still take effect.
+    rpc ResizeRAM(ResizeRAMRequest) returns (google.protobuf.Empty);
+
     // SaveVM captures the VM's memory, device state, and processor state into
     // a new snapshot directory and returns a unique snapshot ID, which is also
     // stored in the snapshot manifest. The current implementation hard-links
@@ -37,8 +42,8 @@ service VM {
 
     // RestoreVM creates a VM from a snapshot directory and the supplied device
     // configuration. The service must not already contain a VM. The VM stays
-    // paused unless resume is set. The snapshot's memory.bin is used in place,
-    // so a snapshot can be restored only once.
+    // paused unless resume is set. NodeMemoryConfig.source selects shared-in-place
+    // (the default, which modifies the snapshot) or copy-on-write memory.
     rpc RestoreVM(RestoreVMRequest) returns (RestoreVMResponse);
 
     // ShutdownVM requests a cooperative guest power-state change.
@@ -120,6 +125,14 @@ message ShutdownVMRequest {
     // ACPI supports only power-off. Reboot and hibernate require Hyper-V IC
     // protocol versions 3.1 and 3.2 respectively. Unknown values are invalid.
     Operation operation = 3;
+}
+
+message ResizeRAMRequest {
+    // Guest NUMA node index, not a host NUMA node or guest OS node number.
+    uint32 node = 1;
+    // Total target in bytes. Must be between startup and maximum RAM, with
+    // dynamic capacity aligned to the selected technology's granularity.
+    uint64 memory_bytes = 2;
 }
 
 message DirectBoot {
@@ -216,6 +229,25 @@ message MemoryConfig {
     // Optional host file used to back guest memory. SaveVM requires
     // file-backed memory. Must not be set for RestoreVM.
     optional string backing_file_path = 10;
+}
+
+message MemorySource {
+    oneof kind {
+        SnapshotMemorySource snapshot = 1;
+    }
+}
+
+message SnapshotMemorySource {
+    SnapshotMemoryPopulation population = 1;
+}
+
+enum SnapshotMemoryPopulation {
+    SNAPSHOT_MEMORY_POPULATION_UNSPECIFIED = 0;
+    // Map the snapshot memory directly as mutable guest RAM.
+    SNAPSHOT_MEMORY_POPULATION_SHARED_IN_PLACE = 1;
+    // Map the snapshot memory copy-on-write, keeping guest writes private.
+    // The snapshot must not change while the VM runs. SaveVM is not supported.
+    SNAPSHOT_MEMORY_POPULATION_COPY_ON_WRITE = 2;
 }
 
 message ProcessorConfig {
@@ -315,7 +347,15 @@ message VirtioDevice {
         VirtioRtc      rtc       = 8;
         // File-backed virtio-pmem device.
         VirtioPmem     pmem      = 9;
+        // Controls the growth capacity of one guest NUMA node.
+        VirtioMem      mem       = 10;
     }
+}
+
+// Boot-time virtio-mem controller, attached through the PCIe topology.
+message VirtioMem {
+    // Guest NUMA node index. Its maximum must exceed its startup RAM.
+    uint32 node = 1;
 }
 
 // virtio-pmem device configuration.
@@ -388,8 +428,6 @@ message DiskBackend {
         MemoryDisk memory = 2;
         // A memory-backed writable overlay over a read-only lower disk.
         MemoryDiffDisk memory_diff = 3;
-        // A VHD or VHDX opened by the client (Windows only).
-        VirtualDisk virtual_disk = 4;
     }
 }
 
@@ -399,27 +437,19 @@ message MemoryDisk {
 }
 
 message MemoryDiffDisk {
-    // Read-only lower disk. Registered disk handles cannot be used here.
+    // Read-only lower disk
     DiskBackend lower = 1;
 }
 
-// A VHD or VHDX that the client opened with `OpenVirtualDisk` and attached for
-// raw access with `ATTACH_VIRTUAL_DISK_FLAG_NO_LOCAL_HOST` (plus
-// `ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY` for a read-only disk), so OpenVMM
-// accesses the image with the client's rights rather than its own.
-//
-// The client registers the handle using the resource-passing protocol (see
-// resource_passing.md). OpenVMM duplicates the registered handle while
-// processing the request; the name may be deregistered after the RPC succeeds.
-message VirtualDisk {
-    // Name of the registered virtual disk handle.
-    string handle_name = 1;
-}
-
-// A disk backed by a host file.
+// A disk backed by a host file, or by a disk resource that the client opened.
 message FileDisk {
-    // Path to the backing file.
-    string path = 1;
+    oneof source {
+        // Path to the backing file.
+        string path = 1;
+        // Name of a disk resource registered with the resource-passing
+        // protocol (see resource_passing.md).
+        string resource_name = 4;
+    }
     // Bypass the OS page cache (O_DIRECT).
     bool   direct = 2;
     // Create or truncate the backing file to this size in bytes before use.
@@ -655,6 +685,11 @@ message NodeMemoryConfig {
     bool hugepages             = 6;
     // Hugetlb page size in bytes (requires hugepages). Absent => default.
     optional uint64 hugepage_size_bytes = 7;
+    // How RestoreVM uses the snapshot's memory. Defaults to shared-in-place.
+    // Must not be set for CreateVM.
+    optional MemorySource source = 8;
+    // Total memory limit for this node in MiB, including memory_mb.
+    optional uint64 max_memory_mb = 9;
 }
 
 // An inter-node distance entry for the ACPI SLIT.
@@ -981,6 +1016,14 @@ message MemoryStats {
     uint64 assigned_memory = 4;
 }
 
+message NodeMemoryState {
+    uint32 node = 1;
+    uint64 startup_bytes = 2;
+    uint64 maximum_bytes = 3;
+    uint64 requested_bytes = 4;
+    uint64 plugged_bytes = 5;
+}
+
 message ProcessorStats {
     uint64 total_runtime_ns = 1;
 }
@@ -1006,6 +1049,9 @@ message PropertiesVMResponse {
     VmState state = 3;
     // Set when state is Halted.
     optional string halt_reason = 4;
+    // Included when Memory is requested. Not host commitment/RSS or guest-OS
+    // onlined-memory measurements. Each node is sampled separately.
+    repeated NodeMemoryState memory = 5;
 }
 
 message CapabilitiesVMResponse {
@@ -1182,6 +1228,9 @@ message VirtioFs {
     string mount_options = 3;
     // Host-specific virtio-fs options. Omit on non-Windows hosts.
     WindowsOptions windows_options = 4;
+    // Number of request queues, each served by its own worker thread.
+    // Absent => device default.
+    optional uint32 num_queues = 5;
 
     message WindowsOptions {
         // Name of an access token registered with the resource-passing
