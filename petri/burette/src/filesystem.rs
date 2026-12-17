@@ -251,6 +251,28 @@ impl OwnedProcess {
         Ok(Self(command.spawn()?))
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn wait_with_timeout(
+        &mut self,
+        start: Instant,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<(std::process::ExitStatus, Duration)>> {
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                let elapsed = start.elapsed();
+                self.stop()
+                    .context("failed to clean benchmark command tree")?;
+                return Ok(Some((status, elapsed)));
+            }
+            if start.elapsed() >= timeout {
+                self.stop()
+                    .context("failed to terminate timed-out benchmark")?;
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn stop(&mut self) -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -491,26 +513,16 @@ fn execute_with_codes(
         Ok(elapsed)
     }
     #[cfg(not(target_os = "linux"))]
-    loop {
-        if let Some(status) = child.0.try_wait()? {
-            let elapsed = start.elapsed();
-            child
-                .stop()
-                .context("failed to clean benchmark command tree")?;
-            anyhow::ensure!(
-                status.success() || status.code().is_some_and(|code| accepted.contains(&code)),
-                "command {command:?} exited {status}: {}",
-                fs_err::read_to_string(stderr)?
-            );
-            return Ok(elapsed);
-        }
-        if start.elapsed() >= timeout {
-            child
-                .stop()
-                .context("failed to terminate timed-out benchmark")?;
-            anyhow::bail!("command {command:?} timed out after {timeout:?}");
-        }
-        std::thread::sleep(Duration::from_millis(1));
+    {
+        let (status, elapsed) = child
+            .wait_with_timeout(start, timeout)?
+            .with_context(|| format!("command {command:?} timed out after {timeout:?}"))?;
+        anyhow::ensure!(
+            status.success() || status.code().is_some_and(|code| accepted.contains(&code)),
+            "command {command:?} exited {status}: {}",
+            fs_err::read_to_string(stderr)?
+        );
+        Ok(elapsed)
     }
 }
 
@@ -1211,14 +1223,34 @@ Start-Sleep -Seconds 60
                 .env("FSBENCH_TEST_READY", &ready)
                 .env("FSBENCH_TEST_EXIT", if parent_exits { "1" } else { "0" })
                 .env_remove("FSBENCH_TEST_CHILD");
-            let result = execute(
-                &mut command,
-                Duration::from_secs(5),
-                &tmp.path().join("out"),
-                &tmp.path().join("err"),
-            );
-            assert!(ready.is_file(), "{result:?}");
-            assert_eq!(result.is_ok(), parent_exits, "{result:?}");
+            let mut child = OwnedProcess::spawn(&mut command).unwrap();
+            // PowerShell startup is not part of the timeout under test.
+            let setup = Instant::now();
+            while !ready.is_file() {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    assert!(ready.is_file(), "parent exited before readiness: {status}");
+                    break;
+                }
+                assert!(
+                    setup.elapsed() < Duration::from_secs(30),
+                    "child did not acquire the file lock"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if parent_exits {
+                let (status, _) = child
+                    .wait_with_timeout(Instant::now(), Duration::from_secs(5))
+                    .unwrap()
+                    .expect("parent did not exit");
+                assert!(status.success(), "{status}");
+            } else {
+                assert!(
+                    child
+                        .wait_with_timeout(Instant::now(), Duration::from_millis(30))
+                        .unwrap()
+                        .is_none()
+                );
+            }
             // An orphaned helper would still hold this file with no sharing.
             fs_err::OpenOptions::new()
                 .read(true)
