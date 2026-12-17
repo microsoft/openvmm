@@ -287,13 +287,18 @@ mod tests {
         let nested = sub.subblock(0x10, 0x20);
         assert_eq!(nested.base(), block.base().wrapping_add(0x1810));
         assert_eq!(nested.pfns(), &[20]);
+        // Fill the view and one guard byte on each side, then check that only
+        // the view is cleared.
+        block.write_at(0x180f, &[0xff; 0x22]);
         nested.write_zeros(0, 0x20);
-        assert!(
-            block.as_slice()[0x1810..0x1830]
-                .iter()
-                .all(|b| b.load(Ordering::Relaxed) == 0)
-        );
-        assert_eq!(block.as_slice()[0x1830].load(Ordering::Relaxed), 0);
+        let bytes: Vec<u8> = block.as_slice()[0x180f..0x1831]
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .collect();
+        let mut expected = [0; 0x22];
+        expected[0] = 0xff;
+        expected[0x21] = 0xff;
+        assert_eq!(bytes, expected);
         assert_eq!(block.as_slice()[0x1800].load(Ordering::Relaxed), 1);
 
         // Empty views at the end are allowed.
