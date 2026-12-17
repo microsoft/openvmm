@@ -280,9 +280,9 @@ impl CachedRange {
             #[cfg(feature = "write-observation")]
             write_observation: self.backing.as_ref().and_then(|backing| {
                 self.memory.inner.regions[backing.region]
-                    .write_tracker
+                    .write_notifier
                     .as_ref()
-                    .map(|tracker| (tracker.scoped(scope), backing.offset))
+                    .map(|notifier| (notifier, backing.offset))
             }),
             _scope: PhantomData,
         }
@@ -361,19 +361,19 @@ pub struct CachedAccess<'a> {
     read_mapping: Option<NonNull<u8>>,
     write_mapping: Option<NonNull<u8>>,
     #[cfg(feature = "write-observation")]
-    write_observation: Option<(crate::write_tracker::ScopedWriteTracker<'a>, u64)>,
+    write_observation: Option<(&'a crate::WriteNotifier, u64)>,
     _scope: PhantomData<&'a AccessScope>,
 }
 
 impl CachedAccess<'_> {
     #[cfg(feature = "write-observation")]
     #[inline]
-    fn write_attempt(&self, offset: usize, len: usize) -> crate::write_tracker::WriteAttempt<'_> {
+    fn write_attempt(&self, offset: usize, len: usize) -> crate::write_notifier::WriteAttempt<'_> {
         match self.write_observation.filter(|_| len != 0) {
             // MemoryRegion checked that the tracker can translate the whole
             // backing. range() confined this write to the cached part of it.
-            Some((tracker, base)) => tracker.begin_write(base + offset as u64, len),
-            None => crate::write_tracker::WriteAttempt::unobserved(),
+            Some((notifier, base)) => notifier.begin_write(base + offset as u64, len),
+            None => crate::write_notifier::WriteAttempt::unobserved(),
         }
     }
 
@@ -516,7 +516,7 @@ mod tests {
         checks: AtomicUsize,
         invalidation: Arc<CacheInvalidation>,
         #[cfg(feature = "write-observation")]
-        write_tracker: Option<crate::WriteTracker>,
+        write_notifier: Option<crate::WriteNotifier>,
     }
 
     impl MovingMemory {
@@ -533,7 +533,7 @@ mod tests {
                 checks: AtomicUsize::new(0),
                 invalidation: Arc::new(CacheInvalidation::default()),
                 #[cfg(feature = "write-observation")]
-                write_tracker: None,
+                write_notifier: None,
             })
         }
 
@@ -548,8 +548,8 @@ mod tests {
     // translation changes invalidate all aliases before returning.
     unsafe impl GuestMemoryAccess for MovingMemory {
         #[cfg(feature = "write-observation")]
-        fn write_tracker(&self) -> Option<crate::WriteTracker> {
-            self.write_tracker.clone()
+        fn write_notifier(&self) -> Option<crate::WriteNotifier> {
+            self.write_notifier.clone()
         }
         fn mapping(&self) -> Option<NonNull<u8>> {
             None
@@ -603,35 +603,39 @@ mod tests {
             memory: backing.memories[0].clone(),
             writes: Default::default(),
         });
-        let tracker = crate::WriteTracker::new(observer.clone());
-        let _registration = tracker
-            .register(0..16, |registration| registration)
-            .unwrap();
-        Arc::get_mut(&mut backing).unwrap().write_tracker = Some(tracker);
+        let notifier = crate::WriteNotifier::new(0..crate::PAGE_SIZE64, observer.clone()).unwrap();
+        Arc::get_mut(&mut backing).unwrap().write_notifier = Some(notifier.clone());
         // MovingMemory has no ordinary mapping or write fallback.
         let memory = GuestMemory::new("observed-dynamic-cache", backing);
         let mut cache = memory.cache_range(0, 16);
         let faulting = sparse_mmap::SparseMapping::new(crate::PAGE_SIZE).unwrap();
         with_access(|scope| {
             let mut access = cache.access(scope);
+            notifier.arm(0..16).unwrap();
             access.write_plain(4, &42u32).unwrap();
+            notifier.arm(0..16).unwrap();
             access.write_at(8, &[7, 8]).unwrap();
             access.write_at(0, &[]).unwrap();
             assert_eq!(access.read_plain::<u32>(4).unwrap(), 42);
             // Exercise admitted-pointer faults without changing real backing.
             access.write_mapping = NonNull::new(faulting.as_ptr().cast());
+            notifier.arm(0..16).unwrap();
             assert!(access.write_plain(12, &99u32).is_err());
+            notifier.arm(0..16).unwrap();
             assert!(access.write_at(12, &[9; 2]).is_err());
         });
-        assert_eq!(
-            *observer.writes.lock(),
-            [
-                (4..8, 42u32.to_ne_bytes().to_vec()),
-                (8..10, vec![7, 8]),
-                (12..16, vec![0; 4]),
-                (12..14, vec![0; 2]),
-            ]
+        let writes = observer.writes.lock();
+        assert_eq!(writes.len(), 4);
+        assert!(
+            writes
+                .iter()
+                .all(|(range, _)| *range == (0..crate::PAGE_SIZE64))
         );
+        assert_eq!(&writes[0].1[4..8], &42u32.to_ne_bytes());
+        assert_eq!(&writes[0].1[8..10], &[0, 0]);
+        assert_eq!(&writes[1].1[8..10], &[7, 8]);
+        assert_eq!(writes[1].1, writes[2].1);
+        assert_eq!(writes[1].1, writes[3].1);
     }
 
     #[test]

@@ -8,13 +8,12 @@ rust-version.workspace = true
 
 [features]
 bitmap = []
-write-observation = ["dep:parking_lot"]
+write-observation = []
 
 [dependencies]
 guestmem_core.workspace = true
 inspect.workspace = true
 pal_event.workspace = true
-parking_lot = { workspace = true, optional = true }
 sparse_mmap.workspace = true
 minircu.workspace = true
 trycopy.workspace = true

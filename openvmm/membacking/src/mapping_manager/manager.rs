@@ -17,7 +17,7 @@ use crate::MemoryObservationError;
 use crate::RamError;
 use crate::RemoteProcess;
 use crate::region_manager::MappingType;
-use crate::write_observation::WriteObservation;
+use crate::write_observation::WriteObserverConfig;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::join_all;
@@ -79,7 +79,7 @@ impl MappingManager {
         max_addr: u64,
         minimum_va_alignment: Option<usize>,
         config: MappingManagerConfig,
-        observation: WriteObservation,
+        observation: WriteObserverConfig,
     ) -> Result<(Self, Arc<VaMapper>), VaMapperError> {
         if observation.is_observed() && config.supports_memory_fault_resolution {
             return Err(MemoryObservationError::FaultResolution.into());
@@ -204,7 +204,7 @@ impl MappingManagerClient {
                     supports_locking: self.supports_locking,
                     supports_reclaim: self.supports_reclaim,
                 },
-                WriteObservation::default(),
+                WriteObserverConfig::default(),
             )
             .await?,
         ))
@@ -263,7 +263,7 @@ impl MappingManagerClient {
     /// in other processes (device/DMA workers) this creates a fresh secondary
     /// mapper.
     pub async fn new_mapper(&self, eager: bool) -> Result<Arc<VaMapper>, VaMapperError> {
-        self.get_or_create_mapper(eager, MapperRole::Secondary, WriteObservation::default())
+        self.get_or_create_mapper(eager, MapperRole::Secondary, WriteObserverConfig::default())
             .await
     }
 
@@ -289,7 +289,7 @@ impl MappingManagerClient {
         &self,
         eager: bool,
         role: MapperRole,
-        observation: WriteObservation,
+        observation: WriteObserverConfig,
     ) -> Result<Arc<VaMapper>, VaMapperError> {
         let mapper = MAPPER_CACHE
             .get_or_insert_with(&self.id, async {
@@ -360,7 +360,7 @@ impl MappingManagerClient {
                     supports_locking: self.supports_locking,
                     supports_reclaim: self.supports_reclaim,
                 },
-                WriteObservation::default(),
+                WriteObserverConfig::default(),
             )
             .await?,
         ))
@@ -1249,47 +1249,8 @@ mod tests {
     #[cfg(feature = "write-observation")]
     mod observation {
         use super::*;
-        use guestmem::WriteTracker;
         use test_with_tracing::test;
 
-        #[pal_async::async_test]
-        async fn test_observed_mapper_rejects_translated_reservation_overflow() {
-            struct Observer;
-            impl guestmem::WriteObserver for Observer {
-                fn notify_write(&self, _: std::ops::Range<u64>) {}
-            }
-            let page = sparse_mmap::SparseMapping::page_size() as u64;
-            for (len, offset) in [(page, u64::MAX - page + 1), (2 * page, u64::MAX - page)] {
-                let tracker = WriteTracker::new(Arc::new(Observer))
-                    .with_offset(offset)
-                    .unwrap();
-                let req_send = mesh::mpsc_channel().0;
-                let fault_send = mesh::mpsc_channel().0;
-                let result = VaMapper::new(
-                    req_send,
-                    fault_send,
-                    len,
-                    None,
-                    None,
-                    VaMapperConfig {
-                        eager: true,
-                        role: MapperRole::Primary {
-                            supports_memory_fault_resolution: false,
-                        },
-                        supports_locking: false,
-                        supports_reclaim: false,
-                    },
-                    WriteObservation::new(Some(tracker)),
-                )
-                .await;
-                assert!(matches!(
-                    result,
-                    Err(VaMapperError::WriteObservation(
-                        MemoryObservationError::AddressOverflow
-                    ))
-                ));
-            }
-        }
         #[pal_async::async_test]
         async fn test_observed_mapper_client_stays_local_after_serialization(spawn: impl Spawn) {
             struct Observer;
@@ -1306,7 +1267,7 @@ mod tests {
                     supports_locking: true,
                     supports_reclaim: false,
                 },
-                WriteObservation::new(Some(WriteTracker::new(Arc::new(Observer)))),
+                WriteObserverConfig::new(Some(Arc::new(Observer))),
             )
             .await
             .unwrap();
@@ -1319,7 +1280,7 @@ mod tests {
                 let cached = client.new_mapper(eager).await.unwrap();
                 assert!(Arc::ptr_eq(&cached, &primary));
                 assert!(cached.is_eager());
-                assert!(cached.write_tracker().is_some());
+                assert!(cached.write_notifier().is_some());
                 assert!(cached.sharing().is_none());
             }
 
@@ -1354,12 +1315,7 @@ mod tests {
                 }
             }
             let page = sparse_mmap::SparseMapping::page_size() as u64;
-            let offset = u64::MAX - page;
             let observer = Arc::new(Observer::default());
-            let tracker = WriteTracker::new(observer.clone());
-            let _registration = tracker
-                .register(offset..u64::MAX, |registration| registration)
-                .unwrap();
             let (manager, primary) = MappingManager::new(
                 &spawn,
                 page,
@@ -1369,10 +1325,11 @@ mod tests {
                     supports_locking: false,
                     supports_reclaim: false,
                 },
-                WriteObservation::new(Some(tracker.with_offset(offset).unwrap())),
+                WriteObserverConfig::new(Some(observer.clone())),
             )
             .await
             .unwrap();
+            primary.write_notifier().unwrap().arm(0..page).unwrap();
             let mappable: Mappable =
                 sparse_mmap::alloc_shared_memory(page as usize, "observed-test")
                     .unwrap()
@@ -1405,12 +1362,13 @@ mod tests {
                 assert!(observer.0.lock().is_empty());
             }
             manager.client().add_mapping(params).await.unwrap();
-            assert_eq!(*observer.0.lock(), [offset..u64::MAX]);
+            assert_eq!(*observer.0.lock(), [0..page]);
             observer.0.lock().clear();
             let memory = GuestMemory::new("observed-test", primary);
+            memory.arm_write_notifications(page - 1..page).unwrap();
             memory.write_plain(page - 1, &42u8).unwrap();
             assert_eq!(memory.read_plain::<u8>(page - 1).unwrap(), 42);
-            assert_eq!(*observer.0.lock(), [u64::MAX - 1..u64::MAX]);
+            assert_eq!(*observer.0.lock(), [page - 4096..page]);
         }
 
         #[pal_async::async_test]
@@ -1425,10 +1383,6 @@ mod tests {
             let page = sparse_mmap::SparseMapping::page_size() as u64;
             let range = MemoryRange::new(page..2 * page);
             let observer = Arc::new(Observer::default());
-            let tracker = WriteTracker::new(observer.clone());
-            let _registration = tracker
-                .register(std::ops::Range::from(range), |registration| registration)
-                .unwrap();
             let (manager, primary) = MappingManager::new(
                 &spawn,
                 range.end(),
@@ -1438,12 +1392,13 @@ mod tests {
                     supports_locking: true,
                     supports_reclaim: false,
                 },
-                WriteObservation::new(Some(tracker)),
+                WriteObserverConfig::new(Some(observer.clone())),
             )
             .await
             .unwrap();
             let memory = GuestMemory::new("observed-test", primary);
             for value in [11, 22] {
+                memory.arm_write_notifications(range.into()).unwrap();
                 let mappable =
                     sparse_mmap::alloc_shared_memory(page as usize, "observed-test").unwrap();
                 manager
@@ -1468,6 +1423,7 @@ mod tests {
                 assert_eq!(initial, [0], "replacement backing must not reuse old bytes");
                 memory.write_at(page, &[value]).unwrap();
                 observer.0.lock().clear();
+                memory.arm_write_notifications(range.into()).unwrap();
                 manager.client().remove_mappings(range).await;
                 assert_eq!(*observer.0.lock(), [std::ops::Range::from(range)]);
                 observer.0.lock().clear();
@@ -1605,7 +1561,7 @@ mod tests {
                     supports_locking: true,
                     supports_reclaim: false,
                 },
-                WriteObservation::default(),
+                WriteObserverConfig::default(),
             )
         };
         let _first = new_lazy_mapper().await.unwrap();
@@ -2186,7 +2142,7 @@ mod tests {
                 supports_locking: true,
                 supports_reclaim: false,
             },
-            WriteObservation::default(),
+            WriteObserverConfig::default(),
         );
         let (mapper, _) = futures::join!(mapper_future, async {
             let msg = req_recv.recv().await.unwrap();
@@ -2232,7 +2188,7 @@ mod tests {
                 supports_locking: true,
                 supports_reclaim: false,
             },
-            WriteObservation::default(),
+            WriteObserverConfig::default(),
         );
         let (mapper, mapper_req_send) = futures::join!(mapper_future, async {
             let msg = req_recv.recv().await.unwrap();
@@ -2879,7 +2835,7 @@ mod tests {
                     supports_locking: true,
                     supports_reclaim: false,
                 },
-                WriteObservation::default(),
+                WriteObserverConfig::default(),
             ));
             done_send.send(result.is_err()).unwrap();
         });

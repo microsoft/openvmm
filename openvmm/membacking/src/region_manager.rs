@@ -1483,9 +1483,7 @@ mod tests {
                 supports_locking: true,
                 supports_reclaim: false,
             },
-            crate::write_observation::WriteObservation::new(Some(guestmem::WriteTracker::new(
-                Arc::new(Observer),
-            ))),
+            crate::write_observation::WriteObserverConfig::new(Some(Arc::new(Observer))),
         )
         .await
         .unwrap();

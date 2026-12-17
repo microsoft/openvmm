@@ -126,9 +126,10 @@ pub enum MemoryObservationError {
     /// Fault-driven host access is not supported.
     #[error("write observation does not support fault-driven host access")]
     HostAccess,
-    /// The mapper reservation exceeds the observer's translated address space.
-    #[error("write observer address space does not cover the mapper reservation")]
-    AddressOverflow,
+    /// The fixed notification bitmap could not be created.
+    #[cfg(feature = "write-observation")]
+    #[error("creating write notification bitmap")]
+    Bitmap(#[source] guestmem::WriteNotifierError),
     /// The callback cannot be serialized or installed in a secondary mapper.
     #[error("write observation requires the original cached local mapper")]
     SecondaryMapper,

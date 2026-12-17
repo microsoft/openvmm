@@ -471,10 +471,9 @@ mod tests {
         let range = MemoryRange::new(BASE..BASE + BLOCK);
         for private in [false, true] {
             let observer = Arc::new(Observer::default());
-            let tracker = guestmem::WriteTracker::new(observer.clone());
             let manager = GuestMemoryBuilder::new()
                 .ram_reclaim(BLOCK, vec![range])
-                .write_tracker(Some(tracker.clone()))
+                .write_observer(Some(observer.clone()))
                 .add_backing(
                     RamBackingRequest::new(vec![MemoryRange::new(0..range.end())])
                         .private_memory(private),
@@ -485,13 +484,11 @@ mod tests {
             *observer.mapper.lock() = Some(Arc::downgrade(&manager.va_mapper));
             let memory = manager.client().guest_memory().await.unwrap();
             let control = manager.dynamic_ram().unwrap();
-            let _registration = tracker
-                .register(BASE..range.end(), |registration| registration)
-                .unwrap();
             for value in [123u64, 456] {
                 control.plug(BASE, BLOCK).await.unwrap();
                 memory.write_plain(BASE, &value).unwrap();
                 observer.events.lock().clear();
+                memory.arm_write_notifications(BASE..range.end()).unwrap();
                 control.unplug(BASE, BLOCK).await.unwrap();
                 assert_eq!(*observer.events.lock(), [(BASE..range.end(), 0)]);
                 assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 0);
