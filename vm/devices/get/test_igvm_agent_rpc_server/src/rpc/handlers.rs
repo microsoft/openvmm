@@ -15,7 +15,6 @@ use windows_sys::Win32::Foundation::E_OUTOFMEMORY;
 use windows_sys::Win32::Foundation::E_POINTER;
 use windows_sys::Win32::Foundation::S_OK;
 use windows_sys::Win32::System::Rpc::RPC_S_SERVER_UNAVAILABLE;
-use windows_sys::Win32::System::Rpc::RPC_STATUS;
 use windows_sys::Win32::System::Rpc::RpcRaiseException;
 use windows_sys::core::HRESULT;
 
