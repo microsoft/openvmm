@@ -1825,6 +1825,7 @@ async fn test_ttrpc_interface(
                         err.message
                     );
                     assert!(!cow_save_path.exists());
+                    let mut materialized_snapshot_id = None;
                     if petri_artifacts_common::tags::MachineArch::host()
                         == petri_artifacts_common::tags::MachineArch::X86_64
                     {
@@ -1848,12 +1849,75 @@ async fn test_ttrpc_interface(
                             !shell.output.contains("Linux version"),
                             "the CoW clone rebooted"
                         );
+
+                        let materialized = client
+                            .call()
+                            .start(
+                                vmservice::Vm::SaveVm,
+                                vmservice::SaveVmRequest {
+                                    destination_dir: cow_save_path.to_string_lossy().into_owned(),
+                                    memory_mode: vmservice::SaveMemoryMode::Materialize as i32,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        materialized_snapshot_id = Some(materialized.snapshot_id);
+                        client
+                            .call()
+                            .start(vmservice::Vm::ResumeVm, ())
+                            .await
+                            .unwrap_err();
                     }
                     client
                         .call()
                         .start(vmservice::Vm::TeardownVm, ())
                         .await
                         .unwrap();
+
+                    if let Some(materialized_snapshot_id) = materialized_snapshot_id {
+                        let restored = client
+                            .call()
+                            .start(
+                                vmservice::Vm::RestoreVm,
+                                vmservice::RestoreVmRequest {
+                                    source_dir: cow_save_path.to_string_lossy().into_owned(),
+                                    config: restore_config.clone(),
+                                    expected_snapshot_id: Some(materialized_snapshot_id.clone()),
+                                    resume: false,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(restored.snapshot_id, materialized_snapshot_id);
+
+                        let mut shell = SerialShell::new(
+                            &driver,
+                            PolledSocket::new(&driver, UnixStream::connect(&com1_path)?)?,
+                            params
+                                .log_source
+                                .log_file(&format!("linux-cow-materialized-{clone}"))?,
+                        );
+                        client
+                            .call()
+                            .start(vmservice::Vm::ResumeVm, ())
+                            .await
+                            .unwrap();
+                        shell
+                            .run(
+                                "test \"$COW_MARKER\" = clone && echo COW-SAVED-$((40+8))",
+                                "COW-SAVED-48",
+                            )
+                            .await?;
+                        assert!(
+                            !shell.output.contains("Linux version"),
+                            "the materialized CoW snapshot rebooted"
+                        );
+                        client
+                            .call()
+                            .start(vmservice::Vm::TeardownVm, ())
+                            .await
+                            .unwrap();
+                    }
                 }
 
                 let restore_result = client

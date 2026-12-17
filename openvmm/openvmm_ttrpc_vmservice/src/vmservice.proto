@@ -245,7 +245,8 @@ enum SnapshotMemoryPopulation {
     // Map the snapshot memory directly as mutable guest RAM.
     SNAPSHOT_MEMORY_POPULATION_SHARED_IN_PLACE = 1;
     // Map the snapshot memory copy-on-write, keeping guest writes private.
-    // The snapshot must not change while the VM runs. SaveVM is not supported.
+    // The snapshot must not change while the VM runs. LINK SaveVM is not
+    // supported; MATERIALIZE can capture the VM's current private memory.
     SNAPSHOT_MEMORY_POPULATION_COPY_ON_WRITE = 2;
 }
 

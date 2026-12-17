@@ -48,14 +48,21 @@ before their implementation is connected end to end.
 ## Snapshots (SaveVM and RestoreVM)
 
 `SaveVM` is a compound operation that pauses the VM and writes `manifest.bin`,
-`state.bin`, and `memory.bin` to the requested directory. The VM must use the
-`MemoryConfig.backing_file_path` setting. The currently supported
-implementation hard-links that backing file into the snapshot, so after a
-successful save the VM can't be resumed and should be torn down. Each save
+`state.bin`, and `memory.bin` to the requested directory. Its `memory_mode`
+selects how `memory.bin` is produced:
+
+* `SAVE_MEMORY_MODE_UNSPECIFIED` or `SAVE_MEMORY_MODE_LINK` hard-links the
+  configured `MemoryConfig.backing_file_path` into the snapshot.
+* `SAVE_MEMORY_MODE_MATERIALIZE` streams the VM's logical guest RAM into a new,
+  independent `memory.bin`. This mode does not require a backing-file path and
+  can therefore capture private writes from a copy-on-write restored VM.
+
+MATERIALIZE currently requires exactly one memory-bearing NUMA node, matching
+the snapshot restore topology supported by the service. After a successful
+save, the VM remains paused and should be torn down in either mode. Each save
 generates a unique snapshot ID (a GUID string) that is stored in
-`manifest.bin` and returned in `SaveVMResponse.snapshot_id`.
-Cancelling `SaveVM` only stops the caller from waiting; the save may still
-complete.
+`manifest.bin` and returned in `SaveVMResponse.snapshot_id`. Cancelling
+`SaveVM` only stops the caller from waiting; the save may still complete.
 
 `RestoreVM` creates a VM from a snapshot directory and a compatible
 `VMConfig`. Device configuration is not stored in the snapshot and must be
@@ -72,7 +79,8 @@ hugepages:
 * `SNAPSHOT_MEMORY_POPULATION_COPY_ON_WRITE`: `memory.bin` is mapped
   copy-on-write, so guest writes stay private and the snapshot can be
   restored any number of times. `memory.bin` must not change while the VM
-  runs, and the VM can't be saved with `SaveVM`.
+  runs. LINK SaveVM is unavailable because the restored VM has no writable
+  backing file; use MATERIALIZE to capture its current private memory.
 
 Omitting `source` keeps shared-in-place behavior, including for existing
 `memory_config` callers. `source` must not be set for `CreateVM`. Node IDs

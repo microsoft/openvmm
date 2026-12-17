@@ -409,6 +409,7 @@ impl Worker for TtrpcWorker {
                 wait_vm_response: None,
                 lifecycle: VmLifecycle::Uninitialized,
                 snapshot_saved: false,
+                memory_node_count: 0,
                 memory_backing_file: None,
                 rpc_tasks: FuturesUnordered::new(),
                 transport: self.transport,
@@ -897,6 +898,7 @@ struct VmService {
     wait_vm_response: Option<(mesh::CancelContext, mesh::OneshotSender<Result<(), Status>>)>,
     lifecycle: VmLifecycle,
     snapshot_saved: bool,
+    memory_node_count: usize,
     /// The current VM's guest memory backing file, if any. LINK SaveVM
     /// requests require one.
     memory_backing_file: Option<PathBuf>,
@@ -1465,6 +1467,7 @@ impl VmService {
             .unwrap_or(1);
         let arch = parse_arch_topology_overrides(req_config.processor_config.as_ref())?;
 
+        let memory_node_count = numa.nodes.iter().filter(|node| node.mem.is_some()).count();
         let mut config = Config {
             // TODO: devices, other stuff
             load_mode,
@@ -1716,6 +1719,7 @@ impl VmService {
             igvm_path,
             memory_backing_file: active_memory_backing_file.clone(),
             memory,
+            memory_node_count,
             processors,
             log_file: None,
             crash_dump_path: req_config.crash_dump_path.map(Into::into),
@@ -1740,6 +1744,7 @@ impl VmService {
             iommufds: Arc::new(iommufds),
         }));
         self.snapshot_saved = false;
+        self.memory_node_count = memory_node_count;
         self.memory_backing_file = active_memory_backing_file;
         self.lifecycle = VmLifecycle::Paused;
         Ok(snapshot_id)
@@ -1761,6 +1766,7 @@ impl VmService {
         self.vm_controller_events.take();
         self.lifecycle = VmLifecycle::Uninitialized;
         self.snapshot_saved = false;
+        self.memory_node_count = 0;
         self.memory_backing_file = None;
         if let Some((_, response)) = self.wait_vm_response.take() {
             response.send(Err(grpc_error(anyhow!("VM torn down"))));
@@ -2025,6 +2031,11 @@ impl VmService {
         {
             return Err(anyhow!(Code::FailedPrecondition)
                 .context("LINK SaveVM requires MemoryConfig.backing_file_path"));
+        }
+        if memory_mode == vmservice::SaveMemoryMode::Materialize && self.memory_node_count != 1 {
+            return Err(anyhow!(Code::FailedPrecondition).context(
+                "MATERIALIZE SaveVM currently requires exactly one memory-bearing NUMA node",
+            ));
         }
         // Check the destination before the controller pauses the VM, so a
         // rejected destination leaves the VM untouched.
@@ -4481,6 +4492,7 @@ mod tests {
             wait_vm_response: None,
             lifecycle: VmLifecycle::Running,
             snapshot_saved: false,
+            memory_node_count: 1,
             memory_backing_file: None,
             rpc_tasks: FuturesUnordered::new(),
             transport: ResolvedTransport::Auto,
@@ -4540,6 +4552,33 @@ mod tests {
                 assert!(futures::poll!(run).is_pending());
             }
             assert!(service.rpc_tasks.is_empty());
+        });
+    }
+
+    #[test]
+    fn materialize_save_rejects_multiple_memory_nodes_before_pausing() {
+        DefaultPool::run_with(async |driver| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut service = service(driver, None);
+            let (controller_send, mut controller_recv) = mesh::channel();
+            service.vm_controller = Some(controller_send);
+            service.memory_node_count = 2;
+
+            let error = service
+                .save_vm(vmservice::SaveVmRequest {
+                    destination_dir: dir.path().join("snapshot").to_string_lossy().into_owned(),
+                    memory_mode: vmservice::SaveMemoryMode::Materialize as i32,
+                })
+                .now_or_never()
+                .expect("unsupported topology should fail before the controller RPC")
+                .unwrap_err();
+
+            let status = grpc_error(error);
+            assert_eq!(status.code, Code::FailedPrecondition as i32);
+            assert!(status.message.contains("one memory-bearing NUMA node"));
+            assert!(matches!(service.lifecycle, VmLifecycle::Running));
+            assert!(!service.snapshot_saved);
+            assert!(futures::poll!(controller_recv.next()).is_pending());
         });
     }
 
@@ -5761,6 +5800,7 @@ mod tests {
                     wait_vm_response: None,
                     lifecycle: VmLifecycle::Running,
                     snapshot_saved: false,
+                    memory_node_count: 1,
                     memory_backing_file: None,
                     rpc_tasks: std::iter::once(driver.spawn("pending-rpc", std::future::pending()))
                         .collect(),

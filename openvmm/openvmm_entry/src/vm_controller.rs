@@ -151,6 +151,7 @@ pub struct VmController {
     pub(crate) igvm_path: Option<PathBuf>,
     pub(crate) memory_backing_file: Option<PathBuf>,
     pub(crate) memory: u64,
+    pub(crate) memory_node_count: usize,
     pub(crate) processors: u32,
     pub(crate) log_file: Option<PathBuf>,
     pub(crate) crash_dump_path: Option<PathBuf>,
@@ -503,6 +504,26 @@ impl VmController {
         // with the VM paused.
         openvmm_helpers::snapshot::check_snapshot_destination(dir)?;
 
+        match params.memory_mode {
+            SaveSnapshotMemoryMode::Link => {
+                self.memory_backing_file
+                    .as_deref()
+                    .context("save-snapshot requires --memory-backing-file")?;
+            }
+            SaveSnapshotMemoryMode::Materialize => {
+                anyhow::ensure!(
+                    self.memory_node_count == 1,
+                    "MATERIALIZE SaveVM currently requires exactly one memory-bearing NUMA node"
+                );
+            }
+        }
+
+        // Pause the VM.
+        self.vm_rpc
+            .call(VmRpc::Pause, ())
+            .await
+            .context("failed to pause VM")?;
+
         let prepared_memory = match params.memory_mode {
             SaveSnapshotMemoryMode::Link => PreparedMemory::Link(
                 self.memory_backing_file
@@ -526,12 +547,6 @@ impl VmController {
                 )
             }
         };
-
-        // Pause the VM.
-        self.vm_rpc
-            .call(VmRpc::Pause, ())
-            .await
-            .context("failed to pause VM")?;
 
         // Get device state via existing VmRpc::Save.
         let saved_state_msg = self
