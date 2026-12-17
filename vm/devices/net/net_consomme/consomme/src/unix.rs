@@ -10,10 +10,6 @@
 //!     once per connection
 //!   - macOS: `sendmsg_x()` private API.
 
-// UNSAFETY: getifaddrs/freeifaddrs; setsockopt for UDP_SEGMENT (Linux);
-// sendmsg_x (private Apple API) with a manually built msghdr_x array.
-#![expect(unsafe_code)]
-
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
 use std::net::UdpSocket;
@@ -26,15 +22,18 @@ use std::os::unix::io::AsRawFd;
 /// is cleared and normal (non-GSO) sends resume.
 #[cfg(target_os = "linux")]
 pub fn set_udp_gso_size(socket: &UdpSocket, size: u16) -> std::io::Result<()> {
-    // SAFETY: setsockopt with a valid u16 optval per Linux udp(7) documentation
-    // for UDP_SEGMENT.
+    // The kernel rejects UDP-level socket options shorter than an int.
+    let size = libc::c_int::from(size);
+    // SAFETY: `socket` owns an open fd for the duration of the call, and
+    // `size` is an initialized `c_int` whose size is passed as the option
+    // length, which is what the kernel reads for UDP_SEGMENT.
     let ret = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
             libc::IPPROTO_UDP,
             libc::UDP_SEGMENT,
             std::ptr::from_ref(&size).cast::<libc::c_void>(),
-            size_of::<u16>() as libc::socklen_t,
+            size_of::<libc::c_int>() as libc::socklen_t,
         )
     };
     if ret != 0 {
@@ -242,4 +241,35 @@ pub fn host_has_ipv6_address() -> Result<bool, std::io::Error> {
     unsafe { libc::freeifaddrs(addrs) };
 
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_gso_segments_and_clears() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dst = receiver.local_addr().unwrap();
+        let data: Vec<u8> = (0..250).map(|i| i as u8).collect();
+        let mut buf = [0; 512];
+
+        set_udp_gso_size(&sender, 100).unwrap();
+        assert_eq!(send_to(&sender, &data, &dst, Some(100)).unwrap(), 250);
+        for expected in data.chunks(100) {
+            let n = receiver.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], expected);
+        }
+
+        set_udp_gso_size(&sender, 0).unwrap();
+        assert_eq!(send_to(&sender, &data, &dst, None).unwrap(), 250);
+        let n = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &data[..]);
+    }
 }
