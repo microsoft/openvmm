@@ -876,6 +876,7 @@ async fn packed_transport_restore_completes_tx_before_start_and_preserves_rx(
     assert_eq!(saved.interrupt_status, 0);
     assert!(!target.is_high(0));
     // A second save/restore before start must retain the deferred notification.
+    transport.reset().await;
     transport.restore(saved).await.unwrap();
     transport.start();
     assert!(target.is_high(0));
@@ -1079,6 +1080,7 @@ async fn pci_restore_tx_notification_survives_resave_and_vector_mask(driver: Def
         assert_eq!(read_pba(&mut transport), 0);
         // Exercise the serialized state, not just an in-memory field copy.
         let resaved = SavedStateBlob::new(transport.save().await.unwrap());
+        transport.reset().await;
         transport.restore(resaved.parse().unwrap()).await.unwrap();
         assert!(interrupts.get_next_interrupt().is_none());
         assert_eq!(read_pba(&mut transport), 0);
