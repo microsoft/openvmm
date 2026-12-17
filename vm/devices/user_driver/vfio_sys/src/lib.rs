@@ -11,6 +11,7 @@ pub mod iommufd;
 
 use anyhow::Context;
 use bitfield_struct::bitfield;
+use headervec::HeaderSlice;
 use headervec::HeaderVec;
 use libc::c_void;
 use memory_range::MemoryRange;
@@ -37,6 +38,10 @@ use vfio_bindings::bindings::vfio::vfio_irq_set;
 use vfio_bindings::bindings::vfio::vfio_region_info;
 use vfio_bindings::bindings::vfio::vfio_region_info_cap_sparse_mmap;
 use vfio_bindings::bindings::vfio::vfio_region_sparse_mmap_area;
+use zerocopy::FromBytes;
+use zerocopy::Immutable;
+use zerocopy::KnownLayout;
+use zerocopy::Unaligned;
 
 /// Returns the host page size.
 pub fn host_page_size() -> u64 {
@@ -174,8 +179,8 @@ struct VfioDeviceFeatureDmaBuf {
 /// inode plus a BAR-region file offset) rather than by a guest-controlled
 /// address.
 pub fn fd_identity(fd: BorrowedFd<'_>) -> std::io::Result<(u64, u64)> {
-    // SAFETY: `fstat` fully initializes the buffer on success; the fd is
-    // valid for the duration of the call.
+    // SAFETY: `libc::stat` only contains integers, for which all-zero is a
+    // valid value.
     let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
     // SAFETY: `fd` is a valid file descriptor and `stat` points to a valid,
     // correctly sized `libc::stat`.
@@ -253,8 +258,10 @@ impl Container {
             iova,
             size,
         };
-        // SAFETY: The file descriptor is valid and a correctly constructed
-        // struct is being passed.
+        // SAFETY: `self.file` is an open VFIO container fd, and `dma_map` is an
+        // initialized `vfio_iommu_type1_dma_map` whose `argsz` is its size. The
+        // caller guarantees that `vaddr..vaddr + size` stays backed while the
+        // resulting IOMMU mapping exists.
         unsafe {
             ioctl::vfio_iommu_map_dma(self.file.as_raw_fd(), &dma_map)
                 .context("VFIO_IOMMU_MAP_DMA failed")?;
@@ -340,6 +347,8 @@ impl Group {
     pub fn open_device(&self, device_id: &str) -> anyhow::Result<Device> {
         let id = CString::new(device_id)?;
         // SAFETY: The file descriptor is valid and the string is null-terminated.
+        // On success the ioctl returns a newly opened device fd that is owned by
+        // nothing else.
         let file = unsafe {
             let fd = ioctl::vfio_group_get_device_fd(self.file.as_raw_fd(), id.as_ptr())
                 .with_context(|| format!("failed to get device fd for {device_id}"))?;
@@ -608,6 +617,10 @@ impl Device {
                 },
                 tail_len,
             );
+            // Zero the tail so that it is fully initialized even where the
+            // kernel does not write it (e.g., if the capabilities changed size
+            // since the first query).
+            buf.extend(std::iter::repeat_n(0, tail_len));
             // SAFETY: The buffer is properly aligned and large enough per the
             // kernel's argsz, and the fd is valid.
             unsafe {
@@ -616,9 +629,9 @@ impl Device {
             }
             // Use the kernel's returned argsz rather than our pre-computed
             // value, in case it differs.
-            let actual_tail = buf.head.argsz as usize - size_of::<vfio_region_info>();
-            // SAFETY: The kernel initialized the tail bytes via the ioctl.
-            unsafe { buf.set_tail_len(actual_tail.min(tail_len)) };
+            let actual_tail =
+                (buf.head.argsz as usize).saturating_sub(size_of::<vfio_region_info>());
+            buf.truncate_tail(actual_tail);
             if let Some(areas) = parse_sparse_mmap_caps(&buf) {
                 return Ok(areas);
             }
@@ -864,60 +877,90 @@ impl Device {
     }
 }
 
+/// `struct vfio_info_cap_header`.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct CapHeader {
+    id: u16,
+    version: u16,
+    next: u32,
+}
+
+/// The fixed part of `struct vfio_region_info_cap_sparse_mmap`.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct SparseMmapCap {
+    header: CapHeader,
+    nr_areas: u32,
+    reserved: u32,
+}
+
+/// `struct vfio_region_sparse_mmap_area`, as unaligned native-endian bytes.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct SparseMmapArea {
+    offset: [u8; 8],
+    size: [u8; 8],
+}
+
+const _: () = {
+    assert!(size_of::<CapHeader>() == size_of::<vfio_info_cap_header>());
+    assert!(size_of::<SparseMmapCap>() == size_of::<vfio_region_info_cap_sparse_mmap>());
+    assert!(size_of::<SparseMmapArea>() == size_of::<vfio_region_sparse_mmap_area>());
+};
+
 /// Walk the VFIO capability chain in a region info buffer and extract sparse
 /// mmap areas from any `VFIO_REGION_INFO_CAP_SPARSE_MMAP` capability.
 ///
+/// Capability offsets are relative to the start of the `vfio_region_info`
+/// header, and the chain lives in the tail bytes that immediately follow it.
+///
 /// Returns `Some(areas)` if the sparse mmap capability is present (even if
-/// empty), or `None` if it is absent.
-fn parse_sparse_mmap_caps(buf: &HeaderVec<vfio_region_info, u8, 0>) -> Option<Vec<MemoryRange>> {
-    let mut offset = buf.head.cap_offset as usize;
-
-    // SAFETY: HeaderVec guarantees head + tail are contiguous.
-    let bytes =
-        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.total_byte_len()) };
+/// empty), or `None` if it is absent or the chain is malformed.
+fn parse_sparse_mmap_caps(info: &HeaderSlice<vfio_region_info, [u8]>) -> Option<Vec<MemoryRange>> {
+    let mut offset = info.head.cap_offset as usize;
 
     while offset != 0 {
-        if offset + size_of::<vfio_info_cap_header>() > bytes.len() {
+        let Some(cap) = offset
+            .checked_sub(size_of::<vfio_region_info>())
+            .and_then(|tail_offset| info.tail.get(tail_offset..))
+        else {
+            tracing::warn!(offset, "VFIO cap offset outside the capability buffer");
+            break;
+        };
+        let Ok((header, _)) = CapHeader::read_from_prefix(cap) else {
             tracing::warn!(offset, "VFIO cap header extends beyond buffer");
             break;
-        }
+        };
 
-        // SAFETY: Bounds checked above. The kernel places capabilities at
-        // aligned offsets within the buffer.
-        let header = unsafe { &*bytes.as_ptr().add(offset).cast::<vfio_info_cap_header>() };
-
-        if header.id as u32 == VFIO_REGION_INFO_CAP_SPARSE_MMAP {
-            if offset + size_of::<vfio_region_info_cap_sparse_mmap>() > bytes.len() {
+        if u32::from(header.id) == VFIO_REGION_INFO_CAP_SPARSE_MMAP {
+            let Ok((sparse, areas)) = SparseMmapCap::read_from_prefix(cap) else {
                 tracing::warn!("VFIO sparse mmap cap truncated");
                 break;
-            }
-            // SAFETY: Bounds checked above; repr(C) struct at kernel-aligned offset.
-            let cap = unsafe {
-                &*bytes
-                    .as_ptr()
-                    .add(offset)
-                    .cast::<vfio_region_info_cap_sparse_mmap>()
             };
-            let n = cap.nr_areas as usize;
-            let areas_end = offset
-                + size_of::<vfio_region_info_cap_sparse_mmap>()
-                + n * size_of::<vfio_region_sparse_mmap_area>();
-            if areas_end > bytes.len() {
+            let n = sparse.nr_areas as usize;
+            let Ok((areas, _)) = <[SparseMmapArea]>::ref_from_prefix_with_elems(areas, n) else {
                 tracing::warn!(n, "VFIO sparse mmap areas extend beyond buffer");
                 break;
-            }
-            // SAFETY: Bounds checked; flexible array immediately follows the fixed fields.
-            let areas = unsafe { cap.areas.as_slice(n) };
+            };
             return Some(
                 areas
                     .iter()
-                    .filter(|a| a.size > 0)
-                    .map(|a| MemoryRange::new(a.offset..a.offset + a.size))
+                    .map(|a| (u64::from_ne_bytes(a.offset), u64::from_ne_bytes(a.size)))
+                    .filter(|&(_, size)| size > 0)
+                    .map(|(offset, size)| MemoryRange::new(offset..offset + size))
                     .collect(),
             );
         }
 
-        offset = header.next as usize;
+        // The kernel appends capabilities, so the chain always moves forward;
+        // anything else would loop forever.
+        let next = header.next as usize;
+        if next != 0 && next <= offset {
+            tracing::warn!(offset, next, "VFIO cap chain does not advance");
+            break;
+        }
+        offset = next;
     }
 
     // No sparse mmap cap found.
@@ -985,9 +1028,11 @@ pub struct MappedRegion {
     len: usize,
 }
 
-// SAFETY: The result of an mmap is safe to share amongst threads.
+// SAFETY: `MappedRegion` owns its mapping and only accesses it through
+// volatile reads and writes of plain integers, which are valid from any
+// thread; the mapping is only unmapped by `Drop`.
 unsafe impl Send for MappedRegion {}
-// SAFETY: The result of an mmap is safe to share amongst threads.
+// SAFETY: See the `Send` impl above.
 unsafe impl Sync for MappedRegion {}
 
 impl MappedRegion {
@@ -1038,5 +1083,123 @@ impl Drop for MappedRegion {
         unsafe {
             libc::munmap(self.addr, self.len);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vfio_bindings::bindings::vfio::VFIO_REGION_INFO_CAP_TYPE;
+
+    const CAPS_START: u32 = size_of::<vfio_region_info>() as u32;
+
+    fn region_info(cap_offset: u32, tail: &[u8]) -> HeaderVec<vfio_region_info, u8, 0> {
+        let mut buf = HeaderVec::new(vfio_region_info {
+            argsz: (size_of::<vfio_region_info>() + tail.len()) as u32,
+            index: 0,
+            flags: 0,
+            cap_offset,
+            size: 0,
+            offset: 0,
+        });
+        buf.extend_tail_from_slice(tail);
+        buf
+    }
+
+    fn cap_header(id: u32, next: u32) -> Vec<u8> {
+        [
+            (id as u16).to_ne_bytes().as_slice(),
+            &1u16.to_ne_bytes(),
+            &next.to_ne_bytes(),
+        ]
+        .concat()
+    }
+
+    fn sparse_cap(next: u32, areas: &[(u64, u64)]) -> Vec<u8> {
+        let mut cap = cap_header(VFIO_REGION_INFO_CAP_SPARSE_MMAP, next);
+        cap.extend((areas.len() as u32).to_ne_bytes());
+        cap.extend(0u32.to_ne_bytes());
+        for (offset, size) in areas {
+            cap.extend(offset.to_ne_bytes());
+            cap.extend(size.to_ne_bytes());
+        }
+        cap
+    }
+
+    #[test]
+    fn sparse_mmap_cap_found_after_other_cap() {
+        // A 16-byte region type capability followed by the sparse mmap one.
+        let mut tail = cap_header(VFIO_REGION_INFO_CAP_TYPE, CAPS_START + 16);
+        tail.extend([0; 8]);
+        tail.extend(sparse_cap(0, &[(0, 0x1000), (0x2000, 0), (0x3000, 0x2000)]));
+        assert_eq!(
+            parse_sparse_mmap_caps(&region_info(CAPS_START, &tail)),
+            Some(vec![
+                MemoryRange::new(0..0x1000),
+                MemoryRange::new(0x3000..0x5000)
+            ])
+        );
+    }
+
+    #[test]
+    fn sparse_mmap_cap_at_unaligned_offset() {
+        let mut tail = vec![0xff];
+        tail.extend(sparse_cap(0, &[(0x1000, 0x1000)]));
+        assert_eq!(
+            parse_sparse_mmap_caps(&region_info(CAPS_START + 1, &tail)),
+            Some(vec![MemoryRange::new(0x1000..0x2000)])
+        );
+    }
+
+    #[test]
+    fn absent_sparse_mmap_cap() {
+        assert_eq!(
+            parse_sparse_mmap_caps(&region_info(0, &sparse_cap(0, &[]))),
+            None
+        );
+        let mut tail = cap_header(VFIO_REGION_INFO_CAP_TYPE, 0);
+        tail.extend([0; 8]);
+        assert_eq!(
+            parse_sparse_mmap_caps(&region_info(CAPS_START, &tail)),
+            None
+        );
+        assert_eq!(
+            parse_sparse_mmap_caps(&region_info(CAPS_START, &sparse_cap(0, &[]))),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn malformed_cap_chains_are_rejected() {
+        let cap = sparse_cap(0, &[(0, 0x1000), (0x1000, 0x1000)]);
+        // Fewer areas present than `nr_areas` claims.
+        assert_eq!(
+            parse_sparse_mmap_caps(&region_info(CAPS_START, &cap[..cap.len() - 1])),
+            None
+        );
+        // Truncated fixed fields and header.
+        assert_eq!(
+            parse_sparse_mmap_caps(&region_info(CAPS_START, &cap[..12])),
+            None
+        );
+        assert_eq!(
+            parse_sparse_mmap_caps(&region_info(CAPS_START, &cap[..4])),
+            None
+        );
+        // Offsets pointing into the fixed header or past the buffer.
+        assert_eq!(parse_sparse_mmap_caps(&region_info(8, &cap)), None);
+        assert_eq!(
+            parse_sparse_mmap_caps(&region_info(CAPS_START + 1000, &cap)),
+            None
+        );
+        // A chain that loops back terminates instead of spinning.
+        let mut tail = cap_header(VFIO_REGION_INFO_CAP_TYPE, CAPS_START + 16);
+        tail.extend([0; 8]);
+        tail.extend(cap_header(VFIO_REGION_INFO_CAP_TYPE, CAPS_START));
+        tail.extend([0; 8]);
+        assert_eq!(
+            parse_sparse_mmap_caps(&region_info(CAPS_START, &tail)),
+            None
+        );
     }
 }
