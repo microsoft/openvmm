@@ -4761,6 +4761,112 @@ mod tests {
     }
 
     #[test]
+    fn pcie_removal_rpc_retries_and_reports_worker_outcomes() {
+        DefaultPool::run_with(async |driver| {
+            use vmservice::get_pcie_removal_status_response::Outcome;
+
+            let mut service = service(driver, None);
+            let (send, mut recv) = mesh::channel();
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+
+            for (mode, worker_mode) in [
+                (
+                    vmservice::PcieRemovalMode::Orderly,
+                    PcieRemovalMode::Orderly,
+                ),
+                (
+                    vmservice::PcieRemovalMode::Surprise,
+                    PcieRemovalMode::Surprise,
+                ),
+            ] {
+                let id = Guid::new_random().to_string();
+                let (send, response) = mesh::oneshot();
+                let request = vmservice::RemovePcieDeviceRequest {
+                    port_name: "rp0".into(),
+                    mode: mode as i32,
+                    request_id: id.clone(),
+                };
+                drop(response);
+                service
+                    .handle(
+                        mesh::CancelContext::new(),
+                        vmservice::Vm::RemovePcieDevice(request.clone(), send),
+                    )
+                    .await;
+                let (send, response) = mesh::oneshot();
+                service
+                    .handle(
+                        mesh::CancelContext::new(),
+                        vmservice::Vm::RemovePcieDevice(request, send),
+                    )
+                    .await;
+                response.await.unwrap().unwrap();
+                let error = service
+                    .start_pcie_removal(mesh::CancelContext::new(), &id, "rp1".into(), worker_mode)
+                    .unwrap_err();
+                assert_eq!(grpc_error(error).code, Code::AlreadyExists as i32);
+                let status = async |service: &mut VmService| {
+                    let (send, response) = mesh::oneshot();
+                    service
+                        .handle(
+                            mesh::CancelContext::new(),
+                            vmservice::Vm::GetPcieRemovalStatus(
+                                vmservice::GetPcieRemovalStatusRequest {
+                                    request_id: id.clone(),
+                                },
+                                send,
+                            ),
+                        )
+                        .await;
+                    response.await.unwrap().unwrap().outcome
+                };
+                assert_eq!(status(&mut service).await, Outcome::Pending as i32);
+                let VmRpc::RemovePcieDevice(request) = recv.recv().await.unwrap() else {
+                    panic!("unexpected worker request");
+                };
+                let (args, reply) = request.split();
+                assert_eq!(args, ("rp0".into(), worker_mode));
+                let expected = if worker_mode == PcieRemovalMode::Orderly {
+                    reply.complete(Err(RemoteError::new(anyhow!("worker rejected eject"))));
+                    Outcome::Failed
+                } else {
+                    reply.complete(Ok(()));
+                    Outcome::Removed
+                };
+                assert_eq!(status(&mut service).await, expected as i32);
+                assert_eq!(status(&mut service).await, expected as i32);
+                assert!(futures::poll!(recv.next()).is_pending());
+            }
+        });
+    }
+
+    #[test]
+    fn pcie_removal_rpc_honors_deadlines() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            let (send, mut recv) = mesh::channel();
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+
+            for mode in [PcieRemovalMode::Orderly, PcieRemovalMode::Surprise] {
+                let error = service
+                    .start_pcie_removal(
+                        mesh::CancelContext::new().with_timeout(Duration::ZERO),
+                        &Guid::new_random().to_string(),
+                        "rp0".into(),
+                        mode,
+                    )
+                    .unwrap_err();
+                assert_eq!(grpc_error(error).code, Code::DeadlineExceeded as i32);
+                assert!(futures::poll!(recv.next()).is_pending());
+            }
+        });
+    }
+
+    #[test]
     fn hvsocket_modify_resource_responses() {
         DefaultPool::run_with(async |driver| {
             let mut service = service(driver, None);
