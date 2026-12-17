@@ -2920,10 +2920,6 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
                             .trace_dir
                             .as_ref()
                             .map(|path| path.as_os_str().as_encoded_bytes().to_vec()),
-                        tpm_version: opt.tpm.map(|version| match version {
-                            TpmVersionCli::V138 => TpmVersion::V138,
-                            TpmVersionCli::V185 => TpmVersion::V185,
-                        }),
                     })
                     .await?;
 

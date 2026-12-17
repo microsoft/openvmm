@@ -129,9 +129,6 @@ use std::time::Duration;
 use storvsp_resources::ScsiControllerHandle;
 use storvsp_resources::ScsiControllerRequest;
 use storvsp_resources::ScsiDeviceAndPath;
-use tpm_resources::TpmDeviceHandle;
-use tpm_resources::TpmRegisterLayout;
-use tpm_resources::TpmVersion;
 use unicycle::FuturesUnordered;
 use unix_socket::UnixListener;
 use virtio_resources::VirtioPciDeviceHandle;
@@ -144,10 +141,8 @@ use vm_resource::kind::PciDeviceHandleKind;
 use vm_resource::kind::SerialBackendHandle;
 use vm_resource::kind::VirtioDeviceHandle;
 use vm_resource::kind::VmbusDeviceHandleKind;
-use vmcore::non_volatile_store::resources::EphemeralNonVolatileStoreHandle;
 use vmgs_resources::GuestStateEncryptionPolicy;
 use vmgs_resources::VmgsResource;
-use vmotherboard::ChipsetDeviceHandle;
 use vmservice::uefi::initial_variables::SecureBootTemplate;
 
 #[cfg(guest_arch = "aarch64")]
@@ -203,7 +198,6 @@ pub struct Parameters {
     pub exit_code: mesh::OneshotSender<i32>,
     pub worker_mode: WorkerMode,
     pub trace_dir: Option<Vec<u8>>,
-    pub tpm_version: Option<TpmVersion>,
 }
 
 #[derive(Copy, Clone, mesh::MeshPayload)]
@@ -381,7 +375,6 @@ pub struct TtrpcWorker {
     exit_code: mesh::OneshotSender<i32>,
     worker_mode: WorkerMode,
     trace_dir: Option<PathBuf>,
-    tpm_version: Option<TpmVersion>,
 }
 
 pub const TTRPC_WORKER: WorkerId<Parameters> = WorkerId::new("TtrpcWorker");
@@ -413,7 +406,6 @@ impl Worker for TtrpcWorker {
                 }}
                 _ => None,
             },
-            tpm_version: parameters.tpm_version,
         })
     }
 
@@ -438,7 +430,6 @@ impl Worker for TtrpcWorker {
                 registry: ResourceRegistry::default(),
                 worker_mode: self.worker_mode,
                 trace_dir: self.trace_dir,
-                tpm_version: self.tpm_version,
             };
             let code = service.run(self.listener, recv).await?;
             self.exit_code.send(code);
@@ -978,7 +969,6 @@ struct VmService {
     driver: DefaultDriver,
     worker_mode: WorkerMode,
     trace_dir: Option<PathBuf>,
-    tpm_version: Option<TpmVersion>,
     vm: Option<Arc<Vm>>,
     vm_controller: Option<mesh::Sender<VmControllerRpc>>,
     vm_controller_events: Option<mesh::Receiver<VmControllerEvent>>,
@@ -1491,7 +1481,7 @@ impl VmService {
                         enable_memory_protections: false,
                         enable_debugging: false,
                         disable_frontpage: false,
-                        tpm_version: self.tpm_version,
+                        tpm_version: None,
                         enable_battery: false,
                         enable_vpci_boot: false,
                         default_boot_always_attempt: false,
@@ -1776,33 +1766,6 @@ impl VmService {
         let (notify_send, notify_recv) = mesh::channel();
 
         let mesh = VmmMesh::new(&self.driver, self.worker_mode, self.trace_dir.clone())?;
-        if let Some(version) = self.tpm_version {
-            config.chipset_devices.push(ChipsetDeviceHandle {
-                name: "tpm".to_string(),
-                resource: chipset_device_worker_defs::RemoteChipsetDeviceHandle {
-                    device: TpmDeviceHandle {
-                        version,
-                        ppi_store: EphemeralNonVolatileStoreHandle.into_resource(),
-                        nvram_store: EphemeralNonVolatileStoreHandle.into_resource(),
-                        nvram_size: None,
-                        refresh_tpm_seeds: false,
-                        ak_cert_type: tpm_resources::TpmAkCertTypeResource::None,
-                        register_layout: if cfg!(guest_arch = "x86_64") {
-                            TpmRegisterLayout::IoPort
-                        } else {
-                            TpmRegisterLayout::Mmio
-                        },
-                        guest_secret_key: None,
-                        logger: None,
-                        is_confidential_vm: false,
-                        bios_guid: Guid::new_random(),
-                    }
-                    .into_resource(),
-                    worker_host: mesh.make_worker_host(SandboxRole::Tpm, None).await?,
-                }
-                .into_resource(),
-            });
-        }
         let vm_host = mesh
             .make_worker_host(SandboxRole::Vm, None)
             .await
@@ -4720,7 +4683,6 @@ mod tests {
             registry: ResourceRegistry::default(),
             worker_mode: WorkerMode::SingleProcess,
             trace_dir: None,
-            tpm_version: None,
         }
     }
 
@@ -5927,7 +5889,6 @@ mod tests {
                 exit_code,
                 worker_mode: WorkerMode::SingleProcess,
                 trace_dir: Some(dir.path().as_os_str().as_encoded_bytes().to_vec()),
-                tpm_version: None,
             }),
         )
         .unwrap();
@@ -6215,7 +6176,6 @@ mod tests {
                     registry: ResourceRegistry::default(),
                     worker_mode: WorkerMode::SingleProcess,
                     trace_dir: None,
-                    tpm_version: None,
                 };
                 event_send.send(VmControllerEvent::ExitRequested { code });
                 assert_eq!(service.run(listener, worker_recv).await.unwrap(), code);
