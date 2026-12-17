@@ -14,6 +14,10 @@ pub fn vm_worker() -> Builder {
     let mut profile = Profile::deny_all().name("vm_worker");
     let cwd = std::env::current_dir().unwrap_or_default();
 
+    if let Some(path) = std::env::var_os("PETRI_CACHE_DIR") {
+        profile = profile.read_write(std::path::PathBuf::from(path));
+    }
+
     // Read-only paths.
     for path in [
         "/etc/host.conf",
@@ -24,6 +28,10 @@ pub fn vm_worker() -> Builder {
         "/sys/bus/pci/devices",
         "/sys/dev/block",
         "/sys/devices",
+        "/etc/ssl/certs",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/usr/lib/ssl/cert.pem",
+        "/usr/lib/ssl/certs",
     ] {
         let path = std::path::Path::new(path);
         if path.exists() {
