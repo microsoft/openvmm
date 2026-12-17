@@ -228,8 +228,6 @@ impl GuestMemory {
     /// Construction does not require the entire range to be accessible or
     /// cacheable. Each access uses a direct translation when available, or
     /// ordinary GuestMemory otherwise, and reports errors for the bytes it uses.
-    /// Observed ranges whose full translation exceeds the observer's address
-    /// space use ordinary access, preserving access to any valid prefix.
     pub fn cache_range(&self, gpa: u64, len: usize) -> CachedRange {
         let backing =
             self.inner
@@ -237,10 +235,6 @@ impl GuestMemory {
                 .ok()
                 .and_then(|(region, offset, index)| {
                     let cache = region.cache.as_ref()?;
-                    #[cfg(feature = "write-observation")]
-                    if let Some(tracker) = &region.write_tracker {
-                        tracker.validate_end(offset + len as u64).ok()?;
-                    }
                     Some(CachedRangeBacking {
                         invalidation: cache.invalidation.clone(),
                         region: index,

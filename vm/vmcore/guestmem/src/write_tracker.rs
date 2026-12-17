@@ -85,13 +85,6 @@ pub enum WriteTrackerError {
     InvalidRange,
 }
 
-impl WriteTrackerError {
-    #[cold]
-    pub(crate) fn into_backing_error(self, address: u64) -> crate::GuestMemoryBackingError {
-        crate::GuestMemoryBackingError::new(crate::GuestMemoryErrorKind::OutOfRange, address, self)
-    }
-}
-
 /// Keeps the intersecting 4 KiB pages eligible for write notifications.
 ///
 /// Store this with the observer's published invalidation target. Drop it only
@@ -251,8 +244,8 @@ pub(crate) struct ScopedWriteTracker<'a> {
 }
 
 impl<'a> ScopedWriteTracker<'a> {
-    /// The nonempty, non-wrapping range must be covered by an earlier
-    /// `validate_end` call, either for this write or its enclosing cached range.
+    /// The nonempty range must fit a backing whose full translation was checked
+    /// at construction, or have been checked by `WriteTracker::notify_write`.
     #[inline]
     pub(crate) fn begin_write(self, address: u64, len: usize) -> WriteAttempt<'a> {
         let start = self.tracker.offset + address;

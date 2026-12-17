@@ -502,6 +502,8 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     /// handles. This descriptor must remain stable; it cannot enable tracking
     /// retroactively for pointers already exposed by an unobserved view.
     /// Addresses are relative to this backing, with translation in the tracker.
+    /// The translation must represent the entire backing up to
+    /// [`Self::max_address`]. GuestMemory construction panics if it overflows.
     #[cfg(feature = "write-observation")]
     fn write_tracker(&self) -> Option<WriteTracker> {
         None
@@ -1510,8 +1512,13 @@ impl MemoryRegion {
             let bitmap_start = bitmap_info.map_or(0, |bi| bi.bit_offset);
             (bitmaps, bitmap_start)
         };
+        let len = imp.max_address();
         #[cfg(feature = "write-observation")]
-        let write_tracker = imp.write_tracker();
+        let write_tracker = imp.write_tracker().inspect(|tracker| {
+            tracker
+                .validate_end(len)
+                .expect("write tracker must cover the entire backing");
+        });
         Self {
             #[cfg(feature = "write-observation")]
             write_tracker,
@@ -1521,7 +1528,7 @@ impl MemoryRegion {
             bitmaps,
             #[cfg(feature = "bitmap")]
             bitmap_start,
-            len: imp.max_address(),
+            len,
             base_iova: imp.base_iova(),
         }
     }
@@ -1641,6 +1648,10 @@ impl GuestMemory {
     ///
     /// `debug_name` is used to specify which guest memory is being accessed in
     /// error messages.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the backing's write tracker cannot translate its entire range.
     pub fn new(debug_name: impl Into<Arc<str>>, imp: impl GuestMemoryAccess) -> Self {
         // Install signal handlers on unix if a mapping is present.
         //
@@ -1694,6 +1705,10 @@ impl GuestMemory {
     /// A region's mapping cannot fully fill the region. This is necessary to
     /// avoid callers expecting to be able to access a memory range that spans
     /// two regions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a backing's write tracker cannot translate its entire range.
     pub fn new_multi_region(
         debug_name: impl Into<Arc<str>>,
         region_size: u64,
@@ -2041,14 +2056,9 @@ impl GuestMemory {
             let (region, offset, _) = self.inner.region(gpa, len as u64)?;
             #[cfg(feature = "write-observation")]
             let attempt = match region.write_tracker.as_ref().filter(|_| WRITE && len != 0) {
-                Some(tracker) => {
-                    tracker
-                        .validate_end(offset + len as u64)
-                        .map_err(|err| err.into_backing_error(gpa))?;
-                    tracker
-                        .scoped(scope.expect("observed writes have an RCU scope"))
-                        .begin_write(offset, len)
-                }
+                Some(tracker) => tracker
+                    .scoped(scope.expect("observed writes have an RCU scope"))
+                    .begin_write(offset, len),
                 None => write_tracker::WriteAttempt::unobserved(),
             };
             let result = (|| {
