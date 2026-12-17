@@ -360,6 +360,28 @@ impl OwnedProcess {
         self.0.wait()?;
         Ok(())
     }
+
+    #[cfg(not(target_os = "linux"))]
+    fn wait_with_timeout(
+        &mut self,
+        start: Instant,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<(std::process::ExitStatus, Duration)>> {
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                let elapsed = start.elapsed();
+                self.stop()
+                    .context("failed to clean benchmark command tree")?;
+                return Ok(Some((status, elapsed)));
+            }
+            if start.elapsed() >= timeout {
+                self.stop()
+                    .context("failed to terminate timed-out benchmark")?;
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 impl Drop for OwnedProcess {
@@ -491,26 +513,16 @@ fn execute_with_codes(
         Ok(elapsed)
     }
     #[cfg(not(target_os = "linux"))]
-    loop {
-        if let Some(status) = child.0.try_wait()? {
-            let elapsed = start.elapsed();
-            child
-                .stop()
-                .context("failed to clean benchmark command tree")?;
-            anyhow::ensure!(
-                status.success() || status.code().is_some_and(|code| accepted.contains(&code)),
-                "command {command:?} exited {status}: {}",
-                fs_err::read_to_string(stderr)?
-            );
-            return Ok(elapsed);
-        }
-        if start.elapsed() >= timeout {
-            child
-                .stop()
-                .context("failed to terminate timed-out benchmark")?;
-            anyhow::bail!("command {command:?} timed out after {timeout:?}");
-        }
-        std::thread::sleep(Duration::from_millis(1));
+    {
+        let (status, elapsed) = child
+            .wait_with_timeout(start, timeout)?
+            .with_context(|| format!("command {command:?} timed out after {timeout:?}"))?;
+        anyhow::ensure!(
+            status.success() || status.code().is_some_and(|code| accepted.contains(&code)),
+            "command {command:?} exited {status}: {}",
+            fs_err::read_to_string(stderr)?
+        );
+        Ok(elapsed)
     }
 }
 
@@ -1182,50 +1194,102 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn windows_job_releases_descendant_files_on_timeout_and_parent_exit() {
-        for parent_exits in [false, true] {
-            let tmp = tempfile::tempdir().unwrap();
-            let script = tmp.path().join("tree.ps1");
-            let locked = tmp.path().join("locked");
-            let ready = tmp.path().join("ready");
-            fs_err::write(&script, r#"
-$ErrorActionPreference = 'Stop'
-if ($env:FSBENCH_TEST_CHILD -eq '1') {
-    $stream = [IO.File]::Open($env:FSBENCH_TEST_LOCK, 'OpenOrCreate', 'ReadWrite', 'None')
-    Set-Content -LiteralPath $env:FSBENCH_TEST_READY -Value $PID
-    Start-Sleep -Seconds 60
-    exit
-}
-$env:FSBENCH_TEST_CHILD = '1'
-Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-File', ('"' + $PSCommandPath + '"'))
-while (-not (Test-Path -LiteralPath $env:FSBENCH_TEST_READY)) { Start-Sleep -Milliseconds 10 }
-if ($env:FSBENCH_TEST_EXIT -eq '1') { exit }
-Start-Sleep -Seconds 60
-"#).unwrap();
-            let mut command = Command::new("powershell.exe");
+    mod windows_job {
+        use super::*;
+        use std::os::windows::fs::OpenOptionsExt;
+        use test_with_tracing::test;
+        use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+        const ROLE: &str = "BURETTE_TEST_WINDOWS_JOB_ROLE";
+        const LOCK_PATH: &str = "BURETTE_TEST_WINDOWS_JOB_LOCK_PATH";
+
+        fn helper_command(role: &str, locked: &Path) -> Command {
+            let mut command = Command::new(std::env::current_exe().unwrap());
             command
-                .args(["-NoProfile", "-NonInteractive", "-File"])
-                .arg(&script)
-                .env("FSBENCH_TEST_LOCK", &locked)
-                .env("FSBENCH_TEST_READY", &ready)
-                .env("FSBENCH_TEST_EXIT", if parent_exits { "1" } else { "0" })
-                .env_remove("FSBENCH_TEST_CHILD");
-            let result = execute(
-                &mut command,
-                Duration::from_secs(5),
-                &tmp.path().join("out"),
-                &tmp.path().join("err"),
-            );
-            assert!(ready.is_file(), "{result:?}");
-            assert_eq!(result.is_ok(), parent_exits, "{result:?}");
-            // An orphaned helper would still hold this file with no sharing.
-            fs_err::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&locked)
-                .unwrap();
+                .args([
+                    "--exact",
+                    "filesystem::tests::windows_job::process_tree_helper",
+                    "--nocapture",
+                ])
+                .env(ROLE, role)
+                .env(LOCK_PATH, locked)
+                .stdout(Stdio::null());
+            command
+        }
+
+        #[test]
+        fn process_tree_helper() {
+            let Some(role) = std::env::var_os(ROLE) else {
+                return;
+            };
+            let locked = std::env::var_os(LOCK_PATH).unwrap();
+            if role == "descendant" {
+                let _file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(0)
+                    .open(locked)
+                    .unwrap();
+                std::thread::sleep(Duration::from_secs(60));
+            } else {
+                assert_eq!(role, "parent");
+                drop(
+                    helper_command("descendant", Path::new(&locked))
+                        .stdin(Stdio::null())
+                        .spawn()
+                        .unwrap(),
+                );
+                // The test can let the parent exit independently of the descendant.
+                std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
+            }
+        }
+
+        fn check_file_released(parent_exits: bool) {
+            let tmp = tempfile::tempdir().unwrap();
+            let locked = tmp.path().join("locked");
+            let mut parent =
+                OwnedProcess::spawn(helper_command("parent", &locked).stdin(Stdio::piped()))
+                    .unwrap();
+
+            let ready_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let error =
+                    std::fs::File::open(&locked).expect_err("descendant file is not locked");
+                if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) {
+                    break;
+                }
+                assert!(
+                    error.kind() == std::io::ErrorKind::NotFound && Instant::now() < ready_deadline,
+                    "descendant did not lock the file: {error}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            // Exercise the real timeout path without spending the test budget waiting for it.
+            let timeout = if parent_exits {
+                drop(parent.0.stdin.take().unwrap());
+                Duration::from_secs(5)
+            } else {
+                Duration::ZERO
+            };
+            let result = parent.wait_with_timeout(Instant::now(), timeout).unwrap();
+            if parent_exits {
+                assert!(result.expect("parent did not exit").0.success());
+            } else {
+                assert!(result.is_none(), "parent exited before its deadline");
+            }
+            fs_err::File::open(&locked).expect("job did not release the descendant's file");
             tmp.close().unwrap();
+        }
+
+        #[test]
+        fn releases_descendant_files_on_timeout() {
+            check_file_released(false);
+        }
+
+        #[test]
+        fn releases_descendant_files_on_parent_exit() {
+            check_file_released(true);
         }
     }
 }
