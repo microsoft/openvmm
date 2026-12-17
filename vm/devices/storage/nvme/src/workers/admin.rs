@@ -28,6 +28,7 @@ use disk_backend::Disk;
 use futures::FutureExt;
 use futures::SinkExt;
 use futures::StreamExt;
+use futures::future::join;
 use futures::future::join_all;
 use futures_concurrency::future::Race;
 use guestmem::GuestMemory;
@@ -284,32 +285,42 @@ impl AdminState {
         state
     }
 
-    /// Stops all I/O workers, then drains their pending I/O concurrently,
-    /// then waits for a held admin query and discards its result.
+    /// Stops all I/O workers, then drains their pending I/O and a held admin
+    /// query concurrently, discarding the query's result.
     ///
     /// This future may be dropped and reissued.
     pub async fn drain(&mut self) {
-        for cq in &mut self.io_cqs {
+        let Self {
+            io_cqs,
+            held_command,
+            ..
+        } = self;
+        for cq in io_cqs.iter_mut() {
             cq.task.stop().await;
         }
-        // I/O on one queue can hold a backend lock needed by another queue.
-        join_all(
-            self.io_cqs
+        // I/O on one queue can hold a backend lock needed by another queue,
+        // and a held query can hold backend buffers that I/O needs (DMA pool
+        // pages with `NvmeDisk`), so none of them waits for another.
+        let io = join_all(
+            io_cqs
                 .iter_mut()
                 .filter_map(|cq| cq.task.state_mut())
                 .map(IoState::drain),
-        )
-        .await;
-        for cq in &mut self.io_cqs {
+        );
+        let query = async {
+            // The backend may still own buffers for the query, so it runs to
+            // the end instead of being dropped. It is cleared as soon as it
+            // finishes, so a reissued drain does not poll it again.
+            if let Some(held) = held_command.as_mut() {
+                let _ = (&mut held.query).await;
+                *held_command = None;
+            }
+        };
+        join(io, query).await;
+        for cq in io_cqs.iter_mut() {
             if cq.task.has_state() {
                 cq.task.remove();
             }
-        }
-        // The backend may still own buffers for the query, so it runs to the
-        // end instead of being dropped.
-        if let Some(held) = &mut self.held_command {
-            let _ = (&mut held.query).await;
-            self.held_command = None;
         }
     }
 

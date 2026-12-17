@@ -13,6 +13,7 @@ use super::test_helpers::MsiTap;
 use super::test_helpers::bounded;
 use super::test_helpers::bounded_at;
 use super::test_helpers::gated_disk;
+use super::test_helpers::gated_disk_reads_after_report;
 use super::test_helpers::read_completion_from_queue;
 use super::test_helpers::test_memory;
 use super::test_helpers::write_command_to_queue;
@@ -21,6 +22,7 @@ use crate::PAGE_SIZE64;
 use crate::prp::PrpRange;
 use crate::spec;
 use crate::spec::nvm;
+use disk_backend::Disk;
 use guestmem::GuestMemory;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
@@ -65,6 +67,14 @@ async fn fixture(driver: DefaultDriver) -> (Fixture, DiskGate) {
 /// [`fixture`], with a gated disk that supports persistent reservations if
 /// `reservations`.
 async fn fixture_with(driver: DefaultDriver, reservations: bool) -> (Fixture, DiskGate) {
+    fixture_with_disk(driver, gated_disk(2048, reservations)).await
+}
+
+/// [`fixture`] with namespace 1 on `disk`, a disk and its gate.
+async fn fixture_with_disk(
+    driver: DefaultDriver,
+    (disk, gate): (Disk, DiskGate),
+) -> (Fixture, DiskGate) {
     let admin_cq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
     let admin_sq = PrpRange::new(vec![0x1000], 0, PAGE_SIZE64).unwrap();
     let gm = test_memory();
@@ -81,7 +91,6 @@ async fn fixture_with(driver: DefaultDriver, reservations: bool) -> (Fixture, Di
         tap_send,
     )
     .await;
-    let (disk, gate) = gated_disk(2048, reservations);
     bounded(
         "add_namespace() did not return",
         nvmec.client().add_namespace(1, disk),
@@ -842,4 +851,25 @@ async fn a_controller_reset_waits_for_and_discards_a_held_get_features(driver: D
     // The new admin queue works, and its first completion is its own.
     let slot = submit_get_features(&mut f, 0x56);
     expect_one_answer(&mut f, slot, 0x56).await;
+}
+
+/// A controller reset waits for a held Get Features at the same time as for
+/// the held I/O, not after it. With `NvmeDisk` the query can hold DMA pool
+/// pages a read needs until its future runs to the end, so waiting for the
+/// read first never ends.
+#[async_test]
+async fn a_controller_reset_drains_a_held_query_beside_the_held_io(driver: DefaultDriver) {
+    let (mut f, mut gate) =
+        fixture_with_disk(driver.clone(), gated_disk_reads_after_report(2048)).await;
+    hold_a_read(&mut f, &mut gate).await;
+    hold_a_get_features(&mut f, &mut gate, 0x55).await;
+
+    f.nvmec.write_bar0(0x14, 0u32.as_bytes()).unwrap();
+    settle(&mut f.nvmec).await;
+    gate.release();
+    bounded(
+        "the controller reset did not finish: it waited for the read before the held query the read needs",
+        wait_reset_done(&mut f, &driver),
+    )
+    .await;
 }

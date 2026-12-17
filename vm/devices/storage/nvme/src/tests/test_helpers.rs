@@ -175,6 +175,13 @@ pub struct GatedDisk {
     // Taken by the first read, so a later read does not wait on a spent gate.
     #[inspect(skip)]
     gate: Mutex<Option<mesh::OneshotReceiver<()>>>,
+    // Only from `gated_disk_reads_after_report`: taken by the first read,
+    // which waits on it instead of the gate, and fired when a reservation
+    // report has run to its end.
+    #[inspect(skip)]
+    report_done: Mutex<Option<mesh::OneshotReceiver<()>>>,
+    #[inspect(skip)]
+    report_done_send: Mutex<Option<mesh::OneshotSender<()>>>,
 }
 
 /// The test's handle on a [`GatedDisk`].
@@ -220,13 +227,34 @@ impl DiskGate {
 /// reservations if `reservations`, wrapped as a [`Disk`], plus the test's
 /// handle on its gate.
 pub fn gated_disk(sectors: u64, reservations: bool) -> (Disk, DiskGate) {
+    gated_disk_with(sectors, reservations, false)
+}
+
+/// A [`gated_disk`] with persistent reservations whose first read does not
+/// take the gate: it waits until a reservation report has run to its end.
+/// The gate holds the report. This is a backend whose query holds buffers a
+/// read needs until the query's future completes, as `NvmeDisk`'s DMA pool
+/// does.
+pub fn gated_disk_reads_after_report(sectors: u64) -> (Disk, DiskGate) {
+    gated_disk_with(sectors, true, true)
+}
+
+fn gated_disk_with(sectors: u64, reservations: bool, reads_after_report: bool) -> (Disk, DiskGate) {
     let (entered_send, entered_recv) = mesh::channel();
     let (release_send, release_recv) = mesh::oneshot();
+    let (report_done_send, report_done_recv) = if reads_after_report {
+        let (send, recv) = mesh::oneshot();
+        (Some(send), Some(recv))
+    } else {
+        (None, None)
+    };
     let disk = GatedDisk {
         sectors,
         reservations,
         entered: entered_send,
         gate: Mutex::new(Some(release_recv)),
+        report_done: Mutex::new(report_done_recv),
+        report_done_send: Mutex::new(report_done_send),
     };
     (
         Disk::new(disk).unwrap(),
@@ -276,7 +304,15 @@ impl DiskIo for GatedDisk {
         buffers: &RequestBuffers<'_>,
         _sector: u64,
     ) -> Result<(), DiskError> {
-        self.pass_gate().await;
+        // Take it in its own statement so the lock guard is dropped before
+        // the await.
+        let report_done = self.report_done.lock().take();
+        if let Some(report_done) = report_done {
+            self.entered.send(());
+            report_done.await.expect("report_done dropped");
+        } else {
+            self.pass_gate().await;
+        }
         buffers.writer().zero(buffers.len())?;
         Ok(())
     }
@@ -338,6 +374,10 @@ impl pr::PersistentReservation for GatedDisk {
 
     async fn report(&self) -> Result<pr::ReservationReport, DiskError> {
         self.pass_gate().await;
+        let report_done = self.report_done_send.lock().take();
+        if let Some(report_done) = report_done {
+            report_done.send(());
+        }
         Ok(pr::ReservationReport {
             generation: 0,
             reservation_type: None,
