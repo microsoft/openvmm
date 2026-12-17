@@ -38,6 +38,9 @@ struct TdxReportReq {
     td_report: TdReport,
 }
 
+// `struct tdx_report_req` is 64 bytes of report data plus a 1024-byte report.
+const _: () = assert!(size_of::<TdxReportReq>() == 64 + 1024);
+
 /// Ioctl struct defined by Linux for `TDX_CMD_KEY_GET` (`struct tdx_key_get_req`).
 #[repr(C)]
 struct TdxKeyGetReq {
@@ -89,7 +92,9 @@ impl TdxGuestDevice {
             td_report: TdReport::new_zeroed(),
         };
 
-        // SAFETY: Make TDX_CMD_GET_REPORT0 ioctl call to the device with correct types.
+        // SAFETY: `self.file` is an open /dev/tdx_guest, and the argument is
+        // an exclusively borrowed `TdxReportReq` matching the kernel's
+        // `struct tdx_report_req`, which the driver reads and writes in place.
         unsafe {
             tdx_get_report0(self.file.as_raw_fd(), &mut tdx_report_request)
                 .map_err(Error::TdxGetReportIoctl)?;
@@ -111,10 +116,11 @@ impl TdxGuestDevice {
             err_code: 0,
         };
 
-        // SAFETY: Make TDX_CMD_KEY_GET ioctl call to the device with correct types.
-        // The ioctl is encoded as read-write (`_IOWR`): the kernel reads the
-        // `TDKEYREQUEST` input and writes the derived key and error code back
-        // through the same structure.
+        // SAFETY: `self.file` is an open /dev/tdx_guest, and the argument is
+        // an exclusively borrowed `TdxKeyGetReq` matching the kernel's
+        // `struct tdx_key_get_req`. The ioctl is encoded as read-write
+        // (`_IOWR`): the kernel reads the `TDKEYREQUEST` input and writes the
+        // derived key and error code back through the same structure.
         unsafe {
             tdx_key_get(self.file.as_raw_fd(), &mut tdx_key_get_request)
                 .map_err(|e| Error::TdxGetDerivedKeyIoctl(e, tdx_key_get_request.err_code))?;
