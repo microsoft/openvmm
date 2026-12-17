@@ -10,7 +10,8 @@ use opentmk_core::context::SecureInterceptPlatformTrait;
 use opentmk_core::context::VirtualProcessorPlatformTrait;
 use opentmk_core::context::VpExecToken;
 use opentmk_core::context::VtlPlatformTrait;
-use opentmk_core::devices::tpm::{TpmDevice, TpmUtil};
+use opentmk_core::devices::tpm::TpmDevice;
+use opentmk_core::devices::tpm::TpmUtil;
 
 /// Executes a series of tests to validate TPM read violation in a Hyper-V environment.
 pub fn exec<T>(ctx: &mut T)

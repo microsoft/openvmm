@@ -6,10 +6,13 @@ use disk_backend::UnmapBehavior;
 use inspect::Inspect;
 use scsi_defs as scsi;
 use std::io;
-use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::BorrowedHandle;
 use windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED;
 use windows_sys::Win32::Storage::Vhd;
-use zerocopy::{FromBytes, FromZeros, IntoBytes};
+use zerocopy::FromBytes;
+use zerocopy::FromZeros;
+use zerocopy::IntoBytes;
 
 #[derive(Debug, thiserror::Error)]
 #[error("SCSI command {opcode:#x} failed: status {status:#x}, sense {sense:02x?}")]
