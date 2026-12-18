@@ -20,7 +20,6 @@ cfg_select! {
     }
 }
 
-use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ptr::null_mut;
 use core::sync::atomic::AtomicPtr;
@@ -62,23 +61,29 @@ impl Scope<'_, '_> {
 
 static COMMAND_ADDRESS: AtomicPtr<*const tmk_protocol::Command> = AtomicPtr::new(null_mut());
 
-/// # Safety
+/// Sends `command` to the TMK VMM.
 ///
-/// The command must be valid.
-unsafe fn command(command: &tmk_protocol::Command) {
+/// The VMM reads the command, and any strings that it refers to, from guest
+/// memory before the write completes, so `command` need only live for this
+/// call.
+fn command(command: &tmk_protocol::Command) {
     let p = COMMAND_ADDRESS.load(Relaxed);
-    // SAFETY: `p` is known to be a valid pointer.
-    unsafe { p.write(command) };
+    if p.is_null() {
+        // `entry` has not received the command address. Panicking would
+        // recurse into this function, so fault instead.
+        minimal_rt::arch::fault();
+    }
+    // SAFETY: `entry` set `p` to the command address from the VMM's start
+    // input, which the VMM traps writes to and does not back with memory that
+    // Rust uses.
+    unsafe { p.write_volatile(command) };
 }
 
 fn log_str(msg: &str) {
-    // SAFETY: `msg`'s pointer and length are valid.
-    unsafe {
-        command(&tmk_protocol::Command::Log(tmk_protocol::StrDescriptor {
-            gpa: msg.as_ptr() as u64,
-            len: msg.len() as u64,
-        }));
-    }
+    command(&tmk_protocol::Command::Log(tmk_protocol::StrDescriptor {
+        gpa: msg.as_ptr() as u64,
+        len: msg.len() as u64,
+    }));
 }
 
 /// Logs a message to the TMK log.
@@ -101,7 +106,10 @@ macro_rules! log {
 fn entry(input: &tmk_protocol::StartInput) -> ! {
     COMMAND_ADDRESS.store(input.command as *mut _, Relaxed);
 
-    // SAFETY: this is the set of test descriptors in the tmk_tests section.
+    // SAFETY: The linker places only the `TestDescriptor` statics that
+    // `define_tmk_test` defines in the `tmk_tests` section, back to back and
+    // aligned, between these two symbols. They are immutable statics, so they
+    // live forever and nothing writes them.
     let tests = unsafe {
         core::slice::from_raw_parts(
             core::ptr::from_ref(&__start_tmk_tests).cast::<TestDescriptor>(),
@@ -133,14 +141,15 @@ fn entry(input: &tmk_protocol::StartInput) -> ! {
 
     log!("test {test_name} completed");
 
-    // SAFETY: the command is valid.
-    unsafe { command(&tmk_protocol::Command::Complete { success: true }) };
+    command(&tmk_protocol::Command::Complete { success: true });
     panic!("still running?");
 }
 
+// The bounds of the `tmk_tests` section, defined by the linker. They are
+// zero-sized, so reading them is always valid, even if the section is empty.
 unsafe extern "C" {
-    safe static __start_tmk_tests: c_void;
-    safe static __stop_tmk_tests: c_void;
+    safe static __start_tmk_tests: [u8; 0];
+    safe static __stop_tmk_tests: [u8; 0];
 }
 
 /// Used internally by [`tmk_test`] to define a task in a way that can be parsed
@@ -193,19 +202,16 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     let mut msg = arrayvec::ArrayString::<1024>::new();
     let _ = write!(&mut msg, "{}", info.message());
     let (filename, line) = info.location().map_or(("", 0), |l| (l.file(), l.line()));
-    // SAFETY: the command is valid.
-    unsafe {
-        command(&tmk_protocol::Command::Panic {
-            message: tmk_protocol::StrDescriptor {
-                gpa: msg.as_ptr() as u64,
-                len: msg.len() as u64,
-            },
-            filename: tmk_protocol::StrDescriptor {
-                gpa: filename.as_ptr() as u64,
-                len: filename.len() as u64,
-            },
-            line,
-        });
-    }
+    command(&tmk_protocol::Command::Panic {
+        message: tmk_protocol::StrDescriptor {
+            gpa: msg.as_ptr() as u64,
+            len: msg.len() as u64,
+        },
+        filename: tmk_protocol::StrDescriptor {
+            gpa: filename.as_ptr() as u64,
+            len: filename.len() as u64,
+        },
+        line,
+    });
     minimal_rt::arch::fault();
 }
