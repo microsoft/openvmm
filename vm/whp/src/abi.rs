@@ -15,6 +15,7 @@ use std::ffi::c_void;
 use std::fmt::Debug;
 use std::fmt::Display;
 use windows_sys::Win32::Foundation::LUID;
+use zerocopy::FromBytes;
 
 macro_rules! bitops_base {
     ($t:ty) => {
@@ -112,6 +113,7 @@ pub const WHvCapabilityCodeSyntheticProcessorFeaturesBanks: WHV_CAPABILITY_CODE 
 #[cfg(target_arch = "x86_64")]
 pub const WHvCapabilityCodePerfmonFeatures: WHV_CAPABILITY_CODE = WHV_CAPABILITY_CODE(0x00001009);
 
+#[derive(FromBytes)]
 pub struct WHV_CAPABILITY_FEATURES(pub u64);
 bitops!(WHV_CAPABILITY_FEATURES);
 
@@ -132,7 +134,7 @@ impl WHV_CAPABILITY_FEATURES {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes)]
 pub struct WHV_PROCESSOR_VENDOR(pub u32);
 
 pub const WHvProcessorVendorAmd: WHV_PROCESSOR_VENDOR = WHV_PROCESSOR_VENDOR(0x0000);
@@ -141,7 +143,7 @@ pub const WHvProcessorVendorHygon: WHV_PROCESSOR_VENDOR = WHV_PROCESSOR_VENDOR(0
 pub const WHvProcessorVendorArm: WHV_PROCESSOR_VENDOR = WHV_PROCESSOR_VENDOR(0x0010);
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, FromBytes)]
 pub struct WHV_CAPABILITY_PROCESSOR_FREQUENCY_CAP {
     pub Flags: u32,
     pub HighestFrequencyMhz: u32,
@@ -259,7 +261,7 @@ pub const WHvPartitionPropertyCodeProcessorCount: WHV_PARTITION_PROPERTY_CODE =
 pub struct WHV_REGISTER_NAME(pub u32);
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, FromBytes)]
 pub struct WHV_REGISTER_VALUE(pub WHV_UINT128);
 
 #[repr(transparent)]
@@ -286,7 +288,7 @@ pub struct WHV_RUN_VP_EXIT_CONTEXT {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone, FromBytes)]
 pub struct WHV_ADVISE_GPA_RANGE_POPULATE_FLAGS(pub u32);
 bitops!(WHV_ADVISE_GPA_RANGE_POPULATE_FLAGS);
 
@@ -302,7 +304,7 @@ pub struct WHV_ADVISE_GPA_RANGE_POPULATE {
     pub AccessType: WHV_MEMORY_ACCESS_TYPE,
 }
 
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromBytes)]
 pub struct WHV_EXTENDED_VM_EXITS(pub u64);
 bitops!(WHV_EXTENDED_VM_EXITS);
 
@@ -336,23 +338,23 @@ impl WHV_EXTENDED_VM_EXITS {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, FromBytes)]
 pub struct WHV_PROCESSOR_FEATURES_BANKS {
     pub BanksCount: u32,
     pub Reserved0: u32,
     pub Banks: [u64; 2],
 }
 
-#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, FromBytes)]
 pub struct WHV_PROCESSOR_FEATURES(pub u64);
 bitops!(WHV_PROCESSOR_FEATURES);
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, FromBytes)]
 pub struct WHV_PROCESSOR_FEATURES1(pub u64);
 bitops!(WHV_PROCESSOR_FEATURES1);
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, FromBytes)]
 pub struct WHV_PROCESSOR_XSAVE_FEATURES(pub u64);
 bitops!(WHV_PROCESSOR_XSAVE_FEATURES);
 
@@ -390,7 +392,7 @@ impl WHV_PROCESSOR_XSAVE_FEATURES {
     pub const AvxVnniSupport: Self = Self(1 << 30);
 }
 
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, FromBytes)]
 pub struct WHV_SYNTHETIC_PROCESSOR_FEATURES(pub u64);
 bitops!(WHV_SYNTHETIC_PROCESSOR_FEATURES);
 
@@ -566,7 +568,7 @@ impl WHV_SYNTHETIC_PROCESSOR_FEATURES {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, FromBytes)]
 pub struct WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS {
     pub BanksCount: u32,
     pub Reserved0: u32,
@@ -574,7 +576,7 @@ pub struct WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, FromBytes)]
 pub struct WHV_TRANSLATE_GVA_RESULT {
     pub ResultCode: WHV_TRANSLATE_GVA_RESULT_CODE,
     pub Reserved: u32,
@@ -605,7 +607,7 @@ pub const WHvTranslateGvaFlagOverrideSmap: WHV_TRANSLATE_GVA_FLAGS =
     WHV_TRANSLATE_GVA_FLAGS(0x00000200);
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromBytes)]
 pub struct WHV_TRANSLATE_GVA_RESULT_CODE(pub u32);
 
 pub const WHvTranslateGvaResultSuccess: WHV_TRANSLATE_GVA_RESULT_CODE =
@@ -682,7 +684,7 @@ impl Display for WHV_MEMORY_ACCESS_TYPE {
 }
 
 #[repr(C, align(16))]
-#[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromBytes)]
 pub struct WHV_UINT128([u8; 16]);
 
 impl From<u128> for WHV_UINT128 {
@@ -764,7 +766,7 @@ pub struct WHV_NOTIFICATION_PORT_PARAMETERS_u_Event {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, FromBytes)]
 pub struct WHV_CPUID_OUTPUT {
     pub Eax: u32,
     pub Ebx: u32,
@@ -812,7 +814,7 @@ pub const WHvMsrActionIgnoreWriteReadZero: WHV_MSR_ACTION = WHV_MSR_ACTION(1);
 pub const WHvMsrActionExit: WHV_MSR_ACTION = WHV_MSR_ACTION(2);
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, FromBytes)]
 pub struct WHV_SCHEDULER_FEATURES(pub u32);
 bitops!(WHV_SCHEDULER_FEATURES);
 
@@ -844,7 +846,7 @@ pub struct WHV_SRIOV_RESOURCE_DESCRIPTOR {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes)]
 pub struct WHV_VPCI_DEVICE_NOTIFICATION_TYPE(pub u32);
 
 pub const WHvVpciDeviceNotificationUndefined: WHV_VPCI_DEVICE_NOTIFICATION_TYPE =
@@ -855,7 +857,7 @@ pub const WHvVpciDeviceNotificationSurpriseRemoval: WHV_VPCI_DEVICE_NOTIFICATION
     WHV_VPCI_DEVICE_NOTIFICATION_TYPE(2);
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, FromBytes)]
 pub struct WHV_VPCI_DEVICE_NOTIFICATION {
     pub NotificationType: WHV_VPCI_DEVICE_NOTIFICATION_TYPE,
     pub Reserved1: u32,
@@ -886,7 +888,7 @@ pub const WHvVpciDevicePropertyCodeProbedBARs: WHV_VPCI_DEVICE_PROPERTY_CODE =
     WHV_VPCI_DEVICE_PROPERTY_CODE(2);
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, FromBytes)]
 pub struct WHV_VPCI_HARDWARE_IDS {
     pub VendorID: u16,
     pub DeviceID: u16,
@@ -899,7 +901,7 @@ pub struct WHV_VPCI_HARDWARE_IDS {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, FromBytes)]
 pub struct WHV_VPCI_PROBED_BARS {
     pub Value: [u32; 6],
 }
@@ -945,7 +947,7 @@ pub struct WHV_VPCI_DEVICE_REGISTER {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, FromBytes)]
 pub struct WHV_VPCI_INTERRUPT_TARGET {
     pub Vector: u32,
     pub Flags: WHV_VPCI_INTERRUPT_TARGET_FLAGS,
@@ -954,7 +956,7 @@ pub struct WHV_VPCI_INTERRUPT_TARGET {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone, Default, FromBytes)]
 pub struct WHV_VPCI_INTERRUPT_TARGET_FLAGS(pub u32);
 bitops!(WHV_VPCI_INTERRUPT_TARGET_FLAGS);
 
@@ -996,7 +998,7 @@ pub struct WHV_TRIGGER_PARAMETERS_u_DeviceInterrupt {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, FromBytes)]
 pub struct WHV_TRIGGER_HANDLE(isize);
 
 #[repr(transparent)]

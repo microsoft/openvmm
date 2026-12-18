@@ -1607,7 +1607,7 @@ mod x86 {
                             return Err(HvError::AccessDenied);
                         }
 
-                        let mut whp_value = [Default::default(); 1];
+                        let mut whp_value = [WHV_REGISTER_VALUE::new_zeroed(); 1];
                         if let Err(err) = self
                             .vp
                             .whp(Vtl::Vtl0)

@@ -12099,8 +12099,10 @@ dependencies = [
  "criterion",
  "guid",
  "pal",
+ "pal_event",
  "widestring",
  "windows-sys 0.61.0",
+ "zerocopy",
 ]
 
 [[package]]

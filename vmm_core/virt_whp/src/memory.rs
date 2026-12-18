@@ -16,6 +16,7 @@ use std::fmt::Debug;
 use std::os::windows::prelude::*;
 use std::sync::Arc;
 use virt::PageVisibility;
+use zerocopy::FromZeros;
 
 #[derive(Debug, Inspect)]
 pub(super) struct MappedRange {
@@ -27,6 +28,14 @@ pub(super) struct MappedRange {
 /// Trait implemented by underlying partition implementations for mapping and
 /// unmapping ranges.
 pub trait SimpleMemoryMap: Send + Sync {
+    /// Maps `size` bytes at `data` into the partition at `addr`.
+    ///
+    /// # Safety
+    /// `data..data + size` must be a range of virtual memory in `process` (or
+    /// in the current process if `process` is `None`) that remains allocated
+    /// until it is no longer mapped into the partition (it is unmapped with
+    /// [`Self::unmap_range`], replaced by another mapping, or the partition is
+    /// dropped). The guest may access the memory concurrently while mapped.
     unsafe fn map_range(
         &self,
         process: Option<BorrowedHandle<'_>>,
@@ -59,7 +68,8 @@ impl SimpleMemoryMap for whp::Partition {
             flags |= whp::abi::WHvMapGpaRangeFlagExecute;
         }
 
-        // SAFETY: Caller is required to pass valid parameters
+        // SAFETY: the caller upholds the same requirements as
+        // `whp::Partition::map_range`.
         unsafe {
             whp::Partition::map_range(self, process, data, size, addr, flags)
                 .context("whp map_range failed")
@@ -230,7 +240,9 @@ impl MemoryMapper for WhpMemoryMapper {
                 writable,
                 executable: exec,
             };
-            overlays.lock().map_range(partition, mapping);
+            // SAFETY: the caller guarantees that `data` describes `size`
+            // bytes that remain valid until this range is unmapped.
+            unsafe { overlays.lock().map_range(partition, mapping) };
         } else {
             // SAFETY: caller guarantees `data` is a valid pointer
             // describing `size` bytes until this range is unmapped.
@@ -373,6 +385,11 @@ impl TryFrom<hvdef::HvMapGpaFlags> for VtlAccess {
 }
 
 impl VtlPartition {
+    /// Maps a range into this VTL's partition, tracking it in `self.ranges`.
+    ///
+    /// # Safety
+    /// The caller must uphold the requirements of
+    /// [`MemoryMapper::map_range`].
     unsafe fn map_range(
         &self,
         process: Option<BorrowedHandle<'_>>,
@@ -390,7 +407,8 @@ impl VtlPartition {
                 .all(|r| range.contains(&r.range) || !range.overlaps(&r.range))
         );
 
-        // SAFETY: Caller must past valid arguments.
+        // SAFETY: the caller upholds the requirements of
+        // `MemoryMapper::map_range`.
         unsafe {
             self.mapper
                 .map_range(&self.whp, process, data, size, addr, writable, exec)?;
@@ -475,7 +493,8 @@ impl virt::PartitionMemoryMap for WhpPartitionAndVtl {
         writable: bool,
         exec: bool,
     ) -> anyhow::Result<()> {
-        // SAFETY: guaranteed by caller
+        // SAFETY: the caller guarantees that `data` points to `size` bytes of
+        // memory in this process that remain valid until unmapped.
         unsafe {
             self.vtlp()
                 .map_range(None, data, size, addr, writable, exec)
@@ -491,7 +510,8 @@ impl virt::PartitionMemoryMap for WhpPartitionAndVtl {
         writable: bool,
         exec: bool,
     ) -> anyhow::Result<()> {
-        // SAFETY: guaranteed by caller
+        // SAFETY: the caller guarantees that `data` points to `size` bytes of
+        // memory in `process` that remain valid until unmapped.
         unsafe {
             self.vtlp()
                 .map_range(Some(process), data, size, addr, writable, exec)
@@ -505,7 +525,7 @@ impl virt::PartitionMemoryMap for WhpPartitionAndVtl {
                 SizeInBytes: size,
             }],
             whp::abi::WHvMemoryAccessWrite,
-            Default::default(),
+            whp::abi::WHV_ADVISE_GPA_RANGE_POPULATE_FLAGS::new_zeroed(),
         )?;
         Ok(())
     }
@@ -529,6 +549,10 @@ struct MappingInspect {
     executable: bool,
 }
 
+/// A mapping of host memory into the partition.
+///
+/// Invariant: `data` points to `range.len()` bytes of host memory that remain
+/// valid until the range is unmapped.
 #[derive(Debug)]
 struct Mapping {
     range: MemoryRange,
@@ -537,7 +561,12 @@ struct Mapping {
     executable: bool,
 }
 
+// SAFETY: `data` is never dereferenced by this process; it is only passed to
+// WHP as the source address of a mapping. The memory it describes remains
+// valid regardless of which thread holds the `Mapping`.
 unsafe impl Send for Mapping {}
+// SAFETY: as above, `&Mapping` only allows reading the address, not accessing
+// the memory behind it.
 unsafe impl Sync for Mapping {}
 
 impl Mapping {
@@ -600,7 +629,11 @@ pub(crate) struct EmulatedOverlayState {
 }
 
 impl EmulatedOverlayState {
-    fn map_range(&mut self, p: &dyn SimpleMemoryMap, mapping: Mapping) {
+    /// Maps `mapping`, skipping over any overlay pages, and tracks it.
+    ///
+    /// # Safety
+    /// `mapping` must uphold the [`Mapping`] invariant.
+    unsafe fn map_range(&mut self, p: &dyn SimpleMemoryMap, mapping: Mapping) {
         let index = self
             .mappings
             .binary_search_by_key(&mapping.range.start(), |m| m.range.end() - 1)
@@ -621,6 +654,9 @@ impl EmulatedOverlayState {
                 .get(o_index)
                 .map(|o| std::cmp::min(o.gpa, end))
                 .unwrap_or(end);
+            // SAFETY: `gpa..this_end` is within `mapping.range`, so the
+            // address describes a subrange of the memory that the caller
+            // guarantees remains valid until unmapped.
             unsafe {
                 p.map_range(
                     None,
@@ -692,6 +728,11 @@ impl EmulatedOverlayState {
 
         // N.B. This may atomically replace part of an existing mapping (but not
         //      an existing overlay, which is checked above).
+        assert!(overlay.mem.len() >= HV_PAGE_SIZE as usize);
+        // SAFETY: `overlay.mem` is at least a page of host memory. It is kept
+        // alive in `self.overlays` until `remove_overlay_page`, which remaps or
+        // unmaps the page before dropping it. `SharedMem` permits concurrent
+        // mutation, so guest writes do not violate Rust aliasing rules.
         unsafe {
             p.map_range(
                 None,
@@ -715,6 +756,7 @@ impl EmulatedOverlayState {
             .map_err(|_| panic!("overlay must be mapped: {gpa} {:?}", self.overlays))
             .unwrap();
 
+        // Keep the overlay memory alive until it is no longer mapped below.
         let _overlay = self.overlays.remove(index);
 
         // Remap the old page.
@@ -725,6 +767,9 @@ impl EmulatedOverlayState {
             .unwrap_err();
         if let Some(mapping) = self.mappings.get(mapping_index) {
             if gpa >= mapping.range.start() && gpa < mapping.range.end() {
+                // SAFETY: by the `Mapping` invariant (upheld for every entry of
+                // `self.mappings`), `mapping.data` describes valid memory for
+                // all of `mapping.range`, which contains this page.
                 unsafe {
                     p.map_range(
                         None,

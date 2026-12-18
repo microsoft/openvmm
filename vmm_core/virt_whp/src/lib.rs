@@ -4,10 +4,9 @@
 //! WHP implementation of the virt::generic interfaces.
 
 #![cfg(all(windows, guest_is_native))]
-#![expect(missing_docs)]
 // UNSAFETY: Calling WHP APIs and manually managing memory.
 #![expect(unsafe_code)]
-#![expect(clippy::undocumented_unsafe_blocks, clippy::missing_safety_doc)]
+#![expect(missing_docs)]
 
 pub mod device;
 mod hypercalls;
@@ -83,6 +82,7 @@ use vmcore::reference_time::ReferenceTimeSource;
 use vmcore::vmtime::VmTimeAccess;
 use vmcore::vmtime::VmTimeSource;
 use vp_state::WhpVpStateAccess;
+use zerocopy::FromZeros;
 
 #[derive(Debug)]
 pub struct Whp {
@@ -1299,8 +1299,9 @@ impl WhpPartitionInner {
                     tsc_hz: vtl0.whp.tsc_frequency().for_op("get tsc frequency")?,
                     apic_hz: match &vtl0.lapic {
                         LocalApicKind::Emulated(lapic) => lapic.frequency(),
-                        LocalApicKind::Offloaded => vtl0.whp.apic_frequency()
-                            .for_op("get apic frequency")?,
+                        LocalApicKind::Offloaded =>
+                            vtl0.whp.apic_frequency().for_op("get apic frequency")?,
+
                     },
                 });
                 caps.can_freeze_time = true;
@@ -1640,7 +1641,7 @@ impl VtlPartition {
                 let synth_features: whp::SyntheticProcessorFeatures = {
                     use whp::abi::WHV_SYNTHETIC_PROCESSOR_FEATURES as F;
 
-                    let mut features = whp::SyntheticProcessorFeatures::default();
+                    let mut features = whp::SyntheticProcessorFeatures::new_zeroed();
                     features.bank0 = F::HypervisorPresent
                         | F::Hv1
                         | F::AccessVpRunTimeReg

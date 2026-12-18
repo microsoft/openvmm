@@ -5,7 +5,6 @@
 #![cfg(windows)]
 // UNSAFETY: Calling WHP APIs.
 #![expect(unsafe_code)]
-#![expect(clippy::undocumented_unsafe_blocks)]
 
 pub mod abi;
 mod api;
@@ -19,7 +18,7 @@ pub use arm64::*;
 pub use x64::*;
 
 use guid::Guid;
-use std::alloc::Layout;
+use headervec::HeaderVec;
 use std::ffi::c_void;
 use std::fmt;
 use std::fmt::Debug;
@@ -27,29 +26,31 @@ use std::marker::PhantomData;
 use std::num::NonZeroI32;
 use std::num::NonZeroU16;
 use std::os::windows::prelude::*;
-use std::ptr::NonNull;
 use std::ptr::null;
 use std::ptr::null_mut;
 use widestring::U16CString;
 use windows_sys::Win32::Foundation::ERROR_BAD_PATHNAME;
 use windows_sys::Win32::Foundation::LUID;
 use windows_sys::Win32::System::Power::DEVICE_POWER_STATE;
+use zerocopy::FromBytes;
+use zerocopy::FromZeros;
 
 /// Functions to get the WHP platform's capabilities.
 pub mod capabilities {
     use super::*;
-    fn get<T>(code: abi::WHV_CAPABILITY_CODE) -> Result<T> {
-        let mut val = std::mem::MaybeUninit::<T>::uninit();
-        unsafe {
-            let argn = size_of_val(&val) as u32;
-            let argp = std::ptr::from_mut(&mut val).cast::<u8>();
-            let mut outn = 0;
-            check_hresult(api::WHvGetCapability(code, argp, argn, Some(&mut outn)))?;
-            if outn < argn {
-                panic!("output result too small");
-            }
-            Ok(val.assume_init())
+    fn get<T: FromBytes>(code: abi::WHV_CAPABILITY_CODE) -> Result<T> {
+        let mut val = T::new_zeroed();
+        let argn = size_of_val(&val) as u32;
+        let argp = std::ptr::from_mut(&mut val).cast::<u8>();
+        let mut outn = 0;
+        // SAFETY: `argp` points to `argn` writable bytes owned by `val` for
+        // the duration of the call, and `T: FromBytes`, so any bytes written
+        // by WHP leave `val` valid.
+        check_hresult(unsafe { api::WHvGetCapability(code, argp, argn, Some(&mut outn)) })?;
+        if outn < argn {
+            panic!("output result too small");
         }
+        Ok(val)
     }
 
     /// Are the WHP APIs available?
@@ -151,14 +152,14 @@ pub mod capabilities {
 }
 
 #[non_exhaustive]
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, FromBytes)]
 pub struct ProcessorFeatures {
     pub bank0: abi::WHV_PROCESSOR_FEATURES,
     pub bank1: abi::WHV_PROCESSOR_FEATURES1,
 }
 
 #[non_exhaustive]
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, FromBytes)]
 pub struct SyntheticProcessorFeatures {
     pub bank0: abi::WHV_SYNTHETIC_PROCESSOR_FEATURES,
 }
@@ -272,6 +273,7 @@ pub enum PartitionProperty<'a> {
 impl PartitionConfig {
     pub fn new() -> Result<PartitionConfig> {
         let mut handle = abi::WHV_PARTITION_HANDLE(0);
+        // SAFETY: `handle` is a valid out pointer for the duration of the call.
         unsafe {
             check_hresult(api::WHvCreatePartition(&mut handle))?;
         }
@@ -289,6 +291,7 @@ impl PartitionConfig {
     }
 
     pub fn create(self) -> Result<Partition> {
+        // SAFETY: `self.partition` owns a valid partition handle.
         unsafe {
             check_hresult(api::WHvSetupPartition(self.partition.handle))?;
         }
@@ -303,6 +306,8 @@ pub struct Partition {
 
 impl Drop for Partition {
     fn drop(&mut self) {
+        // SAFETY: `self` owns the partition handle, and it is not used again
+        // after this point.
         unsafe {
             check_hresult(api::WHvDeletePartition(self.handle)).unwrap();
         }
@@ -333,6 +338,9 @@ impl VpBuilder<'_> {
                 Reserved: 0,
                 u: abi::WHV_VIRTUAL_PROCESSOR_PROPERTY_u { NumaNode: node },
             };
+            // SAFETY: the partition handle is valid for the lifetime of
+            // `self.partition`, and `prop` points to one initialized property
+            // that outlives the call.
             unsafe {
                 check_hresult(api::WHvCreateVirtualProcessor2(
                     self.partition.handle,
@@ -342,6 +350,8 @@ impl VpBuilder<'_> {
                 ))
             }
         } else {
+            // SAFETY: the partition handle is valid for the lifetime of
+            // `self.partition`.
             unsafe {
                 check_hresult(api::WHvCreateVirtualProcessor(
                     self.partition.handle,
@@ -489,6 +499,10 @@ impl Partition {
             #[cfg(target_arch = "aarch64")]
             PartitionProperty::_Dummy(_, _) => unreachable!(),
         };
+        // SAFETY: `self` owns a valid partition handle. `data.1` points to
+        // `data.2` initialized bytes of the property value, which is borrowed
+        // from `property` or from a local above (as tracked by the lifetime
+        // in `Input`), so it outlives the call.
         unsafe {
             check_hresult(api::WHvSetPartitionProperty(
                 self.handle,
@@ -501,25 +515,22 @@ impl Partition {
 
     fn get_property<T: partition_prop::AssociatedType>(&self, code: T) -> Result<T::Type>
     where
-        T::Type: Sized,
+        T::Type: Sized + FromBytes,
     {
-        let mut val = std::mem::MaybeUninit::<T::Type>::uninit();
-        unsafe {
-            let argn = size_of_val(&val) as u32;
-            let argp = std::ptr::from_mut(&mut val).cast::<u8>();
-            let mut outn = 0;
-            check_hresult(api::WHvGetPartitionProperty(
-                self.handle,
-                code.code(),
-                argp,
-                argn,
-                &mut outn,
-            ))?;
-            if outn < argn {
-                panic!("output result too small");
-            }
-            Ok(val.assume_init())
+        let mut val = T::Type::new_zeroed();
+        let argn = size_of_val(&val) as u32;
+        let argp = std::ptr::from_mut(&mut val).cast::<u8>();
+        let mut outn = 0;
+        // SAFETY: `self` owns a valid partition handle. `argp` points to
+        // `argn` writable bytes owned by `val` for the duration of the call,
+        // and `T::Type: FromBytes`, so any bytes written leave `val` valid.
+        check_hresult(unsafe {
+            api::WHvGetPartitionProperty(self.handle, code.code(), argp, argn, &mut outn)
+        })?;
+        if outn < argn {
+            panic!("output result too small");
         }
+        Ok(val)
     }
 
     /// Reads the partition's SLAT (nested page table) mapping counters,
@@ -558,7 +569,18 @@ impl Partition {
         }
     }
 
-    #[expect(clippy::missing_safety_doc)]
+    /// Maps `size` bytes of host memory at `data` into the partition's
+    /// guest physical address space at `addr`.
+    ///
+    /// # Safety
+    ///
+    /// `data..data + size` must be a range of virtual memory in `process` (or
+    /// in the current process if `process` is `None`) that remains allocated
+    /// and is not unmapped or remapped for as long as any part of it is
+    /// mapped into the partition, i.e. until it is unmapped with
+    /// [`Self::unmap_range`], replaced by another mapping, or the partition is
+    /// dropped. The guest may read the memory (and, if `flags` allows, write
+    /// it) concurrently at any time while it is mapped.
     pub unsafe fn map_range(
         &self,
         process: Option<BorrowedHandle<'_>>,
@@ -567,6 +589,9 @@ impl Partition {
         addr: u64,
         flags: abi::WHV_MAP_GPA_RANGE_FLAGS,
     ) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle, `process` (if any) is a
+        // borrowed open process handle, and the caller guarantees that the
+        // memory range remains valid while mapped.
         unsafe {
             if let Some(process) = process {
                 check_hresult(api::WHvMapGpaRange2(
@@ -590,6 +615,8 @@ impl Partition {
     }
 
     pub fn unmap_range(&self, addr: u64, size: u64) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle. Unmapping only
+        // removes guest access to host memory.
         unsafe { check_hresult(api::WHvUnmapGpaRange(self.handle, addr, size)) }
     }
 
@@ -603,6 +630,9 @@ impl Partition {
             Flags: flags,
             AccessType: access_type,
         };
+        // SAFETY: `self` owns a valid partition handle, `ranges` points to
+        // `ranges.len()` initialized entries, and `populate` is an initialized
+        // buffer of the given size; all outlive the call.
         unsafe {
             check_hresult(api::WHvAdviseGpaRange(
                 self.handle,
@@ -617,6 +647,9 @@ impl Partition {
     }
 
     pub fn pin_ranges(&self, ranges: &[abi::WHV_MEMORY_RANGE_ENTRY]) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle, and `ranges` points to
+        // `ranges.len()` initialized entries that outlive the call. The pin
+        // advice takes no extra buffer.
         unsafe {
             check_hresult(api::WHvAdviseGpaRange(
                 self.handle,
@@ -630,6 +663,9 @@ impl Partition {
     }
 
     pub fn unpin_ranges(&self, ranges: &[abi::WHV_MEMORY_RANGE_ENTRY]) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle, and `ranges` points to
+        // `ranges.len()` initialized entries that outlive the call. The unpin
+        // advice takes no extra buffer.
         unsafe {
             check_hresult(api::WHvAdviseGpaRange(
                 self.handle,
@@ -651,6 +687,8 @@ impl Partition {
         destination: u32,
         vector: u32,
     ) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle, and `control` is an
+        // initialized structure of the given size that outlives the call.
         unsafe {
             let control = abi::WHV_INTERRUPT_CONTROL {
                 Type: typ.0.try_into().unwrap(),
@@ -669,6 +707,8 @@ impl Partition {
 
     #[cfg(target_arch = "aarch64")]
     pub fn interrupt(&self, irq_id: u32, assert: bool) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle, and `control` is an
+        // initialized structure of the given size that outlives the call.
         unsafe {
             let control = abi::WHV_INTERRUPT_CONTROL {
                 TargetPartition: 0,
@@ -697,32 +737,40 @@ impl Partition {
         mode: abi::WHV_INTERRUPT_DESTINATION_MODE,
         destination: u64,
     ) -> Result<Vec<u32>> {
-        unsafe {
-            let mut vps = Vec::with_capacity(4);
-            let mut n = 0;
-            let mut hr = api::WHvGetInterruptTargetVpSet(
+        let mut vps = vec![0; 4];
+        let mut n = 0;
+        // SAFETY: `self` owns a valid partition handle, `vps` is a writable
+        // buffer of `vps.len()` elements, and `n` is a valid out pointer, all
+        // for the duration of the call.
+        let mut hr = unsafe {
+            api::WHvGetInterruptTargetVpSet(
                 self.handle,
                 destination,
                 mode,
                 vps.as_mut_ptr(),
-                vps.capacity() as u32,
+                vps.len() as u32,
                 &mut n,
-            );
-            if hr == api::WHV_E_INSUFFICIENT_BUFFER {
-                vps.reserve_exact(n as usize);
-                hr = api::WHvGetInterruptTargetVpSet(
+            )
+        };
+        if hr == api::WHV_E_INSUFFICIENT_BUFFER {
+            vps.resize(n as usize, 0);
+            // SAFETY: as above, with the resized buffer.
+            hr = unsafe {
+                api::WHvGetInterruptTargetVpSet(
                     self.handle,
                     destination,
                     mode,
                     vps.as_mut_ptr(),
-                    vps.capacity() as u32,
+                    vps.len() as u32,
                     &mut n,
-                );
-            }
-            check_hresult(hr)?;
-            vps.set_len(n as usize);
-            Ok(vps)
+                )
+            };
         }
+        check_hresult(hr)?;
+        // WHP never reports more entries than fit in the buffer on success.
+        assert!(n as usize <= vps.len());
+        vps.truncate(n as usize);
+        Ok(vps)
     }
 
     pub fn tsc_frequency(&self) -> Result<u64> {
@@ -742,18 +790,19 @@ impl Partition {
         self.get_property(partition_prop::PhysicalAddressWidth)
     }
 
-    #[expect(clippy::missing_safety_doc)]
-    pub unsafe fn register_doorbell(&self, m: &DoorbellMatch, event: RawHandle) -> Result<()> {
-        unsafe {
-            check_hresult(api::WHvRegisterPartitionDoorbellEvent(
-                self.handle,
-                &m.data(),
-                event,
-            ))
-        }
+    pub fn register_doorbell(&self, m: &DoorbellMatch, event: BorrowedHandle<'_>) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle, the match data is an
+        // initialized temporary that outlives the call, and `event` is an
+        // open handle for the duration of the call (WHP takes its own
+        // reference to the event object).
+        check_hresult(unsafe {
+            api::WHvRegisterPartitionDoorbellEvent(self.handle, &m.data(), event.as_raw_handle())
+        })
     }
 
     pub fn unregister_doorbell(&self, m: &DoorbellMatch) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle, and the match data is
+        // an initialized temporary that outlives the call.
         unsafe {
             check_hresult(api::WHvUnregisterPartitionDoorbellEvent(
                 self.handle,
@@ -771,6 +820,7 @@ impl Partition {
     }
 
     pub fn delete_vp(&self, index: u32) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle.
         unsafe { check_hresult(api::WHvDeleteVirtualProcessor(self.handle, index)) }
     }
 
@@ -780,6 +830,10 @@ impl Partition {
         event: BorrowedHandle<'_>,
     ) -> Result<NotificationPortHandle> {
         let mut handle = abi::WHV_NOTIFICATION_PORT_HANDLE(0);
+        // SAFETY: `self` owns a valid partition handle, `whp_params` is
+        // initialized with the union member matching its type, `event` is an
+        // open handle for the duration of the call, and `handle` is a valid
+        // out pointer.
         unsafe {
             let whp_params = match parameters {
                 NotificationPortParameters::Event { connection_id } => {
@@ -819,6 +873,8 @@ impl Partition {
         code: abi::WHV_NOTIFICATION_PORT_PROPERTY_CODE,
         val: u64,
     ) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle; WHP validates the
+        // port handle.
         unsafe {
             check_hresult(api::WHvSetNotificationPortProperty(
                 self.handle,
@@ -830,6 +886,8 @@ impl Partition {
     }
 
     pub fn delete_notification_port(&self, handle: NotificationPortHandle) {
+        // SAFETY: `self` owns a valid partition handle, and `handle` is
+        // consumed so the port is not used again.
         unsafe {
             check_hresult(api::WHvDeleteNotificationPort(self.handle, handle.0))
                 .expect("invalid notification port handle");
@@ -840,8 +898,12 @@ impl Partition {
         &self,
         parameters: TriggerParameters,
     ) -> Result<(TriggerHandle, OwnedHandle)> {
+        // SAFETY: `self` owns a valid partition handle, the parameters are an
+        // initialized temporary that outlives the call, and both handles are
+        // valid out pointers. On success, WHvCreateTrigger returns a newly
+        // created event handle that is owned by the caller.
         unsafe {
-            let mut trigger_handle = std::mem::zeroed();
+            let mut trigger_handle = abi::WHV_TRIGGER_HANDLE::new_zeroed();
             let mut event_handle = null_mut();
             check_hresult(api::WHvCreateTrigger(
                 self.handle,
@@ -861,6 +923,9 @@ impl Partition {
         handle: &TriggerHandle,
         parameters: TriggerParameters,
     ) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle, and the parameters
+        // are an initialized temporary that outlives the call. WHP validates
+        // the trigger handle.
         unsafe {
             check_hresult(api::WHvUpdateTriggerParameters(
                 self.handle,
@@ -871,6 +936,8 @@ impl Partition {
     }
 
     pub fn delete_trigger(&self, handle: TriggerHandle) {
+        // SAFETY: `self` owns a valid partition handle, and `handle` is
+        // consumed so the trigger is not used again.
         unsafe {
             check_hresult(api::WHvDeleteTrigger(self.handle, handle.0))
                 .expect("invalid trigger handle");
@@ -878,6 +945,9 @@ impl Partition {
     }
 
     pub fn start_migration(&self) -> Result<MigrationHandle> {
+        // SAFETY: `self` owns a valid partition handle, and `handle` is a
+        // valid out pointer. On success, WHvStartPartitionMigration returns a
+        // new migration handle that is owned by the caller.
         unsafe {
             let mut handle = null_mut();
             check_hresult(api::WHvStartPartitionMigration(self.handle, &mut handle))?;
@@ -887,10 +957,12 @@ impl Partition {
 
     // N.B. This function must be called with no other concurrent references.
     pub fn complete_migration(&mut self) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle.
         unsafe { check_hresult(api::WHvCompletePartitionMigration(self.handle)) }
     }
 
     pub fn cancel_migration(&self) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle.
         unsafe { check_hresult(api::WHvCancelPartitionMigration(self.handle)) }
     }
 
@@ -899,20 +971,24 @@ impl Partition {
         id: u64,
         resource: VpciResource,
         flags: abi::WHV_CREATE_VPCI_DEVICE_FLAGS,
-        event: Option<RawHandle>,
+        event: Option<BorrowedHandle<'_>>,
     ) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle, `resource` owns an
+        // open VPCI resource handle, and `event` (if any) is an open handle;
+        // all remain open for the duration of the call.
         unsafe {
             check_hresult(api::WHvCreateVpciDevice(
                 self.handle,
                 id,
                 resource.0.as_raw_handle(),
                 flags,
-                event.unwrap_or(null_mut()),
+                event.map_or(null_mut(), |e| e.as_raw_handle()),
             ))
         }
     }
 
     pub fn delete_device(&self, id: u64) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle.
         unsafe { check_hresult(api::WHvDeleteVpciDevice(self.handle, id)) }
     }
 
@@ -924,10 +1000,12 @@ impl Partition {
     }
 
     pub fn suspend_time(&self) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle.
         unsafe { check_hresult(api::WHvSuspendPartitionTime(self.handle)) }
     }
 
     pub fn resume_time(&self) -> Result<()> {
+        // SAFETY: `self` owns a valid partition handle.
         unsafe { check_hresult(api::WHvResumePartitionTime(self.handle)) }
     }
 }
@@ -947,45 +1025,48 @@ impl VpciResource {
         flags: abi::WHV_ALLOCATE_VPCI_RESOURCE_FLAGS,
         descriptor: &VpciResourceDescriptor<'_>,
     ) -> Result<Self> {
-        unsafe {
-            let mut sriov;
-            let data: &[u8] = match descriptor {
-                VpciResourceDescriptor::None => &[],
-                VpciResourceDescriptor::Sriov(path, id, index) => {
-                    sriov = abi::WHV_SRIOV_RESOURCE_DESCRIPTOR {
-                        PnpInstanceId: [0; 200],
-                        VirtualFunctionId: LUID {
-                            LowPart: *id as u32,
-                            HighPart: (*id >> 32) as i32,
-                        },
-                        VirtualFunctionIndex: *index,
-                        Reserved: 0,
-                    };
-                    let path16 =
-                        U16CString::from_str(path).map_err(|_| WHvError::ERROR_BAD_PATHNAME)?;
-                    let path16 = path16.as_slice_with_nul();
-                    if path16.len() > sriov.PnpInstanceId.len() {
-                        return Err(WHvError::ERROR_BAD_PATHNAME);
-                    }
-                    sriov.PnpInstanceId[..path16.len()].copy_from_slice(path16);
-                    std::slice::from_raw_parts(
-                        std::ptr::from_ref(&sriov).cast(),
-                        size_of_val(&sriov),
-                    )
+        let mut sriov;
+        let empty: &[u8] = &[];
+        let (data, len): (*const c_void, usize) = match descriptor {
+            VpciResourceDescriptor::None => (empty.as_ptr().cast(), 0),
+            VpciResourceDescriptor::Sriov(path, id, index) => {
+                sriov = abi::WHV_SRIOV_RESOURCE_DESCRIPTOR {
+                    PnpInstanceId: [0; 200],
+                    VirtualFunctionId: LUID {
+                        LowPart: *id as u32,
+                        HighPart: (*id >> 32) as i32,
+                    },
+                    VirtualFunctionIndex: *index,
+                    Reserved: 0,
+                };
+                let path16 =
+                    U16CString::from_str(path).map_err(|_| WHvError::ERROR_BAD_PATHNAME)?;
+                let path16 = path16.as_slice_with_nul();
+                if path16.len() > sriov.PnpInstanceId.len() {
+                    return Err(WHvError::ERROR_BAD_PATHNAME);
                 }
-                VpciResourceDescriptor::Opaque(d) => d,
-            };
-            let mut handle = null_mut();
-            let guid_win = provider.map(|g| windows_sys::core::GUID::from(*g));
-            check_hresult(api::WHvAllocateVpciResource(
+                sriov.PnpInstanceId[..path16.len()].copy_from_slice(path16);
+                (std::ptr::from_ref(&sriov).cast(), size_of_val(&sriov))
+            }
+            VpciResourceDescriptor::Opaque(d) => (d.as_ptr().cast(), d.len()),
+        };
+        let mut handle = null_mut();
+        let guid_win = provider.map(|g| windows_sys::core::GUID::from(*g));
+        // SAFETY: `data` points to `len` initialized bytes (from `sriov` or
+        // the caller's descriptor) that outlive the call, `guid_win` outlives
+        // the call, and `handle` is a valid out pointer.
+        check_hresult(unsafe {
+            api::WHvAllocateVpciResource(
                 guid_win.as_ref(),
                 flags,
-                data.as_ptr().cast(),
-                data.len().try_into().unwrap(),
+                data,
+                len.try_into().unwrap(),
                 &mut handle,
-            ))?;
-            Ok(Self(OwnedHandle::from_raw_handle(handle)))
-        }
+            )
+        })?;
+        // SAFETY: on success, WHvAllocateVpciResource returns a new resource
+        // handle that is owned by the caller.
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
     }
 }
 
@@ -1127,20 +1208,27 @@ pub enum DeviceNotification {
 }
 
 impl Device<'_> {
-    fn get_property<T>(&self, property: abi::WHV_VPCI_DEVICE_PROPERTY_CODE) -> Result<T> {
-        unsafe {
-            let mut data: T = std::mem::zeroed();
-            let mut size = 0;
-            check_hresult(api::WHvGetVpciDeviceProperty(
+    fn get_property<T: FromBytes>(
+        &self,
+        property: abi::WHV_VPCI_DEVICE_PROPERTY_CODE,
+    ) -> Result<T> {
+        let mut data = T::new_zeroed();
+        let mut size = 0;
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`. The buffer points to `size_of_val(&data)`
+        // writable bytes owned by `data` for the duration of the call, and
+        // `T: FromBytes`, so any bytes written leave `data` valid.
+        check_hresult(unsafe {
+            api::WHvGetVpciDeviceProperty(
                 self.partition.handle,
                 self.id,
                 property,
                 std::ptr::from_mut(&mut data).cast::<c_void>(),
                 size_of_val(&data) as u32,
                 &mut size,
-            ))?;
-            Ok(data)
-        }
+            )
+        })?;
+        Ok(data)
     }
 
     pub fn hardware_ids(&self) -> Result<abi::WHV_VPCI_HARDWARE_IDS> {
@@ -1152,8 +1240,11 @@ impl Device<'_> {
     }
 
     pub fn get_notification(&self) -> Result<Option<DeviceNotification>> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, and `notification` is a writable buffer of the
+        // given size for the duration of the call.
         unsafe {
-            let mut notification = std::mem::zeroed();
+            let mut notification = abi::WHV_VPCI_DEVICE_NOTIFICATION::new_zeroed();
             check_hresult(api::WHvGetVpciDeviceNotification(
                 self.partition.handle,
                 self.id,
@@ -1177,20 +1268,31 @@ impl Device<'_> {
     }
 
     pub fn map_mmio(&self) -> Result<Vec<abi::WHV_VPCI_MMIO_MAPPING>> {
-        unsafe {
-            let mut count = 0;
-            let mut mappings = null();
-            check_hresult(api::WHvMapVpciDeviceMmioRanges(
+        let mut count = 0;
+        let mut mappings = null();
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, and `count` and `mappings` are valid out pointers.
+        check_hresult(unsafe {
+            api::WHvMapVpciDeviceMmioRanges(
                 self.partition.handle,
                 self.id,
                 &mut count,
                 &mut mappings,
-            ))?;
-            Ok(std::slice::from_raw_parts(mappings, count as usize).into())
+            )
+        })?;
+        if count == 0 {
+            // `mappings` may be null when there are no ranges.
+            return Ok(Vec::new());
         }
+        // SAFETY: on success, WHP returns a pointer to `count` initialized,
+        // properly aligned mapping descriptors that remain valid until the
+        // ranges are unmapped. They are copied out before returning.
+        Ok(unsafe { std::slice::from_raw_parts(mappings, count as usize) }.into())
     }
 
     pub fn unmap_mmio(&self) -> Result<()> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`.
         unsafe {
             check_hresult(api::WHvUnmapVpciDeviceMmioRanges(
                 self.partition.handle,
@@ -1200,6 +1302,8 @@ impl Device<'_> {
     }
 
     pub fn set_power_state(&self, power_state: DEVICE_POWER_STATE) -> Result<()> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`.
         unsafe {
             check_hresult(api::WHvSetVpciDevicePowerState(
                 self.partition.handle,
@@ -1220,6 +1324,9 @@ impl Device<'_> {
             SizeInBytes: data.len() as u32,
             OffsetInBytes: offset,
         };
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, and `data` is a writable buffer of at least
+        // `register.SizeInBytes` bytes for the duration of the call.
         unsafe {
             check_hresult(api::WHvReadVpciDeviceRegister(
                 self.partition.handle,
@@ -1241,6 +1348,9 @@ impl Device<'_> {
             SizeInBytes: data.len() as u32,
             OffsetInBytes: offset,
         };
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, and `data` is a readable buffer of at least
+        // `register.SizeInBytes` bytes for the duration of the call.
         unsafe {
             check_hresult(api::WHvWriteVpciDeviceRegister(
                 self.partition.handle,
@@ -1257,6 +1367,10 @@ impl Device<'_> {
         message_count: u32,
         target: &VpciInterruptTarget,
     ) -> Result<(u64, u32)> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, `target.as_ptr()` points to a complete
+        // variable-length interrupt target that outlives the call, and
+        // `address` and `data` are valid out pointers.
         unsafe {
             let mut address = 0;
             let mut data = 0;
@@ -1265,7 +1379,7 @@ impl Device<'_> {
                 self.id,
                 index,
                 message_count,
-                target.header(),
+                target.as_ptr(),
                 &mut address,
                 &mut data,
             ))?;
@@ -1274,6 +1388,8 @@ impl Device<'_> {
     }
 
     pub fn unmap_interrupt(&self, index: u32) -> Result<()> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`.
         unsafe {
             check_hresult(api::WHvUnmapVpciDeviceInterrupt(
                 self.partition.handle,
@@ -1289,13 +1405,16 @@ impl Device<'_> {
         data: u32,
         target: &VpciInterruptTarget,
     ) -> Result<()> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, and `target.as_ptr()` points to a complete
+        // variable-length interrupt target that outlives the call.
         unsafe {
             check_hresult(api::WHvRetargetVpciDeviceInterrupt(
                 self.partition.handle,
                 self.id,
                 address,
                 data,
-                target.header(),
+                target.as_ptr(),
             ))
         }
     }
@@ -1305,9 +1424,12 @@ impl Device<'_> {
         index: u32,
         message_number: u32,
     ) -> Result<VpciInterruptTarget> {
-        unsafe {
-            let mut size = 0;
-            let err = check_hresult(api::WHvGetVpciDeviceInterruptTarget(
+        let mut size = 0;
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`. A null buffer of size zero is used to query the
+        // required size, and `size` is a valid out pointer.
+        let err = check_hresult(unsafe {
+            api::WHvGetVpciDeviceInterruptTarget(
                 self.partition.handle,
                 self.id,
                 index,
@@ -1315,36 +1437,38 @@ impl Device<'_> {
                 null_mut(),
                 0,
                 &mut size,
-            ))
-            .unwrap_err();
-            if err != WHvError::WHV_E_INSUFFICIENT_BUFFER {
-                return Err(err);
-            }
-            let layout = Layout::from_size_align(
-                size as usize,
-                align_of::<abi::WHV_VPCI_INTERRUPT_TARGET>(),
             )
-            .unwrap();
-            let mem = NonNull::new(std::alloc::alloc(layout).cast()).unwrap();
-            match check_hresult(api::WHvGetVpciDeviceInterruptTarget(
+        })
+        .unwrap_err();
+        if err != WHvError::WHV_E_INSUFFICIENT_BUFFER {
+            return Err(err);
+        }
+        let count = (size as usize)
+            .saturating_sub(size_of::<abi::WHV_VPCI_INTERRUPT_TARGET>())
+            .div_ceil(size_of::<u32>());
+        let mut buf = VpciInterruptTargetBuf::new(abi::WHV_VPCI_INTERRUPT_TARGET::new_zeroed());
+        buf.extend(std::iter::repeat_n(0, count));
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`. `buf` is a writable `WHV_VPCI_INTERRUPT_TARGET`
+        // followed by enough initialized processor entries to span at least
+        // `size` bytes, and `size` is a valid out pointer.
+        check_hresult(unsafe {
+            api::WHvGetVpciDeviceInterruptTarget(
                 self.partition.handle,
                 self.id,
                 index,
                 message_number,
-                mem.as_ptr(),
+                buf.as_mut_ptr(),
                 size,
                 &mut size,
-            )) {
-                Ok(()) => Ok(VpciInterruptTarget(mem)),
-                Err(err) => {
-                    std::alloc::dealloc(mem.as_ptr().cast(), layout);
-                    Err(err)
-                }
-            }
-        }
+            )
+        })?;
+        Ok(VpciInterruptTarget::from_buffer(buf))
     }
 
     pub fn interrupt(&self, address: u64, data: u32) -> Result<()> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`.
         unsafe {
             check_hresult(api::WHvRequestVpciDeviceInterrupt(
                 self.partition.handle,
@@ -1356,13 +1480,16 @@ impl Device<'_> {
     }
 }
 
-pub struct VpciInterruptTarget(NonNull<abi::WHV_VPCI_INTERRUPT_TARGET>);
+/// A variable-length `WHV_VPCI_INTERRUPT_TARGET`: the fixed header followed
+/// by `ProcessorCount` processor indices.
+///
+/// Invariant: the tail length equals the header's `ProcessorCount`.
+pub struct VpciInterruptTarget(VpciInterruptTargetBuf);
 
-impl Drop for VpciInterruptTarget {
-    fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.0.as_ptr().cast::<u8>(), Self::layout(self.header())) }
-    }
-}
+/// The tail occupies the space of the header's trailing `Processors` array,
+/// matching the layout WHP expects. Targets usually have a single processor,
+/// so store one inline to avoid allocating.
+type VpciInterruptTargetBuf = HeaderVec<abi::WHV_VPCI_INTERRUPT_TARGET, u32, 1>;
 
 impl VpciInterruptTarget {
     pub fn new(
@@ -1370,53 +1497,42 @@ impl VpciInterruptTarget {
         flags: abi::WHV_VPCI_INTERRUPT_TARGET_FLAGS,
         processors: &[u32],
     ) -> Self {
-        let header = abi::WHV_VPCI_INTERRUPT_TARGET {
-            Vector: vector,
-            Flags: flags,
-            ProcessorCount: processors.len().try_into().unwrap(),
-            Processors: [],
-        };
-        unsafe {
-            let mem = NonNull::new(
-                std::alloc::alloc(Self::layout(&header)).cast::<abi::WHV_VPCI_INTERRUPT_TARGET>(),
-            )
-            .unwrap();
-            mem.as_ptr().write(header);
-            let p = std::slice::from_raw_parts_mut(
-                mem.as_ptr().offset(1).cast::<u32>(),
-                processors.len(),
-            );
-            p.copy_from_slice(processors);
-            Self(mem)
-        }
+        let mut buf = VpciInterruptTargetBuf::with_capacity(
+            abi::WHV_VPCI_INTERRUPT_TARGET {
+                Vector: vector,
+                Flags: flags,
+                ProcessorCount: processors.len().try_into().unwrap(),
+                Processors: [],
+            },
+            processors.len(),
+        );
+        buf.extend_tail_from_slice(processors);
+        Self(buf)
+    }
+
+    /// Wraps a target returned by WHP, validating that the processor count
+    /// fits in the buffer and dropping any unused trailing entries.
+    fn from_buffer(mut buf: VpciInterruptTargetBuf) -> Self {
+        let count = buf.head.ProcessorCount as usize;
+        assert!(count <= buf.tail.len());
+        buf.truncate_tail(count);
+        Self(buf)
     }
 
     pub fn vector(&self) -> u32 {
-        self.header().Vector
+        self.0.head.Vector
     }
 
     pub fn flags(&self) -> abi::WHV_VPCI_INTERRUPT_TARGET_FLAGS {
-        self.header().Flags
+        self.0.head.Flags
     }
 
-    fn header(&self) -> &abi::WHV_VPCI_INTERRUPT_TARGET {
-        unsafe { self.0.as_ref() }
+    fn as_ptr(&self) -> *const abi::WHV_VPCI_INTERRUPT_TARGET {
+        self.0.as_ptr()
     }
 
     pub fn processors(&self) -> &[u32] {
-        unsafe {
-            std::slice::from_raw_parts(
-                self.header().Processors.as_ptr(),
-                self.header().ProcessorCount as usize,
-            )
-        }
-    }
-
-    fn layout(target: &abi::WHV_VPCI_INTERRUPT_TARGET) -> Layout {
-        Layout::new::<abi::WHV_VPCI_INTERRUPT_TARGET>()
-            .extend(Layout::array::<u32>(target.ProcessorCount as usize).unwrap())
-            .unwrap()
-            .0
+        &self.0.tail
     }
 }
 
@@ -1436,6 +1552,8 @@ impl<'a> Processor<'a> {
     }
 
     pub fn cancel_run(&self) -> Result<()> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`.
         unsafe {
             check_hresult(api::WHvCancelRunVirtualProcessor(
                 self.partition.handle,
@@ -1454,6 +1572,9 @@ impl<'a> Processor<'a> {
         if names.is_empty() {
             Ok(())
         } else {
+            // SAFETY: the partition handle is valid for the lifetime of
+            // `self.partition`, and `names` and `values` both point to
+            // `names.len()` initialized elements that outlive the call.
             unsafe {
                 check_hresult(api::WHvSetVirtualProcessorRegisters(
                     self.partition.handle,
@@ -1477,6 +1598,10 @@ impl<'a> Processor<'a> {
         if names.is_empty() {
             Ok(())
         } else {
+            // SAFETY: the partition handle is valid for the lifetime of
+            // `self.partition`, `names` points to `names.len()` initialized
+            // elements, and `values` is a writable buffer of the same number
+            // of plain-data register values; both outlive the call.
             unsafe {
                 check_hresult(api::WHvGetVirtualProcessorRegisters(
                     self.partition.handle,
@@ -1498,32 +1623,42 @@ impl<'a> Processor<'a> {
     }
 
     pub fn get_xsave(&self) -> Result<Vec<u8>> {
-        let mut r = Vec::with_capacity(4096);
+        let mut r = vec![0; 4096];
         loop {
-            unsafe {
-                let mut n = 0;
-                match check_hresult(api::WHvGetVirtualProcessorXsaveState(
+            let mut n = 0;
+            // SAFETY: the partition handle is valid for the lifetime of
+            // `self.partition`, `r` is a writable buffer of `r.len()` bytes,
+            // and `n` is a valid out pointer, all for the duration of the call.
+            let result = check_hresult(unsafe {
+                api::WHvGetVirtualProcessorXsaveState(
                     self.partition.handle,
                     self.index,
                     r.as_mut_ptr(),
-                    r.capacity() as u32,
+                    r.len() as u32,
                     &mut n,
-                )) {
-                    Ok(()) => {
-                        r.set_len(n as usize);
-                        break;
-                    }
-                    Err(WHvError::WHV_E_INSUFFICIENT_BUFFER) => {
-                        r.reserve(n as usize);
-                    }
-                    Err(err) => return Err(err),
+                )
+            });
+            match result {
+                Ok(()) => {
+                    // WHP never reports more bytes than fit in the buffer on
+                    // success.
+                    assert!(n as usize <= r.len());
+                    r.truncate(n as usize);
+                    break;
                 }
+                Err(WHvError::WHV_E_INSUFFICIENT_BUFFER) => {
+                    r.resize(n as usize, 0);
+                }
+                Err(err) => return Err(err),
             }
         }
         Ok(r)
     }
 
     pub fn set_xsave(&self, data: &[u8]) -> Result<()> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, and `data` points to `data.len()` initialized
+        // bytes that outlive the call.
         unsafe {
             check_hresult(api::WHvSetVirtualProcessorXsaveState(
                 self.partition.handle,
@@ -1538,6 +1673,10 @@ impl<'a> Processor<'a> {
         // Only the first 1024 bytes are used but the API requires a full page,
         // for some unknown reason.
         let mut r = [[0u8; 1024]; 4];
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, `r` is a writable buffer of `size_of_val(&r)`
+        // bytes, and `n` is a valid out pointer, all for the duration of the
+        // call.
         unsafe {
             let mut n = 0;
             check_hresult(api::WHvGetVirtualProcessorInterruptControllerState2(
@@ -1554,6 +1693,9 @@ impl<'a> Processor<'a> {
 
     pub fn set_apic(&self, data: &[u8; 1024]) -> Result<()> {
         let r = [*data, [0u8; 1024], [0u8; 1024], [0u8; 1024]];
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, and `r` points to `size_of_val(&r)` initialized
+        // bytes that outlive the call.
         unsafe {
             check_hresult(api::WHvSetVirtualProcessorInterruptControllerState2(
                 self.partition.handle,
@@ -1570,6 +1712,10 @@ impl<'a> Processor<'a> {
         data: &mut [u8],
     ) -> Result<usize> {
         let mut n = 0;
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, `data` is a writable buffer of `data.len()`
+        // bytes, and `n` is a valid out pointer, all for the duration of the
+        // call.
         unsafe {
             check_hresult(api::WHvGetVirtualProcessorState(
                 self.partition.handle,
@@ -1588,6 +1734,9 @@ impl<'a> Processor<'a> {
         state_type: abi::WHV_VIRTUAL_PROCESSOR_STATE_TYPE,
         data: &[u8],
     ) -> Result<()> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, and `data` points to `data.len()` initialized
+        // bytes that outlive the call.
         unsafe {
             check_hresult(api::WHvSetVirtualProcessorState(
                 self.partition.handle,
@@ -1602,6 +1751,9 @@ impl<'a> Processor<'a> {
     pub fn runner(&self) -> ProcessorRunner<'a> {
         ProcessorRunner {
             vp: *self,
+            // SAFETY: `WHV_RUN_VP_EXIT_CONTEXT` is a `repr(C)` aggregate of
+            // integers, integer newtypes, arrays, and unions of such types,
+            // for which the all-zero bit pattern is valid.
             ctx: unsafe { std::mem::zeroed() },
         }
     }
@@ -1611,8 +1763,10 @@ impl<'a> Processor<'a> {
         gva: u64,
         access_flags: abi::WHV_TRANSLATE_GVA_FLAGS,
     ) -> Result<std::result::Result<u64, abi::WHV_TRANSLATE_GVA_RESULT_CODE>> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, and `result` and `gpa` are valid out pointers.
         Ok(unsafe {
-            let mut result = std::mem::zeroed();
+            let mut result = abi::WHV_TRANSLATE_GVA_RESULT::new_zeroed();
             let mut gpa = 0;
 
             check_hresult(api::WHvTranslateGva(
@@ -1631,6 +1785,8 @@ impl<'a> Processor<'a> {
     }
 
     pub fn signal_synic_event(&self, sint: u8, flag: u16) -> Result<bool> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, and `newly_signaled` is a valid out pointer.
         unsafe {
             let mut newly_signaled = 0;
             check_hresult(api::WHvSignalVirtualProcessorSynicEvent(
@@ -1648,6 +1804,9 @@ impl<'a> Processor<'a> {
     }
 
     pub fn post_synic_message(&self, sint: u8, message: &[u8]) -> Result<()> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, and `message` points to `message.len()`
+        // initialized bytes that outlive the call.
         unsafe {
             check_hresult(api::WHvPostVirtualProcessorSynicMessage(
                 self.partition.handle,
@@ -1660,8 +1819,10 @@ impl<'a> Processor<'a> {
     }
 
     pub fn get_cpuid_output(&self, eax: u32, ecx: u32) -> Result<abi::WHV_CPUID_OUTPUT> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.partition`, and `output` is a valid out pointer.
         unsafe {
-            let mut output = std::mem::zeroed();
+            let mut output = abi::WHV_CPUID_OUTPUT::new_zeroed();
             check_hresult(api::WHvGetVirtualProcessorCpuidOutput(
                 self.partition.handle,
                 self.index,
@@ -1679,6 +1840,8 @@ pub struct MigrationHandle(OwnedHandle);
 
 impl MigrationHandle {
     pub fn accept(self) -> Result<MigratingPartition> {
+        // SAFETY: `self.0` is an open migration handle for the duration of
+        // the call, and `handle` is a valid out pointer.
         unsafe {
             let mut handle = abi::WHV_PARTITION_HANDLE(0);
             check_hresult(api::WHvAcceptPartitionMigration(
@@ -1713,6 +1876,7 @@ pub struct MigratingPartition(Partition);
 
 impl MigratingPartition {
     pub fn setup(self) -> Result<Partition> {
+        // SAFETY: `self.0` owns a valid partition handle.
         unsafe {
             check_hresult(api::WHvSetupPartition(self.0.handle))?;
         }
@@ -1727,6 +1891,9 @@ pub struct ProcessorRunner<'a> {
 
 impl ProcessorRunner<'_> {
     pub fn run(&mut self) -> Result<Exit<'_>> {
+        // SAFETY: the partition handle is valid for the lifetime of
+        // `self.vp.partition`, and `self.ctx` is a writable buffer of the
+        // given size for the duration of the call.
         unsafe {
             check_hresult(api::WHvRunVirtualProcessor(
                 self.vp.partition.handle,
@@ -1749,32 +1916,45 @@ impl<'a> ExitReason<'a> {
         match ctx.ExitReason {
             abi::WHvRunVpExitReasonNone => Self::None,
             abi::WHvRunVpExitReasonMemoryAccess => {
+                // SAFETY: WHP fills in the `MemoryAccess` member for this exit reason.
                 Self::MemoryAccess(unsafe { &ctx.u.MemoryAccess })
             }
             abi::WHvRunVpExitReasonX64IoPortAccess => {
+                // SAFETY: WHP fills in the `IoPortAccess` member for this exit reason.
                 Self::IoPortAccess(unsafe { &ctx.u.IoPortAccess })
             }
             abi::WHvRunVpExitReasonUnrecoverableException => Self::UnrecoverableException,
             abi::WHvRunVpExitReasonInvalidVpRegisterValue => Self::InvalidVpRegisterValue,
             abi::WHvRunVpExitReasonUnsupportedFeature => Self::UnsupportedFeature,
             abi::WHvRunVpExitReasonX64InterruptWindow => {
+                // SAFETY: WHP fills in the `InterruptWindow` member for this exit reason.
                 Self::InterruptWindow(unsafe { &ctx.u.InterruptWindow })
             }
             abi::WHvRunVpExitReasonX64Halt => Self::Halt,
+            // SAFETY: WHP fills in the `ApicEoi` member for this exit reason.
             abi::WHvRunVpExitReasonX64ApicEoi => Self::ApicEoi(unsafe { &ctx.u.ApicEoi }),
+            // SAFETY: WHP fills in the `MsrAccess` member for this exit reason.
             abi::WHvRunVpExitReasonX64MsrAccess => Self::MsrAccess(unsafe { &ctx.u.MsrAccess }),
+            // SAFETY: WHP fills in the `CpuidAccess` member for this exit reason.
             abi::WHvRunVpExitReasonX64Cpuid => Self::Cpuid(unsafe { &ctx.u.CpuidAccess }),
+            // SAFETY: WHP fills in the `VpException` member for this exit reason.
             abi::WHvRunVpExitReasonException => Self::Exception(unsafe { &ctx.u.VpException }),
+            // SAFETY: WHP fills in the `ReadTsc` member for this exit reason.
             abi::WHvRunVpExitReasonX64Rdtsc => Self::Rdtsc(unsafe { &ctx.u.ReadTsc }),
+            // SAFETY: WHP fills in the `ApicSmi` member for this exit reason.
             abi::WHvRunVpExitReasonX64ApicSmiTrap => Self::ApicSmiTrap(unsafe { &ctx.u.ApicSmi }),
+            // SAFETY: WHP fills in the `Hypercall` member for this exit reason.
             abi::WHvRunVpExitReasonHypercall => Self::Hypercall(unsafe { &ctx.u.Hypercall }),
             abi::WHvRunVpExitReasonX64ApicInitSipiTrap => {
+                // SAFETY: WHP fills in the `ApicInitSipi` member for this exit reason.
                 Self::ApicInitSipiTrap(unsafe { &ctx.u.ApicInitSipi })
             }
             abi::WHvRunVpExitReasonX64ApicWriteTrap => {
+                // SAFETY: WHP fills in the `ApicWrite` member for this exit reason.
                 Self::ApicWriteTrap(unsafe { &ctx.u.ApicWrite })
             }
             abi::WHvRunVpExitReasonSynicSintDeliverable => {
+                // SAFETY: WHP fills in the `SynicSintDeliverable` member for this exit reason.
                 Self::SynicSintDeliverable(unsafe { &ctx.u.SynicSintDeliverable })
             }
             abi::WHvRunVpExitReasonCanceled => Self::Canceled,
@@ -1945,5 +2125,72 @@ macro_rules! get_registers {
             })
         }
     };
-    (@def $_:expr) => { Default::default() };
+    (@def $_:expr) => { zerocopy::FromZeros::new_zeroed() };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VpciInterruptTarget;
+    use super::VpciInterruptTargetBuf;
+    use super::abi;
+    use zerocopy::FromZeros;
+
+    /// Reads the target the way WHP does: through the ABI header and the
+    /// trailing processor array.
+    fn read_as_abi(target: &VpciInterruptTarget) -> (abi::WHV_VPCI_INTERRUPT_TARGET, Vec<u32>) {
+        let p = target.as_ptr();
+        // SAFETY: `p` points to a complete, initialized header that is
+        // followed by `ProcessorCount` initialized `u32`s, all owned by
+        // `target`.
+        unsafe {
+            let header = p.read();
+            let processors = std::slice::from_raw_parts(
+                (&raw const (*p).Processors).cast::<u32>(),
+                header.ProcessorCount as usize,
+            );
+            (header, processors.to_vec())
+        }
+    }
+
+    #[test]
+    fn vpci_interrupt_target_layout() {
+        let many: Vec<u32> = (0..100).collect();
+        for processors in [&[][..], &[7][..], &many[..]] {
+            let flags = abi::WHvVpciInterruptTargetFlagMulticast;
+            let target = VpciInterruptTarget::new(0x41, flags, processors);
+            assert_eq!(target.vector(), 0x41);
+            assert_eq!(target.flags().0, flags.0);
+            assert_eq!(target.processors(), processors);
+
+            let (header, abi_processors) = read_as_abi(&target);
+            assert_eq!(header.Vector, 0x41);
+            assert_eq!(header.Flags.0, flags.0);
+            assert_eq!(header.ProcessorCount as usize, processors.len());
+            assert_eq!(abi_processors, processors);
+        }
+    }
+
+    #[test]
+    fn vpci_interrupt_target_from_padded_buffer() {
+        // WHP-provided buffers may be larger than the target they hold.
+        let target = VpciInterruptTarget::from_buffer(whp_buffer(5, 2, &[10, 11, 0xdead]));
+        assert_eq!(target.vector(), 5);
+        assert_eq!(target.processors(), &[10, 11]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn vpci_interrupt_target_from_short_buffer() {
+        VpciInterruptTarget::from_buffer(whp_buffer(5, 3, &[10, 11]));
+    }
+
+    /// Builds a buffer as WHP might return it, with an arbitrary
+    /// `ProcessorCount`.
+    fn whp_buffer(vector: u32, count: u32, processors: &[u32]) -> VpciInterruptTargetBuf {
+        let mut buf = VpciInterruptTargetBuf::new(abi::WHV_VPCI_INTERRUPT_TARGET::new_zeroed());
+        buf.head.Vector = vector;
+        buf.head.ProcessorCount = count;
+        buf.extend_tail_from_slice(processors);
+        buf
+    }
 }
