@@ -95,7 +95,7 @@ time_abi_codes! {
     IdentityRouting => "E_IDENTITY_ROUTING",
     /// The backend cannot report its LAPIC timer rate.
     LapicRateUnavailable => "E_LAPIC_RATE_UNAVAILABLE",
-    /// The LAPIC timer rate is not the backend constant or the saved rate.
+    /// The LAPIC timer rate is not the backend constant.
     LapicRateMismatch => "E_LAPIC_RATE_MISMATCH",
     /// The host identity, boot identity, or clocks are unavailable.
     HostIdentity => "E_HOST_IDENTITY",

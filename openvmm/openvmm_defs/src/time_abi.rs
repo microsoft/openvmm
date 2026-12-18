@@ -16,19 +16,17 @@ use virt::time_abi::TimeAbiError;
 use virt::time_abi::TimeAbiTestHooks;
 
 /// The manifest's time contract, recorded at the capture anchor.
+///
+/// It records no rate: the hypervisor computes the reference TSC page for
+/// the TSC rate that it runs the guest at, and the backend fixes the LAPIC
+/// timer rate, which restore requires to be the capture's. Fields 2 and 3,
+/// which held those rates, are retired.
 #[derive(Clone, Debug, PartialEq, Eq, Protobuf)]
 #[mesh(package = "openvmm.snapshot")]
 pub struct SnapshotTimeContract {
     /// The time ABI version: 1.
     #[mesh(1)]
     pub time_abi_version: u32,
-    /// `F_s`, the TSC rate of the snapshot lineage, in Hz: the rate that the
-    /// guest calibrated at its cold boot, which serves diagnosis only.
-    #[mesh(2)]
-    pub tsc_frequency_hz: u64,
-    /// `L_s`, the LAPIC timer rate, in Hz.
-    #[mesh(3)]
-    pub apic_frequency_hz: u64,
     /// `T_c`, VP 0's TSC at the capture anchor.
     #[mesh(4)]
     pub capture_tsc: u64,

@@ -165,7 +165,6 @@ mod tests {
             entry("hypervisor", "kvm".to_owned()),
             entry("cpu_profile", "amd.genoa.v1".to_owned()),
             entry("tsc_hz", 2_596_151_000_u64),
-            entry("lineage_tsc_hz", 2_596_151_000_u64),
             entry("apic_hz", 1_000_000_000_u64),
         ]);
         assert_eq!(

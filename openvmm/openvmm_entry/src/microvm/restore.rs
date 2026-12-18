@@ -834,8 +834,6 @@ pub(crate) mod tests {
     pub(crate) fn test_time_contract() -> SnapshotTimeContract {
         SnapshotTimeContract {
             time_abi_version: virt::time_abi::TIME_ABI_VERSION,
-            tsc_frequency_hz: 2_100_000_000,
-            apic_frequency_hz: virt::time_abi::rate::LAPIC_HZ_HYPERV,
             capture_tsc: 1,
             capture_utc_ns: 2,
             capture_monotonic_ns: 3,
@@ -1260,8 +1258,6 @@ pub(crate) mod tests {
         let mut contract: SnapshotMachineContract = mesh::payload::decode(&[]).unwrap();
         contract.time = Some(SnapshotTimeContract {
             time_abi_version: virt::time_abi::TIME_ABI_VERSION,
-            tsc_frequency_hz: 2_100_000_000,
-            apic_frequency_hz: 200_000_000,
             capture_tsc: 1,
             capture_utc_ns: 2,
             capture_monotonic_ns: 3,

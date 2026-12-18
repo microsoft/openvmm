@@ -1,15 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The plausible TSC rates and the LAPIC rate rule.
+//! The LAPIC rate rule.
 
 use super::TimeAbiCode;
 use super::TimeAbiError;
 
-/// The lowest plausible TSC rate.
-pub const MIN_TSC_HZ: u64 = 500_000_000;
-/// The highest plausible TSC rate.
-pub const MAX_TSC_HZ: u64 = 10_000_000_000;
 /// The LAPIC timer rate on KVM.
 pub const LAPIC_HZ_KVM: u64 = 1_000_000_000;
 /// The LAPIC timer rate on MSHV and WHP.
@@ -30,13 +26,11 @@ pub fn backend_lapic_hz(hypervisor: &str) -> Result<u64, TimeAbiError> {
     }
 }
 
-/// Checks a backend's reported LAPIC rate against its constant and, on
-/// restore, against the saved rate.
-pub fn check_lapic_hz(
-    hypervisor: &str,
-    actual: u64,
-    saved: Option<u64>,
-) -> Result<(), TimeAbiError> {
+/// Checks a backend's reported LAPIC rate against its constant.
+///
+/// A restore needs no other check: it requires the capture's backend, whose
+/// constant is the capture's rate.
+pub fn check_lapic_hz(hypervisor: &str, actual: u64) -> Result<(), TimeAbiError> {
     let expected = backend_lapic_hz(hypervisor)?;
     if actual != expected {
         return Err(TimeAbiError::new(
@@ -45,16 +39,6 @@ pub fn check_lapic_hz(
                 "backend '{hypervisor}' reports LAPIC rate {actual} Hz, expected {expected} Hz"
             ),
         ));
-    }
-    if let Some(saved) = saved {
-        if saved != actual {
-            return Err(TimeAbiError::new(
-                TimeAbiCode::LapicRateMismatch,
-                format!(
-                    "snapshot LAPIC rate {saved} Hz differs from the destination's {actual} Hz"
-                ),
-            ));
-        }
     }
     Ok(())
 }
@@ -86,16 +70,14 @@ mod tests {
             backend_lapic_hz("hvf").unwrap_err().code,
             TimeAbiCode::LapicRateUnavailable
         );
-        check_lapic_hz("kvm", LAPIC_HZ_KVM, None).unwrap();
-        check_lapic_hz("whp", LAPIC_HZ_HYPERV, Some(LAPIC_HZ_HYPERV)).unwrap();
+        check_lapic_hz("kvm", LAPIC_HZ_KVM).unwrap();
+        check_lapic_hz("whp", LAPIC_HZ_HYPERV).unwrap();
         assert_eq!(
-            check_lapic_hz("whp", LAPIC_HZ_KVM, None).unwrap_err().code,
+            check_lapic_hz("whp", LAPIC_HZ_KVM).unwrap_err().code,
             TimeAbiCode::LapicRateMismatch
         );
         assert_eq!(
-            check_lapic_hz("mshv", LAPIC_HZ_HYPERV, Some(LAPIC_HZ_KVM))
-                .unwrap_err()
-                .code,
+            check_lapic_hz("mshv", LAPIC_HZ_KVM).unwrap_err().code,
             TimeAbiCode::LapicRateMismatch
         );
     }

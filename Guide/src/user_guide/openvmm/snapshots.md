@@ -25,9 +25,9 @@ These are stored as three required files and one optional paired file:
 
 MicroVM manifests also record the NVX time ABI contract: the capture anchor
 (the partition's reference time and VP 0's TSC, paired with host UTC and host
-monotonic time), the TSC rate of the guest's cold boot, for diagnosis, the
-LAPIC rate, the capture host's identity, and the CPU profile with the effective
-CPUID that the guest observes. Every snapshot, microVM or standard machine, is manifest
+monotonic time), the capture host's identity, and the CPU profile with the
+effective CPUID that the guest observes. They record no TSC or LAPIC timer
+rate. Every snapshot, microVM or standard machine, is manifest
 version 1, and restore accepts only version 1 (`E_SNAPSHOT_VERSION`). See
 [Time and CPU compatibility](#time-and-cpu-compatibility).
 
@@ -647,10 +647,11 @@ version for this; see [VP state elements](../../dev_guide/snapshot_format.md#vp-
 
 Restore also requires:
 
-- a snapshot of the same time ABI version (`E_MANIFEST_TIME`);
-- the backend that captured the snapshot; and
-- the identical LAPIC rate (`E_LAPIC_RATE_MISMATCH`), but not the TSC rate,
-  since the destination hypervisor scales the page for its own.
+- a snapshot of the same time ABI version (`E_MANIFEST_TIME`); and
+- the backend that captured the snapshot, so the LAPIC timer rate, which
+  every boot requires to be the backend's (`E_LAPIC_RATE_MISMATCH`), is the
+  capture's. The TSC rate may differ, since the destination hypervisor scales
+  the page for its own.
 
 A capture rejects an armed periodic or TSC-deadline LAPIC timer
 (`E_LAPIC_PERIODIC`, `E_LAPIC_TSC_DEADLINE`), and capture and restore reject a

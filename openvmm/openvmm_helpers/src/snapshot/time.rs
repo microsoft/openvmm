@@ -19,7 +19,6 @@ use virt::time_abi::TimeAbiCode;
 use virt::time_abi::TimeAbiError;
 use virt::time_abi::TimeAbiTestHooks;
 use virt::time_abi::downtime::select_reference_downtime;
-use virt::time_abi::rate;
 
 /// The largest canonical CPU profile encoding a manifest may carry.
 pub const MAX_CPU_PROFILE_BYTES: usize = 1024 * 1024;
@@ -38,8 +37,6 @@ fn identity(bytes: &[u8], description: &str) -> Result<[u8; 16], TimeAbiError> {
 pub fn validate_time_contract(contract: &SnapshotTimeContract) -> Result<(), TimeAbiError> {
     let SnapshotTimeContract {
         time_abi_version,
-        tsc_frequency_hz,
-        apic_frequency_hz,
         capture_tsc: _,
         capture_utc_ns: _,
         capture_monotonic_ns: _,
@@ -52,18 +49,6 @@ pub fn validate_time_contract(contract: &SnapshotTimeContract) -> Result<(), Tim
     if *time_abi_version != TIME_ABI_VERSION {
         return Err(manifest_error(format!(
             "time ABI version {time_abi_version} is not {TIME_ABI_VERSION}"
-        )));
-    }
-    if !(rate::MIN_TSC_HZ..=rate::MAX_TSC_HZ).contains(tsc_frequency_hz) {
-        return Err(manifest_error(format!(
-            "snapshot TSC rate {tsc_frequency_hz} Hz is outside {} to {} Hz",
-            rate::MIN_TSC_HZ,
-            rate::MAX_TSC_HZ
-        )));
-    }
-    if ![rate::LAPIC_HZ_KVM, rate::LAPIC_HZ_HYPERV].contains(apic_frequency_hz) {
-        return Err(manifest_error(format!(
-            "LAPIC rate {apic_frequency_hz} Hz is not a backend constant"
         )));
     }
     if HostClockKind::from_manifest(host_clock).is_none() {
@@ -280,8 +265,6 @@ pub(super) mod tests {
     pub(in crate::snapshot) fn test_time_contract() -> SnapshotTimeContract {
         SnapshotTimeContract {
             time_abi_version: TIME_ABI_VERSION,
-            tsc_frequency_hz: 2_100_000_000,
-            apic_frequency_hz: rate::LAPIC_HZ_HYPERV,
             capture_tsc: 12_345_678,
             capture_utc_ns: 1_700_000_000_000_000_000,
             capture_monotonic_ns: 123_000_000_000,
@@ -379,31 +362,10 @@ pub(super) mod tests {
     #[test]
     fn time_contract_rules() {
         validate_time_contract(&test_time_contract()).unwrap();
-        // The plausible TSC rates include their bounds.
-        for tsc_frequency_hz in [rate::MIN_TSC_HZ, rate::MAX_TSC_HZ] {
-            validate_time_contract(&SnapshotTimeContract {
-                tsc_frequency_hz,
-                ..test_time_contract()
-            })
-            .unwrap();
-        }
-        let mutations: [(fn(&mut SnapshotTimeContract), TimeAbiCode); 10] = [
+        let mutations: [(fn(&mut SnapshotTimeContract), TimeAbiCode); 6] = [
             // A snapshot of any other time ABI version must be recaptured.
             (|c| c.time_abi_version = 0, TimeAbiCode::ManifestTime),
             (|c| c.time_abi_version = 2, TimeAbiCode::ManifestTime),
-            (|c| c.tsc_frequency_hz = 100, TimeAbiCode::ManifestTime),
-            (
-                |c| c.tsc_frequency_hz = rate::MIN_TSC_HZ - 1,
-                TimeAbiCode::ManifestTime,
-            ),
-            (
-                |c| c.tsc_frequency_hz = rate::MAX_TSC_HZ + 1,
-                TimeAbiCode::ManifestTime,
-            ),
-            (
-                |c| c.apic_frequency_hz = 100_000_000,
-                TimeAbiCode::ManifestTime,
-            ),
             (
                 |c| c.host_clock = "utc".to_owned(),
                 TimeAbiCode::ManifestTime,
@@ -563,7 +525,7 @@ pub(super) mod tests {
             .time
             .as_mut()
             .unwrap()
-            .apic_frequency_hz = 100_000_000;
+            .host_clock = "utc".to_owned();
         let err = validate(&manifest).unwrap_err().to_string();
         assert!(err.contains("[E_MANIFEST_TIME]"), "{err}");
     }

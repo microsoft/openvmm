@@ -102,10 +102,6 @@ pub(super) struct ReferenceTimeState {
     pub profile: PartitionProfile,
     /// The effective CPUID of the partition.
     pub effective_cpuid: Arc<EffectiveCpuid>,
-    /// The TSC rate that the guest calibrated at its cold boot, in Hz: the
-    /// partition's at a cold boot, and the snapshot's at a restore. A
-    /// capture records it for diagnosis.
-    pub lineage_tsc_hz: u64,
     /// The LAPIC timer rate, in Hz.
     pub apic_hz: u64,
     /// The source of time samples.
@@ -136,8 +132,9 @@ pub(super) struct TakenAnchor {
 impl ReferenceTimeState {
     /// Sets up the time ABI of a new partition, `partition`, whose backend is
     /// `hypervisor`, before any VP runs: runs the backend's preflight, and
-    /// takes the rates, which a restore of `restore`, the snapshot's time
-    /// contract, checks against the snapshot's (`E_LAPIC_RATE_MISMATCH`).
+    /// takes the rates, whose LAPIC timer rate must be the backend's
+    /// (`E_LAPIC_RATE_MISMATCH`). `restore` is the snapshot's time contract
+    /// when the partition restores one.
     pub(super) fn new(
         partition: &Arc<dyn HvlitePartition>,
         hypervisor: &str,
@@ -158,20 +155,11 @@ impl ReferenceTimeState {
             .caps()
             .clock_frequencies
             .context("the partition reports no clock rates")?;
-        virt::time_abi::rate::check_lapic_hz(
-            hypervisor,
-            rates.apic_hz,
-            restore.map(|contract| contract.apic_frequency_hz),
-        )?;
-        let lineage_tsc_hz = match restore {
-            Some(contract) => contract.tsc_frequency_hz,
-            None => rates.tsc_hz,
-        };
+        virt::time_abi::rate::check_lapic_hz(hypervisor, rates.apic_hz)?;
         tracing::info!(
             hypervisor,
             cpu_profile = profile.id(),
             tsc_hz = rates.tsc_hz,
-            lineage_tsc_hz,
             apic_hz = rates.apic_hz,
             "time ABI reference-time rates"
         );
@@ -181,12 +169,10 @@ impl ReferenceTimeState {
                 hypervisor: hypervisor.to_owned(),
                 cpu_profile: profile.id().to_owned(),
                 tsc_hz: rates.tsc_hz,
-                lineage_tsc_hz,
                 apic_hz: rates.apic_hz,
             },
             profile,
             effective_cpuid,
-            lineage_tsc_hz,
             apic_hz: rates.apic_hz,
             clock: Arc::new(ReferenceTimeClock::new(
                 partition.clone(),
@@ -266,8 +252,6 @@ impl ReferenceTimeState {
         Ok(TimeCapture {
             time: SnapshotTimeContract {
                 time_abi_version: TIME_ABI_VERSION,
-                tsc_frequency_hz: self.lineage_tsc_hz,
-                apic_frequency_hz: self.apic_hz,
                 capture_tsc: anchor.tsc,
                 capture_utc_ns: anchor.reading.host.utc_ns,
                 capture_monotonic_ns: anchor.reading.host.monotonic_ns,
@@ -365,7 +349,6 @@ impl LoadedVm {
             pairing_ns = resumed.pairing_ns,
             resumed_tsc = resumed.tsc,
             tsc_hz = resumed.tsc_hz,
-            lineage_tsc_hz = contract.tsc_frequency_hz,
             restart_us = restarted.as_micros() as u64,
             total_us = started.elapsed().as_micros() as u64,
             "time ABI reference-time restore clock"
@@ -552,9 +535,6 @@ pub(super) struct ReferenceTimeReport {
     pub cpu_profile: String,
     /// The partition's TSC rate, in Hz, which the frequency MSR reports.
     pub tsc_hz: u64,
-    /// The TSC rate that the guest calibrated at its cold boot, in Hz: the
-    /// partition's at a cold boot, and the snapshot's at a restore.
-    pub lineage_tsc_hz: u64,
     /// The LAPIC timer rate, in Hz.
     pub apic_hz: u64,
 }
@@ -701,8 +681,7 @@ mod tests {
     }
 
     /// Returns the reference-time state of a two-VP partition of
-    /// `hypervisor`, whose guest calibrated its TSC at 2.1 GHz, before any
-    /// capture.
+    /// `hypervisor`, whose TSC runs at 2.1 GHz, before any capture.
     fn test_reference_time_state(hypervisor: &str) -> ReferenceTimeState {
         let profile = PartitionProfile::pinned("intel.icelake-sp.v1").unwrap();
         let effective_cpuid = Arc::new(
@@ -720,7 +699,6 @@ mod tests {
             hypervisor: hypervisor.to_owned(),
             profile,
             effective_cpuid,
-            lineage_tsc_hz: 2_100_000_000,
             apic_hz: virt::time_abi::rate::LAPIC_HZ_HYPERV,
             clock: Arc::new(ReferenceTimeClock::new(
                 Arc::new(ReferenceTimePartition(ReferenceTimeStub(None))),
@@ -733,7 +711,6 @@ mod tests {
                 hypervisor: hypervisor.to_owned(),
                 cpu_profile: "intel.icelake-sp.v1".to_owned(),
                 tsc_hz: 2_100_000_000,
-                lineage_tsc_hz: 2_100_000_000,
                 apic_hz: virt::time_abi::rate::LAPIC_HZ_HYPERV,
             },
             unit: None,
@@ -759,13 +736,7 @@ mod tests {
             "{entries:?}"
         );
         let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        for name in [
-            "hypervisor",
-            "cpu_profile",
-            "tsc_hz",
-            "lineage_tsc_hz",
-            "apic_hz",
-        ] {
+        for name in ["hypervisor", "cpu_profile", "tsc_hz", "apic_hz"] {
             assert!(names.contains(&name), "{names:?}");
         }
         let saved = futures::executor::block_on(unit.save()).unwrap();
@@ -773,7 +744,7 @@ mod tests {
     }
 
     /// Returns a capture anchor that read `R_c` with host time, and `T_c` at
-    /// another TSC rate than the guest calibrated at.
+    /// another TSC rate than the partition's.
     fn test_anchor() -> ReferenceTimeAnchor {
         ReferenceTimeAnchor {
             reading: virt::time_abi::reftime::ReferenceTimeReading {
@@ -790,10 +761,9 @@ mod tests {
     }
 
     // Test: Take the time ABI records of a reference-time capture whose
-    //       anchor read R_c with host time, for a guest that calibrated its TSC
-    //       at another rate than the capturing host's.
+    //       anchor read R_c with host time.
     // Expected: The contract records R_c, the anchor's TSC and host time,
-    //       and the lineage's TSC rate.
+    //       and the generation.
     #[test]
     fn reference_time_capture_records_r_c() {
         let records = test_reference_time_state("mshv")
@@ -804,11 +774,6 @@ mod tests {
         assert_eq!(contract.capture_tsc, 777_777);
         assert_eq!(contract.capture_utc_ns, 1_700_000_000_000_000_000);
         assert_eq!(contract.capture_monotonic_ns, 99_000_000_000);
-        assert_eq!(contract.tsc_frequency_hz, 2_100_000_000);
-        assert_eq!(
-            contract.apic_frequency_hz,
-            virt::time_abi::rate::LAPIC_HZ_HYPERV
-        );
         assert_eq!(contract.capture_generation, 4);
         assert_eq!(records.cpu_profile.id, "intel.icelake-sp.v1");
     }
