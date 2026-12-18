@@ -20,6 +20,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 disklayer_ram.workspace = true
+futures.workspace = true
+inspect = {workspace = true, features = ["initiate"]}
 pal_async.workspace = true
 storage_tests.workspace = true
 

@@ -1757,6 +1757,7 @@ dependencies = [
  "disk_backend",
  "disk_backend_resources",
  "disklayer_ram",
+ "futures",
  "inspect",
  "pal_async",
  "parking_lot",
