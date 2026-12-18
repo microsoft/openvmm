@@ -45,6 +45,16 @@ const PMEM_HOST_MARKER: &str = "ttrpc-pmem-host";
 const PMEM_GUEST_MARKER: &str = "ttrpc-pmem-guest";
 const PMEM_GUEST_OFFSET: usize = 4096;
 
+/// Guest shell functions that read the x64 VM generation ID, which the Linux
+/// loader reserves at 0xEF000 (16-byte block 61184 of `/dev/mem`), and count
+/// its GPE notifications.
+const GENID_SHELL_FUNCTIONS: &str = "genid() { dd if=/dev/mem bs=16 skip=61184 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n'; }; \
+     gpe() { read n _ < /sys/firmware/acpi/interrupts/gpe00; echo $n; }";
+/// Checks that a clone got a new generation ID and one notification, then
+/// records them for the next restore.
+const GENID_CLONE_CHECK: &str = "test $(genid) != $GENID && test $(gpe) = $((GPE+1)) && \
+     GENID=$(genid) && GPE=$(gpe) && echo GENID-CLONE-$((40+8))";
+
 petri::test!(test_ttrpc_interface, |resolver| {
     let openvmm = resolver.require(artifacts::OPENVMM_NATIVE);
     let kernel = resolver.require(artifacts::loadable::LINUX_DIRECT_TEST_KERNEL_NATIVE);
@@ -1589,6 +1599,27 @@ async fn test_ttrpc_interface(
                 shell
                     .run("COW_MARKER=original; echo PRE-$((40+2))", "PRE-42")
                     .await?;
+                shell
+                    .run(
+                        "mount -t sysfs sys /sys; mount -t devtmpfs dev /dev; \
+                         test -e /sys/bus/acpi/devices/MSFT1002:00 && echo GENID-DEVICE-$((40+5))",
+                        "GENID-DEVICE-45",
+                    )
+                    .await?;
+                if petri_artifacts_common::tags::MachineArch::host()
+                    == petri_artifacts_common::tags::MachineArch::X86_64
+                {
+                    shell
+                        .run(
+                            &format!(
+                                "{GENID_SHELL_FUNCTIONS}; GENID=$(genid); GPE=$(gpe); \
+                                 test ${{#GENID}} = 32 && test $GENID != {:032} && echo GENID-$((40+6))",
+                                0
+                            ),
+                            "GENID-46",
+                        )
+                        .await?;
+                }
 
                 // An existing destination is rejected before the VM is paused.
                 std::fs::create_dir_all(&snapshot_path).unwrap();
@@ -1867,6 +1898,7 @@ async fn test_ttrpc_interface(
                                 "COW-clone-47",
                             )
                             .await?;
+                        shell.run(GENID_CLONE_CHECK, "GENID-CLONE-48").await?;
                         assert!(
                             !shell.output.contains("Linux version"),
                             "the CoW clone rebooted"
@@ -1937,6 +1969,7 @@ async fn test_ttrpc_interface(
                             "POST-43",
                         )
                         .await?;
+                    shell.run(GENID_CLONE_CHECK, "GENID-CLONE-48").await?;
                     assert!(
                         !shell.output.contains("Linux version"),
                         "the restored guest rebooted"
@@ -1996,6 +2029,12 @@ async fn test_ttrpc_interface(
                         params.log_source.log_file("linux-restored-resume")?,
                     );
                     shell.run("echo RESUME-$((40+4))", "RESUME-44").await?;
+                    shell
+                        .run(
+                            "test $(genid) = $GENID && test $(gpe) = $GPE && echo GENID-SAME-$((40+9))",
+                            "GENID-SAME-49",
+                        )
+                        .await?;
                     assert!(
                         !shell.output.contains("Linux version"),
                         "the guest restored with resume rebooted"
