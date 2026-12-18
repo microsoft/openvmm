@@ -231,11 +231,23 @@ fn arming_while_a_guest_memory_write_is_in_progress_is_not_lost() {
 }
 
 #[test]
-fn whole_backings_can_end_at_the_maximum_representable_address() {
+fn bitmap_ranges_cannot_set_the_high_address_bit() {
+    assert!(matches!(
+        WriteBitmap::new(0..1 << 63),
+        Err(WriteNotifierError::InvalidRange)
+    ));
+    assert!(matches!(
+        WriteBitmap::new(1 << 63..1 << 63),
+        Err(WriteNotifierError::InvalidRange)
+    ));
+}
+
+#[test]
+fn page_notifications_are_clipped_to_the_backing() {
     let observer = Arc::new(Observer::default());
-    let notifier = WriteNotifier::new(u64::MAX - 4096..u64::MAX, observer.clone()).unwrap();
+    let notifier = WriteNotifier::new(100..4196, observer.clone()).unwrap();
     let memory = GuestMemory::new(
-        "limit",
+        "end",
         Observed {
             backing: AlignedHeapMemory::new(4096),
             notifier,
@@ -247,7 +259,7 @@ fn whole_backings_can_end_at_the_maximum_representable_address() {
         cached.access(scope).write_plain(10, &[3u8, 4]).unwrap();
     });
     assert_eq!(memory.read_plain::<[u8; 2]>(4094).unwrap(), [3, 4]);
-    assert_eq!(*observer.0.lock(), [u64::MAX - 4095..u64::MAX]);
+    assert_eq!(*observer.0.lock(), [4096..4196]);
 }
 
 #[test]
@@ -268,7 +280,7 @@ fn invalid_ranges_do_not_arm_or_notify() {
     assert!(notifier.arm(4096..4097).is_err());
     assert!(notifier.notify_write(4095, 2).is_err());
     assert!(notifier.with_offset(4097).is_err());
-    notifier.notify_write(u64::MAX, 0).unwrap();
+    notifier.notify_write(4096, 0).unwrap();
     notifier.notify_write(0, 1).unwrap();
     assert!(observer.0.lock().is_empty());
 }
@@ -354,48 +366,4 @@ fn partial_mapped_faults_notify_before_returning_and_consume_the_bit() {
     assert_eq!(memory.read_plain::<[u8; 64]>(4096 - 64).unwrap(), [7; 64]);
     assert!(memory.write_at(4096, &[8]).is_err());
     assert_eq!(observer.0.lock().len(), 1);
-}
-
-#[test]
-fn writes_unwinding_after_partial_mutation_still_consume_and_notify() {
-    struct Unwind {
-        notifier: WriteNotifier,
-        byte: std::sync::atomic::AtomicU8,
-    }
-    // SAFETY: no raw mapping is exposed; the fallback owns its stored byte.
-    unsafe impl GuestMemoryAccess for Unwind {
-        fn mapping(&self) -> Option<NonNull<u8>> {
-            None
-        }
-        fn max_address(&self) -> u64 {
-            4096
-        }
-        fn write_notifier(&self) -> Option<WriteNotifier> {
-            Some(self.notifier.clone())
-        }
-        unsafe fn write_fallback(
-            &self,
-            _: u64,
-            src: *const u8,
-            _: usize,
-        ) -> Result<(), crate::GuestMemoryBackingError> {
-            // SAFETY: GuestMemory supplies a readable nonempty source.
-            self.byte.store(unsafe { *src }, Ordering::Relaxed);
-            panic!("partial write");
-        }
-    }
-    let observer = Arc::new(Observer::default());
-    let notifier = WriteNotifier::new(0..4096, observer.clone()).unwrap();
-    let backing = Arc::new(Unwind {
-        notifier: notifier.clone(),
-        byte: 0.into(),
-    });
-    let memory = GuestMemory::new("unwind", backing.clone());
-    notifier.arm(0..1).unwrap();
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| memory.write_at(0, &[7, 8])))
-            .is_err()
-    );
-    assert_eq!(backing.byte.load(Ordering::Relaxed), 7);
-    assert_eq!(*observer.0.lock(), [0..4096]);
 }

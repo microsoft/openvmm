@@ -75,27 +75,11 @@ impl WriteObservation {
         self.notifier.is_some()
     }
 
-    /// Run `during` and notify before returning. The drop guard
-    /// covers partial changes even if `during` returns an error or unwinds.
+    /// Run `during` and notify before returning, including on errors.
+    /// Notifications are not guaranteed if `during` unwinds.
     pub(crate) fn modify<T>(&self, range: MemoryRange, during: impl FnOnce() -> T) -> T {
-        if self.notifier.is_none() {
-            return during();
-        }
-        struct Notify<'a> {
-            observation: &'a WriteObservation,
-            range: MemoryRange,
-        }
-        impl Drop for Notify<'_> {
-            fn drop(&mut self) {
-                self.observation.notify_mapping_change(self.range);
-            }
-        }
-        let notify = Notify {
-            observation: self,
-            range,
-        };
         let result = during();
-        drop(notify);
+        self.notify_mapping_change(range);
         result
     }
 
@@ -148,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn backing_mutation_errors_and_unwind_preserve_notification() {
+    fn backing_mutation_errors_preserve_notification() {
         let observer = Arc::new(Observer::default());
         let observation = WriteObserverConfig::new(Some(observer.clone()))
             .bind(4096)
@@ -157,12 +141,7 @@ mod tests {
         let range = MemoryRange::new(0..4096);
         let result = observation.modify(range, || Err::<(), _>("partial failure"));
         assert_eq!(result, Err("partial failure"));
-        observation.notifier().unwrap().arm(0..4096).unwrap();
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            observation.modify(range, || panic!("partial mutation"));
-        }));
-        assert!(panic.is_err());
-        assert_eq!(*observer.0.lock(), [0..4096, 0..4096]);
+        assert_eq!(*observer.0.lock(), [0..4096]);
     }
 
     #[test]

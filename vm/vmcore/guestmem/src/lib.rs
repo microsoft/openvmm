@@ -2080,11 +2080,6 @@ impl GuestMemory {
                 AccessType::Read
             };
             let (region, offset, _) = self.inner.region(gpa, len as u64)?;
-            #[cfg(feature = "write-observation")]
-            let attempt = match region.write_notifier.as_ref().filter(|_| WRITE && len != 0) {
-                Some(notifier) => notifier.begin_write(offset, len),
-                None => write_notifier::WriteAttempt::unobserved(),
-            };
             let result = (|| {
                 let Some(mapping) = self.mapping_range(region, offset, access_type, gpa, len)?
                 else {
@@ -2123,7 +2118,9 @@ impl GuestMemory {
                 }
             })();
             #[cfg(feature = "write-observation")]
-            attempt.finish();
+            if WRITE && let Some(notifier) = &region.write_notifier {
+                notifier.notify_write_in_range(offset, len);
+            }
             result
         };
         #[cfg(feature = "bitmap")]

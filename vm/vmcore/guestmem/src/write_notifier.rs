@@ -4,15 +4,17 @@
 //! One-shot notifications for writes to pages selected by the backing owner.
 //!
 //! The bitmap has one bit per 4 KiB page and a fixed extent. The owner arms a
-//! page before reading bytes it wants to cache. A write attempt atomically clears
-//! those bits after touching memory and calls the owner if any were armed.
+//! page before reading bytes it wants to cache. After touching memory, a write
+//! atomically clears those bits and calls the owner if any were armed.
 //! The callback must invalidate everything it observes on the notified pages.
 //! Guestmem owns no watches, validity tokens, registrations, or cache policy.
 //!
-//! Arming and clearing are acquire/release read-modify-writes, even when a bit
-//! was already clear. A write either precedes the arm and is ordered before the
+//! Clearing releases the write and arming acquires it, even when a bit was
+//! already clear. A write either precedes the arm and is ordered before the
 //! owner's read, or consumes the armed bit and notifies before returning.
+//! The owner must synchronize its callback state separately from the bitmap.
 //! Concurrent writes can still invalidate a result after its bytes were read.
+//! Notifications are not guaranteed if a write unwinds.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -31,7 +33,8 @@ pub trait WriteObserver: Send + Sync {
     ///
     /// The range is page-wide, clipped to the notifier's extent, and can include
     /// bytes that did not change. The callback runs before the write returns,
-    /// including after partial failure, and must not panic during unwind.
+    /// including after partial failure. Delivery is not guaranteed if the write
+    /// unwinds.
     /// It can run inside an existing cached-memory RCU scope and must not wait
     /// for that domain or for work that requires this access to finish.
     fn notify_write(&self, range: Range<u64>);
@@ -73,8 +76,9 @@ pub enum WriteNotifierError {
 impl WriteBitmap {
     /// Allocate an initially unarmed bitmap for this observer address range.
     /// Address zero in the returned descriptor corresponds to `range.start`.
+    /// Neither endpoint may have its high bit set.
     pub fn new(range: Range<u64>) -> Result<Self, WriteNotifierError> {
-        if range.start > range.end {
+        if range.start > range.end || range.end >= 1 << 63 {
             return Err(WriteNotifierError::InvalidRange);
         }
         let pages = if range.is_empty() {
@@ -99,6 +103,7 @@ impl WriteBitmap {
     /// Request the next write notification for every page overlapping `range`.
     ///
     /// Install the state that the callback will invalidate before arming.
+    /// Synchronize access to that state independently of the bitmap.
     /// Repeated arms coalesce; there is no registration count or drop action.
     pub fn arm(&self, range: Range<u64>) -> Result<(), WriteNotifierError> {
         if range.start > range.end {
@@ -108,7 +113,8 @@ impl WriteBitmap {
         if !range.is_empty() {
             let range = self.offset + range.start..self.offset + range.end;
             for (word, mask) in self.words(range) {
-                word.fetch_or(mask, Ordering::AcqRel);
+                // Acquire completed writes before the owner's subsequent reads.
+                word.fetch_or(mask, Ordering::Acquire);
             }
         }
         Ok(())
@@ -123,10 +129,9 @@ impl WriteBitmap {
     }
 
     pub(crate) fn validate_end(&self, end: u64) -> Result<(), WriteNotifierError> {
-        self.offset
-            .checked_add(end)
-            .filter(|&end| end <= self.inner.range.end)
-            .ok_or(WriteNotifierError::OutOfRange)?;
+        if end > self.inner.range.end - self.offset {
+            return Err(WriteNotifierError::OutOfRange);
+        }
         Ok(())
     }
 
@@ -147,13 +152,12 @@ impl WriteBitmap {
     fn consume(&self, range: Range<u64>) -> Option<Range<u64>> {
         let mut armed = false;
         for (word, mask) in self.words(range.clone()) {
-            armed |= word.fetch_and(!mask, Ordering::AcqRel) & mask != 0;
+            // Release the mutation even if no notification was armed.
+            armed |= word.fetch_and(!mask, Ordering::Release) & mask != 0;
         }
         if armed {
             let start = (range.start & !(crate::PAGE_SIZE64 - 1)).max(self.inner.range.start);
-            let end = ((range.end - 1) | (crate::PAGE_SIZE64 - 1))
-                .saturating_add(1)
-                .min(self.inner.range.end);
+            let end = (((range.end - 1) | (crate::PAGE_SIZE64 - 1)) + 1).min(self.inner.range.end);
             Some(start..end)
         } else {
             None
@@ -213,59 +217,20 @@ impl WriteNotifier {
                 .checked_add(len as u64)
                 .ok_or(WriteNotifierError::OutOfRange)?;
             self.validate_end(end)?;
-            self.begin_write(address, len).finish();
+            self.notify_write_in_range(address, len);
         }
         Ok(())
     }
 
+    /// Notify after a write whose complete range was checked against the backing.
     #[inline]
-    pub(crate) fn begin_write(&self, address: u64, len: usize) -> WriteAttempt<'_> {
-        let start = self.bitmap.offset + address;
-        WriteAttempt {
-            notifier: Some(self),
-            range: start..start + len as u64,
+    pub(crate) fn notify_write_in_range(&self, address: u64, len: usize) {
+        if len != 0 {
+            let start = self.bitmap.offset + address;
+            if let Some(range) = self.bitmap.consume(start..start + len as u64) {
+                self.observer.notify_write(range);
+            }
         }
-    }
-
-    #[inline]
-    fn notify(&self, range: Range<u64>) {
-        if let Some(range) = self.bitmap.consume(range) {
-            self.observer.notify_write(range);
-        }
-    }
-}
-
-pub(crate) struct WriteAttempt<'a> {
-    notifier: Option<&'a WriteNotifier>,
-    range: Range<u64>,
-}
-
-impl WriteAttempt<'_> {
-    #[inline]
-    pub(crate) fn unobserved() -> Self {
-        Self {
-            notifier: None,
-            range: 0..0,
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn finish(self) {
-        std::mem::ManuallyDrop::new(self).notify();
-    }
-
-    #[inline(always)]
-    fn notify(&self) {
-        if let Some(notifier) = self.notifier {
-            notifier.notify(self.range.clone());
-        }
-    }
-}
-
-impl Drop for WriteAttempt<'_> {
-    #[cold]
-    fn drop(&mut self) {
-        self.notify();
     }
 }
 
