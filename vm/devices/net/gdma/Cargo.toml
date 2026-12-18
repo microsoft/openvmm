@@ -27,6 +27,7 @@ tracelimit.workspace = true
 
 anyhow.workspace = true
 async-trait.workspace = true
+bitfield-struct.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
 slab.workspace = true
