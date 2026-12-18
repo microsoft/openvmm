@@ -91,9 +91,8 @@ pub struct VpciRelayOptions {
     /// When set, the relay will exercise a mock TDISP flow for emulated TDISP
     /// devices produced by OpenVMM tests.
     pub test_tdisp_flow: bool,
-    /// Allow devices without TDISP attestation. The TDISP flow then skips the
-    /// steps that need it, including the check for a VPCI protocol that carries
-    /// TDISP.
+    /// Allow devices without TDISP attestation, even on hosts whose VPCI
+    /// protocol doesn't support TDISP.
     pub allow_unattested_devices: bool,
 }
 
@@ -119,6 +118,8 @@ pub struct VpciRelay {
     #[inspect(hex)]
     vtom: Option<u64>,
     isolation_type: IsolationType,
+    #[inspect(iter_by_index)]
+    vtl0_mmio: Vec<MemoryRange>,
     options: VpciRelayOptions,
     /// Base of the window the mocked TDISP flow programs into a device BAR,
     /// carved out of `mmio_range` and never handed to a device's config space.
@@ -235,7 +236,8 @@ impl AllowedDevice {
 }
 
 impl VpciRelay {
-    /// Creates a new VPCI relay.
+    /// Creates a new VPCI relay. `vtl0_mmio` is where the guest may place
+    /// device BARs.
     pub fn new(
         driver_source: VmTaskDriverSource,
         offers: vmbus_client::ConnectResult,
@@ -245,10 +247,13 @@ impl VpciRelay {
         mmio_access: Box<dyn CreateMemoryAccess>,
         isolation_type: IsolationType,
         vtom: Option<u64>,
-        options: VpciRelayOptions,
+        vtl0_mmio: Vec<MemoryRange>,
+        mut options: VpciRelayOptions,
     ) -> Self {
         // Setup test-specific values since TDISP tests don't necessarily take place inside a CVM runner.
         let target_isolation_type = if options.test_tdisp_flow {
+            // The mocked flow attests as SNP, which never allows unattested devices.
+            options.allow_unattested_devices = false;
             IsolationType::Snp
         } else {
             isolation_type
@@ -291,6 +296,7 @@ impl VpciRelay {
             allowed_devices: Vec::new(),
             vtom: target_vtom,
             isolation_type: target_isolation_type,
+            vtl0_mmio,
             options,
             mock_bar_mmio,
         }
@@ -436,6 +442,7 @@ impl VpciRelay {
             self.isolation_type,
             self.vtom,
             instance_id,
+            &self.vtl0_mmio,
             self.options.test_tdisp_flow,
         )
         .context("failed to create a TDISP resource validator")?;
@@ -536,11 +543,10 @@ impl VpciRelay {
 }
 
 /// Decides whether the relay treats a newly offered device as TDISP capable.
-/// Returns `true` only if the host negotiated a VPCI protocol that carries
-/// TDISP, unless `allow_unattested_devices` is set, and the device reports TDISP
-/// capabilities matching the partition's isolation type. Any failure, including
-/// the host rejecting the query, makes the device non-TDISP rather than failing
-/// the device.
+/// The device has to report TDISP support for the partition's isolation type.
+/// The host's VPCI protocol has to support TDISP too, unless unattested
+/// devices are allowed. If anything fails, the device is treated as non-TDISP
+/// instead of failing.
 ///
 /// The device is not attested here. Attestation is deferred until the guest
 /// first interacts with the device.

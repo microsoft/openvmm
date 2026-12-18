@@ -138,7 +138,9 @@ pub struct VpciRelayPolicy {
     /// When OpenHCL runs the VPCI relay.
     #[mesh(2)]
     pub mode: VpciRelayMode,
-    /// Allow devices without TDISP attestation.
+    /// Allow devices without TDISP attestation. This is a stopgap for SIVMs
+    /// until their hosts support TDISP. See
+    /// <https://github.com/microsoft/openvmm/issues/5325>.
     #[mesh(3)]
     pub allow_unattested_devices: bool,
 }
