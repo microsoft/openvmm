@@ -58,10 +58,64 @@ impl Event {
 
 #[cfg(test)]
 mod tests {
+    use crate::Event;
+
     #[test]
     fn test_event() {
-        let event = crate::Event::new();
+        let event = Event::new();
         event.signal();
         event.wait();
+    }
+
+    #[test]
+    fn try_wait_consumes_signal() {
+        let event = Event::new();
+        assert!(!event.try_wait());
+        event.signal();
+        assert!(event.try_wait());
+        assert!(!event.try_wait());
+    }
+
+    #[test]
+    fn repeated_signals_coalesce() {
+        let event = Event::new();
+        event.signal();
+        event.signal();
+        event.signal();
+        assert!(event.try_wait());
+        assert!(!event.try_wait());
+    }
+
+    #[test]
+    fn clone_shares_signal_state() {
+        let event = Event::new();
+        let clone = event.clone();
+        clone.signal();
+        assert!(event.try_wait());
+        assert!(!clone.try_wait());
+    }
+
+    #[test]
+    fn os_resource_round_trip() {
+        #[cfg(unix)]
+        type Os = std::os::fd::OwnedFd;
+        #[cfg(windows)]
+        type Os = std::os::windows::io::OwnedHandle;
+
+        let event = Event::new();
+        event.signal();
+        let event = Event::from(Os::from(event));
+        assert!(event.try_wait());
+        assert!(!event.try_wait());
+    }
+
+    #[test]
+    fn wait_for_signal_from_other_thread() {
+        let event = Event::new();
+        std::thread::scope(|s| {
+            s.spawn(|| event.signal());
+            event.wait();
+        });
+        assert!(!event.try_wait());
     }
 }
