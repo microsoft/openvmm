@@ -115,17 +115,24 @@ mod tests {
         use std::time::Duration;
 
         let event = Event::new();
+        let (ready_send, ready_recv) = mpsc::channel();
         let (send, recv) = mpsc::channel();
         // Not scoped, so a waiter that misses the signal fails the test via
         // the timeout below instead of hanging on join.
         std::thread::spawn({
             let event = event.clone();
             move || {
+                ready_send.send(()).unwrap();
                 event.wait();
                 send.send(()).unwrap();
             }
         });
 
+        // Wait for the thread to start so that thread startup time isn't
+        // counted as time spent in `wait`.
+        ready_recv
+            .recv_timeout(Duration::from_secs(30))
+            .expect("waiter thread did not start");
         assert_eq!(
             recv.recv_timeout(Duration::from_millis(100)),
             Err(mpsc::RecvTimeoutError::Timeout),
