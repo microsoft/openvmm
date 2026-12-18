@@ -519,12 +519,13 @@ describes the source definitions.
   zeroed private backing. Expansion implies the post-restore repair gate.
 
   Every microVM restore makes the restore packet available on the private
-  portb restore channel. The packet carries 64 bytes of fresh entropy, the
-  online-VP target, the memory-expansion ranges, the downtime, the TSC rate
-  deviation, at a restore that replaces the network policy of a snapshot
-  without a tier, the network settings of the restore's policy, and, at a
-  platform restore with `--restore-activation-record`, the clone's activation
-  record; the guest must consume it and explicitly reseed its RNG.
+  portb restore channel. The packet carries the online-VP target, the
+  generation counter, the downtime, the memory-expansion ranges, and 64 bytes
+  of fresh entropy. If the restore replaces the network policy of a snapshot
+  without a tier, the packet also carries the new policy's network settings.
+  On a platform restore with `--restore-activation-record`, the packet ends
+  with the clone's activation record. The guest must consume the packet and
+  explicitly reseed its RNG.
   [Snapshots](../../../user_guide/openvmm/snapshots.md) documents its format,
   the portb status bits, and the time sample.
   Every microVM portb device also reports generation-ID support in status bit
