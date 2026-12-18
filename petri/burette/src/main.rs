@@ -30,15 +30,6 @@
 
 // UNSAFETY: Calling libc for namespace and network setup, and Win32 platform APIs.
 #![cfg_attr(any(windows, target_os = "linux"), expect(unsafe_code))]
-
-#[cfg_attr(
-    target_os = "linux",
-    expect(
-        dead_code,
-        reason = "host adapter uses shared contracts but executes the payload in its guest"
-    )
-)]
-mod filesystem;
 mod harness;
 mod iperf_helper;
 mod report;
@@ -244,7 +235,7 @@ struct RunArgs {
     #[arg(long, requires = "filesystem_profile")]
     filesystem_fixture: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "all")]
-    filesystem_case: filesystem::Case,
+    filesystem_case: fsbench::Case,
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
     filesystem_timeout_secs: u64,
     /// Existing directory on the host filesystem under test.
