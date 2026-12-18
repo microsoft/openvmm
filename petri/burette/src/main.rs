@@ -121,6 +121,10 @@ struct RunArgs {
     #[arg(long)]
     qemu_path: Option<PathBuf>,
 
+    /// Installed OpenVMM executable for disk-io instead of the artifact binary.
+    #[arg(long)]
+    openvmm_path: Option<PathBuf>,
+
     /// Output JSON report file.
     #[arg(short, long, default_value = "perf_report.json")]
     output: PathBuf,
@@ -180,7 +184,7 @@ struct RunArgs {
     #[arg(long, default_value = "virtio-blk")]
     disk_backend: DiskBackend,
 
-    /// Path to raw data disk file for the disk_io test.
+    /// Path to a raw or VHDX data disk file for the disk_io test.
     /// Must be on fast storage (e.g. NVMe) for meaningful results.
     /// If omitted, uses a RAM-backed disk (measures virtio/storvsc overhead
     /// without host filesystem noise).
@@ -194,6 +198,18 @@ struct RunArgs {
     /// fio queue depth for the disk_io test.
     #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..))]
     disk_io_depth: u32,
+
+    /// Number of fio jobs issuing I/O concurrently.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=256))]
+    disk_num_jobs: u32,
+
+    /// OpenVMM virtio-blk queues for the data disk.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=256))]
+    disk_virtio_queues: u16,
+
+    /// OpenVMM in-flight request limit per virtio-blk data queue.
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..))]
+    disk_virtio_io_depth: u16,
 
     /// fio block size in KiB for the disk_io test.
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..))]
@@ -448,12 +464,19 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<()> {
             TestName::DiskIo => {
                 let test = tests::disk_io::DiskIoTest {
                     qemu: (args.vmm == Vmm::Qemu).then(|| vmm_info.executable.clone()),
+                    openvmm: args
+                        .openvmm_path
+                        .as_ref()
+                        .map(|_| vmm_info.executable.clone()),
                     diag: args.diag,
                     backend: args.disk_backend,
                     data_disk: args.data_disk.clone(),
                     data_disk_size_gib: args.data_disk_size_gib,
                     perf_dir: args.perf_dir.clone(),
                     io_depth: args.disk_io_depth,
+                    num_jobs: args.disk_num_jobs,
+                    virtio_queues: args.disk_virtio_queues,
+                    virtio_io_depth: args.disk_virtio_io_depth,
                     block_size_kib: args.disk_block_size_kib,
                     direct: args.disk_direct,
                     runtime_secs: args.disk_runtime_secs,
@@ -466,6 +489,9 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<()> {
 
                 let artifacts = resolve_artifacts(|resolver| match &test.qemu {
                     Some(_) => tests::disk_io::register_qemu_artifacts(resolver),
+                    None if test.openvmm.is_some() => {
+                        tests::disk_io::register_openvmm_guest_artifacts(resolver)
+                    }
                     None => tests::disk_io::register_artifacts(resolver),
                 })?;
                 let resolver = petri::ArtifactResolver::resolver(&artifacts);
@@ -537,6 +563,9 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<()> {
             host_direct: args.disk_direct,
             guest_direct: true,
             io_depth: args.disk_io_depth,
+            num_jobs: args.disk_num_jobs,
+            virtio_queues: args.disk_virtio_queues,
+            virtio_io_depth: args.disk_virtio_io_depth,
             block_size_kib: args.disk_block_size_kib,
             runtime_secs: args.disk_runtime_secs,
             ramp_secs: args.disk_ramp_secs,
@@ -566,6 +595,20 @@ fn validate_vmm_args(args: &RunArgs) -> anyhow::Result<()> {
         args.qemu_path.is_none() || args.vmm == Vmm::Qemu,
         "--qemu-path requires --vmm qemu"
     );
+    anyhow::ensure!(
+        args.openvmm_path.is_none()
+            || (args.vmm == Vmm::Openvmm && args.test == Some(TestName::DiskIo)),
+        "--openvmm-path requires --vmm openvmm and --test disk-io"
+    );
+    anyhow::ensure!(
+        args.vmm != Vmm::Qemu || (args.disk_virtio_queues == 1 && args.disk_virtio_io_depth == 64),
+        "OpenVMM virtio queue settings cannot be used with --vmm qemu"
+    );
+    anyhow::ensure!(
+        args.disk_backend == DiskBackend::VirtioBlk
+            || (args.disk_virtio_queues == 1 && args.disk_virtio_io_depth == 64),
+        "virtio queue settings require --disk-backend virtio-blk"
+    );
     if args.vmm == Vmm::Qemu {
         anyhow::ensure!(
             cfg!(target_os = "linux"),
@@ -583,6 +626,15 @@ fn validate_vmm_args(args: &RunArgs) -> anyhow::Result<()> {
             args.data_disk.is_some(),
             "--vmm qemu currently requires --data-disk"
         );
+        anyhow::ensure!(
+            !args
+                .data_disk
+                .as_deref()
+                .map(tests::disk_io::is_vhdx)
+                .transpose()?
+                .unwrap_or(false),
+            "--vmm qemu disk-io currently requires a raw disk"
+        );
     }
     Ok(())
 }
@@ -590,15 +642,39 @@ fn validate_vmm_args(args: &RunArgs) -> anyhow::Result<()> {
 fn resolve_vmm(args: &RunArgs) -> anyhow::Result<report::VmmInfo> {
     let (name, executable, version) = match args.vmm {
         Vmm::Openvmm => {
-            let artifacts = resolve_artifacts(|resolver| {
-                resolver.require(petri_artifacts_vmm_test::artifacts::OPENVMM_NATIVE);
-            })?;
-            let resolver = petri::ArtifactResolver::resolver(&artifacts);
-            let executable = resolver
-                .require(petri_artifacts_vmm_test::artifacts::OPENVMM_NATIVE)
-                .get()
-                .to_owned();
-            ("openvmm", std::path::absolute(executable)?, None)
+            let executable = if let Some(path) = &args.openvmm_path {
+                let executable = std::path::absolute(path)?;
+                anyhow::ensure!(
+                    executable.is_file(),
+                    "OpenVMM executable does not exist: {}",
+                    executable.display()
+                );
+                executable
+            } else {
+                let artifacts = resolve_artifacts(|resolver| {
+                    resolver.require(petri_artifacts_vmm_test::artifacts::OPENVMM_NATIVE);
+                })?;
+                let resolver = petri::ArtifactResolver::resolver(&artifacts);
+                resolver
+                    .require(petri_artifacts_vmm_test::artifacts::OPENVMM_NATIVE)
+                    .get()
+                    .to_owned()
+            };
+            let version = if args.openvmm_path.is_some() {
+                let output = std::process::Command::new(&executable)
+                    .arg("--version")
+                    .output()
+                    .context("failed to query OpenVMM version")?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "OpenVMM --version failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Some(String::from_utf8(output.stdout)?.trim().to_owned())
+            } else {
+                None
+            };
+            ("openvmm", std::path::absolute(executable)?, version)
         }
         Vmm::Qemu => {
             let default = match petri_artifacts_common::tags::MachineArch::host() {
@@ -871,6 +947,42 @@ mod cli_tests {
                 "disk-io",
                 "--data-disk",
                 "data.raw"
+            ]))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn explicit_openvmm_is_restricted_to_disk_benchmark() {
+        assert!(validate_vmm_args(&run_args(&["--openvmm-path", "openvmm"])).is_err());
+        assert!(
+            validate_vmm_args(&run_args(&[
+                "--test",
+                "disk-io",
+                "--openvmm-path",
+                "openvmm"
+            ]))
+            .is_ok()
+        );
+        assert!(
+            validate_vmm_args(&run_args(&[
+                "--test",
+                "disk-io",
+                "--disk-backend",
+                "storvsc",
+                "--disk-virtio-queues",
+                "2"
+            ]))
+            .is_err()
+        );
+        assert!(
+            validate_vmm_args(&run_args(&[
+                "--test",
+                "disk-io",
+                "--disk-virtio-queues",
+                "2",
+                "--disk-num-jobs",
+                "4"
             ]))
             .is_ok()
         );

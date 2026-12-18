@@ -26,6 +26,12 @@ pub struct DiskIoParameters {
     pub host_direct: bool,
     pub guest_direct: bool,
     pub io_depth: u32,
+    #[serde(default = "default_disk_num_jobs")]
+    pub num_jobs: u32,
+    #[serde(default = "default_disk_virtio_queues")]
+    pub virtio_queues: u16,
+    #[serde(default = "default_disk_virtio_io_depth")]
+    pub virtio_io_depth: u16,
     pub block_size_kib: u32,
     pub runtime_secs: u32,
     pub ramp_secs: u32,
@@ -34,6 +40,16 @@ pub struct DiskIoParameters {
     pub reuse: bool,
     pub guest_vps: u32,
     pub guest_memory_mib: u64,
+}
+
+fn default_disk_num_jobs() -> u32 {
+    1
+}
+fn default_disk_virtio_queues() -> u16 {
+    1
+}
+fn default_disk_virtio_io_depth() -> u16 {
+    64
 }
 
 /// A single metric value produced by one iteration of a perf test.
