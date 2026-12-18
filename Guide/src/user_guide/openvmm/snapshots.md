@@ -106,29 +106,21 @@ the snapshot manifest. If they do not match, OpenVMM will report a
 validation error and refuse to start.
 ```
 
-### Guest RNG state after restore
+### VM Generation ID after restore
 
-A snapshot captures the guest kernel's random number generator state, so
-every VM restored from the same snapshot would otherwise produce the same
-random numbers until its next periodic reseed. When a VM is created with
-`--restore-snapshot`, OpenVMM starts a new *VM generation* by installing a new
-VM Generation ID and notifying the guest. The guest's `vmgenid` driver reseeds
-the kernel RNG when it handles the notification, not necessarily before other
-guest code resumes. UEFI guests get the VM Generation ID device from the
-firmware; Linux direct-boot guests that use ACPI get it from OpenVMM.
+A snapshot includes state that each VM should have its own copy of, such as
+the guest's random number generator. When a VM is restored with `kind=clone`,
+OpenVMM gives it a new VM Generation ID and notifies the guest, which can then
+refresh that state, for example by reseeding its random number generator. With
+`kind=same-vm` the ID doesn't change. The guest acts on the notification when
+it handles it, not necessarily before other guest code runs, and state it
+doesn't refresh (such as secrets created before the snapshot) stays shared.
 
-This protection has limits:
-
-- It is not provided for OpenHCL, PCAT, isolated (e.g. SNP), or ARM64
-  `--device-tree` direct-boot VMs. Linux guests booted from an IGVM file have
-  the device but no description of it, so they cannot use it yet.
-- The guest must have an active VM Generation ID driver (Linux 5.18+ with
-  `CONFIG_VMGENID`).
-- For direct boot, the snapshot must have been saved by a version of OpenVMM
-  that provides the device. The guest finds it through the ACPI tables built
-  at boot, and restore does not rebuild them.
-- Only the kernel RNG is reseeded; secrets generated before the snapshot and
-  user-space RNG state are still shared.
+UEFI guests get the device from the firmware, and Linux direct-boot guests
+that use ACPI get it from OpenVMM. It isn't provided for OpenHCL, PCAT,
+isolated (e.g. SNP), ARM64 `--device-tree`, or IGVM Linux guests. For direct
+boot, the snapshot must have been saved by an OpenVMM version that provides
+the device.
 
 ## Device configuration on restore
 

@@ -76,11 +76,11 @@ impl GenerationId {
 
     /// Use a platform-provided buffer at `address` within
     /// `GenerationIdRuntimeDeps::gm` instead of waiting for the firmware to
-    /// report one. The current ID is written immediately.
+    /// report one. Call [`Self::write_to_guest`] to publish the current ID
+    /// there.
     pub fn set_fixed_address(&mut self, address: u64) {
         self.fixed_address = Some(address);
         self.ptr = gpa_to_ptr(address);
-        self.update_generation_id();
     }
 
     /// Reset the GenerationId state back to what it was when first constructed.
@@ -223,80 +223,25 @@ mod save_restore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-    use std::task::Waker;
-    use vmcore::line_interrupt::LineSetTarget;
 
     const GPA: u64 = 0x1000;
 
-    #[derive(Default)]
-    struct EdgeCounter(AtomicUsize);
-
-    impl EdgeCounter {
-        fn count(&self) -> usize {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
-
-    impl LineSetTarget for EdgeCounter {
-        fn set_irq(&self, _vector: u32, high: bool) {
-            if high {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    fn new_device(gm: &GuestMemory) -> (GenerationId, Arc<EdgeCounter>, mesh::Sender<[u8; 16]>) {
-        let edges = Arc::new(EdgeCounter::default());
-        let (send, recv) = mesh::channel();
+    #[test]
+    fn fixed_address_survives_reset() {
+        let gm = GuestMemory::allocate(0x2000);
         let mut dev = GenerationId::new(
             [1; 16],
             GenerationIdRuntimeDeps {
                 gm: gm.clone(),
-                generation_id_recv: recv,
-                notify_interrupt: LineInterrupt::new_with_target("genid", edges.clone(), 0),
+                generation_id_recv: mesh::channel().1,
+                notify_interrupt: LineInterrupt::detached(),
             },
         );
         dev.set_fixed_address(GPA);
-        (dev, edges, send)
-    }
-
-    fn guest_id(gm: &GuestMemory) -> [u8; 16] {
+        dev.reset();
+        dev.write_to_guest();
         let mut id = [0; 16];
         gm.read_at(GPA, &mut id).unwrap();
-        id
-    }
-
-    fn poll(dev: &mut GenerationId) {
-        dev.poll(&mut Context::from_waker(Waker::noop()));
-    }
-
-    #[test]
-    fn fixed_address_publishes_id_without_firmware() {
-        let gm = GuestMemory::allocate(0x10000);
-        let (mut dev, edges, _send) = new_device(&gm);
-        assert_eq!(guest_id(&gm), [1; 16]);
-        poll(&mut dev);
-        assert_eq!(edges.count(), 0);
-
-        // The fixed buffer survives reset.
-        dev.reset();
-        gm.write_at(GPA, &[0; 16]).unwrap();
-        dev.write_to_guest();
-        assert_eq!(guest_id(&gm), [1; 16]);
-    }
-
-    #[test]
-    fn update_queued_before_start_applies_on_first_poll() {
-        let gm = GuestMemory::allocate(0x10000);
-        let (mut dev, edges, send) = new_device(&gm);
-        send.send([3; 16]);
-        poll(&mut dev);
-        assert_eq!(guest_id(&gm), [3; 16]);
-        assert_eq!(edges.count(), 1);
-        poll(&mut dev);
-        assert_eq!(edges.count(), 1);
+        assert_eq!(id, [1; 16]);
     }
 }

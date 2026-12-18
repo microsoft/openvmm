@@ -234,64 +234,13 @@ pub mod generation_id {
     use vm_resource::ResourceId;
     use vm_resource::kind::ChipsetDeviceHandleKind;
 
-    /// Guest physical address of the generation ID page for Linux direct
-    /// boot, in the architectural reserved zone of both x86_64
-    /// (`[0xfe00_0000, 4 GiB)`) and AArch64 (`[0xef00_0000, 4 GiB)`).
-    /// Saved VMs depend on it (the guest's DSDT and `vmgenid` driver keep it),
-    /// so it must not change.
-    pub const DIRECT_BOOT_GENERATION_ID_GPA: u32 = 0xfed3_e000;
-
-    /// Size of the page that backs the generation ID buffer.
-    pub const GENERATION_ID_PAGE_SIZE: u32 = 0x1000;
-
     /// The x86_64 ACPI GPE0 bit used to notify the guest of a generation ID
-    /// change, matching Hyper-V's UEFI firmware.
+    /// change, the same bit the UEFI and PCAT firmware devices use.
     pub const GENERATION_ID_GPE0_BIT_X64: u32 = 0;
 
     /// The AArch64 GIC SPI index (INTID 35) used to notify the guest of a
-    /// generation ID change, matching Hyper-V's UEFI firmware.
+    /// generation ID change, the same line the UEFI firmware device uses.
     pub const GENERATION_ID_SPI_AARCH64: u32 = 3;
-
-    // Keep the page in the reserved zone and clear of the other fixed-address
-    // platform devices in it.
-    const _: () = {
-        const START: u64 = DIRECT_BOOT_GENERATION_ID_GPA as u64;
-        const END: u64 = START + GENERATION_ID_PAGE_SIZE as u64;
-        const fn overlaps(start: u64, end: u64, base: u64, len: u64) -> bool {
-            start < base + len && base < end
-        }
-        assert!(START.is_multiple_of(GENERATION_ID_PAGE_SIZE as u64));
-        assert!(START >= 0xfe00_0000 && END <= 0x1_0000_0000);
-        assert!(!overlaps(START, END, 0xfeb0_0000, 0x1000)); // PSP
-        assert!(!overlaps(START, END, 0xfec0_0000, 0x1000)); // IOAPIC
-        assert!(!overlaps(START, END, 0xfed0_0000, 0x1000)); // HPET
-        assert!(!overlaps(START, END, 0xfed3_f000, 0x1000)); // battery
-        assert!(!overlaps(START, END, 0xfed4_0000, 0x5000)); // TPM
-        assert!(!overlaps(START, END, 0xfee0_0000, 0x10_0000)); // LAPIC
-        assert!(!overlaps(START, END, 0xffff_0000, 0x1_0000)); // AArch64 GIC distributor
-
-        // The platform maps the whole host page, up to 64 KiB on AArch64.
-        const HOST_PAGE_START: u64 = START & !0xffff;
-        const HOST_PAGE_END: u64 = HOST_PAGE_START + 0x1_0000;
-        assert!(!overlaps(
-            HOST_PAGE_START,
-            HOST_PAGE_END,
-            0xfed4_0000,
-            0x5000
-        )); // TPM
-        assert!(!overlaps(
-            HOST_PAGE_START,
-            HOST_PAGE_END,
-            0xfed8_0000,
-            0x1000
-        )); // power button
-        assert!(!overlaps(
-            HOST_PAGE_START,
-            HOST_PAGE_END,
-            0xffff_0000,
-            0x1_0000
-        )); // GIC distributor
-    };
 
     /// How the standalone generation ID device notifies the guest.
     #[derive(MeshPayload)]

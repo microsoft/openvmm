@@ -41,8 +41,6 @@ use chipset_device_resources::IRQ_LINE_SET;
 use chipset_resources::LEGACY_CHIPSET_PCI_BUS_NAME;
 use chipset_resources::acpi_power_button::ACPI_POWER_BUTTON_MMIO_BASE;
 use chipset_resources::cmos_rtc_time_source::SystemTimeClockHandle;
-use chipset_resources::generation_id::DIRECT_BOOT_GENERATION_ID_GPA;
-use chipset_resources::generation_id::GENERATION_ID_PAGE_SIZE;
 use cxl_spec::CXL_COMPONENT_REGISTERS_SIZE_BYTES;
 use debug_ptr::DebugPtr;
 use disk_backend::Disk;
@@ -352,6 +350,10 @@ impl Worker for VmWorker {
             manifest,
             parameters.guest_ram,
         ))?;
+        let new_generation = parameters
+            .restore
+            .as_ref()
+            .is_some_and(|restore| restore.kind == openvmm_defs::worker::RestoreKind::Clone);
         let saved_state = parameters
             .restore
             .map(|restore| {
@@ -361,13 +363,11 @@ impl Worker for VmWorker {
             .transpose()
             .context("failed to decode saved state")?;
 
-        let restoring = saved_state.is_some();
         let vm = block_with_io(|_| vm.load(saved_state, parameters.notify))?;
 
-        // A VM created from saved state may be one of several clones of a
-        // snapshot: start a new VM generation so the guest reseeds its RNG.
-        // The device applies the new ID and notifies the guest when it starts.
-        if restoring && let Some(generation_id_send) = &generation_id_send {
+        // A clone shares the saved VM's state (e.g. its RNG): give it a new
+        // generation ID so the guest can tell.
+        if new_generation && let Some(generation_id_send) = &generation_id_send {
             let mut generation_id = [0; 16];
             getrandom::fill(&mut generation_id).expect("rng failure");
             generation_id_send.send(generation_id);
@@ -950,7 +950,6 @@ struct LoadedVmInner {
     /// ((device, function), interrupt)
     #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
     pci_legacy_interrupts: Vec<((u8, Option<u8>), u32)>,
-    _generation_id_page: Option<GenerationIdPage>,
     firmware_event_send: Option<mesh::Sender<get_resources::ged::FirmwareEvent>>,
 
     load_mode: LoadMode,
@@ -2118,17 +2117,11 @@ impl InitializedVm {
             }
         };
 
-        // The standalone generation ID device (Linux direct boot) has no
-        // firmware to provide its buffer, so map a dedicated host page for it
-        // and describe it in the DSDT.
-        let generation_id_page = cfg
-            .chipset_capabilities
-            .with_generation_id
-            .then(|| map_generation_id_page(&mapper, DIRECT_BOOT_GENERATION_ID_GPA))
-            .transpose()?;
-        if let Some(page) = &generation_id_page {
+        // The standalone generation ID device (Linux direct boot) writes its
+        // buffer in a page of guest RAM that the Linux loader reserves.
+        if cfg.chipset_capabilities.with_generation_id {
             resolver.add_resolver(generation_id::resolver::GenerationIdResolver::new(
-                page.buffer.clone(),
+                super::vm_loaders::linux::generation_id_gpa(&mem_layout),
             ));
         }
 
@@ -3350,7 +3343,6 @@ impl InitializedVm {
                 virtio_mmio_devices,
                 chipset_mmio,
                 pci_legacy_interrupts,
-                _generation_id_page: generation_id_page,
                 igvm_file,
                 next_igvm_file: None,
                 _vmgs_task: vmgs_task,
@@ -3626,6 +3618,7 @@ impl LoadedVmInner {
                                     &self.chipset_mmio,
                                     self.hypervisor_cfg.with_hv,
                                     &self.virtio_mmio_devices,
+                                    super::vm_loaders::linux::generation_id_gpa(&self.mem_layout),
                                 )
                             },
                         )
@@ -3645,6 +3638,7 @@ impl LoadedVmInner {
                     &self.chipset_mmio,
                     &self.virtio_mmio_devices,
                     build_acpi,
+                    self.chipset_capabilities.with_generation_id,
                 )?
             }
             &LoadMode::Uefi {
@@ -4817,59 +4811,12 @@ fn add_devices_to_dsdt_x64(
 
     if capabilities.with_generation_id {
         dsdt.add_generation_id(
-            DIRECT_BOOT_GENERATION_ID_GPA,
-            GENERATION_ID_PAGE_SIZE,
+            loader::linux::GENERATION_ID_BASE,
             dsdt::GenerationIdNotification::Gpe0(
                 chipset_resources::generation_id::GENERATION_ID_GPE0_BIT_X64 as u8,
             ),
         );
     }
-}
-
-/// The host page backing the standalone generation ID buffer.
-struct GenerationIdPage {
-    _guest_mapping: Box<dyn guestmem::MappableGuestMemory>,
-    buffer: GuestMemory,
-}
-
-/// Maps the host page that contains the standalone generation ID buffer at
-/// `gpa`; the device writes the ID through a separate host mapping of the same
-/// memory. The guest mapping is writable because MSHV does not honor a
-/// read-only mapping here.
-fn map_generation_id_page(
-    mapper: &membacking::DeviceMemoryMapper,
-    gpa: u32,
-) -> anyhow::Result<GenerationIdPage> {
-    use guestmem::MemoryMapper;
-
-    let len = sparse_mmap::SparseMapping::page_size().max(GENERATION_ID_PAGE_SIZE as usize);
-    let base = u64::from(gpa) & !(len as u64 - 1);
-    let backing = sparse_mmap::alloc_shared_memory(len, "generation-id")
-        .context("failed to allocate generation ID page")?;
-
-    let host_mapping =
-        sparse_mmap::SparseMapping::new(len).context("failed to reserve generation ID page")?;
-    host_mapping
-        .map_file(0, len, &backing, 0, true)
-        .context("failed to map generation ID page on the host")?;
-
-    let (mut guest_mapping, region) = mapper
-        .new_region(len, "generation-id".into())
-        .context("failed to create generation ID region")?;
-    region
-        .map(0, &backing, 0, len, true)
-        .context("failed to map generation ID page")?;
-    guest_mapping
-        .map_to_guest(base, true)
-        .context("failed to map generation ID page into the guest")?;
-
-    let buffer = GuestMemory::new("generation-id", host_mapping)
-        .subrange(u64::from(gpa) - base, GENERATION_ID_PAGE_SIZE.into(), false)
-        .context("failed to create generation ID buffer")?;
-    Ok(GenerationIdPage {
-        _guest_mapping: guest_mapping,
-        buffer,
-    })
 }
 
 #[cfg(guest_arch = "aarch64")]
@@ -4881,6 +4828,7 @@ fn add_devices_to_dsdt_arm64(
     chipset_mmio: &ChipsetMmioRanges,
     with_hv: bool,
     virtio_mmio_devices: &[VirtioMmioResource],
+    generation_id_gpa: u64,
 ) {
     if let Some(gsi) = capabilities.acpi_power_button_gsi {
         dsdt.add_power_button(gsi, ACPI_POWER_BUTTON_MMIO_BASE);
@@ -4890,8 +4838,7 @@ fn add_devices_to_dsdt_arm64(
     }
     if capabilities.with_generation_id {
         dsdt.add_generation_id(
-            DIRECT_BOOT_GENERATION_ID_GPA,
-            GENERATION_ID_PAGE_SIZE,
+            generation_id_gpa,
             dsdt::GenerationIdNotification::Ged(
                 32 + chipset_resources::generation_id::GENERATION_ID_SPI_AARCH64,
             ),
@@ -5004,7 +4951,7 @@ mod firmware_tests {
             let mut dsdt = dsdt::Dsdt::new();
             cfg_select! {
                 guest_arch = "aarch64" => add_devices_to_dsdt_arm64(
-                    &mut dsdt, &capabilities, false, false, &chipset_mmio, false, &devices,
+                    &mut dsdt, &capabilities, false, false, &chipset_mmio, false, &devices, 0,
                 ),
                 guest_arch = "x86_64" => add_devices_to_dsdt_x64(
                     &mut dsdt, &BaseChipsetManifest::empty(), &capabilities,

@@ -73,7 +73,7 @@ pub struct Config {
     pub rtc_delta_milliseconds: i64,
     /// Channel to the VM Generation ID device (see
     /// `VmManifestBuilder::with_generation_id`), on which the VM worker sends
-    /// a new ID when the VM is created from a snapshot.
+    /// a new ID when the VM is restored as a clone.
     pub generation_id_send: Option<mesh::Sender<[u8; 16]>>,
 }
 

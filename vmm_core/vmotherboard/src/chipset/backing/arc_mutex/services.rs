@@ -591,10 +591,10 @@ mod tests {
         }
     }
 
-    /// Returns whether a poll-only device that asks to start before the
-    /// processors started before a unit that depends on the chipset unit (as
-    /// the processors do).
-    async fn device_starts_before_processors(driver: DefaultDriver) -> bool {
+    /// A poll-only device that asks to start before the processors must start
+    /// before a unit that depends on the chipset unit, as the processors do.
+    #[async_test]
+    async fn start_before_processors_orders_poll_only_device(driver: DefaultDriver) {
         let mut units = StateUnits::new();
         let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
         let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
@@ -650,11 +650,6 @@ mod tests {
 
         units.start().await;
         assert!(device_started.load(Ordering::SeqCst));
-        device_started_first.load(Ordering::SeqCst)
-    }
-
-    #[async_test]
-    async fn start_before_processors_orders_poll_only_device(driver: DefaultDriver) {
-        assert!(device_starts_before_processors(driver).await);
+        assert!(device_started_first.load(Ordering::SeqCst));
     }
 }

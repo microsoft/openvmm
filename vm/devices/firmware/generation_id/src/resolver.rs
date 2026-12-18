@@ -11,21 +11,19 @@ use chipset_device_resources::ResolveChipsetDeviceHandleParams;
 use chipset_device_resources::ResolvedChipsetDevice;
 use chipset_resources::generation_id::GenerationIdDeviceHandle;
 use chipset_resources::generation_id::GenerationIdNotify;
-use guestmem::GuestMemory;
 use vm_resource::ResolveResource;
 use vm_resource::kind::ChipsetDeviceHandleKind;
 
 /// A resolver for standalone generation ID devices. The platform registers it
-/// with the host view of the buffer it maps into the guest.
+/// with the address of the buffer it reserves in guest RAM.
 pub struct GenerationIdResolver {
-    buffer: GuestMemory,
+    gpa: u64,
 }
 
 impl GenerationIdResolver {
-    /// Creates a resolver whose devices write the generation ID at offset 0 of
-    /// `buffer`.
-    pub fn new(buffer: GuestMemory) -> Self {
-        Self { buffer }
+    /// Creates a resolver whose devices write the generation ID at `gpa`.
+    pub fn new(gpa: u64) -> Self {
+        Self { gpa }
     }
 }
 
@@ -48,17 +46,18 @@ impl ResolveResource<ChipsetDeviceHandleKind, GenerationIdDeviceHandle> for Gene
             GenerationIdNotify::Gpe0(bit) => input.configure.new_line(GPE0_LINE_SET, "genid", bit),
             GenerationIdNotify::Irq(line) => input.configure.new_line(IRQ_LINE_SET, "genid", line),
         };
-        // Publish a new ID (e.g. after a snapshot restore) before guest code
-        // runs.
+        // Publish a clone's new ID before guest code runs.
         input.configure.start_before_processors();
 
         Ok(GenerationIdDevice::new(
             initial_generation_id,
             GenerationIdRuntimeDeps {
-                gm: self.buffer.clone(),
+                gm: input.encrypted_guest_memory.clone(),
                 generation_id_recv,
                 notify_interrupt,
             },
+            self.gpa,
+            input.is_restoring,
         )
         .into())
     }

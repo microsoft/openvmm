@@ -375,15 +375,15 @@ impl VmManifestBuilder {
     }
 
     /// Enable the VM Generation ID device, which receives new generation IDs
-    /// (e.g. when the VM is created from a snapshot) on `generation_id_recv`
-    /// and notifies the guest, which reseeds its RNG.
+    /// (e.g. when the VM is restored as a clone) on `generation_id_recv` and
+    /// notifies the guest.
     ///
     /// - [`BaseChipsetType::HypervGen2Uefi`]: connects the channel to the UEFI
     ///   helper device, which hosts the generation ID.
     /// - [`BaseChipsetType::UnenlightenedLinuxDirect`] and
     ///   [`BaseChipsetType::HyperVGen2LinuxDirect`]: adds a standalone
-    ///   generation ID device, whose buffer the platform maps and describes in
-    ///   the ACPI tables.
+    ///   generation ID device, whose buffer the platform reserves in guest RAM
+    ///   and describes in the ACPI tables.
     /// - Otherwise: ignored.
     pub fn with_generation_id(mut self, generation_id_recv: mesh::Receiver<[u8; 16]>) -> Self {
         self.generation_id_recv = Some(generation_id_recv);
