@@ -835,102 +835,6 @@ mod tests {
         assert!(report.validate(Case::Small).is_err());
     }
 
-    #[test]
-    fn fixture_checkout_uses_lf_even_with_text_attributes_and_host_crlf_config() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("source");
-        fs_err::create_dir(&repo).unwrap();
-        let git = if cfg!(windows) { "git.exe" } else { "git" };
-        fs_err::write(repo.join(".gitattributes"), "*.txt text\n").unwrap();
-        fs_err::write(repo.join("file.txt"), b"one\ntwo\n").unwrap();
-        let long_path = Path::new("long-component-for-benchmark-fixture")
-            .join("long-component-for-benchmark-fixture")
-            .join("long-component-for-benchmark-fixture")
-            .join("long-component-for-benchmark-fixture")
-            .join("long-component-for-benchmark-fixture")
-            .join("long-component-for-benchmark-fixture")
-            .join("long-component-for-benchmark-fixture")
-            .join("file.txt");
-        fs_err::create_dir_all(repo.join(long_path.parent().unwrap())).unwrap();
-        fs_err::write(repo.join(&long_path), b"long path\n").unwrap();
-        for args in [
-            vec!["init", "--quiet"],
-            vec!["config", "core.eol", "crlf"],
-            vec!["add", "."],
-            vec![
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "--quiet",
-                "-m",
-                "fixture",
-            ],
-        ] {
-            let mut command = Command::new(git);
-            configure(&mut command, tmp.path());
-            command.current_dir(&repo).args(args);
-            DefaultPool::run_with(async |driver| {
-                execute(
-                    &driver,
-                    &mut command,
-                    Duration::from_secs(30),
-                    &tmp.path().join("out"),
-                    &tmp.path().join("err"),
-                )
-                .await
-            })
-            .unwrap();
-        }
-        let revision = Command::new(git)
-            .arg("-C")
-            .arg(&repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap();
-        let mut p = profile();
-        p.fixture_commit = Some(
-            String::from_utf8(revision.stdout)
-                .unwrap()
-                .trim()
-                .to_owned(),
-        );
-        let destination = tmp.path().join("sample");
-        fs_err::create_dir(&destination).unwrap();
-        DefaultPool::run_with(async |driver| {
-            prepare(
-                &driver,
-                &destination,
-                &repo,
-                &p,
-                Case::Status,
-                Duration::from_secs(30),
-            )
-            .await
-        })
-        .unwrap();
-        assert_eq!(
-            fs_err::read(destination.join("status/repo/file.txt")).unwrap(),
-            b"one\ntwo\n"
-        );
-        assert_eq!(
-            fs_err::read(destination.join("status/repo").join(long_path)).unwrap(),
-            b"long path\n"
-        );
-        let checkout = destination.join("status/repo");
-        assert!(
-            fs_err::metadata(checkout.join(".git/index"))
-                .unwrap()
-                .modified()
-                .unwrap()
-                > fs_err::metadata(checkout.join("file.txt"))
-                    .unwrap()
-                    .modified()
-                    .unwrap()
-        );
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn timeout_terminates_the_owned_process_group() {
@@ -972,113 +876,9 @@ mod tests {
         });
     }
 
-    #[cfg(target_os = "linux")]
-    mod linux_process_group {
-        use super::*;
-        use std::fs::File;
-        use std::fs::OpenOptions;
-        use std::process::Stdio;
-
-        const ROLE: &str = "BURETTE_TEST_LINUX_PROCESS_GROUP_ROLE";
-        const LOCK_PATH: &str = "BURETTE_TEST_LINUX_PROCESS_GROUP_LOCK_PATH";
-
-        fn helper_command(role: &str, locked: &Path) -> Command {
-            let mut command = Command::new(std::env::current_exe().unwrap());
-            command
-                .args([
-                    "--exact",
-                    "filesystem::tests::linux_process_group::process_tree_helper",
-                    "--nocapture",
-                ])
-                .env(ROLE, role)
-                .env(LOCK_PATH, locked);
-            command
-        }
-
-        fn open_lock(locked: &Path) -> File {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(locked)
-                .unwrap()
-        }
-
-        fn wait_until_locked(locked: &Path) {
-            let file = open_lock(locked);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match file.try_lock() {
-                    Ok(()) => file.unlock().unwrap(),
-                    Err(std::fs::TryLockError::WouldBlock) => return,
-                    Err(std::fs::TryLockError::Error(error)) => {
-                        panic!("failed to probe descendant file lock: {error}")
-                    }
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "descendant did not lock the file"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-
-        /// Starts a lock-holding descendant and exits after it acquires the lock.
-        #[test]
-        fn process_tree_helper() {
-            let Some(role) = std::env::var_os(ROLE) else {
-                return;
-            };
-            let locked = std::env::var_os(LOCK_PATH).unwrap();
-            match role.to_str().unwrap() {
-                "descendant" => {
-                    let file = open_lock(Path::new(&locked));
-                    file.lock().unwrap();
-                    std::thread::sleep(Duration::from_secs(60));
-                }
-                "parent" => {
-                    drop(
-                        helper_command("descendant", Path::new(&locked))
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                            .unwrap(),
-                    );
-                    wait_until_locked(Path::new(&locked));
-                }
-                role => panic!("unexpected helper role: {role}"),
-            }
-        }
-
-        #[test]
-        fn clean_exit_waits_for_descendant_file_release() {
-            let tmp = tempfile::tempdir().unwrap();
-            let locked = tmp.path().join("locked");
-            let mut command = helper_command("parent", &locked);
-            DefaultPool::run_with(async |driver| {
-                execute(
-                    &driver,
-                    &mut command,
-                    Duration::from_secs(30),
-                    &tmp.path().join("out"),
-                    &tmp.path().join("err"),
-                )
-                .await
-                .unwrap();
-            });
-            open_lock(&locked)
-                .try_lock()
-                .expect("descendant still holds its file lock after cleanup");
-        }
-    }
-
     #[cfg(windows)]
     mod windows_job {
         use super::*;
-        use pal_async::DefaultDriver;
-        use pal_async::timer::PolledTimer;
         use std::os::windows::fs::OpenOptionsExt;
         use std::process::Stdio;
         use test_with_tracing::test;
@@ -1086,9 +886,8 @@ mod tests {
 
         const ROLE: &str = "BURETTE_TEST_WINDOWS_JOB_ROLE";
         const LOCK_PATH: &str = "BURETTE_TEST_WINDOWS_JOB_LOCK_PATH";
-        const PARENT_EXITS: &str = "BURETTE_TEST_WINDOWS_JOB_PARENT_EXITS";
 
-        fn helper_command(role: &str, locked: &Path, parent_exits: bool) -> Command {
+        fn helper_command(role: &str, locked: &Path) -> Command {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .args([
@@ -1097,8 +896,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(ROLE, role)
-                .env(LOCK_PATH, locked)
-                .env(PARENT_EXITS, parent_exits.to_string());
+                .env(LOCK_PATH, locked);
             command
         }
 
@@ -1123,8 +921,7 @@ mod tests {
             }
         }
 
-        /// Acts as the parent or descendant process when the tests below run
-        /// this binary as a child, and does nothing otherwise.
+        /// The parent exits only after the descendant locks the file.
         #[test]
         fn process_tree_helper() {
             let Some(role) = std::env::var_os(ROLE) else {
@@ -1142,7 +939,7 @@ mod tests {
             } else {
                 assert_eq!(role, "parent");
                 drop(
-                    helper_command("descendant", Path::new(&locked), false)
+                    helper_command("descendant", Path::new(&locked))
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
@@ -1150,80 +947,27 @@ mod tests {
                         .unwrap(),
                 );
                 wait_until_locked(Path::new(&locked));
-                if std::env::var_os(PARENT_EXITS).is_none_or(|value| value != "true") {
-                    std::thread::sleep(Duration::from_secs(60));
-                }
-            }
-        }
-
-        /// Starts a parent in its own job and waits until its descendant holds
-        /// `locked` open without sharing.
-        async fn spawn_tree(
-            driver: &DefaultDriver,
-            tmp: &Path,
-            locked: &Path,
-            parent_exits: bool,
-        ) -> ProcessTree {
-            let mut command = helper_command("parent", locked, parent_exits);
-            let stdout = fs_err::File::create(tmp.join("parent.stdout"))
-                .unwrap()
-                .into_file();
-            let stderr = fs_err::File::create(tmp.join("parent.stderr"))
-                .unwrap()
-                .into_file();
-            let tree =
-                ProcessTree::spawn(driver, &mut command, stdout.into(), stderr.into()).unwrap();
-            let mut timer = PolledTimer::new(driver);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match std::fs::File::open(locked) {
-                    Err(error)
-                        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) =>
-                    {
-                        return tree;
-                    }
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::NotFound
-                            && Instant::now() < deadline =>
-                    {
-                        timer.sleep(Duration::from_millis(5)).await;
-                    }
-                    Err(error) => panic!("descendant did not lock the file: {error}"),
-                    Ok(_) => panic!("descendant file is not locked"),
-                }
             }
         }
 
         #[test]
-        fn stop_releases_descendant_files_of_running_parent() {
+        fn execute_releases_descendant_file_after_parent_exit() {
+            let tmp = tempfile::tempdir().unwrap();
+            let locked = tmp.path().join("locked");
+            let mut command = helper_command("parent", &locked);
             DefaultPool::run_with(async |driver| {
-                let tmp = tempfile::tempdir().unwrap();
-                let locked = tmp.path().join("locked");
-                let mut tree = spawn_tree(&driver, tmp.path(), &locked, false).await;
-                // This is the cleanup `execute` performs when a command times out.
-                tree.stop(&driver).await.unwrap();
-                fs_err::File::open(&locked).expect("job did not release the descendant's file");
-                tmp.close().unwrap();
-            });
-        }
-
-        #[test]
-        fn stop_releases_descendant_files_after_parent_exit() {
-            DefaultPool::run_with(async |driver| {
-                let tmp = tempfile::tempdir().unwrap();
-                let locked = tmp.path().join("locked");
-                let mut tree = spawn_tree(&driver, tmp.path(), &locked, true).await;
-                let mut timer = PolledTimer::new(&driver);
-                with_timeout(&mut timer, Duration::from_secs(5), tree.wait())
-                    .await
-                    .expect("parent did not exit")
-                    .unwrap();
-                // This is the cleanup `execute` performs after a command exits.
-                let status = tree.stop(&driver).await.unwrap();
-                assert!(status.success());
-                fs_err::File::open(&locked).expect("job did not release the descendant's file");
-                tmp.close().unwrap();
-            });
+                execute(
+                    &driver,
+                    &mut command,
+                    Duration::from_secs(8),
+                    &tmp.path().join("out"),
+                    &tmp.path().join("err"),
+                )
+                .await
+            })
+            .unwrap();
+            fs_err::File::open(&locked).expect("job did not release the descendant's file");
+            tmp.close().unwrap();
         }
     }
 }

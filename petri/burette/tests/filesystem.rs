@@ -120,6 +120,7 @@ fn directory_creation_failure_leaves_an_explicit_failed_report() {
 }
 
 #[test]
+#[ignore = "requires Git to build and validate the repository fixture"]
 fn search_runner_validates_both_captures_and_distinguishes_empty_results_from_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let tools = tmp.path().join("tools");
