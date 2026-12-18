@@ -1773,7 +1773,7 @@ mod aarch64 {
             if n >= 31 {
                 return 0; // XZR
             }
-            let mut value = [Default::default()];
+            let mut value = [whp::abi::WHV_REGISTER_VALUE::new_zeroed()];
             self.current_whp()
                 .get_registers(
                     &[whp::abi::WHV_REGISTER_NAME(

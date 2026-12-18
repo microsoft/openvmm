@@ -2093,6 +2093,11 @@ pub fn extract_helper<T: RegisterName>(_: T, value: &abi::WHV_REGISTER_VALUE) ->
     T::Value::from_abi(value)
 }
 
+#[doc(hidden)]
+pub fn zeroed_register_value() -> abi::WHV_REGISTER_VALUE {
+    abi::WHV_REGISTER_VALUE::new_zeroed()
+}
+
 #[macro_export]
 macro_rules! set_registers {
     ($vp:expr, [$(($name:expr, $value:expr)),+ $(,)? ] $(,)? ) => {
@@ -2125,7 +2130,7 @@ macro_rules! get_registers {
             })
         }
     };
-    (@def $_:expr) => { zerocopy::FromZeros::new_zeroed() };
+    (@def $_:expr) => { $crate::zeroed_register_value() };
 }
 
 #[cfg(test)]

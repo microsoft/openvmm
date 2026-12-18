@@ -1924,7 +1924,7 @@ mod aarch64 {
                 HvArm64RegisterName::IsolationConfiguration => 0u64.into(),
                 reg => {
                     if let Some(reg) = Self::hypervisor_owned_reg(reg) {
-                        let mut value = [Default::default()];
+                        let mut value = [whp::abi::WHV_REGISTER_VALUE::new_zeroed()];
                         self.current_whp()
                             .get_registers(&[reg], &mut value)
                             .map_err(|err| {
