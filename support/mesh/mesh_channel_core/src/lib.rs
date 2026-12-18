@@ -13,6 +13,9 @@
 //! Pipe) on top of these. Most code should use the `mesh` facade crate rather
 //! than depending on this crate directly.
 
+// UNSAFETY: Type-erased channel storage and synchronized access to shared cells.
+#![expect(unsafe_code)]
+
 mod deque;
 mod error;
 mod mpsc;
