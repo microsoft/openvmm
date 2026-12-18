@@ -34,7 +34,6 @@ use sidecar_defs::TranslateGvaResponse;
 use std::fs::File;
 use std::future::poll_fn;
 use std::io::Read;
-use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::raw::c_void;
@@ -60,6 +59,7 @@ mod ioctl {
     nix::ioctl_read!(mshv_vtl_sidecar_info, BASE, 0xf3, SidecarInfo);
 
     #[repr(C)]
+    #[derive(zerocopy::FromZeros)]
     pub(crate) struct SidecarInfo {
         pub base_cpu: u32,
         pub cpu_count: u32,
@@ -128,7 +128,7 @@ struct Mapping(NonNull<c_void>, usize);
 
 // SAFETY: the underlying mapping can be accessed from any CPU.
 unsafe impl Send for Mapping {}
-// SAFETY: the underlying mapping can be accessed from any CPU.
+// SAFETY: `Mapping` has no methods that access the mapping through `&self`.
 unsafe impl Sync for Mapping {}
 
 /// An error returned by [`SidecarClient::new`].
@@ -229,29 +229,32 @@ impl SidecarNode {
             }
         };
 
-        // SAFETY: calling the ioctl with a valid output pointer. The ioctl is
-        // guaranteed to initialize the output on success (but pre-zero it just to be safe).
-        let info = unsafe {
-            let mut info = MaybeUninit::zeroed();
-            ioctl::mshv_vtl_sidecar_info(file.as_raw_fd(), info.as_mut_ptr()).map_err(|err| {
+        let mut info = ioctl::SidecarInfo::new_zeroed();
+        // SAFETY: the ioctl only writes `info`, which is valid for the
+        // duration of the call.
+        unsafe {
+            ioctl::mshv_vtl_sidecar_info(file.as_raw_fd(), &mut info).map_err(|err| {
                 NewSidecarClientError::Io {
                     operation: "query info",
                     err: err.into(),
                 }
             })?;
-            info.assume_init()
-        };
+        }
 
         let cpus = info.base_cpu..info.base_cpu + info.cpu_count;
         let per_cpu_shmem_size = info.per_cpu_shmem as usize;
         assert!(
-            per_cpu_shmem_size >= size_of::<VpSharedPages>(),
+            per_cpu_shmem_size >= size_of::<VpSharedPages>()
+                && per_cpu_shmem_size.is_multiple_of(align_of::<VpSharedPages>()),
             "invalid state size"
         );
 
         let mapping = {
             let mapping_len = cpus.len() * per_cpu_shmem_size;
-            // SAFETY: creating a new mapping, which has no safety requirements.
+            // SAFETY: passing a null address hint, so this creates a new
+            // mapping without replacing any existing memory. `file` is open for
+            // the duration of the call, and the kernel holds its own reference
+            // to the file for the lifetime of the mapping.
             let mapping = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -557,8 +560,10 @@ impl<'a> SidecarVp<'a> {
         input: T,
         n: usize,
     ) -> &mut [S] {
-        // SAFETY: no command is running, so the sidecar kernel will not
-        // concurrently modify the state page.
+        // SAFETY: `shmem` points to this VP's shared pages, which are mapped
+        // for the lifetime of `self` and are valid for any bit pattern. The VP
+        // is stopped and `&mut self` is held, so neither the sidecar kernel
+        // nor any other reference accesses them concurrently.
         let shmem = unsafe { self.shmem.as_mut() };
         shmem.command_page.command = command;
         input
@@ -583,7 +588,9 @@ impl<'a> SidecarVp<'a> {
     }
 
     fn run_sync(&mut self) -> Result<(), SidecarError> {
-        // SAFETY: no safety requirements on this ioctl.
+        // SAFETY: the ioctl takes the CPU by value. The sidecar kernel accesses
+        // the shared pages only until the ioctl returns, and `&mut self`
+        // ensures no references to them are live meanwhile.
         unsafe {
             ioctl::mshv_vtl_sidecar_run(self.node.state.file.as_raw_fd(), self.cpu)
                 .map_err(|err| SidecarError::Io(err.into()))?;
@@ -595,14 +602,16 @@ impl<'a> SidecarVp<'a> {
         let fd = self.node.state.file.as_raw_fd();
         let cpu = self.cpu;
         self.node.state.start_vp(self.index, || {
-            // SAFETY: no safety requirements on this ioctl.
+            // SAFETY: the ioctl takes the CPU by value. The sidecar kernel
+            // accesses the shared pages until the VP stops.
             unsafe { ioctl::mshv_vtl_sidecar_start(fd, cpu) }?;
             Ok(())
         })
     }
 
     fn stop_async(&mut self) {
-        // SAFETY: no safety requirements on this ioctl.
+        // SAFETY: the ioctl takes the CPU by value and only requests that
+        // the VP stop.
         unsafe {
             ioctl::mshv_vtl_sidecar_stop(self.node.state.file.as_raw_fd(), self.cpu)
                 .expect("failed to stop vp");
@@ -636,8 +645,10 @@ impl<'a> SidecarVp<'a> {
         &mut self,
         n: usize,
     ) -> Result<(&O, &[S]), SidecarError> {
-        // SAFETY: the sidecar kernel will not concurrently modify the state
-        // page after the command has completed.
+        // SAFETY: `shmem` points to this VP's shared pages, which are mapped
+        // for the lifetime of `self` and are valid for any bit pattern. The VP
+        // is stopped, so the sidecar kernel will not concurrently modify them,
+        // and `&mut self` excludes other mutable references.
         let shmem = unsafe { self.shmem.as_ref() };
         if shmem.command_page.has_error != 0 {
             let s = String::from_utf8_lossy(
