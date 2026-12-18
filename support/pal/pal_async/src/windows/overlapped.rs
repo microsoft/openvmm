@@ -178,14 +178,24 @@ impl<T> Io<T> {
         });
         inner.overlapped.set_offset(offset);
 
+        // `overlapped_io_done` recovers a pointer to the whole `IoInner` from
+        // the OVERLAPPED address (`overlapped` is the first field of the
+        // `repr(C)` `IoInner`), so derive the OVERLAPPED pointer from the whole
+        // allocation and expose its provenance.
+        let overlapped = std::ptr::from_mut::<IoInner<T>>(&mut inner).cast::<OVERLAPPED>();
+        overlapped.expose_provenance();
+
         let handle = file.file.as_raw_handle();
         file.inner.pre_io();
-        let result = f(handle, inner.buffers.get_mut(), inner.overlapped.as_ptr());
+        let result = f(handle, inner.buffers.get_mut(), overlapped);
         let completed = result.as_ref().map_or_else(
             |err| err.raw_os_error() != Some(ERROR_IO_PENDING as i32),
             |_| true,
         );
-        // SAFETY: `pre_io` has been called with `overlapped` as the target.
+        // SAFETY: `pre_io` has been called, and `overlapped` is associated
+        // with an IO that completed synchronously iff `completed`. If it is
+        // pending, `inner` (which contains `overlapped`) is not deallocated
+        // until the IO completes (see `Drop for Io`).
         unsafe {
             file.inner.post_io(completed, &inner.overlapped);
         }
@@ -207,7 +217,9 @@ impl<T> Io<T> {
 
     fn cancel(&mut self) {
         if let IssueState::Pending { handle, inner } = &self.state {
-            // SAFETY: the file handle is alive and the overlapped pointer is still valid.
+            // SAFETY: the overlapped pointer is only used by the kernel to
+            // identify the IO to cancel. If the file handle has since been
+            // closed, the call just fails.
             unsafe {
                 CancelIoEx(handle.0, inner.overlapped.as_ptr());
             }
@@ -270,7 +282,11 @@ impl<T> Io<T> {
 impl<T: IoBufMut> Io<T> {
     fn read(file: &OverlappedFile, offset: i64, buffers: T) -> Self {
         Self::issue(file, offset, buffers, |handle, buffers, overlapped| {
-            // SAFETY: calling ReadFile with valid parameters.
+            // SAFETY: the `IoBufMut` contract ensures the buffer is valid for
+            // writes of its length (the passed length is at most that) until it
+            // is dropped, and `issue` keeps it and `overlapped` alive and in
+            // place until the IO completes. The handle is open for overlapped
+            // IO, per `OverlappedFile::new`.
             unsafe {
                 if ReadFile(
                     handle,
@@ -292,7 +308,11 @@ impl<T: IoBufMut> Io<T> {
 impl<T: IoBuf> Io<T> {
     fn write(file: &OverlappedFile, offset: i64, buffers: T) -> Self {
         Self::issue(file, offset, buffers, |handle, buffers, overlapped| {
-            // SAFETY: calling WriteFile with valid parameters.
+            // SAFETY: the `IoBuf` contract ensures the buffer is valid for
+            // reads of its length (the passed length is at most that) until it
+            // is dropped, and `issue` keeps it and `overlapped` alive and in
+            // place until the IO completes. The handle is open for overlapped
+            // IO, per `OverlappedFile::new`.
             unsafe {
                 if WriteFile(
                     handle,
@@ -320,7 +340,11 @@ impl<T: IoBufMut, U: IoBufMut> Io<(T, U)> {
             0,
             (input, output),
             |handle, (input, output), overlapped| {
-                // SAFETY: calling DeviceIoControl with valid parameters, according to the caller
+                // SAFETY: the `IoBufMut` contract ensures both buffers are valid
+                // for reads and writes of their lengths until they are dropped,
+                // and `issue` keeps them and `overlapped` alive and in place
+                // until the IO completes. The caller guarantees that the IOCTL
+                // itself is safe to issue with these buffers.
                 unsafe {
                     if DeviceIoControl(
                         handle,
@@ -346,15 +370,22 @@ impl<T: IoBufMut, U: IoBufMut> Io<(T, U)> {
 /// Called when an overlapped IO has completed.
 ///
 /// # Safety
-/// The caller must ensure that `overlapped` is a valid pointer to an overlapped
-/// structure associated with an IO that has just completed.
+/// The caller must ensure that `overlapped` is the OVERLAPPED pointer of an IO
+/// issued by [`Io::issue`] that has completed asynchronously (that is, it was
+/// pending when issued), and that this function is called exactly once for
+/// that IO.
 pub(crate) unsafe fn overlapped_io_done(overlapped: *mut OVERLAPPED, wakers: &mut WakerList) {
-    let inner = overlapped as *const IoInner<()>;
+    // Recover the provenance exposed by `Io::issue`. `overlapped` is the first
+    // field of the `repr(C)` `IoInner<T>`, and the offset of `state` does not
+    // depend on `T`, so `IoInner<()>` can be used to locate it.
+    let inner = std::ptr::with_exposed_provenance_mut::<IoInner<()>>(overlapped.addr());
     let old_state = {
-        // SAFETY: `inner` is currently shared between this function and the
-        // owner of the `Io`.
-        let inner = unsafe { &*inner };
-        std::mem::replace(&mut *inner.state.lock(), InnerState::None)
+        // SAFETY: `inner` points to a live `IoInner<T>`: it is not freed while
+        // the IO is pending (see `Drop for Io`). Only the `state` field is
+        // referenced; it is a mutex, so it is safe to access concurrently with
+        // the owner of the `Io`.
+        let state = unsafe { &(*inner).state };
+        std::mem::replace(&mut *state.lock(), InnerState::None)
     };
     match old_state {
         InnerState::None => unreachable!(),
@@ -363,7 +394,7 @@ pub(crate) unsafe fn overlapped_io_done(overlapped: *mut OVERLAPPED, wakers: &mu
         InnerState::Dropped(drop_fn) => {
             // SAFETY: `inner` is owned (since the original `Io` has been
             // dropped) and `drop_fn` is the correct function to drop it.
-            unsafe { drop_fn(inner.cast_mut().cast()) }
+            unsafe { drop_fn(inner.cast()) }
         }
     }
 }
@@ -400,7 +431,15 @@ impl<T> Drop for Io<T> {
 /// A non-movable buffer that owns its storage.
 ///
 /// # Safety
-/// The implementor must ensure that the methods are implemented as described.
+/// The implementor must ensure that `as_ptr` returns a pointer that is valid
+/// for reads of `len` bytes for as long as `self` is not moved, mutably
+/// accessed, or dropped. (The IO machinery calls `as_ptr` only after the
+/// buffer has been moved to its final location, and does not move it until
+/// the IO completes.)
+///
+/// Since a buffer whose IO is still in flight when its future is dropped is
+/// released by the IO completion path, dropping the value must be safe on any
+/// thread.
 pub unsafe trait IoBuf {
     /// Returns a stable pointer to the storage.
     fn as_ptr(&self) -> *const u8;
@@ -411,13 +450,17 @@ pub unsafe trait IoBuf {
 /// A mutable non-movable buffer that owns its storage.
 ///
 /// # Safety
-/// The implementor must ensure that the methods are implemented as described.
+/// In addition to the [`IoBuf`] requirements, `as_mut_ptr` must return a
+/// pointer that is valid for reads and writes of `len` bytes for as long as
+/// `self` is not moved, accessed through another path, or dropped, and any
+/// byte pattern written there must leave `self` valid.
 pub unsafe trait IoBufMut: IoBuf {
     /// Returns a stable mutable pointer to the storage.
     fn as_mut_ptr(&mut self) -> *mut u8;
 }
 
-// SAFETY: implementing trait according to requirements.
+// SAFETY: the length is zero, so no memory is accessed, and dropping an empty
+// array does nothing.
 unsafe impl<T> IoBuf for [T; 0] {
     fn as_ptr(&self) -> *const u8 {
         null()
@@ -428,14 +471,15 @@ unsafe impl<T> IoBuf for [T; 0] {
     }
 }
 
-// SAFETY: implementing trait according to requirements.
+// SAFETY: the length is zero, so no memory is accessed.
 unsafe impl<T> IoBufMut for [T; 0] {
     fn as_mut_ptr(&mut self) -> *mut u8 {
         null_mut()
     }
 }
 
-// SAFETY: implementing trait according to requirements.
+// SAFETY: the length is zero, so no memory is accessed, and dropping `()` does
+// nothing.
 unsafe impl IoBuf for () {
     fn as_ptr(&self) -> *const u8 {
         null()
@@ -446,14 +490,16 @@ unsafe impl IoBuf for () {
     }
 }
 
-// SAFETY: implementing trait according to requirements.
+// SAFETY: the length is zero, so no memory is accessed.
 unsafe impl IoBufMut for () {
     fn as_mut_ptr(&mut self) -> *mut u8 {
         null_mut()
     }
 }
 
-// SAFETY: implementing trait according to requirements.
+// SAFETY: the bytes of a `'static` slice stay valid and unchanged forever
+// (`Immutable` rules out interior mutability), and dropping a reference does
+// nothing.
 unsafe impl<T: IntoBytes + Immutable + KnownLayout> IoBuf for &'static [T] {
     fn as_ptr(&self) -> *const u8 {
         self.as_bytes().as_ptr()
@@ -464,7 +510,10 @@ unsafe impl<T: IntoBytes + Immutable + KnownLayout> IoBuf for &'static [T] {
     }
 }
 
-// SAFETY: implementing trait according to requirements.
+// SAFETY: the pointer and length describe the Vec's heap buffer, which stays
+// valid (and does not move when the Vec is moved) until the Vec is mutated or
+// dropped. `Immutable` rules out interior mutability. `IntoBytes` types
+// contain no pointers, so dropping the Vec is safe on any thread.
 unsafe impl<T: IntoBytes + Immutable + KnownLayout> IoBuf for Vec<T> {
     fn as_ptr(&self) -> *const u8 {
         self.as_bytes().as_ptr()
@@ -475,7 +524,8 @@ unsafe impl<T: IntoBytes + Immutable + KnownLayout> IoBuf for Vec<T> {
     }
 }
 
-// SAFETY: implementing trait according to requirements.
+// SAFETY: as above, and `FromBytes` ensures that any bytes written by the
+// kernel are valid values of `T`.
 unsafe impl<T: IntoBytes + FromBytes + Immutable + KnownLayout> IoBufMut for Vec<T> {
     fn as_mut_ptr(&mut self) -> *mut u8 {
         self.as_mut_bytes().as_mut_ptr()
@@ -514,7 +564,9 @@ impl OverlappedFile {
     /// The caller must issue the IO in `f` and return its syscall result. The
     /// kernel must only alias memory that is in `buffers`, and only after it
     /// has been moved into its final location (provided to `f` in the second
-    /// parameter).
+    /// parameter). `buffers` must be safe to drop on another thread, since it
+    /// is released by the IO completion path if the returned future is dropped
+    /// while the IO is in flight.
     pub unsafe fn custom<F, T>(&self, buffers: T, f: F) -> Custom<T>
     where
         F: FnOnce(RawHandle, &mut T, *mut OVERLAPPED) -> io::Result<()>,

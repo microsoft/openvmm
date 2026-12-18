@@ -3,6 +3,9 @@
 
 //! An asynchronous IO platform.
 
+// UNSAFETY: Platform async IO APIs, raw wakers, and task lifetime management.
+#![expect(unsafe_code)]
+
 #[cfg(test)]
 extern crate self as pal_async;
 

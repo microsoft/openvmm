@@ -209,9 +209,6 @@ impl<C> PolledChild<C> {
 /// Linux: open a pidfd and poll fd readiness.
 #[cfg(target_os = "linux")]
 mod linux {
-    // UNSAFETY: Needed for the pidfd_open syscall.
-    #![expect(unsafe_code)]
-
     use super::*;
     use crate::sys::process::linux::FdProcessWait;
     use std::os::unix::prelude::*;
