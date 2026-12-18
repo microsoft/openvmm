@@ -355,7 +355,9 @@ impl SavedOperation {
                 PageRange::try_from(range)?;
                 validate_owned(node, &[range])?;
                 anyhow::ensure!(
-                    node.removed.iter().any(|old| old.contains(&range))
+                    node.removed
+                        .iter()
+                        .any(|old| old.start() == range.start() && old.contains(&range))
                         && range.len() <= node.topology.maximum_size - node.plugged,
                     "saved re-add is not reclaimed RAM"
                 );
@@ -734,6 +736,25 @@ mod tests {
             panic!("expected pending hot-add");
         };
         range.end = range.start + 4 * LARGE_PAGE;
+        assert!(device.restore_state(saved).is_err());
+    }
+
+    #[async_test]
+    async fn restore_rejects_readd_starting_inside_a_removed_extent(driver: DefaultDriver) {
+        let (mut device, _, target) = device(driver);
+        assert!(negotiate(&mut device, 0x42).await);
+        grow(&mut device, &target, 6 * LARGE_PAGE).await;
+        let mut saved = device.save_state(true).unwrap();
+        let start = device.shared.lock().nodes[0].topology.boot_ranges[0].start();
+        saved.nodes[0]
+            .removed
+            .push(MemoryRange::new(start..start + 2 * LARGE_PAGE).into());
+        saved.nodes[0].plugged -= 2 * LARGE_PAGE;
+        saved.operation = Some(SavedOperation::Readd {
+            node: 0,
+            transaction: 123,
+            range: MemoryRange::new(start + LARGE_PAGE..start + 2 * LARGE_PAGE).into(),
+        });
         assert!(device.restore_state(saved).is_err());
     }
 

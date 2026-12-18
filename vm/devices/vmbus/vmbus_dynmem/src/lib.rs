@@ -419,6 +419,10 @@ impl Device {
                     RamNodeTargetRequest::Reset(rpc) => {
                         rpc.handle_failable_sync(|(id, size)| state.reset(id, size))
                     }
+                    RamNodeTargetRequest::ResetIncomplete(rpc) => rpc.handle_failable_sync(|()| {
+                        state.fail("RAM backing reset is incomplete; retry VM reset");
+                        Ok::<_, anyhow::Error>(())
+                    }),
                     RamNodeTargetRequest::Failed(error) => {
                         state.backing_failed = true;
                         state.fail(error);

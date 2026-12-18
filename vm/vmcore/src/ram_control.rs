@@ -147,8 +147,11 @@ pub enum RamNodeTargetRequest {
     Set(mesh::rpc::FailableRpc<(u32, u64), ()>),
     /// Queries one node's total target and completed plugged size.
     Query(mesh::rpc::FailableRpc<u32, RamTargetState>),
-    /// Synchronizes one node after VM reset with guest execution stopped.
+    /// Synchronizes one node after a successful backing reset with guest execution stopped.
     Reset(mesh::rpc::FailableRpc<(u32, u64), ()>),
+    /// Blocks the controller after an incomplete backing reset, without clearing
+    /// its ledger. A subsequent successful reset can recover the controller.
+    ResetIncomplete(mesh::rpc::FailableRpc<(), ()>),
     /// Reports an owner-wide terminal failure.
     Failed(String),
 }

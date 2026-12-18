@@ -70,9 +70,9 @@ describes the source definitions.
   --memory size=4G,thp=off
   ```
 * `--hyperv-dynamic-memory`: Enable cooperative Hyper-V memory hot-add/remove
-  for supported Windows guests. Requires VMBus and cannot be combined with
-  virtio-mem. Reserve capacity with `--memory size=...,max=...`; ballooning
-  is not implemented.
+  for supported Windows guests on Linux hosts. Requires UEFI and VMBus and
+  cannot be combined with virtio-mem. Reserve capacity with
+  `--memory size=...,max=...`; ballooning is not implemented.
 * `--force-guest-memory-bounce`: Disable guest-memory locking and backing
   exports, using copying paths where supported. Intended for testing; defaults
   to off. MSHV SNP applies this restriction automatically. This option does not

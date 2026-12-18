@@ -742,6 +742,52 @@ async fn management_before_open_and_reset_clear_ledger(driver: DefaultDriver) {
 }
 
 #[async_test]
+async fn incomplete_reset_preserves_ranges_and_recovers_after_success(driver: DefaultDriver) {
+    let (mut device, backing, target) = device(driver);
+    assert!(negotiate(&mut device, 0x42).await);
+    grow(&mut device, &target, 6 * LARGE_PAGE).await;
+    let removed = MemoryRange::new(BOOT..BOOT + 2 * LARGE_PAGE);
+    backing
+        .unplug(removed.start(), removed.len())
+        .await
+        .unwrap();
+    {
+        let mut state = device.shared.lock();
+        state.nodes[0].removed.push(removed);
+        state.nodes[0].plugged -= removed.len();
+    }
+    target
+        .call_failable(RamNodeTargetRequest::ResetIncomplete, ())
+        .await
+        .unwrap();
+    {
+        let state = device.shared.lock();
+        assert!(state.check().is_err());
+        assert!(!state.backing_failed);
+        assert_eq!(state.nodes[0].plugged, 4 * LARGE_PAGE);
+        assert_eq!(state.nodes[0].fresh_end, GROWTH + 2 * LARGE_PAGE);
+        assert_eq!(state.nodes[0].removed, [removed]);
+    }
+    assert!(device.prepare_next().await.is_err());
+    assert!(
+        target
+            .call_failable(RamNodeTargetRequest::Set, (0, 6 * LARGE_PAGE))
+            .await
+            .is_err()
+    );
+    backing.plug(removed.start(), removed.len()).await.unwrap();
+    backing.unplug(GROWTH, 2 * LARGE_PAGE).await.unwrap();
+    target
+        .call_failable(RamNodeTargetRequest::Reset, (0, 4 * LARGE_PAGE))
+        .await
+        .unwrap();
+    let state = device.shared.lock();
+    state.check().unwrap();
+    assert!(state.nodes[0].removed.is_empty());
+    assert_eq!(state.nodes[0].fresh_end, GROWTH);
+}
+
+#[async_test]
 async fn requires_true_hotremove_and_rejects_bad_wire_ranges(driver: DefaultDriver) {
     let (mut device, _backing, target) = device(driver);
     negotiate(&mut device, 3).await;

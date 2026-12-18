@@ -61,7 +61,13 @@ enum RamManagementRequest {
     ValidateControllers(FailableRpc<(), ()>),
     Resize(FailableRpc<(u32, u64), ()>),
     Query(FailableRpc<(), Vec<NodeMemoryState>>),
-    Reset(FailableRpc<Vec<RamResetCount>, ()>),
+    Reset(FailableRpc<(Vec<RamResetCount>, RamResetStatus), ()>),
+}
+
+#[derive(Clone, Copy, MeshPayload)]
+enum RamResetStatus {
+    Complete,
+    Incomplete,
 }
 
 #[derive(MeshPayload)]
@@ -114,16 +120,21 @@ impl NodeController {
         }
     }
 
-    async fn reset(&self, count: RamResetCount) -> anyhow::Result<()> {
-        match self {
-            Self::Window(sender) => {
+    async fn reset(&self, count: RamResetCount, status: RamResetStatus) -> anyhow::Result<()> {
+        match (self, status) {
+            (Self::Window(sender), _) => {
                 sender
                     .call_failable(RamTargetRequest::Reset, count.window_bytes)
                     .await?
             }
-            Self::Vm(sender) => {
+            (Self::Vm(sender), RamResetStatus::Complete) => {
                 sender
                     .call_failable(RamNodeTargetRequest::Reset, (count.node, count.total_bytes))
+                    .await?
+            }
+            (Self::Vm(sender), RamResetStatus::Incomplete) => {
+                sender
+                    .call_failable(RamNodeTargetRequest::ResetIncomplete, ())
                     .await?
             }
         }
@@ -251,12 +262,12 @@ impl RamResize {
                         }).await;
                     }
                     RamManagementRequest::Reset(rpc) => {
-                        rpc.handle_failable(async |counts| {
+                        rpc.handle_failable(async |(counts, status)| {
                             for count in counts {
                                 let vnode = count.node;
                                 let (startup, maximum, endpoint) = nodes.get(vnode as usize).context("unknown NUMA node")?;
                                 if let Some(endpoint) = endpoint {
-                                    endpoint.reset(count).await?;
+                                    endpoint.reset(count, status).await?;
                                 } else {
                                     anyhow::ensure!(startup == maximum, "NUMA node {vnode} has no memory controller during reset");
                                 }
@@ -299,6 +310,7 @@ impl RamResize {
         client: &DynamicRamClient,
         windows: &[MemoryRangeWithNode],
         boot_ram: &[MemoryRangeWithNode],
+        status: RamResetStatus,
     ) -> anyhow::Result<()> {
         let mut counts = Vec::new();
         for window in windows {
@@ -334,7 +346,7 @@ impl RamResize {
             });
         }
         self.sender
-            .call_failable(RamManagementRequest::Reset, counts)
+            .call_failable(RamManagementRequest::Reset, (counts, status))
             .await?;
         Ok(())
     }
@@ -666,8 +678,8 @@ pub(super) async fn reset(
     layout: &MemoryLayout,
 ) -> anyhow::Result<()> {
     let result = manager.reset_dynamic_ram().await;
-    // A busy reset may have cleared an earlier window. Synchronize every count
-    // while queues are stopped, even when the whole reset could not finish.
+    // A busy reset may have cleared an earlier window. Synchronize window counts,
+    // but only a completed reset can clear a VM-wide controller's range ledger.
     if !matches!(&result, Err(membacking::RamError::Failed(_)))
         && let Some(resize) = resize
     {
@@ -675,7 +687,16 @@ pub(super) async fn reset(
             .dynamic_ram()
             .context("RAM controller has no backing")?;
         resize
-            .reset_counts(client, layout.hotplug_ram(), layout.ram())
+            .reset_counts(
+                client,
+                layout.hotplug_ram(),
+                layout.ram(),
+                if result.is_ok() {
+                    RamResetStatus::Complete
+                } else {
+                    RamResetStatus::Incomplete
+                },
+            )
             .await?;
     }
     result.map_err(|error| {
@@ -1487,6 +1508,27 @@ mod tests {
         let states = result.unwrap();
         assert_eq!(states[0].plugged_bytes, block);
         assert_eq!(states[0].requested_bytes, 3 * block);
+
+        let memory = built.manager.client().guest_memory().await.unwrap();
+        let pin = memory
+            .lock_user_gpns(guestmem::AccessType::Write, &[growth / 4096])
+            .unwrap();
+        let (result, ()) = futures::join!(reset(&built.manager, Some(resize), &layout), async {
+            let RamNodeTargetRequest::ResetIncomplete(rpc) = recv.recv().await.unwrap() else {
+                panic!("a busy reset must not report startup-layout restoration");
+            };
+            rpc.handle_failable_sync(|()| Ok::<_, anyhow::Error>(()));
+        });
+        assert!(format!("{:#}", result.unwrap_err()).contains("busy"));
+        assert_eq!(
+            ram.control.state(0, block).await.unwrap(),
+            vmcore::ram_control::RamState::Unplugged
+        );
+        assert_eq!(
+            ram.control.state(growth, block).await.unwrap(),
+            vmcore::ram_control::RamState::Plugged
+        );
+        drop(pin);
 
         let (result, ()) = futures::join!(reset(&built.manager, Some(resize), &layout), async {
             let RamNodeTargetRequest::Reset(rpc) = recv.recv().await.unwrap() else {
