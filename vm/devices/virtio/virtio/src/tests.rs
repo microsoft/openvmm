@@ -249,7 +249,8 @@ impl VirtioTestMemoryAccess {
     }
 }
 
-// SAFETY: test code
+// SAFETY: `mapping` returns `None`, there is no access bitmap or cache, and
+// `read_fallback` either initializes all of `dest[..len]` or panics.
 unsafe impl GuestMemoryAccess for VirtioTestMemoryAccess {
     fn mapping(&self) -> Option<NonNull<u8>> {
         None
@@ -269,7 +270,8 @@ unsafe impl GuestMemoryAccess for VirtioTestMemoryAccess {
     ) -> Result<(), GuestMemoryBackingError> {
         match self.memory_map.lock().get(address, len) {
             Some((_, value)) => {
-                // SAFETY: guaranteed by caller
+                // SAFETY: `value` is exactly `len` bytes long, and the caller
+                // guarantees that `dest[..len]` is valid for writes.
                 unsafe {
                     std::ptr::copy(value.as_ptr(), dest, len);
                 }
@@ -302,7 +304,9 @@ unsafe impl GuestMemoryAccess for VirtioTestMemoryAccess {
         }
         match self.memory_map.lock().get(address, len) {
             Some((true, value)) => {
-                // SAFETY: guaranteed by caller
+                // SAFETY: `value` is exactly `len` bytes long and exclusively
+                // borrowed, and the caller guarantees that `src[..len]` is
+                // valid for reads.
                 unsafe {
                     std::ptr::copy(src, value.as_mut_ptr(), len);
                 }
