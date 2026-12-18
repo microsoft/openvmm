@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io;
-use std::mem::zeroed;
+use std::marker::PhantomData;
 use std::os::windows::prelude::*;
 use std::ptr::null;
 use std::ptr::null_mut;
@@ -577,6 +577,7 @@ impl AsRawHandle for HandleOrRef {
 impl Stdio<'_> {
     fn eval(self, index: u32) -> io::Result<HandleOrRef> {
         match self {
+            // SAFETY: GetStdHandle takes an integer and has no preconditions.
             Stdio::Inherit => unsafe { Ok(HandleOrRef::Ref(GetStdHandle(index))) },
             Stdio::Null => {
                 let f = std::fs::OpenOptions::new()
@@ -586,6 +587,7 @@ impl Stdio<'_> {
                 let handle = OwnedHandle::from(f);
                 // Make the handle inheritable since this is for use with the
                 // child process.
+                // SAFETY: `handle` is owned and stays open for the call.
                 unsafe {
                     if SetHandleInformation(
                         handle.as_raw_handle(),
@@ -638,26 +640,48 @@ where
     v.as_ref().map(|v| v.as_ref().as_ptr()).unwrap_or(null())
 }
 
-struct AttrList(Vec<u8>);
+/// An initialized process/thread attribute list.
+///
+/// The list stores pointers to the attribute values rather than copying them,
+/// so the values are borrowed for `'a`.
+struct AttrList<'a> {
+    // Use u64 storage so that the list, which contains pointers, is suitably
+    // aligned.
+    buffer: Vec<u64>,
+    _values: PhantomData<&'a ()>,
+}
 
-impl AttrList {
+impl<'a> AttrList<'a> {
     fn new(n: u32) -> Self {
-        unsafe {
-            let mut size = 0;
-            InitializeProcThreadAttributeList(null_mut(), n, 0, &mut size);
-            let mut v = vec![0; size];
-            assert!(InitializeProcThreadAttributeList(v.as_mut_ptr().cast(), n, 0, &mut size) != 0);
-            Self(v)
+        let mut size = 0;
+        // SAFETY: a null list with a zero size only queries the required size
+        // into `size` (the call fails with ERROR_INSUFFICIENT_BUFFER).
+        unsafe { InitializeProcThreadAttributeList(null_mut(), n, 0, &mut size) };
+        let mut buffer = vec![0u64; size.div_ceil(size_of::<u64>())];
+        let mut size = buffer.len() * size_of::<u64>();
+        // SAFETY: `buffer` is writable for `size` bytes and suitably aligned,
+        // and `size` is a valid in/out location.
+        let r = unsafe {
+            InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), n, 0, &mut size)
+        };
+        assert!(r != 0);
+        Self {
+            buffer,
+            _values: PhantomData,
         }
     }
 
     fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.0.as_mut_ptr().cast()
+        self.buffer.as_mut_ptr().cast()
     }
 
-    fn update<'a, T: ?Sized>(&'a mut self, flags: u32, attr: u32, value: &'a T) -> io::Result<()> {
-        unsafe {
-            if UpdateProcThreadAttribute(
+    fn update<T: ?Sized>(&mut self, flags: u32, attr: u32, value: &'a T) -> io::Result<()> {
+        // SAFETY: the list was initialized in `new` with room for the
+        // attributes added by `Builder::spawn`. The list stores `value`'s
+        // address and size, which remain valid as long as the list because
+        // `value` is borrowed for `'a`; the system only reads the value.
+        let r = unsafe {
+            UpdateProcThreadAttribute(
                 self.as_ptr(),
                 flags,
                 attr as usize,
@@ -665,17 +689,18 @@ impl AttrList {
                 size_of_val(value),
                 null_mut(),
                 null_mut(),
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            )
+        };
+        if r == 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(())
     }
 }
 
-impl Drop for AttrList {
+impl Drop for AttrList<'_> {
     fn drop(&mut self) {
+        // SAFETY: the list was initialized in `new` and is deleted only here.
         unsafe { DeleteProcThreadAttributeList(self.as_ptr()) }
     }
 }
@@ -833,122 +858,134 @@ impl<'a> Builder<'a> {
     }
 
     /// Spawns the process.
-    pub fn spawn(mut self) -> io::Result<Process> {
-        unsafe {
-            let mut list = AttrList::new(5);
+    pub fn spawn(self) -> io::Result<Process> {
+        let stdin = self.stdin.eval(STD_INPUT_HANDLE)?;
+        let stdout = self.stdout.eval(STD_OUTPUT_HANDLE)?;
+        let stderr = self.stderr.eval(STD_ERROR_HANDLE)?;
 
-            let stdin = self.stdin.eval(STD_INPUT_HANDLE)?;
-            let stdout = self.stdout.eval(STD_OUTPUT_HANDLE)?;
-            let stderr = self.stderr.eval(STD_ERROR_HANDLE)?;
+        // Inherit the stdio handles as well.
+        let handles: Vec<RawHandle> = self
+            .handles
+            .iter()
+            .map(|handle| handle.as_raw_handle())
+            .chain([
+                stdin.as_raw_handle(),
+                stdout.as_raw_handle(),
+                stderr.as_raw_handle(),
+            ])
+            .collect();
 
-            let startup_info = STARTUPINFOEXW {
-                StartupInfo: STARTUPINFOW {
-                    cb: size_of::<STARTUPINFOEXW>() as u32,
-                    dwFlags: STARTF_USESTDHANDLES,
-                    hStdInput: stdin.as_raw_handle(),
-                    hStdOutput: stdout.as_raw_handle(),
-                    hStdError: stderr.as_raw_handle(),
-                    ..zeroed()
-                },
-                lpAttributeList: list.as_ptr(),
-            };
+        let child_process_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
 
-            // Inherit the stdio handles as well.
-            self.handles
-                .push(BorrowedHandle::borrow_raw(stdin.as_raw_handle()));
-            self.handles
-                .push(BorrowedHandle::borrow_raw(stdout.as_raw_handle()));
-            self.handles
-                .push(BorrowedHandle::borrow_raw(stderr.as_raw_handle()));
+        let mut list = AttrList::new(5);
+        list.update(0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.as_slice())?;
+
+        if !self.jobs.is_empty() {
+            list.update(0, PROC_THREAD_ATTRIBUTE_JOB_LIST, self.jobs.as_slice())?;
+        }
+
+        if self.disable_all_application_packages {
             list.update(
                 0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                self.handles.as_slice(),
+                PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                &PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
             )?;
+        }
 
-            if !self.jobs.is_empty() {
-                list.update(0, PROC_THREAD_ATTRIBUTE_JOB_LIST, self.jobs.as_slice())?;
+        // Set the mitigation policy, if provided.
+        if let Some(mitigation_policy) = &self.mitigation_policy {
+            // Only pass both u64 values if necessary since older versions
+            // of Windows only support a single u64 value.
+            let len = if mitigation_policy.0[1] != 0 { 2 } else { 1 };
+            list.update(
+                0,
+                PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+                &mitigation_policy.0[..len],
+            )?;
+        }
+
+        // Set the child process policy.
+        match self.child_process_policy {
+            ChildProcessPolicy::Allow => {
+                // No need to set the attribute.
             }
-
-            if self.disable_all_application_packages {
+            ChildProcessPolicy::Disallow => {
                 list.update(
                     0,
-                    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-                    &PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
+                    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                    &child_process_policy,
                 )?;
             }
+        }
 
-            // Set the mitigation policy, if provided.
-            if let Some(mitigation_policy) = &self.mitigation_policy {
-                // Only pass both u64 values if necessary since older versions
-                // of Windows only support a single u64 value.
-                let len = if mitigation_policy.0[1] != 0 { 2 } else { 1 };
-                list.update(
-                    0,
-                    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-                    &mitigation_policy.0[..len],
-                )?;
+        let startup_info = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: size_of::<STARTUPINFOEXW>() as u32,
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: stdin.as_raw_handle(),
+                hStdOutput: stdout.as_raw_handle(),
+                hStdError: stderr.as_raw_handle(),
+                ..Default::default()
+            },
+            lpAttributeList: list.as_ptr(),
+        };
+
+        // Construct an environment block if is different from the current
+        // one.
+        let mut env_block = None;
+        if !self.env.is_empty() {
+            let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
+            if !self.clear_env {
+                env = std::env::vars_os().collect();
             }
-
-            // Set the child process policy.
-            let child_process_policy;
-            match self.child_process_policy {
-                ChildProcessPolicy::Allow => {
-                    // No need to set the attribute.
-                }
-                ChildProcessPolicy::Disallow => {
-                    child_process_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
-                    list.update(
-                        0,
-                        PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-                        &child_process_policy,
-                    )?;
-                }
-            }
-
-            // Construct an environment block if is different from the current
-            // one.
-            let mut env_block = None;
-            if !self.env.is_empty() {
-                let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
-                if !self.clear_env {
-                    env = std::env::vars_os().collect();
-                }
-                for (key, val) in self.env.into_iter() {
-                    match val {
-                        Some(val) => {
-                            env.insert(key, val);
-                        }
-                        None => {
-                            env.remove(&key);
-                        }
+            for (key, val) in self.env.into_iter() {
+                match val {
+                    Some(val) => {
+                        env.insert(key, val);
+                    }
+                    None => {
+                        env.remove(&key);
                     }
                 }
-                let mut block = U16String::new();
-                for (key, val) in env {
-                    let mut entry = U16String::from_os_str(&key);
-                    entry.push_char('=');
-                    entry.push_os_str(val);
-                    // Reject every NUL, including a trailing one that
-                    // `null_terminate` would accept as the terminator.
-                    if entry.as_slice().contains(&0) {
-                        return Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32));
-                    }
-                    block.push(entry);
-                    block.push_char('\0');
+            }
+            let mut block = U16String::new();
+            for (key, val) in env {
+                let mut entry = U16String::from_os_str(&key);
+                entry.push_char('=');
+                entry.push_os_str(val);
+                // Reject every NUL, including a trailing one that
+                // `null_terminate` would accept as the terminator.
+                if entry.as_slice().contains(&0) {
+                    return Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32));
                 }
+                block.push(entry);
                 block.push_char('\0');
-                env_block = Some(block);
             }
+            block.push_char('\0');
+            env_block = Some(block);
+        }
 
-            // Null terminate the input strings, validating that there are no internal null characters.
-            let application_name = self.application_name.map(null_terminate).transpose()?;
-            let current_directory = self.current_directory.map(null_terminate).transpose()?;
-            // The command line buffer must be mutable, so convert it back into a Vec.
-            let mut command_line = null_terminate(self.command_line)?.into_vec_with_nul();
+        // Null terminate the input strings, validating that there are no internal null characters.
+        let application_name = self.application_name.map(null_terminate).transpose()?;
+        let current_directory = self.current_directory.map(null_terminate).transpose()?;
+        // The command line buffer must be mutable, so convert it back into a Vec.
+        let mut command_line = null_terminate(self.command_line)?.into_vec_with_nul();
 
-            let mut process_info = zeroed();
-            if CreateProcessAsUserW(
+        let mut process_info = Default::default();
+        // SAFETY:
+        // - The token, if any, and the stdio, inherited, and job handles are
+        //   open for the call (borrowed by the builder or owned above).
+        // - The application name and current directory are null or
+        //   NUL-terminated, and `command_line` is a writable NUL-terminated
+        //   buffer.
+        // - The environment block is null or a double-NUL-terminated UTF-16
+        //   block, as CREATE_UNICODE_ENVIRONMENT declares.
+        // - `startup_info` is a complete STARTUPINFOEXW (as
+        //   EXTENDED_STARTUPINFO_PRESENT declares) whose attribute list and
+        //   the values it references live for the call.
+        // - `process_info` is a valid output location.
+        let r = unsafe {
+            CreateProcessAsUserW(
                 self.token.map(|h| h.as_raw_handle()).unwrap_or(null_mut()),
                 ptr_or_null(&application_name),
                 command_line.as_mut_ptr(),
@@ -960,14 +997,20 @@ impl<'a> Builder<'a> {
                 ptr_or_null(&current_directory),
                 &startup_info.StartupInfo,
                 &mut process_info,
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let process = OwnedHandle::from_raw_handle(process_info.hProcess);
-            let _thread = OwnedHandle::from_raw_handle(process_info.hThread);
-            Ok(process.into())
+            )
+        };
+        if r == 0 {
+            return Err(io::Error::last_os_error());
         }
+        // SAFETY: on success, the process and thread handles are new handles
+        // owned only by this process.
+        let (process, _thread) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(process_info.hProcess),
+                OwnedHandle::from_raw_handle(process_info.hThread),
+            )
+        };
+        Ok(process.into())
     }
 }
 
@@ -1057,6 +1100,39 @@ mod tests {
                 Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
             );
         }
+    }
+
+    #[test]
+    fn test_attribute_lists_and_inherited_handles() {
+        use super::ChildProcessPolicy;
+        use super::MitigationPolicy;
+        use super::MitigationPolicyAction;
+        use super::Stdio;
+        use crate::windows::job::Job;
+        use std::io::Read;
+        use std::os::windows::io::AsHandle;
+
+        let (mut read, write) = std::io::pipe().unwrap();
+        let job = Job::new().unwrap();
+        job.set_terminate_on_close().unwrap();
+        let mut builder = Builder::new("cmd.exe /d /c echo attributes&& exit /b 7");
+        builder
+            .stdout(Stdio::Handle(write.as_handle()))
+            .stderr(Stdio::Null)
+            .job(job.as_handle())
+            .mitigation_policy(
+                MitigationPolicy::new()
+                    .dep(true)
+                    .strict_handle_checks(MitigationPolicyAction::AlwaysOn),
+            )
+            .child_process_policy(ChildProcessPolicy::Disallow);
+        let process = builder.spawn().unwrap();
+        drop(write);
+        let mut output = String::new();
+        read.read_to_string(&mut output).unwrap();
+        process.wait();
+        assert_eq!(output.trim_end(), "attributes");
+        assert_eq!(process.exit_code(), 7);
     }
 
     #[test]

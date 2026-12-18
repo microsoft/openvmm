@@ -58,6 +58,16 @@ impl Builder<'_> {
             })
             .transpose()?
             .unwrap_or_default();
+        if clone_flags & !SANDBOX_NAMESPACE_CLONE_FLAGS != 0 {
+            // Other clone flags (for example CLONE_VM without CLONE_VFORK,
+            // CLONE_FILES, CLONE_SETTLS, or CLONE_CHILD_SETTID) would break the
+            // memory and descriptor-ownership assumptions of the clone call
+            // below.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sandbox clone flags may only request new namespaces",
+            ));
+        }
         let map_current_user = sandbox.is_some_and(|config| config.linux.map_current_user);
         if map_current_user && clone_flags & libc::CLONE_NEWUSER == 0 {
             return Err(io::Error::new(
@@ -140,10 +150,23 @@ impl Builder<'_> {
         unsafe { libc::mprotect(stack, page_size, libc::PROT_NONE) }.syscall_result()?;
         let mut pidfd: libc::pid_t = -1;
 
-        // SAFETY: The stack is valid for stack len, if the child goes off the
-        // stack they'll hit our guard page, the flags include PIDFD so passing
-        // pidfd is valid, and clone_cb takes a CloneContext pointer as its only
-        // argument.
+        // SAFETY:
+        // - `stack.add(stack_len)` is the one-past-the-end address of the
+        //   mapping, which is the initial stack pointer for a downward-growing
+        //   stack; the guard page at its base turns an overflow into a fault.
+        // - `flags` contains only namespace flags (validated above),
+        //   CLONE_PIDFD, SIGCHLD, and optionally CLONE_VM | CLONE_VFORK. So
+        //   the kernel writes only `pidfd` (passed as the parent TID pointer
+        //   that CLONE_PIDFD uses), and does not use the omitted TLS and child
+        //   TID arguments.
+        // - The child either has a private copy of the address space, or
+        //   (CLONE_VM | CLONE_VFORK) shares it while this thread is suspended
+        //   until the child execs or exits. Either way, `context` and the data
+        //   it borrows are valid and not concurrently accessed while
+        //   `clone_cb` uses them, and the stack is not unmapped until the
+        //   child no longer runs on it (see `ChildStackGuard`).
+        // - Without CLONE_FILES, the child's descriptor operations affect only
+        //   its own copy of the descriptor table.
         let pid = unsafe {
             libc::clone(
                 clone_cb,
@@ -199,13 +222,20 @@ fn inherited_fds(config: &sandbox::SandboxProcessConfig) -> io::Result<Vec<i32>>
     Ok(fds)
 }
 
+/// Unmaps the child stack mapping on drop.
+///
+/// Must only hold a mapping created by `spawn_internal`, and must be dropped
+/// only after the child can no longer run on that mapping in this address
+/// space: after a CLONE_VFORK clone returns (the child has exec'd or exited),
+/// after a clone without CLONE_VM (the child has its own copy), or if clone
+/// was never called.
 struct ChildStackGuard(*mut libc::c_void, usize);
 
 impl Drop for ChildStackGuard {
     fn drop(&mut self) {
-        // SAFETY: We know the pointer is valid and the length is correct at
-        // construction, and we know the child is not running anymore, so it's
-        // safe to unmap the stack.
+        // SAFETY: `self.0` and `self.1` describe exactly the mapping created
+        // by `spawn_internal`, nothing references it any longer, and no child
+        // runs on it in this address space (see the type's documentation).
         unsafe { libc::munmap(self.0, self.1) }
             .syscall_result()
             .unwrap();
@@ -231,8 +261,9 @@ impl Drop for ChildStackGuard {
 // a valid, aligned CloneContext pointer and ensure exclusive access to that
 // context and its mutable borrows for the duration of this callback.
 extern "C" fn clone_cb(context: *mut libc::c_void) -> libc::c_int {
-    // SAFETY: Context is temporarily owned by this function, and we know
-    // we were passed a valid pointer.
+    // SAFETY: `spawn_internal` passes a pointer to a live CloneContext that is
+    // not accessed by anything else until this callback execs or exits (see
+    // above).
     let context = unsafe { &mut *(context.cast::<CloneContext<'_>>()) };
 
     if let Some((uid_map, gid_map)) = &context.user_namespace_maps {
@@ -255,7 +286,9 @@ extern "C" fn clone_cb(context: *mut libc::c_void) -> libc::c_int {
     }
 
     if let Some(fd) = context.controlling_terminal {
-        // SAFETY: fd is guaranteed to be valid.
+        // SAFETY: `fd` is borrowed from the builder, so it is open in the
+        // parent and thus in the child's copy of the descriptor table.
+        // TIOCSCTTY takes an integer argument, not a pointer.
         if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSCTTY, 0) } < 0 {
             return errno().0;
         }
@@ -273,7 +306,9 @@ extern "C" fn clone_cb(context: *mut libc::c_void) -> libc::c_int {
                     // necessary to ensure that another operation does not close
                     // an oldfd targeted by this operation.
                     if oldfd != newfd && *oldfd < maxfd {
-                        // SAFETY: fd is guaranteed to be valid
+                        // SAFETY: fcntl takes only integer arguments here and
+                        // affects only the child's descriptor table. An
+                        // invalid descriptor fails with EBADF.
                         let new_oldfd =
                             unsafe { libc::fcntl(*oldfd, libc::F_DUPFD_CLOEXEC, maxfd) };
                         if new_oldfd < 0 {
@@ -288,14 +323,17 @@ extern "C" fn clone_cb(context: *mut libc::c_void) -> libc::c_int {
         for (newfd, op) in &*context.fd_ops {
             match op {
                 FdOp::Close => {
-                    // SAFETY: fd is guaranteed to be valid
+                    // SAFETY: closing a descriptor in the child affects only
+                    // the child's private descriptor table, which is about to
+                    // be replaced by exec; nothing in the child uses `newfd`.
                     if unsafe { libc::close(*newfd) } < 0 {
                         return errno().0;
                     }
                 }
                 FdOp::Dup(oldfd) => {
                     if *newfd == *oldfd {
-                        // SAFETY: fd is guaranteed to be valid
+                        // SAFETY: fcntl takes only integer arguments here and
+                        // affects only the child's descriptor table.
                         if unsafe {
                             libc::fcntl(
                                 *oldfd,
@@ -307,7 +345,9 @@ extern "C" fn clone_cb(context: *mut libc::c_void) -> libc::c_int {
                             return errno().0;
                         }
                     } else {
-                        // SAFETY: fds are guaranteed to be valid
+                        // SAFETY: dup2 takes only integer arguments, and
+                        // replacing `newfd` affects only the child's private
+                        // descriptor table.
                         if unsafe { libc::dup2(*oldfd, *newfd) } < 0 {
                             return errno().0;
                         }
@@ -355,6 +395,15 @@ extern "C" fn clone_cb(context: *mut libc::c_void) -> libc::c_int {
     context.result = Some(errno().0);
     255
 }
+
+/// The clone flags that sandbox launch configurations may request.
+const SANDBOX_NAMESPACE_CLONE_FLAGS: libc::c_int = libc::CLONE_NEWCGROUP
+    | libc::CLONE_NEWIPC
+    | libc::CLONE_NEWNET
+    | libc::CLONE_NEWNS
+    | libc::CLONE_NEWPID
+    | libc::CLONE_NEWUSER
+    | libc::CLONE_NEWUTS;
 
 fn fd_close_ranges(allowlist: &[i32]) -> io::Result<Vec<(u32, u32)>> {
     let mut allowlist = allowlist.to_vec();

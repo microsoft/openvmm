@@ -1,35 +1,80 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Pthread, a basic Linux pthread (pthread_t) wrapper to support send
-//! and sync on musl.
+//! Pthread, a handle to a Linux thread in the current process that can be
+//! signalled safely, even after the thread has exited.
+
+#![cfg(target_os = "linux")]
 
 use std::io;
 
+/// A thread in the current process, identified by its kernel thread ID.
+///
+/// Unlike a `pthread_t`, the kernel thread ID stays meaningful after the
+/// thread exits, so signalling it cannot access freed thread state.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct Pthread(libc::pthread_t);
-
-// SAFETY: pthread_t is an opaque handle and is safe to share/send between
-// threads. But it's a pointer type on musl so does not default to Send+Sync.
-unsafe impl Send for Pthread {}
-// SAFETY: see above comment.
-unsafe impl Sync for Pthread {}
+pub struct Pthread(libc::pid_t);
 
 impl Pthread {
     /// Gets a Pthread object initialized with the caller thread.
     pub fn current() -> Self {
-        // SAFETY: calling C API as documented, with no special requirements.
-        Self(unsafe { libc::pthread_self() })
+        // SAFETY: gettid has no preconditions and always succeeds.
+        Self(unsafe { libc::gettid() })
     }
 
     /// Sends a signal to Pthread's thread.
+    ///
+    /// The signal is directed with `tgkill` at this thread ID within the
+    /// current process. If the thread has exited, this fails with `ESRCH`. If
+    /// the kernel has since reused the thread ID, the signal is delivered to
+    /// whichever thread in the current process now has that ID; threads in
+    /// other processes are never signalled.
     pub fn signal(&self, signal: i32) -> io::Result<()> {
-        // SAFETY: calling as documented, with no special requirements.
-        unsafe {
-            if libc::pthread_kill(self.0, signal) != 0 {
-                return Err(io::Error::last_os_error());
-            }
+        // SAFETY: tgkill takes the process ID, thread ID and signal number by
+        // value and does not access memory. Invalid arguments fail with an
+        // error.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_tgkill,
+                std::process::id() as libc::pid_t,
+                self.0,
+                signal,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pthread;
+
+    #[test]
+    fn current_identifies_the_calling_thread() {
+        let main = Pthread::current();
+        assert_eq!(main, Pthread::current());
+        let other = std::thread::spawn(Pthread::current).join().unwrap();
+        assert_ne!(main, other);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "miri does not support tgkill")]
+    fn signal_reports_errors() {
+        let thread = Pthread::current();
+        // Signal 0 only performs error checking.
+        thread.signal(0).unwrap();
+        let error = thread.signal(-1).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "miri does not support tgkill")]
+    fn signal_to_exited_thread_fails() {
+        let exited = std::thread::spawn(Pthread::current).join().unwrap();
+        let error = exited.signal(0).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
     }
 }

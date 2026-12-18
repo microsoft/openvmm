@@ -130,6 +130,8 @@ pub fn set_sparse(file: &fs::File) -> io::Result<()> {
 /// Returns the physical allocation charged to a file.
 pub fn allocation_size(file: &fs::File) -> io::Result<u64> {
     let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: the handle is borrowed from `file` and stays open for the call,
+    // and `info` is writable for the supplied size of this class.
     let result = unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),

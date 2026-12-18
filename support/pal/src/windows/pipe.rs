@@ -13,7 +13,6 @@ use pal_event::Event;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
-use std::mem::zeroed;
 use std::os::windows::prelude::*;
 use std::path::Path;
 use std::ptr::null_mut;
@@ -49,6 +48,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Ioctl::FILE_ANY_ACCESS;
 use windows_sys::Win32::System::Ioctl::FILE_DEVICE_NAMED_PIPE;
 use windows_sys::Win32::System::Ioctl::METHOD_BUFFERED;
@@ -70,8 +70,11 @@ fn open_pipe_driver() -> io::Result<OwnedHandle> {
         SecurityDescriptor: null_mut(),
         SecurityQualityOfService: null_mut(),
     };
+    // SAFETY: `oa` is a complete OBJECT_ATTRIBUTES whose name (`pathu`) lives
+    // for the call, and `handle` and `iosb` are valid output locations. The
+    // successful open returns a new handle owned only by this process.
     unsafe {
-        let mut iosb = zeroed();
+        let mut iosb = Default::default();
         let mut handle = null_mut();
         chk_status(NtOpenFile(
             &mut handle,
@@ -163,6 +166,11 @@ pub fn new_named_pipe_with_security(
     )
 }
 
+/// Creates a named pipe instance.
+///
+/// `root` must be null (for a DOS path) or a handle that stays open for the
+/// call, such as the never-closed pipe driver handle; an invalid handle makes
+/// the call fail.
 fn create_named_pipe(
     root: RawHandle,
     path: &Path,
@@ -172,6 +180,11 @@ fn create_named_pipe(
     message_mode: bool,
     security_descriptor: Option<&SecurityDescriptor>,
 ) -> Result<File, io::Error> {
+    // SAFETY: `oa` is a complete OBJECT_ATTRIBUTES whose root is null or open
+    // (see above) and whose name and security descriptor live for the call.
+    // `handle` and `iosb` are valid output locations and `timeout` is
+    // readable. Creating the pipe completes synchronously and retains none of
+    // these pointers. The new handle is owned only by this process.
     unsafe {
         let mut pathu = if root.is_null() {
             dos_to_nt_path(path)?
@@ -195,7 +208,7 @@ fn create_named_pipe(
 
         let mut timeout: i64 = -120 * 10 * 1000 * 1000;
         let mut handle = null_mut();
-        let mut iosb = zeroed();
+        let mut iosb = Default::default();
         chk_status(NtCreateNamedPipeFile(
             &mut handle,
             access | SYNCHRONIZE,
@@ -229,6 +242,10 @@ fn create_named_pipe(
 }
 
 pub fn bidirectional_pair(message_mode: bool) -> io::Result<(File, File)> {
+    // SAFETY: `oa` is a complete OBJECT_ATTRIBUTES whose root (`read_pipe`)
+    // and empty name live for the call, and `write_pipe_handle` and `iosb` are
+    // valid output locations. The successful open returns a new handle owned
+    // only by this process.
     unsafe {
         let read_pipe = create_named_pipe(
             pipe_driver_handle()?,
@@ -240,7 +257,7 @@ pub fn bidirectional_pair(message_mode: bool) -> io::Result<(File, File)> {
             None,
         )?;
 
-        let mut empty_name = zeroed();
+        let mut empty_name = Default::default();
         let oa = OBJECT_ATTRIBUTES {
             Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
             RootDirectory: read_pipe.as_raw_handle().cast::<c_void>(),
@@ -249,7 +266,7 @@ pub fn bidirectional_pair(message_mode: bool) -> io::Result<(File, File)> {
             SecurityDescriptor: null_mut(),
             SecurityQualityOfService: null_mut(),
         };
-        let mut iosb = zeroed();
+        let mut iosb = Default::default();
         let mut write_pipe_handle = null_mut();
         chk_status(NtOpenFile(
             &mut write_pipe_handle,
@@ -335,8 +352,13 @@ impl PipeEventControl {
         output: *mut c_void,
         output_len: u32,
     ) -> i32 {
-        let mut iosb = unsafe { zeroed() };
+        let mut iosb = IO_STATUS_BLOCK::default();
         // A null APC context keeps this internally waited request off any IOCP.
+        // SAFETY: the file and completion event handles stay open for the
+        // operation, and the caller guarantees the buffers. If the operation
+        // pends, this waits for the event (which the I/O manager resets when
+        // the request is issued) before `iosb` or the buffers go out of scope,
+        // and `&mut self` prevents concurrent use of the event.
         let status = unsafe {
             NtFsControlFile(
                 file.as_raw_handle(),
@@ -353,6 +375,8 @@ impl PipeEventControl {
         };
         if status == STATUS_PENDING {
             self.completion.wait();
+            // SAFETY: the operation has completed, so the kernel has written
+            // the final status, and every bit pattern is a valid NTSTATUS.
             unsafe { iosb.Anonymous.Status }
         } else {
             status
@@ -362,6 +386,9 @@ impl PipeEventControl {
 
 impl PipeExt for File {
     fn get_pipe_state(&self) -> io::Result<u32> {
+        // SAFETY: the handle is borrowed from `self` and stays open for the
+        // call, `state` is a valid output location, and the other optional
+        // outputs are null (with a zero-length user name buffer).
         unsafe {
             let mut state = 0;
             if GetNamedPipeHandleStateW(
@@ -384,6 +411,8 @@ impl PipeExt for File {
         let mut flags = 0;
         let mut out_buffer_size = 0;
         let mut in_buffer_size = 0;
+        // SAFETY: the handle is borrowed from `self` and stays open for the
+        // call, and the non-null output pointers are valid.
         unsafe {
             if GetNamedPipeInfo(
                 self.as_raw_handle(),
@@ -404,6 +433,8 @@ impl PipeExt for File {
     }
 
     fn set_pipe_mode(&self, mode: u32) -> io::Result<()> {
+        // SAFETY: the handle is borrowed from `self` and stays open for the
+        // call, `mode` is readable, and the other optional inputs are null.
         unsafe {
             if SetNamedPipeHandleState(self.as_raw_handle(), &mode, null_mut(), null_mut()) == 0 {
                 return Err(io::Error::last_os_error());
@@ -422,6 +453,8 @@ impl PipeExt for File {
             event_types,
             event_handle: event.as_handle().as_raw_handle().addr() as u64,
         };
+        // SAFETY: the input buffer is `input`, readable for its size, and
+        // there is no output buffer.
         unsafe {
             chk_status(control.fs_control(
                 self,
@@ -436,6 +469,8 @@ impl PipeExt for File {
     }
 
     fn get_pipe_select_events(&self, control: &mut PipeEventControl) -> io::Result<u32> {
+        // SAFETY: the input buffer is `handle_to_reset` and the output buffer
+        // is `events`, each valid for its size.
         unsafe {
             let mut handle_to_reset: u64 = 0;
             let mut events: u32 = 0;
@@ -454,8 +489,8 @@ impl PipeExt for File {
     fn is_pipe_connected(&self) -> io::Result<bool> {
         // SAFETY: calling with appropriately sized buffer.
         let info = unsafe {
-            let mut iosb = zeroed();
-            let mut info: FILE_PIPE_LOCAL_INFORMATION = zeroed();
+            let mut iosb = Default::default();
+            let mut info = FILE_PIPE_LOCAL_INFORMATION::default();
             chk_status(NtQueryInformationFile(
                 self.as_raw_handle().cast::<c_void>(),
                 &mut iosb,
@@ -478,8 +513,8 @@ impl PipeExt for File {
     fn is_pipe_peer_closed(&self) -> io::Result<bool> {
         // SAFETY: calling with an appropriately sized output buffer.
         let (status, info) = unsafe {
-            let mut iosb = zeroed();
-            let mut info: FILE_PIPE_LOCAL_INFORMATION = zeroed();
+            let mut iosb = Default::default();
+            let mut info = FILE_PIPE_LOCAL_INFORMATION::default();
             let status = NtQueryInformationFile(
                 self.as_raw_handle().cast::<c_void>(),
                 &mut iosb,
@@ -779,7 +814,7 @@ mod tests {
             .set_pipe_select_event(&event, FILE_PIPE_DISCONNECTED, &mut control)
             .unwrap();
         assert_eq!(server.get_pipe_select_events(&mut control).unwrap(), 0);
-        let mut entries = [unsafe { zeroed() }; 1];
+        let mut entries = [Default::default(); 1];
         assert_eq!(port.get(&mut entries, Some(Duration::ZERO)), 0);
     }
 
