@@ -1199,6 +1199,10 @@ impl AsHandle for AlpcPort {
     }
 }
 
+// SAFETY: `AlpcPort` only exposes the port through `&alpc::Port`, which is
+// itself `IoSafe`.
+unsafe impl pal_async::io_safe::IoSafe for AlpcPort {}
+
 impl Deref for AlpcPort {
     type Target = alpc::Port;
 

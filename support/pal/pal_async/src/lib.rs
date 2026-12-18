@@ -25,6 +25,7 @@ pub mod driver;
 #[cfg(any(test, feature = "tests"))]
 pub mod executor_tests;
 pub mod io_pool;
+pub mod io_safe;
 pub mod multi_waker;
 mod sparsevec;
 #[cfg_attr(unix, path = "unix/mod.rs")]

@@ -17,6 +17,7 @@ use super::interest::InterestSlot;
 use super::interest::PollEvents;
 use crate::driver::Driver;
 use crate::driver::PollImpl;
+use crate::io_safe::IoSafe;
 use futures::AsyncRead;
 use futures::AsyncWrite;
 use parking_lot::Mutex;
@@ -126,7 +127,13 @@ where
 
 impl<T: AsSockRef> PolledSocket<T> {
     /// Creates a new polled socket.
-    pub fn new(driver: &(impl ?Sized + Driver), socket: T) -> io::Result<Self> {
+    ///
+    /// `T` must implement [`IoSafe`] so that the registered socket cannot be
+    /// closed or replaced while this object is alive.
+    pub fn new(driver: &(impl ?Sized + Driver), socket: T) -> io::Result<Self>
+    where
+        T: IoSafe,
+    {
         let sock_ref = socket.as_sock_ref();
         sock_ref.set_nonblocking(true)?;
         let fd = cfg_select! {
@@ -134,7 +141,8 @@ impl<T: AsSockRef> PolledSocket<T> {
             unix => sock_ref.as_raw_fd(),
         };
         // SAFETY: `self` owns `socket` and provides no way to replace or close
-        // it while `poll` is alive. `poll` is declared first so it is dropped
+        // it while `poll` is alive, and `T: IoSafe` guarantees that `socket`
+        // does not close or replace it either. `poll` is declared first so it is dropped
         // before `socket`; `into_inner` moves the socket out to the caller, so
         // `poll` is dropped while the socket is still open.
         let poll = unsafe { driver.new_dyn_socket_ready(fd)? };
@@ -201,7 +209,10 @@ impl<T> PolledSocket<T> {
     }
 
     /// Converts the inner socket type.
-    pub fn convert<T2: From<T>>(self) -> PolledSocket<T2> {
+    ///
+    /// `T2` must implement [`IoSafe`], whose contract requires the conversion
+    /// to preserve the underlying socket, which remains registered.
+    pub fn convert<T2: From<T> + IoSafe>(self) -> PolledSocket<T2> {
         PolledSocket {
             socket: T2::from(self.socket),
             poll: self.poll,
@@ -434,9 +445,9 @@ impl<T: AsSockRef + Write> AsyncWrite for PolledSocket<T> {
 }
 
 /// Trait for listening sockets.
-pub trait Listener: AsSockRef {
+pub trait Listener: AsSockRef + IoSafe {
     /// The socket type.
-    type Socket: AsSockRef + Read + Write + Into<socket2::Socket>;
+    type Socket: AsSockRef + Read + Write + Into<socket2::Socket> + IoSafe;
     /// The socket address type.
     type Address: Debug;
 

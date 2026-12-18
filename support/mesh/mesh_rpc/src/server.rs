@@ -29,6 +29,7 @@ use mesh::CancelContext;
 use mesh::MeshPayload;
 use mesh::local_node::Port;
 use pal_async::driver::Driver;
+use pal_async::io_safe::IoSafe;
 use pal_async::socket::AsSockRef;
 use pal_async::socket::Listener;
 use pal_async::socket::PolledSocket;
@@ -151,7 +152,7 @@ impl Server {
     pub async fn run_single(
         &mut self,
         driver: &(impl Driver + ?Sized),
-        conn: impl AsSockRef + Read + Write,
+        conn: impl AsSockRef + IoSafe + Read + Write,
     ) -> anyhow::Result<()> {
         self.serve_connection(PolledSocket::new(driver, conn)?)
             .await
