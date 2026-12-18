@@ -41,6 +41,9 @@ pub struct GenerationId {
     id: [u8; 16],
     #[inspect(with = "ptr_to_opt_u64")]
     ptr: [Option<u32>; 2],
+    /// A new ID that was received while the VM was stopped and saved before
+    /// the guest was given it. It is applied when the VM next runs.
+    pending: Option<[u8; 16]>,
 }
 
 impl GenerationId {
@@ -70,6 +73,7 @@ impl GenerationId {
             fixed_address: None,
             id: initial_generation_id,
             ptr: [None, None],
+            pending: None,
             rt: platform,
         }
     }
@@ -112,6 +116,8 @@ impl GenerationId {
             match val {
                 Ok(val) => {
                     tracelimit::info_ratelimited!("new VM generation ID from host");
+                    // A newer ID replaces one saved before the VM ran.
+                    self.pending = None;
                     self.set_and_update_generation_id(val)
                 }
                 Err(RecvError::Closed) => break,
@@ -123,6 +129,9 @@ impl GenerationId {
                     break;
                 }
             }
+        }
+        if let Some(id) = self.pending.take() {
+            self.set_and_update_generation_id(id);
         }
     }
 
@@ -192,6 +201,8 @@ mod save_restore {
             pub id: [u8; 16],
             #[mesh(2)]
             pub ptr: [Option<u32>; 2],
+            #[mesh(3)]
+            pub pending: Option<[u8; 16]>,
         }
     }
 
@@ -199,22 +210,31 @@ mod save_restore {
         type SavedState = state::SavedState;
 
         fn save(&mut self) -> Result<Self::SavedState, SaveError> {
+            // An ID can still be queued if the VM is saved before it runs
+            // (e.g. a clone saved right after restore). Keep it so it isn't
+            // lost.
+            while let Ok(id) = self.rt.generation_id_recv.try_recv() {
+                self.pending = Some(id);
+            }
+
             let Self {
                 rt: _,
                 fixed_address: _,
                 id,
                 ptr,
+                pending,
             } = *self;
 
-            let saved_state = state::SavedState { id, ptr };
+            let saved_state = state::SavedState { id, ptr, pending };
             Ok(saved_state)
         }
 
         fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
-            let state::SavedState { id, ptr } = state;
+            let state::SavedState { id, ptr, pending } = state;
 
             self.id = id;
             self.ptr = ptr;
+            self.pending = pending;
             Ok(())
         }
     }
@@ -243,5 +263,50 @@ mod tests {
         let mut id = [0; 16];
         gm.read_at(GPA, &mut id).unwrap();
         assert_eq!(id, [1; 16]);
+    }
+
+    #[test]
+    fn id_queued_at_save_is_applied_when_restored_vm_runs() {
+        use vmcore::save_restore::SaveRestore;
+
+        let gm = GuestMemory::allocate(0x2000);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let new_device = |recv| {
+            let mut dev = GenerationId::new(
+                [1; 16],
+                GenerationIdRuntimeDeps {
+                    gm: gm.clone(),
+                    generation_id_recv: recv,
+                    notify_interrupt: LineInterrupt::detached(),
+                },
+            );
+            dev.set_fixed_address(GPA);
+            dev
+        };
+        let guest_id = || {
+            let mut id = [0; 16];
+            gm.read_at(GPA, &mut id).unwrap();
+            id
+        };
+
+        // A clone is saved before it runs, with its new ID still queued.
+        let (send, recv) = mesh::channel();
+        let mut clone = new_device(recv);
+        send.send([2; 16]);
+        let saved = clone.save().unwrap();
+
+        // Restored as the same VM, it gets that ID when it runs.
+        let mut restored = new_device(mesh::channel().1);
+        restored.restore(saved).unwrap();
+        restored.poll(&mut cx);
+        assert_eq!(guest_id(), [2; 16]);
+
+        // Restored as a clone again, the newer ID replaces it.
+        let (send, recv) = mesh::channel();
+        let mut reclone = new_device(recv);
+        reclone.restore(clone.save().unwrap()).unwrap();
+        send.send([3; 16]);
+        reclone.poll(&mut cx);
+        assert_eq!(guest_id(), [3; 16]);
     }
 }
