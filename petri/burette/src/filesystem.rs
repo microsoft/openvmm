@@ -973,28 +973,105 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn clean_exit_still_terminates_descendants() {
-        let tmp = tempfile::tempdir().unwrap();
-        let marker = tmp.path().join("descendant-finished");
-        let mut command = Command::new("sh");
-        command
-            .current_dir(tmp.path())
-            .args(["-c", "(sleep 0.3; touch descendant-finished) & exit 7"]);
-        DefaultPool::run_with(async |driver| {
-            execute_with_codes(
-                &driver,
-                &mut command,
-                Duration::from_secs(2),
-                &tmp.path().join("out"),
-                &tmp.path().join("err"),
-                &[7],
-            )
-            .await
-            .unwrap();
-        });
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(!marker.exists(), "descendant outlived process-tree cleanup");
+    mod linux_process_group {
+        use super::*;
+        use std::fs::File;
+        use std::fs::OpenOptions;
+        use std::process::Stdio;
+
+        const ROLE: &str = "BURETTE_TEST_LINUX_PROCESS_GROUP_ROLE";
+        const LOCK_PATH: &str = "BURETTE_TEST_LINUX_PROCESS_GROUP_LOCK_PATH";
+
+        fn helper_command(role: &str, locked: &Path) -> Command {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "filesystem::tests::linux_process_group::process_tree_helper",
+                    "--nocapture",
+                ])
+                .env(ROLE, role)
+                .env(LOCK_PATH, locked);
+            command
+        }
+
+        fn open_lock(locked: &Path) -> File {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(locked)
+                .unwrap()
+        }
+
+        fn wait_until_locked(locked: &Path) {
+            let file = open_lock(locked);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match file.try_lock() {
+                    Ok(()) => file.unlock().unwrap(),
+                    Err(std::fs::TryLockError::WouldBlock) => return,
+                    Err(std::fs::TryLockError::Error(error)) => {
+                        panic!("failed to probe descendant file lock: {error}")
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "descendant did not lock the file"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Starts a lock-holding descendant and exits after it acquires the lock.
+        #[test]
+        fn process_tree_helper() {
+            let Some(role) = std::env::var_os(ROLE) else {
+                return;
+            };
+            let locked = std::env::var_os(LOCK_PATH).unwrap();
+            match role.to_str().unwrap() {
+                "descendant" => {
+                    let file = open_lock(Path::new(&locked));
+                    file.lock().unwrap();
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+                "parent" => {
+                    drop(
+                        helper_command("descendant", Path::new(&locked))
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .unwrap(),
+                    );
+                    wait_until_locked(Path::new(&locked));
+                }
+                role => panic!("unexpected helper role: {role}"),
+            }
+        }
+
+        #[test]
+        fn clean_exit_waits_for_descendant_file_release() {
+            let tmp = tempfile::tempdir().unwrap();
+            let locked = tmp.path().join("locked");
+            let mut command = helper_command("parent", &locked);
+            DefaultPool::run_with(async |driver| {
+                execute(
+                    &driver,
+                    &mut command,
+                    Duration::from_secs(30),
+                    &tmp.path().join("out"),
+                    &tmp.path().join("err"),
+                )
+                .await
+                .unwrap();
+            });
+            open_lock(&locked)
+                .try_lock()
+                .expect("descendant still holds its file lock after cleanup");
+        }
     }
 
     #[cfg(windows)]

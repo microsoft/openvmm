@@ -112,6 +112,50 @@ fn pidfd_open(pid: i32) -> io::Result<std::os::fd::OwnedFd> {
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
+#[cfg(target_os = "linux")]
+fn has_live_group_processes(group: u32, leader: u32) -> io::Result<bool> {
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == leader {
+            continue;
+        }
+
+        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let (_, stat) = stat
+            .rsplit_once(')')
+            .ok_or_else(|| io::Error::other(format!("invalid /proc/{pid}/stat process name")))?;
+        let mut fields = stat.split_whitespace();
+        let state = fields
+            .next()
+            .ok_or_else(|| io::Error::other(format!("missing /proc/{pid}/stat state")))?;
+        let _parent = fields
+            .next()
+            .ok_or_else(|| io::Error::other(format!("missing /proc/{pid}/stat parent")))?;
+        let process_group = fields
+            .next()
+            .ok_or_else(|| io::Error::other(format!("missing /proc/{pid}/stat process group")))?
+            .parse::<u32>()
+            .map_err(|error| {
+                io::Error::other(format!("invalid /proc/{pid}/stat process group: {error}"))
+            })?;
+        if process_group == group && !matches!(state, "Z" | "X" | "x") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl ProcessTree {
     #[cfg(target_os = "linux")]
     pub(crate) fn spawn(
@@ -211,10 +255,34 @@ impl ProcessTree {
     pub(crate) async fn stop(&mut self, _driver: &DefaultDriver) -> io::Result<ExitStatus> {
         #[cfg(target_os = "linux")]
         {
+            let pid = self.leader.id();
             // Keep the leader unreaped until after signaling, so its process
-            // group ID cannot be reused for an unrelated process group.
-            kill_group(self.leader.id())?;
+            // group ID cannot be reused for an unrelated process group. Repeat
+            // the signal while live members remain, since a process could fork
+            // just before it receives the first signal.
+            kill_group(pid)?;
             self.leader_wait.wait().await?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut timer = PolledTimer::new(_driver);
+            let mut empty_scans = 0;
+            loop {
+                if has_live_group_processes(pid, pid)? {
+                    empty_scans = 0;
+                    kill_group(pid)?;
+                } else {
+                    empty_scans += 1;
+                    if empty_scans == 2 {
+                        break;
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "benchmark process group did not terminate",
+                    ));
+                }
+                timer.sleep(Duration::from_millis(10)).await;
+            }
             let status = self.leader.wait()?;
             self.stopped = true;
             Ok(status)
