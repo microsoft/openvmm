@@ -324,12 +324,20 @@ burette run --test disk-io --data-disk /tmp/test.raw --data-disk-size-gib 8
 
 # Host direct I/O, 4 KiB random/sequential jobs at queue depth 1
 burette run --test disk-io --data-disk /path/to/test.raw --disk-direct --disk-io-depth 1
+
+# Create a dynamic VHDX and initialize all guest-visible sectors
+burette run --test disk-io --data-disk /path/to/test.vhdx --data-disk-size-gib 4
 ```
 
 The data file is created or truncated, and the entire data disk is written and
 flushed before measurements to avoid benchmarking sparse holes. Guest fio always
 uses direct I/O; `--disk-direct` additionally bypasses the host page cache on
 Linux with the virtio-blk backend. By default host file I/O is cached.
+
+VHDX is created dynamically when the path is new. `--disk-reuse` checks
+virtual size and replays a dirty log if needed. VHDX does not support
+`--disk-direct` on Linux. Guest fio still uses direct I/O. An existing VHDX
+without a `.vhdx` extension is rejected instead of being treated as raw.
 
 Use `--disk-block-size-kib` (default 4), `--disk-io-depth` (default 32),
 `--disk-runtime-secs` (default 10), and `--disk-ramp-secs` (default 5) to
@@ -355,6 +363,21 @@ measurements: separate files on one filesystem can perform differently.
 `--disk-cpu 0` pins guest fio to vCPU 0; without it the guest scheduler chooses
 the CPU. Guest interrupt counters are retained beside the fio JSON so queue IRQ
 locality can be checked. Keep host vCPU/device-thread placement fixed as well.
+
+To compare binaries, initialize the VHDX once and pass `--disk-reuse` to
+both runs. Change `--openvmm-path` and the output paths for each binary.
+Set `--disk-num-jobs` for fio jobs.
+For OpenVMM virtio-blk, `--disk-virtio-queues` and `--disk-virtio-io-depth`
+control the queue count and per-queue in-flight limit.
+
+```bash
+burette run --test disk-io --openvmm-path /path/to/openvmm \
+  --data-disk /path/to/test.vhdx --data-disk-size-gib 4 --disk-reuse \
+  --disk-workloads randread --disk-io-depth 32 \
+  --log-dir /path/to/vanilla-logs -o /path/to/vanilla.json
+
+burette compare /path/to/vanilla.json /path/to/patched.json
+```
 
 Reported metrics per backend:
 
