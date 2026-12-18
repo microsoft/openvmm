@@ -7,6 +7,7 @@ use crate::tmk_assert;
 use opentmk_core::arch::tpm::Tpm;
 use opentmk_core::context::InterruptPlatformTrait;
 use opentmk_core::context::SecureInterceptPlatformTrait;
+use opentmk_core::context::StartVpFlags;
 use opentmk_core::context::VirtualProcessorPlatformTrait;
 use opentmk_core::context::VpExecToken;
 use opentmk_core::context::VtlPlatformTrait;
@@ -73,26 +74,29 @@ where
     let r = ctx.setup_interrupt_handler();
     tmk_assert!(r.is_ok(), "setup_interrupt_handler should succeed");
     log::info!("set intercept handler successfully!");
-    let r = ctx.setup_partition_vtl(Vtl::Vtl1);
+    let r = ctx.setup_partition_vtl(Vtl::Vtl1, None);
     tmk_assert!(r.is_ok(), "setup_partition_vtl should succeed");
 
-    let _r = ctx.start_on_vp(VpExecToken::new(0, Vtl::Vtl1).command(move |ctx: &mut T| {
-        log::info!("successfully started running VTL1 on vp0.");
-        let r = ctx.setup_secure_intercept(0x30);
-        tmk_assert!(r.is_ok(), "setup_secure_intercept should succeed");
+    let _r = ctx.start_on_vp(
+        StartVpFlags::new(),
+        VpExecToken::new(0, Vtl::Vtl1).command(move |ctx: &mut T| {
+            log::info!("successfully started running VTL1 on vp0.");
+            let r = ctx.setup_secure_intercept(0x30);
+            tmk_assert!(r.is_ok(), "setup_secure_intercept should succeed");
 
-        let r = ctx.setup_vtl_protection();
-        tmk_assert!(r.is_ok(), "setup_vtl_protection should succeed");
+            let r = ctx.setup_vtl_protection();
+            tmk_assert!(r.is_ok(), "setup_vtl_protection should succeed");
 
-        log::info!("enabled vtl protections for the partition.");
+            log::info!("enabled vtl protections for the partition.");
 
-        let r = ctx.apply_vtl_protection_for_memory(response_range, Vtl::Vtl1);
-        tmk_assert!(r.is_ok(), "apply_vtl_protection_for_memory should succeed");
+            let r = ctx.apply_vtl_protection_for_memory(response_range, Vtl::Vtl1);
+            tmk_assert!(r.is_ok(), "apply_vtl_protection_for_memory should succeed");
 
-        log::info!("moving to vtl0 to attempt to read the heap memory");
+            log::info!("moving to vtl0 to attempt to read the heap memory");
 
-        ctx.switch_to_low_vtl();
-    }));
+            ctx.switch_to_low_vtl();
+        }),
+    );
 
     let r = ctx.set_interrupt_idx(18, |_ctx| {
         log::warn!("successfully intercepted interrupt 18");
