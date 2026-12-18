@@ -419,8 +419,9 @@ impl<T: ProvideShareableRegions> DynProvideShareableRegions for T {
 /// the mapping, and a slow path using the fallback functions.
 ///
 /// Fault handlers and access fallbacks may run under [`rcu()`] and must not
-/// wait for that domain's grace period. With `write-observation`, ordinary
-/// writes enter RCU even for backings without a tracker.
+/// wait for that domain's grace period. Cached accesses run under RCU, as do
+/// ordinary accesses when the permission `bitmap` feature is enabled.
+/// The `write-observation` feature does not add an RCU scope.
 ///
 /// # Safety
 ///
@@ -1633,9 +1634,10 @@ pub enum MultiRegionError {
     BackingTooLarge { backing_size: u64, region_size: u64 },
 }
 
-/// The RCU domain for cached, bitmap-checked, and write-observation access.
+/// The RCU domain for cached and permission-bitmap-checked access.
 /// Backings must synchronize this domain before retiring mappings admitted
 /// through those paths. See [`GuestMemoryAccess`] for the backing contract.
+/// Write observation alone does not make ordinary accesses readers of this domain.
 ///
 /// This is currently the global domain, but this is reexported here to make
 /// calling code clearer.

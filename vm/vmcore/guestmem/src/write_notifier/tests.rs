@@ -350,9 +350,10 @@ fn partial_mapped_faults_notify_before_returning_and_consume_the_bit() {
         }
     }
     let observer = Arc::new(Observer::default());
-    let notifier = WriteNotifier::new(0..8192, observer.clone()).unwrap();
-    let mapping = sparse_mmap::SparseMapping::new(8192).unwrap();
-    mapping.alloc(0, 4096).unwrap();
+    let host_page = sparse_mmap::SparseMapping::page_size();
+    let mapping = sparse_mmap::SparseMapping::new(2 * host_page).unwrap();
+    let notifier = WriteNotifier::new(0..mapping.len() as u64, observer.clone()).unwrap();
+    mapping.alloc(0, host_page).unwrap();
     let memory = GuestMemory::new(
         "fault",
         Faulting {
@@ -360,10 +361,18 @@ fn partial_mapped_faults_notify_before_returning_and_consume_the_bit() {
             notifier: notifier.clone(),
         },
     );
-    notifier.arm(0..8192).unwrap();
-    assert!(memory.write_at(4096 - 64, &[7; 128]).is_err());
-    assert_eq!(*observer.0.lock(), [0..8192]);
-    assert_eq!(memory.read_plain::<[u8; 64]>(4096 - 64).unwrap(), [7; 64]);
-    assert!(memory.write_at(4096, &[8]).is_err());
+    notifier.arm(0..2 * host_page as u64).unwrap();
+    assert!(memory.write_at(host_page as u64 - 64, &[7; 128]).is_err());
+    assert_eq!(
+        *observer.0.lock(),
+        [host_page as u64 - crate::PAGE_SIZE64..host_page as u64 + crate::PAGE_SIZE64]
+    );
+    assert_eq!(
+        memory
+            .read_plain::<[u8; 64]>(host_page as u64 - 64)
+            .unwrap(),
+        [7; 64]
+    );
+    assert!(memory.write_at(host_page as u64, &[8]).is_err());
     assert_eq!(observer.0.lock().len(), 1);
 }
