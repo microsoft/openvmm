@@ -1364,13 +1364,19 @@ impl InitializedVm {
             .map(|index| {
                 let gsi = cfg_select! {
                     guest_arch = "aarch64" => {
-                        spi_layout.virtio_mmio_spi_base.expect("virtio-MMIO SPIs allocated")
+                        spi_layout
+                            .virtio_mmio_spi_base
+                            .expect("virtio-MMIO SPIs allocated")
                             + index as u32
-                    },
+                    }
                     guest_arch = "x86_64" => {
                         // Avoid an ISA interrupt when the PIC is absent.
-                        if cfg.chipset_capabilities.with_pic { 5 } else { 17 }
-                    },
+                        if cfg.chipset_capabilities.with_pic {
+                            5
+                        } else {
+                            17
+                        }
+                    }
                 };
                 VirtioMmioResource {
                     base: virtio_mmio_region.start() + index as u64 * HV_PAGE_SIZE,
@@ -4913,11 +4919,23 @@ mod firmware_tests {
             let mut dsdt = dsdt::Dsdt::new();
             cfg_select! {
                 guest_arch = "aarch64" => add_devices_to_dsdt_arm64(
-                    &mut dsdt, &capabilities, false, false, &chipset_mmio, false, &devices,
+                    &mut dsdt,
+                    &capabilities,
+                    false,
+                    false,
+                    &chipset_mmio,
+                    false,
+                    &devices,
                 ),
                 guest_arch = "x86_64" => add_devices_to_dsdt_x64(
-                    &mut dsdt, &BaseChipsetManifest::empty(), &capabilities,
-                    false, false, &chipset_mmio, &devices, &[],
+                    &mut dsdt,
+                    &BaseChipsetManifest::empty(),
+                    &capabilities,
+                    false,
+                    false,
+                    &chipset_mmio,
+                    &devices,
+                    &[],
                 ),
             }
             let dsdt = dsdt.to_bytes();

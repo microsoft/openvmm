@@ -5284,7 +5284,9 @@ mod tests {
                     "invalid disk resource 'disk': expected an attached virtual disk or a whole physical disk: handle is not a whole physical disk"
                 }
                 target_os = "linux" => "invalid disk resource 'disk': expected a block device",
-                _ => "invalid disk resource 'disk': disk resources are only supported on Windows and Linux",
+                _ => {
+                    "invalid disk resource 'disk': disk resources are only supported on Windows and Linux"
+                }
             };
             assert_eq!(format!("{error:#}"), expected);
         });
