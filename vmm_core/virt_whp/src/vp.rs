@@ -24,6 +24,7 @@ use tracing_helpers::ErrorValueExt;
 use virt::StopVp;
 use virt::VpHaltReason;
 use virt::io::CpuIo;
+use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
 #[derive(Debug, Default, Inspect)]
@@ -101,7 +102,7 @@ impl<'a> WhpProcessor<'a> {
             tracing::trace!(?old_vtl, ?new_vtl, "switching vtl");
 
             let mut regs =
-                [whp::abi::WHV_REGISTER_VALUE::default(); Self::VTL_SHARED_REGISTERS.len()];
+                [whp::abi::WHV_REGISTER_VALUE::new_zeroed(); Self::VTL_SHARED_REGISTERS.len()];
             self.vp
                 .whp(old_vtl)
                 .get_registers(Self::VTL_SHARED_REGISTERS, &mut regs)
@@ -763,7 +764,7 @@ mod x86 {
                 match self.current_vtlp().whp.populate_ranges(
                     &[populate],
                     access.AccessInfo.AccessType(),
-                    Default::default(),
+                    whp::abi::WHV_ADVISE_GPA_RANGE_POPULATE_FLAGS::new_zeroed(),
                 ) {
                     Ok(()) => {
                         // Fault resolved locally.
@@ -1748,6 +1749,7 @@ mod aarch64 {
     use hvdef::Vtl;
     use virt::VpHaltReason;
     use virt::io::CpuIo;
+    use zerocopy::FromZeros;
 
     fn message_ref<T: hvdef::MessagePayload>(v: &whp::abi::WHV_RUN_VP_EXIT_CONTEXT_u) -> &T {
         T::ref_from_prefix(&v.message).unwrap().0
@@ -1772,7 +1774,7 @@ mod aarch64 {
             if n >= 31 {
                 return 0; // XZR
             }
-            let mut value = [Default::default()];
+            let mut value = [whp::abi::WHV_REGISTER_VALUE::new_zeroed()];
             self.current_whp()
                 .get_registers(
                     &[whp::abi::WHV_REGISTER_NAME(

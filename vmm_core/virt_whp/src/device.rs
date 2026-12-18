@@ -202,10 +202,20 @@ fn parse_probed_bars(probed_bars: [u32; 6]) -> [u32; 6] {
     bar_flags
 }
 
+/// A device MMIO range mapped into this process by WHP.
+///
+/// Invariant: `VirtualAddress` points to `SizeInBytes` bytes of device memory
+/// that remain mapped until the device's MMIO ranges are unmapped, which
+/// happens only after all `MmioMapping`s for the device are dropped.
 #[derive(Debug)]
 struct MmioMapping(whp::abi::WHV_VPCI_MMIO_MAPPING);
 
+// SAFETY: the mapping is process-wide device memory that can be accessed from
+// any thread; the raw pointer is not tied to the creating thread.
 unsafe impl Send for MmioMapping {}
+// SAFETY: `&MmioMapping` only permits copying bytes to and from the device
+// memory through raw pointers. That memory is never referenced by Rust
+// references, so concurrent copies cannot invalidate any.
 unsafe impl Sync for MmioMapping {}
 
 impl MmioMapping {
@@ -237,6 +247,10 @@ impl MmioMapping {
                 .is_set(whp::abi::WHvVpciMmioRangeFlagReadAccess)
                 && self.fits(offset, data.len())
         );
+        // SAFETY: by the type invariant, `VirtualAddress` points to
+        // `SizeInBytes` bytes of mapped device memory, and the assertion above
+        // guarantees that `offset - OffsetInBytes + data.len()` is within it.
+        // `data` is a separate, writable buffer of `data.len()` bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 (self.0.VirtualAddress as *const u8).add((offset - self.0.OffsetInBytes) as usize),
@@ -253,6 +267,10 @@ impl MmioMapping {
                 .is_set(whp::abi::WHvVpciMmioRangeFlagWriteAccess)
                 && self.fits(offset, data.len())
         );
+        // SAFETY: by the type invariant, `VirtualAddress` points to
+        // `SizeInBytes` bytes of mapped device memory, and the assertion above
+        // guarantees that `offset - OffsetInBytes + data.len()` is within it.
+        // `data` is a separate buffer of `data.len()` initialized bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 data.as_ptr(),

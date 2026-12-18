@@ -12101,9 +12101,12 @@ version = "0.0.0"
 dependencies = [
  "criterion",
  "guid",
+ "headervec",
  "pal",
+ "pal_event",
  "widestring",
  "windows-sys 0.61.0",
+ "zerocopy",
 ]
 
 [[package]]

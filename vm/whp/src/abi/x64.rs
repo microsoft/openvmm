@@ -262,7 +262,7 @@ pub struct WHV_RUN_VP_CANCELED_CONTEXT {
     pub CancelReason: u32,
 }
 
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone, zerocopy::FromBytes)]
 pub struct WHV_X64_MSR_EXIT_BITMAP(pub u64);
 bitops!(WHV_X64_MSR_EXIT_BITMAP);
 
@@ -365,7 +365,7 @@ impl WHV_PROCESSOR_FEATURES1 {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, zerocopy::FromBytes)]
 pub struct WHV_PROCESSOR_PERFMON_FEATURES(pub u64);
 bitops!(WHV_PROCESSOR_PERFMON_FEATURES);
 
@@ -698,7 +698,7 @@ pub struct WHV_X64_APIC_WRITE_CONTEXT {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone)]
 pub struct WHV_HYPERCALL_CONTEXT {
     pub Rax: u64,
     pub Rbx: u64,
@@ -756,7 +756,7 @@ pub struct WHV_X64_CPUID_RESULT2 {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct WHV_X64_SEGMENT_REGISTER {
     pub Base: u64,
     pub Limit: u32,
@@ -765,7 +765,7 @@ pub struct WHV_X64_SEGMENT_REGISTER {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct WHV_X64_TABLE_REGISTER {
     pub Pad: [u16; 3],
     pub Limit: u16,
