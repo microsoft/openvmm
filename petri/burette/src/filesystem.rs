@@ -1020,6 +1020,7 @@ pub mod payload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     fn profile() -> Profile {
         Profile {
@@ -1182,43 +1183,88 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn windows_job_helper_command() -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "filesystem::tests::windows_job_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        command
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "subprocess fixture launched by the Windows job cleanup test"]
+    fn windows_job_helper() {
+        use fs_err::os::windows::fs::OpenOptionsExt;
+        use std::path::PathBuf;
+
+        let locked = PathBuf::from(std::env::var_os("FSBENCH_TEST_LOCK").unwrap());
+        let ready = PathBuf::from(std::env::var_os("FSBENCH_TEST_READY").unwrap());
+        if std::env::var("FSBENCH_TEST_CHILD").as_deref() == Ok("1") {
+            let file = fs_err::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&locked)
+                .unwrap();
+            fs_err::write(&ready, std::process::id().to_string()).unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            drop(file);
+        } else {
+            #[expect(
+                clippy::zombie_processes,
+                reason = "the parent-exit case leaves a live descendant for the job owner to terminate"
+            )]
+            let mut child = windows_job_helper_command()
+                .env("FSBENCH_TEST_CHILD", "1")
+                .spawn()
+                .unwrap();
+            while !ready.is_file() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "descendant exited before acquiring the file"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if std::env::var("FSBENCH_TEST_EXIT").as_deref() != Ok("1") {
+                assert!(child.wait().unwrap().success());
+            }
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_job_releases_descendant_files_on_timeout_and_parent_exit() {
         for parent_exits in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
-            let script = tmp.path().join("tree.ps1");
             let locked = tmp.path().join("locked");
             let ready = tmp.path().join("ready");
-            fs_err::write(&script, r#"
-$ErrorActionPreference = 'Stop'
-if ($env:FSBENCH_TEST_CHILD -eq '1') {
-    $stream = [IO.File]::Open($env:FSBENCH_TEST_LOCK, 'OpenOrCreate', 'ReadWrite', 'None')
-    Set-Content -LiteralPath $env:FSBENCH_TEST_READY -Value $PID
-    Start-Sleep -Seconds 60
-    exit
-}
-$env:FSBENCH_TEST_CHILD = '1'
-Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-File', ('"' + $PSCommandPath + '"'))
-while (-not (Test-Path -LiteralPath $env:FSBENCH_TEST_READY)) { Start-Sleep -Milliseconds 10 }
-if ($env:FSBENCH_TEST_EXIT -eq '1') { exit }
-Start-Sleep -Seconds 60
-"#).unwrap();
-            let mut command = Command::new("powershell.exe");
+            let stdout = tmp.path().join("out");
+            let stderr = tmp.path().join("err");
+            let mut command = windows_job_helper_command();
             command
-                .args(["-NoProfile", "-NonInteractive", "-File"])
-                .arg(&script)
                 .env("FSBENCH_TEST_LOCK", &locked)
                 .env("FSBENCH_TEST_READY", &ready)
                 .env("FSBENCH_TEST_EXIT", if parent_exits { "1" } else { "0" })
                 .env_remove("FSBENCH_TEST_CHILD");
-            let result = execute(
-                &mut command,
-                Duration::from_secs(5),
-                &tmp.path().join("out"),
-                &tmp.path().join("err"),
+            let result = execute(&mut command, Duration::from_secs(5), &stdout, &stderr);
+            let diagnostics = format!(
+                "parent_exits={parent_exits}, result={result:?}\nstdout:\n{}\nstderr:\n{}",
+                fs_err::read_to_string(&stdout).unwrap(),
+                fs_err::read_to_string(&stderr).unwrap(),
             );
-            assert!(ready.is_file(), "{result:?}");
-            assert_eq!(result.is_ok(), parent_exits, "{result:?}");
+            assert!(ready.is_file(), "{diagnostics}");
+            if parent_exits {
+                assert!(result.is_ok(), "{diagnostics}");
+            } else {
+                let error = result.expect_err("parent should remain alive until the timeout");
+                assert!(format!("{error:#}").contains("timed out"), "{diagnostics}");
+            }
             // An orphaned helper would still hold this file with no sharing.
             fs_err::OpenOptions::new()
                 .read(true)
