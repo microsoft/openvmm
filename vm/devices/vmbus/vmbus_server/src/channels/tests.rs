@@ -39,6 +39,26 @@ fn pipe_offer_data_is_encoded_in_user_defined_data() {
 }
 
 #[test]
+fn test_guest_sends_host_to_guest_message() {
+    let mut env = TestEnv::new();
+    env.connect(Version::Win10, FeatureFlags::new());
+
+    let err = env
+        .try_send_message(in_msg(
+            protocol::MessageType::ALL_OFFERS_DELIVERED,
+            protocol::AllOffersDelivered {},
+        ))
+        .unwrap_err();
+
+    assert!(matches!(
+        err,
+        ChannelError::ParseError(protocol::ParseError::InvalidMessageType(
+            protocol::MessageType::ALL_OFFERS_DELIVERED
+        ))
+    ));
+}
+
+#[test]
 fn test_version_negotiation_not_supported() {
     let mut env = TestEnv::new();
 
