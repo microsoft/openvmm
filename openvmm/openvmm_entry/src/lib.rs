@@ -3975,7 +3975,7 @@ mod tests {
             File::create(&kernel_path).unwrap();
             let initrd_path = temp_dir.path().join("initrd");
             File::create(&initrd_path).unwrap();
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
             for bus in [None, Some("pcie:mem0"), Some("mmio")] {
                 let mut args = vec![
                     "openvmm",
