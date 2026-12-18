@@ -417,7 +417,8 @@ mod tests {
         );
     }
 
-    /// A pathological all-zero backing ID is treated as absent.
+    /// A pathological all-zero backing ID is treated as absent in both
+    /// Identify Namespace (CNS=00h) and the descriptor list (CNS=03h).
     #[test]
     fn test_identify_namespace_treats_zero_disk_id_as_absent() {
         let buf = identify_buf_for(5, Some([0u8; 16]));
@@ -425,6 +426,8 @@ mod tests {
             &buf[NGUID_OFFSET..NGUID_OFFSET + NGUID_LEN],
             &[0u8; NGUID_LEN]
         );
+        let desc = descriptor_buf_for(5, Some([0u8; 16]));
+        assert!(desc.iter().all(|byte| *byte == 0));
     }
 
     /// The NIDT=NSGUID (NGUID in the NVMe spec) descriptor returned by CNS=03h
