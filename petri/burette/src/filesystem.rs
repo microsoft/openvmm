@@ -239,7 +239,12 @@ async fn execute_with_codes(
     let mut tree = ProcessTree::spawn(driver, command, stdout_file.into(), stderr_file.into())
         .with_context(|| format!("spawn {command:?}"))?;
     let mut timer = PolledTimer::new(driver);
-    let completion = with_timeout(&mut timer, timeout, tree.wait()).await;
+    let remaining = timeout.saturating_sub(start.elapsed());
+    let completion = if remaining.is_zero() {
+        None
+    } else {
+        with_timeout(&mut timer, remaining, tree.wait()).await
+    };
     let elapsed = start.elapsed();
     let status = tree
         .stop(driver)
