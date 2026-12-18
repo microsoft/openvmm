@@ -110,12 +110,30 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_signal_from_other_thread() {
+    fn wait_blocks_until_signaled_from_other_thread() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
         let event = Event::new();
-        std::thread::scope(|s| {
-            s.spawn(|| event.signal());
-            event.wait();
+        let (send, recv) = mpsc::channel();
+        // Not scoped, so a waiter that misses the signal fails the test via
+        // the timeout below instead of hanging on join.
+        std::thread::spawn({
+            let event = event.clone();
+            move || {
+                event.wait();
+                send.send(()).unwrap();
+            }
         });
+
+        assert_eq!(
+            recv.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "wait returned before the event was signaled"
+        );
+        event.signal();
+        recv.recv_timeout(Duration::from_secs(30))
+            .expect("wait did not return after the event was signaled");
         assert!(!event.try_wait());
     }
 }
