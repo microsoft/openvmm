@@ -2,10 +2,6 @@
 // Licensed under the MIT License.
 
 #![cfg(windows)]
-// UNSAFETY: Calls to Win32 functions to handle delay loading, interacting
-// with low level primitives, and memory management.
-#![expect(unsafe_code)]
-#![expect(clippy::undocumented_unsafe_blocks, clippy::missing_safety_doc)]
 
 pub mod afd;
 pub mod affinity;
@@ -37,7 +33,6 @@ use std::io;
 use std::io::Error;
 use std::io::Result;
 use std::marker::PhantomData;
-use std::mem::zeroed;
 use std::os::windows::prelude::*;
 use std::path::Path;
 use std::ptr::NonNull;
@@ -78,12 +73,18 @@ use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::INFINITE;
 use windows_sys::Win32::System::Threading::TerminateProcess;
 use windows_sys::Win32::System::WindowsProgramming::RtlFreeUnicodeString;
+use zerocopy::FromZeros;
 
 #[repr(transparent)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromZeros)]
 pub struct SendSyncRawHandle(pub RawHandle);
 
+// SAFETY: a raw handle is an opaque value that this type neither owns nor
+// dereferences. Handle values are process-wide, not thread-affine, so the value
+// can be moved or shared across threads; any use of it as a handle requires
+// separate (unsafe or validated) code.
 unsafe impl Send for SendSyncRawHandle {}
+// SAFETY: see above.
 unsafe impl Sync for SendSyncRawHandle {}
 
 pub trait BorrowedHandleExt: Sized {
@@ -98,6 +99,10 @@ impl BorrowedHandleExt for BorrowedHandle<'_> {
         } else {
             windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS
         };
+        // SAFETY: `self` is a handle that stays open for the call, and
+        // `handle` is a valid output location. Without
+        // DUPLICATE_CLOSE_SOURCE, the source handle is not closed. On success,
+        // `handle` is a new handle owned by this process and by nothing else.
         unsafe {
             let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
             if windows_sys::Win32::Foundation::DuplicateHandle(
@@ -184,7 +189,12 @@ impl OwnedSocketExt for OwnedSocket {
     fn prepare_to_send(&mut self) -> Result<BorrowedHandle<'_>> {
         let mut catalog_id: u32 = 0;
         let mut bytes = 0;
-        // SAFETY: calling the ioctl according to implementation requirements
+        // SAFETY: the socket is owned by `self` and stays open for the call.
+        // There is no input buffer; the output buffer is `catalog_id`, which
+        // is writable for the supplied size, and `bytes` is writable. The call
+        // is synchronous (no OVERLAPPED or completion routine). A socket is a
+        // handle, and it remains open for the lifetime of the returned borrow
+        // since that borrows `self`.
         unsafe {
             if windows_sys::Win32::Networking::WinSock::WSAIoctl(
                 self.as_raw_socket() as _,
@@ -213,7 +223,12 @@ impl OwnedSocketExt for OwnedSocket {
         let mut catalog_id: u32 = 0;
         let mut bytes = 0;
         let mut socket = handle.as_raw_handle() as windows_sys::Win32::Networking::WinSock::SOCKET;
-        // SAFETY: calling the ioctl according to implementation requirements
+        // SAFETY: `handle` is owned and stays open for the call. The input
+        // buffer is `catalog_id` and the output buffer is `socket`, each valid
+        // for its supplied size, and `bytes` is writable. The call is
+        // synchronous (no OVERLAPPED or completion routine). The successful
+        // transfer makes `socket` a socket owned by this process, and
+        // ownership of the original handle is released before it is wrapped.
         unsafe {
             if windows_sys::Win32::Networking::WinSock::WSAIoctl(
                 socket,
@@ -246,6 +261,7 @@ struct WaitObject(OwnedHandle);
 impl WaitObject {
     fn wait(&self) {
         assert!(
+            // SAFETY: the handle is owned by `self` and stays open for the call.
             unsafe {
                 windows_sys::Win32::System::Threading::WaitForSingleObject(
                     self.0.as_raw_handle(),
@@ -275,6 +291,7 @@ impl Process {
     }
 
     pub fn id(&self) -> u32 {
+        // SAFETY: the handle is owned by `self` and stays open for the call.
         unsafe {
             let pid = windows_sys::Win32::System::Threading::GetProcessId(
                 self.as_handle().as_raw_handle(),
@@ -286,6 +303,8 @@ impl Process {
 
     pub fn exit_code(&self) -> u32 {
         let mut code = 0;
+        // SAFETY: the handle is owned by `self` and stays open for the call,
+        // and `code` is a valid output location.
         unsafe {
             assert!(GetExitCodeProcess(self.as_handle().as_raw_handle(), &mut code) != 0);
         }
@@ -294,7 +313,7 @@ impl Process {
 
     /// Terminates the process immediately, setting its exit code to `exit_code`.
     pub fn kill(&self, exit_code: u32) -> Result<()> {
-        // SAFETY: calling TerminateProcess according to API docs.
+        // SAFETY: the handle is owned by `self` and stays open for the call.
         unsafe {
             if TerminateProcess(self.as_handle().as_raw_handle(), exit_code) == 0 {
                 return Err(Error::last_os_error());
@@ -327,6 +346,9 @@ pub struct IoCompletionPort(OwnedHandle);
 
 impl IoCompletionPort {
     pub fn new() -> Self {
+        // SAFETY: passing INVALID_HANDLE_VALUE with no existing port creates a
+        // new completion port without associating any file. On success, the
+        // returned handle is owned only by this process.
         unsafe {
             let handle = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 0);
             if handle.is_null() {
@@ -337,6 +359,10 @@ impl IoCompletionPort {
     }
 
     pub fn get(&self, entries: &mut [OVERLAPPED_ENTRY], timeout: Option<Duration>) -> usize {
+        // SAFETY: the port handle is owned by `self` and stays open for the
+        // call. `entries` is exclusively borrowed and valid for writes of its
+        // length in plain-data entries, and `n` is a valid output location.
+        // The call is not alertable.
         unsafe {
             let mut n = 0;
             if GetQueuedCompletionStatusEx(
@@ -363,6 +389,9 @@ impl IoCompletionPort {
     // they are passed as-is to the caller of GetQueuedCompletionStatus.
     #[expect(clippy::not_unsafe_ptr_arg_deref)]
     pub fn post(&self, bytes: u32, key: usize, overlapped: *mut OVERLAPPED) {
+        // SAFETY: the port handle is owned by `self` and stays open for the
+        // call. `overlapped` is not dereferenced; it is only returned
+        // verbatim to the receiver of the completion packet.
         unsafe {
             if PostQueuedCompletionStatus(self.0.as_raw_handle(), bytes, key, overlapped) == 0 {
                 panic!("oom posting completion port");
@@ -370,10 +399,17 @@ impl IoCompletionPort {
         }
     }
 
+    /// Associates `handle` with this completion port, so that completions of
+    /// its overlapped I/O are queued to the port with completion key `key`.
+    ///
     /// # Safety
     ///
-    /// The caller must ensure that `handle` is valid.
+    /// The caller must ensure that `handle` is valid, and that the owner of
+    /// the port expects completion packets for `handle`'s I/O (whose
+    /// `OVERLAPPED` pointers it may dereference) with key `key`.
     pub unsafe fn associate(&self, handle: RawHandle, key: usize) -> Result<()> {
+        // SAFETY: the port handle is owned by `self`, and the caller
+        // guarantees the contract above for `handle`.
         if unsafe { CreateIoCompletionPort(handle, self.0.as_raw_handle(), key, 0).is_null() } {
             return Err(Error::last_os_error());
         }
@@ -412,7 +448,8 @@ pub unsafe fn set_file_completion_notification_modes(handle: RawHandle, flags: u
             "file completion flags out of range",
         )
     })?;
-    // SAFETY: caller guarantees contract.
+    // SAFETY: the caller guarantees that `handle` is valid and that the mode
+    // change is safe for the handle's users.
     if unsafe { SetFileCompletionNotificationModes(handle, flags) } == 0 {
         return Err(Error::last_os_error());
     }
@@ -430,7 +467,9 @@ pub unsafe fn disassociate_completion_port(handle: RawHandle) -> Result<()> {
         Key: null_mut(),
     };
     let mut iosb = IO_STATUS_BLOCK::default();
-    // SAFETY: caller guarantees contract.
+    // SAFETY: the caller guarantees that `handle` is valid. `iosb` is
+    // writable, and `info` is readable for the supplied size; this
+    // information class completes synchronously and retains neither.
     unsafe {
         chk_status(NtSetInformationFile(
             handle.cast::<c_void>(),
@@ -451,6 +490,9 @@ pub struct WaitPacket(OwnedHandle);
 impl WaitPacket {
     /// Creates a new wait copmletion packet.
     pub fn new() -> Result<Self> {
+        // SAFETY: `handle` is a valid output location, and null object
+        // attributes are permitted. On success, the returned handle is owned
+        // only by this process.
         unsafe {
             let mut handle = null_mut();
             chk_status(NtCreateWaitCompletionPacket(&mut handle, 1, null_mut()))?;
@@ -468,7 +510,9 @@ impl WaitPacket {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `handle` is valid.
+    /// The caller must ensure that `handle` is valid, and that the owner of
+    /// `iocp` expects a completion packet with `key`, `apc` (delivered as the
+    /// packet's `OVERLAPPED` pointer), `status`, and `information`.
     pub unsafe fn associate(
         &self,
         iocp: &IoCompletionPort,
@@ -478,7 +522,9 @@ impl WaitPacket {
         status: i32,
         information: usize,
     ) -> bool {
-        // SAFETY: API is being used as documented, and handle is valid
+        // SAFETY: the packet and port handles are owned by `self` and `iocp`,
+        // the caller guarantees the contract above for `handle` and the packet
+        // contents, and `already_signaled` is a valid output location.
         unsafe {
             let mut already_signaled = 0;
             chk_status(NtAssociateWaitCompletionPacket(
@@ -501,6 +547,8 @@ impl WaitPacket {
     /// from the IOCP (in which case it may have already consumed the signal
     /// state of the object that was being waited upon).
     pub fn cancel(&self, remove_signaled_packet: bool) -> bool {
+        // SAFETY: the packet handle is owned by `self` and stays open for the
+        // call.
         match unsafe {
             NtCancelWaitCompletionPacket(
                 self.0.as_raw_handle().cast::<c_void>(),
@@ -529,9 +577,10 @@ impl AsHandle for WaitPacket {
 #[repr(transparent)]
 pub struct UnicodeString(UNICODE_STRING);
 
-// SAFETY: UnicodeString owns its heap-allocated pointers, which can be safely
-//         aliased and sent between threads.
+// SAFETY: UnicodeString uniquely owns its process-heap buffer (which may be
+// freed from any thread), and only exposes it mutably through `&mut self`.
 unsafe impl Send for UnicodeString {}
+// SAFETY: `&UnicodeString` only allows reading the buffer.
 unsafe impl Sync for UnicodeString {}
 
 #[derive(Debug)]
@@ -542,6 +591,11 @@ impl UnicodeString {
         let byte_count: u16 = (s.len() * 2).try_into().map_err(|_| StringTooLong)?;
         // FUTURE: use RtlProcessHeap instead of GetProcessHeap. This relies on
         // unstable Rust features to get the PEB.
+        //
+        // SAFETY: GetProcessHeap has no preconditions, and the process heap is
+        // valid for the life of the process. `buf` is a new allocation of
+        // `byte_count` bytes, so it is valid for writes of `s.len()` u16s and
+        // suitably aligned (heap allocations are at least 8-byte aligned).
         unsafe {
             let buf = RtlAllocateHeap(GetProcessHeap().cast::<c_void>(), 0, byte_count.into())
                 .cast::<u16>();
@@ -556,7 +610,7 @@ impl UnicodeString {
     }
 
     pub fn empty() -> Self {
-        Self(unsafe { zeroed() })
+        Self(UNICODE_STRING::default())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -586,17 +640,25 @@ impl UnicodeString {
 
     pub fn as_slice(&self) -> &[u16] {
         let buffer = NonNull::new(self.0.Buffer).unwrap_or_else(NonNull::dangling);
+        // SAFETY: `Buffer` is either null with `Length` 0 (empty, using a
+        // dangling but aligned pointer) or an owned process-heap allocation
+        // of at least `Length` initialized bytes, as created by `new` or
+        // filled in by the NT APIs that write through `as_mut_ptr`.
         unsafe { std::slice::from_raw_parts(buffer.as_ptr(), self.0.Length as usize / 2) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u16] {
         let buffer = NonNull::new(self.0.Buffer).unwrap_or_else(NonNull::dangling);
+        // SAFETY: as in `as_slice`; additionally the buffer is uniquely owned
+        // by `self`, which is exclusively borrowed.
         unsafe { std::slice::from_raw_parts_mut(buffer.as_ptr(), self.0.Length as usize / 2) }
     }
 }
 
 impl Drop for UnicodeString {
     fn drop(&mut self) {
+        // SAFETY: `Buffer` is null or a process-heap allocation owned by
+        // `self`, which is what RtlFreeUnicodeString frees (null is ignored).
         unsafe {
             RtlFreeUnicodeString(&mut self.0);
         }
@@ -651,7 +713,7 @@ impl<'a> UnicodeStringRef<'a> {
     }
 
     pub fn empty() -> Self {
-        Self(unsafe { zeroed() }, PhantomData)
+        Self(UNICODE_STRING::default(), PhantomData)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -668,6 +730,9 @@ impl<'a> UnicodeStringRef<'a> {
 
     pub fn as_slice(&self) -> &[u16] {
         let buffer = NonNull::new(self.0.Buffer).unwrap_or_else(NonNull::dangling);
+        // SAFETY: `Buffer` is either null with `Length` 0 (empty, using a
+        // dangling but aligned pointer) or points to a `[u16]` of exactly
+        // `Length / 2` elements borrowed for `'a`, as created by `new`.
         unsafe { std::slice::from_raw_parts(buffer.as_ptr(), self.0.Length as usize / 2) }
     }
 }
@@ -735,7 +800,7 @@ impl<'a> AnsiStringRef<'a> {
 
     /// Creates an empty `AnsiStringRef` with no buffer.
     pub fn empty() -> Self {
-        Self(unsafe { zeroed() }, PhantomData)
+        Self(STRING::default(), PhantomData)
     }
 
     /// Gets a value which indicates whether this instance does not contain a buffer.
@@ -756,6 +821,9 @@ impl<'a> AnsiStringRef<'a> {
     /// Returns the valid part of a STRING's buffer as a slice.
     pub fn as_slice(&self) -> &[u8] {
         let buffer = NonNull::new(self.0.Buffer).unwrap_or_else(NonNull::dangling);
+        // SAFETY: `Buffer` is either null with `Length` 0 (empty, using a
+        // dangling pointer) or points to a `[u8]` of exactly `Length` bytes
+        // borrowed for `'a`, as created by `new`.
         unsafe { std::slice::from_raw_parts(buffer.as_ptr(), self.0.Length as usize) }
     }
 }
@@ -767,6 +835,8 @@ impl AsRef<STRING> for AnsiStringRef<'_> {
 }
 
 pub fn status_to_error(status: i32) -> Error {
+    // SAFETY: RtlNtStatusToDosErrorNoTeb takes an integer and has no
+    // preconditions.
     Error::from_raw_os_error(unsafe { RtlNtStatusToDosErrorNoTeb(status) } as i32)
 }
 
@@ -782,6 +852,10 @@ pub fn dos_to_nt_path<P: AsRef<Path>>(path: P) -> Result<UnicodeString> {
     let path16 = U16CString::from_os_str(path.as_ref().as_os_str())
         .map_err(|_| Error::from_raw_os_error(ERROR_BAD_PATHNAME as i32))?;
     let mut pathu = UnicodeString::empty();
+    // SAFETY: `path16` is a NUL-terminated string that is only read. On
+    // success, the call stores in `pathu` a new process-heap buffer that
+    // `UnicodeString` then owns and frees with RtlFreeUnicodeString; on
+    // failure it leaves `pathu` empty. The optional outputs are null.
     unsafe {
         chk_status(RtlDosPathNameToNtPathName_U_WithStatus(
             path16.as_ptr().cast_mut(),
@@ -865,7 +939,10 @@ impl AsRef<windows::Wdk::Foundation::OBJECT_ATTRIBUTES> for ObjectAttributes<'_>
 }
 
 pub fn open_object_directory(obj_attr: &ObjectAttributes<'_>, access: u32) -> Result<OwnedHandle> {
-    // SAFETY: calling the API according to the NT API
+    // SAFETY: `handle` is a valid output location, and `obj_attr` is a
+    // complete OBJECT_ATTRIBUTES whose name, root, and security descriptor are
+    // borrowed for its lifetime and only read. On success, the returned
+    // handle is owned only by this process.
     unsafe {
         let mut handle = null_mut();
         chk_status(NtOpenDirectoryObject(
@@ -881,7 +958,10 @@ pub fn create_object_directory(
     obj_attr: &ObjectAttributes<'_>,
     access: u32,
 ) -> Result<OwnedHandle> {
-    // SAFETY: calling the API according to the NT API
+    // SAFETY: `handle` is a valid output location, and `obj_attr` is a
+    // complete OBJECT_ATTRIBUTES whose name, root, and security descriptor are
+    // borrowed for its lifetime and only read. On success, the returned
+    // handle is owned only by this process.
     unsafe {
         let mut handle = null_mut();
         chk_status(NtCreateDirectoryObject(
@@ -905,7 +985,8 @@ impl<T> RtlHeapBox<T> {
     /// # Safety
     ///
     /// The caller must guarantee that the pointer was allocated with `RtlAllocateHeap` with the default heap of the current
-    /// process as the heap handle, returned by `GetProcessHeap`.
+    /// process as the heap handle, returned by `GetProcessHeap`, and that it points to an initialized, suitably aligned
+    /// `T`. It must not be null.
     ///
     /// The caller must not allow this pointer to be aliased anywhere else. Conceptually, by calling `from_raw`, the caller
     /// must guarantee that ownership of the pointer `value` is transferred to this `RtlHeapBox`. This is to uphold the aliasing
@@ -981,7 +1062,7 @@ impl RtlHeapBuffer {
     ///
     /// The caller must guarantee that the pointer `buffer` conforms to the safety requirements imposed by [`RtlHeapBox::from_raw`].
     ///
-    /// Additionally, the pointer described by `buffer` must describe a [`u8`] array of count `size`.
+    /// Additionally, the pointer described by `buffer` must describe an initialized [`u8`] array of count `size`.
     pub unsafe fn from_raw(buffer: *mut u8, size: usize) -> RtlHeapBuffer {
         Self {
             // SAFETY: The caller has guaranteed that this pointer is an RtlAllocateHeap pointer and should be managed
@@ -1053,6 +1134,18 @@ unsafe impl Send for Overlapped {}
 // SAFETY: See above comment.
 unsafe impl Sync for Overlapped {}
 
+/// Declares functions that are resolved from a DLL on first use.
+///
+/// For each declared function, this generates an `unsafe fn` with the declared
+/// signature that loads the DLL and looks up the export on first call (falling
+/// back to an error result if either fails), and an `is_supported::<name>()`
+/// function reporting whether the export is available.
+///
+/// # Safety
+///
+/// Each declared signature must match the actual export (with the `system`
+/// calling convention). Callers of the generated functions must uphold the
+/// export's contract.
 #[macro_export]
 macro_rules! delayload {
     {$dll:literal {
@@ -1073,14 +1166,19 @@ macro_rules! delayload {
             static MODULE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
             let mut module = MODULE.load(Ordering::Acquire);
             if module.is_null() {
+                // SAFETY: the name is a NUL-terminated string literal.
                 let new_module = unsafe { LoadLibraryA(concat!($dll, "\0").as_ptr().cast::<u8>()) };
                 if new_module.is_null() {
+                    // SAFETY: GetLastError has no preconditions.
                     return Err(unsafe { GetLastError() });
                 }
                 match MODULE.compare_exchange(null_mut(), new_module, Ordering::Release, Ordering::Acquire) {
                     Ok(_) => module = new_module,
                     Err(old_module) => {
                         // Another thread won the race, use their module and free ours
+                        // SAFETY: `new_module` is this thread's own reference
+                        // from LoadLibraryA, which nothing else uses; the
+                        // library stays loaded through the winner's reference.
                         unsafe { FreeLibrary(new_module) };
                         module = old_module;
                     }
@@ -1111,6 +1209,8 @@ macro_rules! delayload {
                     let mut fnval = FNCELL.load(Ordering::Relaxed);
                     if fnval == 0 {
                         let module = super::get_module()?;
+                        // SAFETY: `module` is a loaded module that is never
+                        // freed, and the name is a NUL-terminated literal.
                         fnval = unsafe { GetProcAddress(
                             module,
                             concat!(stringify!($name), "\0").as_ptr().cast::<u8>()) }
@@ -1143,6 +1243,11 @@ macro_rules! delayload {
 
         $(
             $(#[$a])*
+            ///
+            /// # Safety
+            ///
+            /// The declared signature must match the DLL export, and the
+            /// caller must uphold the export's contract.
             #[expect(non_snake_case)]
             $visibility unsafe fn $name($($params: $types,)*) -> $result {
                 match funcs::$name() {
@@ -1182,8 +1287,8 @@ pub fn close_stdout() -> Result<()> {
         }
     }
     drop(_locked);
+    // SAFETY: the old handle is no longer referenced anywhere.
     unsafe {
-        // SAFETY: the old handle is no longer referenced anywhere.
         CloseHandle(old_handle);
     }
 
@@ -1226,6 +1331,139 @@ mod tests {
     }
 
     #[test]
+    fn test_unicode_string_views() {
+        let empty = UnicodeString::empty();
+        assert!(empty.is_empty());
+        assert!(empty.as_slice().is_empty());
+        assert!(UnicodeStringRef::empty().as_slice().is_empty());
+        assert!(AnsiStringRef::empty().as_slice().is_empty());
+
+        let mut owned = UnicodeString::new(&[]).unwrap();
+        assert!(!owned.is_empty());
+        assert!(owned.as_mut_slice().is_empty());
+
+        let mut owned: UnicodeString = "abc".try_into().unwrap();
+        owned.as_mut_slice()[1] = b'X' as u16;
+        let borrowed = owned.as_unicode_string_ref();
+        assert_eq!(borrowed.as_slice(), u16str!("aXc").as_slice());
+        assert_eq!(borrowed.as_ptr(), owned.as_ptr());
+        let windows_string: &windows::Win32::Foundation::UNICODE_STRING = borrowed.as_ref();
+        assert_eq!(windows_string.Length, 6);
+        assert_eq!(windows_string.Buffer.0, owned.0.Buffer);
+
+        let units = [b'x' as u16; 0x7fff];
+        assert_eq!(
+            UnicodeStringRef::new(&units).unwrap().as_slice(),
+            units.as_slice()
+        );
+        assert!(UnicodeStringRef::new(&[0; 0x8000]).is_none());
+        assert!(UnicodeString::new(&[0; 0x8000]).is_err());
+
+        let bytes = [b'y'; 0xffff];
+        assert_eq!(AnsiStringRef::new(&bytes).unwrap().as_slice(), bytes);
+        assert!(AnsiStringRef::new(&[0; 0x10000]).is_none());
+    }
+
+    #[test]
+    fn test_object_attributes_windows_view() {
+        let name: UnicodeString = "\\BaseNamedObjects".try_into().unwrap();
+        let mut attributes = ObjectAttributes::new();
+        attributes.name(&name).attributes(0x40);
+        let windows_attributes: &windows::Wdk::Foundation::OBJECT_ATTRIBUTES = attributes.as_ref();
+        assert_eq!(
+            windows_attributes.Length as usize,
+            size_of::<windows::Wdk::Foundation::OBJECT_ATTRIBUTES>()
+        );
+        assert_eq!(windows_attributes.Attributes.0, 0x40);
+        assert_eq!(windows_attributes.ObjectName.cast(), name.as_ptr());
+    }
+
+    #[test]
+    fn test_duplicate_handles() {
+        let event = pal_event::Event::new();
+        let duplicate = event.as_handle().duplicate(false, None).unwrap();
+        let raw_duplicate = duplicate_raw_handle(event.as_handle().as_raw_handle()).unwrap();
+        assert_ne!(duplicate.as_raw_handle(), event.as_handle().as_raw_handle());
+        assert_ne!(raw_duplicate.as_raw_handle(), duplicate.as_raw_handle());
+
+        // Each duplicate refers to the same event and remains usable after
+        // the original is closed.
+        drop(event);
+        pal_event::Event::from(duplicate).signal();
+        pal_event::Event::from(raw_duplicate).wait();
+
+        assert!(duplicate_raw_handle(null_mut()).is_err());
+    }
+
+    #[test]
+    fn test_socket_transfer_round_trip() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut socket = OwnedSocket::from(listener);
+        let handle = socket
+            .prepare_to_send()
+            .unwrap()
+            .duplicate(false, None)
+            .unwrap();
+        drop(socket);
+        let socket = OwnedSocket::from_handle(handle).unwrap();
+        let listener = std::net::TcpListener::from(socket);
+        assert_eq!(listener.local_addr().unwrap(), address);
+        let _client = std::net::TcpStream::connect(address).unwrap();
+        listener.accept().unwrap();
+    }
+
+    #[test]
+    fn test_process_kill() {
+        let process::EmptyProcess { process, job: _job } = process::empty_process().unwrap();
+        assert_ne!(process.id(), std::process::id());
+        process.clone().kill(17).unwrap();
+        process.wait();
+        assert_eq!(process.exit_code(), 17);
+    }
+
+    #[test]
+    fn test_wait_packet_delivers_signal_to_iocp() {
+        let iocp = IoCompletionPort::new();
+        let event = pal_event::Event::new();
+        let packet = WaitPacket::new().unwrap();
+        // SAFETY: the event handle is open until the packet is delivered, and
+        // this test expects the packet contents on `iocp`.
+        let signaled =
+            unsafe { packet.associate(&iocp, event.as_handle().as_raw_handle(), 7, 0, 0, 3) };
+        assert!(!signaled);
+        let mut entries = [Default::default(); 2];
+        assert_eq!(iocp.get(&mut entries, Some(Duration::ZERO)), 0);
+
+        event.signal();
+        assert_eq!(iocp.get(&mut entries, Some(Duration::from_secs(10))), 1);
+        assert_eq!(entries[0].lpCompletionKey, 7);
+        assert_eq!(entries[0].dwNumberOfBytesTransferred, 3);
+        assert!(!packet.cancel(false));
+
+        // A cancelled wait does not deliver a packet.
+        // SAFETY: as above.
+        let signaled =
+            unsafe { packet.associate(&iocp, event.as_handle().as_raw_handle(), 8, 0, 0, 0) };
+        assert!(!signaled);
+        assert!(packet.cancel(false));
+        event.signal();
+        assert_eq!(iocp.get(&mut entries, Some(Duration::ZERO)), 0);
+    }
+
+    #[test]
+    fn test_overlapped_io_status() {
+        let overlapped = Overlapped::new();
+        assert_eq!(overlapped.io_status(), Some((0, 0)));
+        let iocp = IoCompletionPort::new();
+        iocp.post(5, 9, overlapped.as_ptr());
+        let mut entries = [Default::default(); 1];
+        assert_eq!(iocp.get(&mut entries, None), 1);
+        assert_eq!(entries[0].lpOverlapped, overlapped.as_ptr());
+        assert_eq!(entries[0].lpCompletionKey, 9);
+    }
+
+    #[test]
     fn test_delayload() {
         // Test delayloading kernel32.dll functions that are guaranteed to exist
         mod kernel32_delayload {
@@ -1240,13 +1478,14 @@ mod tests {
         assert!(kernel32_delayload::is_supported::GetCurrentThreadId());
 
         // Test that the functions work correctly
-        unsafe {
-            let pid = kernel32_delayload::GetCurrentProcessId();
-            assert_ne!(pid, 0, "Process ID should not be zero");
+        // SAFETY: these declarations match the kernel32 exports, which have
+        // no preconditions.
+        let pid = unsafe { kernel32_delayload::GetCurrentProcessId() };
+        assert_eq!(pid, std::process::id());
 
-            let tid = kernel32_delayload::GetCurrentThreadId();
-            assert_ne!(tid, 0, "Thread ID should not be zero");
-        }
+        // SAFETY: as above.
+        let tid = unsafe { kernel32_delayload::GetCurrentThreadId() };
+        assert_ne!(tid, 0, "Thread ID should not be zero");
     }
 
     #[test]
@@ -1287,14 +1526,11 @@ mod tests {
             }}
         }
 
-        unsafe {
-            let pid1 = kernel32_cached::GetCurrentProcessId();
-            let pid2 = kernel32_cached::GetCurrentProcessId();
-            let pid3 = kernel32_cached::GetCurrentProcessId();
+        // SAFETY: the declaration matches the kernel32 export, which has no
+        // preconditions.
+        let pids = [(); 3].map(|()| unsafe { kernel32_cached::GetCurrentProcessId() });
 
-            // All calls should return the same PID
-            assert_eq!(pid1, pid2);
-            assert_eq!(pid2, pid3);
-        }
+        // All calls should return the same PID
+        assert_eq!(pids, [std::process::id(); 3]);
     }
 }

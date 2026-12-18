@@ -2,8 +2,6 @@
 // Licensed under the MIT License.
 
 #![cfg(unix)]
-// UNSAFETY: Calls to libc functions to interact with low level primitives.
-#![expect(unsafe_code)]
 
 pub mod affinity;
 pub mod credentials;

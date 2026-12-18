@@ -24,6 +24,7 @@ use windows_sys::Win32::Foundation::STATUS_PENDING;
 use windows_sys::Win32::Foundation::STATUS_SUCCESS;
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::IO::OVERLAPPED;
+use zerocopy::FromZeros;
 
 pub fn make_poll_handle_info(handle: RawHandle, events: PollEvents) -> afd::PollHandleInfo {
     let mut afd_events = afd::POLL_ABORT | afd::POLL_CONNECT_FAIL;
@@ -118,7 +119,7 @@ struct KernelBuffer<T>(UnsafeCell<T>);
 unsafe impl<T: Sync> Sync for KernelBuffer<T> {}
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, FromZeros)]
 struct PollInfoInput {
     header: afd::PollInfo,
     data: afd::PollHandleInfo,
@@ -137,7 +138,7 @@ impl AfdSocketReady {
             op: Arc::new(AfdSocketReadyOp {
                 overlapped: Overlapped::new(),
                 socket,
-                poll_info: KernelBuffer(UnsafeCell::new(Default::default())),
+                poll_info: KernelBuffer(UnsafeCell::new(FromZeros::new_zeroed())),
                 inner: Mutex::new(AfdSocketReadyInner {
                     interests: PollInterestSet::default(),
                     in_flight_events: PollEvents::EMPTY,

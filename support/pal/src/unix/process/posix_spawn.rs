@@ -21,9 +21,8 @@ impl FileActions {
     fn init(&mut self) -> io::Result<()> {
         assert!(self.0.is_none());
         let actions = self.0.insert(null_mut());
-        // SAFETY: calling the libc function as the documentation
-        // requires. No memory aliasing is possible, the data is
-        // initialized with a valid bit pattern.
+        // SAFETY: `actions` is valid for writes of a
+        // posix_spawn_file_actions_t, which this call initializes on success.
         let r = unsafe { libc::posix_spawn_file_actions_init(actions) };
         if r != 0 {
             self.0 = None;
@@ -84,17 +83,11 @@ impl Builder<'_> {
         let argv = super::c_slice_to_pointers(&self.argv);
         let envp = super::c_slice_to_pointers(envp);
 
-        // SAFETY: calling the libc function as the documentation
-        // requires. The Rust function takes `&self`, and memory
-        // aliasing is possible for the few fields of `self` that
-        // are exposed to the unsafe context. This is safe as no
-        // other part of the code is working on these fields
-        // concurrently with this unsafe block thereby all the
-        // compiler invariants and the code correctness will be
-        // upheld. The kernel does not modify the data buffers
-        // passed to that call.
-        //
-        // The data is initialized with valid bit patterns, too.
+        // SAFETY: `pid` is writable. `executable` is a NUL-terminated C
+        // string, and `argv` and `envp` are null-terminated arrays of pointers
+        // to NUL-terminated C strings; all of these outlive the call and are
+        // only read. `actions` is initialized, and a null attribute pointer
+        // selects the defaults.
         let r = unsafe {
             libc::posix_spawn(
                 &mut pid,
