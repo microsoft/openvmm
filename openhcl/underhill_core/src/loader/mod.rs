@@ -1029,6 +1029,7 @@ mod tests {
                 with_generic_isa_dma: false,
                 with_psp: false,
                 with_guest_watchdog: false,
+                with_generation_id: false,
                 acpi_power_button_gsi: None,
                 with_i440bx_host_pci_bridge: false,
                 dt_com_ports: [false; 4],
