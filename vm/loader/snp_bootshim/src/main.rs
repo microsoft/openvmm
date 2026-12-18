@@ -31,7 +31,7 @@
 // UNSAFETY: The bootshim issues PVALIDATE, installs exception handlers,
 // implements UEFI services for the EFI stub, and transfers control to the
 // measured kernel.
-#![cfg_attr(minimal_rt, expect(unsafe_code))]
+#![cfg_attr(any(minimal_rt, test), expect(unsafe_code))]
 // Keep shared code visible to rust-analyzer in normal host builds even though
 // only tests and the minimal-runtime entry point call it.
 #![cfg_attr(not(any(minimal_rt, test)), allow(dead_code))]
@@ -79,6 +79,8 @@ enum ParamsError {
     UnorderedRanges,
     #[error("memory range overlaps the parameter page")]
     ParamsRangeOverlap,
+    #[error("invalid platform page")]
+    InvalidPlatform,
 }
 
 /// Validates the measured generator-to-bootshim handoff before using it.
@@ -117,6 +119,17 @@ fn validate_params(
     }
     if params.reserved != [0; 2] {
         return Err(ParamsError::Reserved);
+    }
+    // The shim reads the platform page through a reference, so it must be a
+    // non-null, aligned page inside RAM.
+    if params.platform_gpa == 0
+        || !params.platform_gpa.is_multiple_of(PAGE_SIZE)
+        || params
+            .platform_gpa
+            .checked_add(PAGE_SIZE)
+            .is_none_or(|end| end > params.ram_end)
+    {
+        return Err(ParamsError::InvalidPlatform);
     }
 
     let mut previous_end = 0;
@@ -205,6 +218,10 @@ fn validate_platform(
             .ok_or(PlatformError::InvalidRegion(name))
     };
     let p = platform;
+    // The shim reads the device tree through a slice, which must not be null.
+    if p.dt_gpa == 0 {
+        return Err(PlatformError::InvalidRegion("device tree"));
+    }
     region("device tree", p.dt_gpa, p.dt_size)?;
     region("ACPI output", p.acpi_output_gpa, p.acpi_output_size)?;
     region("RSDP", p.rsdp_gpa, PAGE_SIZE)?;
@@ -589,26 +606,34 @@ fn accept(range: MemoryRange) -> bool {
 
 #[cfg(minimal_rt)]
 extern "C" fn start(params_gpa: u64) -> ! {
-    if !params_gpa.is_multiple_of(PAGE_SIZE) {
+    if params_gpa == 0 || !params_gpa.is_multiple_of(PAGE_SIZE) {
         terminate(Failure::Params);
     }
 
     // SAFETY: The VMSA points RSI at a measured, accepted, identity-mapped
-    // parameter page whose layout is validated below before any range is used.
+    // parameter page, which nothing writes. The check above makes the pointer
+    // non-null and page aligned, which satisfies `SnpBootShimParams`'s
+    // alignment. The type is `FromBytes`, so any contents are valid, and
+    // `validate_params` checks them before any range is used.
     let params = unsafe { &*(params_gpa as *const SnpBootShimParams) };
     let ranges = match validate_params(params, params_gpa) {
         Ok(ranges) => ranges,
         Err(_) => terminate(Failure::Params),
     };
     // SAFETY: The measured parameter page gives the address of this measured,
-    // imported platform page.
+    // imported (so accepted) platform page, which nothing writes.
+    // `validate_params` checked that the address is a non-null page in RAM, so
+    // it is aligned. The type is `FromBytes`, so any contents are valid.
     let platform = unsafe { &*(params.platform_gpa as *const SnpBootShimPlatformParams) };
     if validate_platform(platform, params.ram_end, ranges).is_err() {
         terminate(Failure::Platform);
     }
     // SAFETY: The measured platform page gives the location and size of this
-    // imported, private device-tree area. Read it before accepting RAM, so
-    // that an unsupported device tree stops the shim early.
+    // imported, private device-tree area, which nothing writes.
+    // `validate_platform` checked that it is non-null and lies in RAM, below
+    // the measured RAM end, so the range does not wrap and its size fits in
+    // `isize`. Read it before accepting RAM, so that an unsupported device
+    // tree stops the shim early.
     let dt = unsafe {
         core::slice::from_raw_parts(platform.dt_gpa as *const u8, platform.dt_size as usize)
     };
@@ -872,6 +897,21 @@ mod tests {
     }
 
     #[test]
+    fn rejects_null_unaligned_and_out_of_ram_platform_page() {
+        for platform_gpa in [0, 0x3001, 0x20_0000, !(PAGE_SIZE - 1)] {
+            let params = SnpBootShimParams {
+                platform_gpa,
+                ..valid_params()
+            };
+            assert_eq!(
+                validate_params(&params, 0x1000),
+                Err(ParamsError::InvalidPlatform),
+                "{platform_gpa:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_too_many_ranges() {
         let mut params = valid_params();
         params.range_count = (SNP_BOOT_SHIM_MAX_RANGES + 1) as u32;
@@ -990,6 +1030,13 @@ mod tests {
                     ..valid_platform()
                 },
                 PlatformError::InvalidRegion("SMBIOS"),
+            ),
+            (
+                SnpBootShimPlatformParams {
+                    dt_gpa: 0,
+                    ..valid_platform()
+                },
+                PlatformError::InvalidRegion("device tree"),
             ),
             (
                 SnpBootShimPlatformParams {

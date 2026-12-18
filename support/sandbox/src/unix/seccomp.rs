@@ -921,10 +921,9 @@ mod tests {
             0
         }
 
+        // clone's stack grows down from the end of this 16-byte-aligned buffer.
         let mut stack = vec![0u128; 4096];
-        // SAFETY: The aligned buffer stays alive until each child is reaped.
-        // clone's stack grows down from the end of the allocation.
-        let stack_top = unsafe { stack.as_mut_ptr().add(stack.len()).cast() };
+        let stack_top = stack.as_mut_ptr_range().end.cast();
         for flags in [
             libc::SIGCHLD,
             libc::CLONE_VM | libc::SIGCHLD,
@@ -932,7 +931,9 @@ mod tests {
             libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
         ] {
             // SAFETY: The callback needs no Rust runtime or TLS and returns
-            // directly to libc's child exit path, using its own valid stack.
+            // directly to libc's child exit path. Its stack is `stack`, which
+            // is not otherwise accessed and stays alive until any child that
+            // was unexpectedly created has been reaped below.
             let result = unsafe { libc::clone(child, stack_top, flags, std::ptr::null_mut()) };
             let error = io::Error::last_os_error().raw_os_error();
             if result > 0 {

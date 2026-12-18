@@ -114,8 +114,13 @@ impl HashAlgorithm {
     /// Returns the hash algorithm named by a CryptoAPI RSA signature
     /// algorithm OID string (`szOID_RSA_*RSA`), or `None` if `oid` is null or
     /// names an unsupported algorithm.
+    ///
+    /// # Safety
+    ///
+    /// A non-null `oid` must be valid for reads through its terminating NUL
+    /// for the duration of the call.
     #[cfg(all(native, windows))]
-    pub(crate) fn from_rsa_signature_oid(oid: windows::core::PSTR) -> Option<Self> {
+    pub(crate) unsafe fn from_rsa_signature_oid(oid: windows::core::PSTR) -> Option<Self> {
         use windows::Win32::Security::Cryptography::szOID_RSA_SHA1RSA;
         use windows::Win32::Security::Cryptography::szOID_RSA_SHA256RSA;
         use windows::Win32::Security::Cryptography::szOID_RSA_SHA384RSA;
@@ -124,8 +129,8 @@ impl HashAlgorithm {
         if oid.is_null() {
             return None;
         }
-        // SAFETY: ASN.1-decoded OID strings from crypt32 are null-terminated,
-        // as are the szOID_* constants.
+        // SAFETY: oid is a readable NUL-terminated string per the caller's
+        // contract, and the szOID_* constants are static NUL-terminated strings.
         unsafe {
             let oid = oid.as_bytes();
             if oid == szOID_RSA_SHA256RSA.as_bytes() {
@@ -161,8 +166,13 @@ impl HashAlgorithm {
     }
 
     /// Returns the hash algorithm named by a CryptoAPI ECDSA signature OID.
+    ///
+    /// # Safety
+    ///
+    /// A non-null `oid` must be valid for reads through its terminating NUL
+    /// for the duration of the call.
     #[cfg(all(native, windows))]
-    pub(crate) fn from_ecdsa_signature_oid(oid: windows::core::PSTR) -> Option<Self> {
+    pub(crate) unsafe fn from_ecdsa_signature_oid(oid: windows::core::PSTR) -> Option<Self> {
         use windows::Win32::Security::Cryptography::szOID_ECDSA_SHA1;
         use windows::Win32::Security::Cryptography::szOID_ECDSA_SHA256;
         use windows::Win32::Security::Cryptography::szOID_ECDSA_SHA384;
@@ -171,8 +181,8 @@ impl HashAlgorithm {
         if oid.is_null() {
             return None;
         }
-        // SAFETY: ASN.1-decoded OID strings from crypt32 and szOID_* constants
-        // are null-terminated.
+        // SAFETY: oid is a readable NUL-terminated string per the caller's
+        // contract, and the szOID_* constants are static NUL-terminated strings.
         unsafe {
             let oid = oid.as_bytes();
             if oid == szOID_ECDSA_SHA256.as_bytes() {

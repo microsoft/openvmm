@@ -32,6 +32,7 @@ inspect.workspace = true
 inspect_proto.workspace = true
 initrd_cpio.workspace = true
 
+acpi_spec.workspace = true
 get_resources.workspace = true
 openvmm_defs.workspace = true
 openvmm_helpers.workspace = true

@@ -1637,7 +1637,9 @@ impl Inspect for ContiguousBufferManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::{Result, anyhow, ensure};
+    use anyhow::Result;
+    use anyhow::anyhow;
+    use anyhow::ensure;
     use user_driver_emulated_mock::DeviceTestMemory;
 
     #[test]

@@ -13,9 +13,9 @@
 //! `--transport tcp|vsock` selects the connection transport, and Windows builds
 //! additionally accept `--service`.
 
-// UNSAFETY: init.rs requires unsafe for libc calls (fork, mount, reboot, waitpid)
-// on Linux; shutdown.rs requires unsafe for the Windows shutdown API.
 #![cfg_attr(not(any(windows, target_os = "linux")), forbid(unsafe_code))]
+// UNSAFETY: Calling libc for process initialization and Win32 shutdown APIs.
+#![cfg_attr(any(windows, target_os = "linux"), expect(unsafe_code))]
 
 #[cfg(any(target_os = "linux", windows))]
 mod agent;
@@ -87,7 +87,10 @@ fn main() -> anyhow::Result<()> {
     // before starting the agent.
     #[cfg(target_os = "linux")]
     if init::is_pid1() {
-        init::init_as_pid1()?;
+        // SAFETY: No threads have been spawned yet.
+        unsafe {
+            init::init_as_pid1()?;
+        }
     }
 
     let args = parse_args()?;

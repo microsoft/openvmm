@@ -1033,7 +1033,8 @@ mod tests {
     use super::*;
     use crate::AsyncFileExt;
     use crate::log_task::LogRequest;
-    use crate::tests::support::{FailingInterceptor, InMemoryFile};
+    use crate::tests::support::FailingInterceptor;
+    use crate::tests::support::InMemoryFile;
     use pal_async::async_test;
     use std::sync::Arc;
 

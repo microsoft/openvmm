@@ -2,10 +2,6 @@
 // Licensed under the MIT License.
 
 #![cfg(windows)]
-// UNSAFETY: Calling Win32 APIs to set TCP initial RTO, to configure UDP GSO
-// via setsockopt, and to check host IPv6 addresses.
-#![expect(unsafe_code)]
-
 use socket2::Socket;
 use std::mem::size_of;
 use std::net::Ipv6Addr;
@@ -14,6 +10,7 @@ use std::net::UdpSocket;
 use std::os::windows::io::AsRawSocket;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::NetworkManagement::IpHelper::MIB_UNICASTIPADDRESS_ROW;
 use windows_sys::Win32::NetworkManagement::IpHelper::MIB_UNICASTIPADDRESS_TABLE;
 use windows_sys::Win32::Networking::WinSock;
 use windows_sys::Win32::Networking::WinSock::AF_INET6;
@@ -28,7 +25,11 @@ pub fn disable_connection_retries(sock: &Socket) -> Result<(), i32> {
     };
 
     let mut bytes_returned = 0;
-    // SAFETY: Calling function according to documentation.
+    // SAFETY: `sock` is open for the duration of the call. The input buffer is
+    // `rto_params` with its exact size, there is no output buffer, and with no
+    // overlapped structure or completion routine the call completes
+    // synchronously, writing only `bytes_returned`. WSAGetLastError has no
+    // preconditions.
     unsafe {
         let result = WinSock::WSAIoctl(
             sock.as_raw_socket() as WinSock::SOCKET,
@@ -73,11 +74,16 @@ pub fn host_has_ipv6_address() -> Result<bool, std::io::Error> {
         return Err(std::io::Error::from_raw_os_error(result));
     }
     let has_ipv6 = if !table.is_null() {
-        // SAFETY: On success, GetUnicastIpAddressTable returns a valid table
-        // pointer. We read NumEntries and build a slice over Table[0..NumEntries],
-        // which are all within the allocated buffer.
+        // SAFETY: On success, `table` points to a table header followed by
+        // `NumEntries` initialized rows in the same allocation, which stays
+        // alive until FreeMibTable below. The row pointer is derived with
+        // `&raw const` rather than through a reference to the declared
+        // one-element array, so it covers every row.
         let entries = unsafe {
-            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+            std::slice::from_raw_parts(
+                (&raw const (*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
+                (*table).NumEntries as usize,
+            )
         };
 
         let found = entries.iter().any(|row| {
@@ -116,10 +122,8 @@ pub fn set_udp_gso_size(socket: &UdpSocket, size: u16) -> std::io::Result<()> {
         )
     };
     if ret == WinSock::SOCKET_ERROR {
-        return Err(std::io::Error::from_raw_os_error(
-            // SAFETY: WSAGetLastError is safe to call after a socket error.
-            unsafe { WinSock::WSAGetLastError() } as i32,
-        ));
+        // WSAGetLastError is an alias for GetLastError, which this reads.
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }

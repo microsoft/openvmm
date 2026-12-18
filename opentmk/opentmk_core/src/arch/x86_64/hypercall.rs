@@ -3,9 +3,6 @@
 
 //! Hypercall interface for x86_64 architecture.
 
-// UNSAFETY: This module contains unsafe code to perform low-level operations such as managing the hypercall page access
-#![expect(unsafe_code)]
-
 use hvdef::HV_PAGE_SIZE;
 use minimal_rt::arch::hypercall::HYPERCALL_PAGE;
 use minimal_rt::arch::msr::read_msr;

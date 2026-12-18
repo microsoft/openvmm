@@ -99,7 +99,9 @@ fn update_packages(
     distro: &FlowPlatformLinuxDistro,
 ) -> anyhow::Result<()> {
     match distro {
-        FlowPlatformLinuxDistro::Ubuntu => flowey::shell_cmd!(rt, "sudo apt-get update").run()?,
+        FlowPlatformLinuxDistro::Ubuntu => {
+            flowey::shell_cmd!(rt, "sudo apt-get -o DPkg::Lock::Timeout=60 update").run()?
+        }
         FlowPlatformLinuxDistro::Fedora => flowey::shell_cmd!(rt, "sudo dnf update").run()?,
         FlowPlatformLinuxDistro::OpenSuse => {
             flowey::shell_cmd!(rt, "sudo zypper --non-interactive refresh").run()?

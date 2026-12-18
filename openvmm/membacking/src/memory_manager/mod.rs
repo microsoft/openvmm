@@ -593,7 +593,7 @@ impl GuestMemoryBuilder {
                     .any(|r| r.prefetch || r.existing_mappable.is_some())
             {
                 return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
-                    "VM-wide RAM reclaim requires Linux RAM without prefetch, aliases, permanent pins or existing backing"
+                    "RAM reclaim is VM-wide and requires Linux RAM on every node, without prefetch, aliases, permanent pins or existing backing"
                 )));
             }
             let ranges = backing_requests
@@ -1220,6 +1220,23 @@ mod tests {
             err,
             MemoryBuildError::HugepagesWithExistingBacking
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn reclaim_rejects_prefetch_on_boot_backing() {
+        const BLOCK: u64 = 2 << 20;
+        let boot = MemoryRange::new(0..BLOCK);
+        let window = MemoryRange::new(BLOCK..2 * BLOCK);
+        let error = GuestMemoryBuilder::new()
+            .add_backing(RamBackingRequest::new(vec![boot]).prefetch(true))
+            .add_backing(RamBackingRequest::new(vec![window]))
+            .ram_reclaim(BLOCK, vec![window])
+            .build(window.end())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MemoryBuildError::DynamicRam(ref cause)
+            if cause.to_string().contains("RAM reclaim is VM-wide")));
     }
 
     /// Guest RAM mapped copy-on-write from a file reads the file's contents,
