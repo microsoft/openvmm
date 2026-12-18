@@ -980,7 +980,7 @@ mod tests {
         let mut command = Command::new("sh");
         command
             .current_dir(tmp.path())
-            .args(["-c", "sleep 0.3; touch descendant-finished & exit 7"]);
+            .args(["-c", "(sleep 0.3; touch descendant-finished) & exit 7"]);
         DefaultPool::run_with(async |driver| {
             execute_with_codes(
                 &driver,
