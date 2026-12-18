@@ -4,11 +4,11 @@
 use crate::SetAttributes;
 use crate::SetTime;
 use std::ffi;
-use std::mem;
 use std::os::unix::prelude::*;
 use std::path::Path;
 use std::path::PathBuf;
 use std::ptr;
+use zerocopy::FromZeros;
 
 const SYS_FCHMODAT2: libc::c_long = cfg_select! {
     // libc does not yet expose the generic Linux syscall number on AArch64.
@@ -22,21 +22,34 @@ pub struct DirectoryEnumerator {
     dir: ptr::NonNull<libc::DIR>,
 }
 
+// SAFETY: The DIR stream is exclusively owned by this object and is not tied
+// to the thread that opened it.
 unsafe impl Send for DirectoryEnumerator {}
+// SAFETY: The only operation available through a shared reference is `dirfd`,
+// which just reads the stream's immutable descriptor; everything else that
+// uses the stream requires `&mut self`.
 unsafe impl Sync for DirectoryEnumerator {}
 
 impl DirectoryEnumerator {
     // Create a new enumerator by taking ownership of a file descriptor.
     pub fn new(fd: impl Into<OwnedFd>) -> lx::Result<Self> {
-        // SAFETY: By requiring an OwnedFd we take ownership of the fd and give it away to fdopendir, as per its
-        // documented requirements.
-        let dir = check_lx_ptr(unsafe { libc::fdopendir(fd.into().into_raw_fd()) })?;
+        let fd = fd.into();
+        // SAFETY: fd is a valid, owned descriptor. fdopendir takes ownership only on success; on failure the
+        // OwnedFd is dropped here and closes it, so a non-directory fd (ENOTDIR) does not leak.
+        let dir = check_lx_ptr(unsafe { libc::fdopendir(fd.as_raw_fd()) })?;
+        // fdopendir succeeded and now owns the descriptor; closedir in Drop will close it.
+        let _ = fd.into_raw_fd();
         Ok(Self { dir })
     }
 
     // Seek to a specific offset.
     pub fn seek(&mut self, offset: lx::off_t) {
         // BUGBUG: offset can not be an arbitrary number, it must be a value returned from previous filesystem calls.
+        // SAFETY: `self.dir` is an open DIR stream owned by `self`. glibc and
+        // musl implement seekdir as an lseek on the directory descriptor that
+        // discards buffered entries, so an offset that was not returned by
+        // telldir yields wrong entries or a later readdir error, but does not
+        // access invalid memory.
         unsafe {
             if offset == 0 {
                 libc::rewinddir(self.dir.as_mut());
@@ -127,28 +140,30 @@ pub fn check_lx_ptr<T>(result: *mut T) -> lx::Result<ptr::NonNull<T>> {
     ptr::NonNull::new(result).ok_or_else(lx::Error::last_os_error)
 }
 
-/// Change the value of errno.
-/// # Safety
-///
-/// Errno is thread-local, the caller must be sure they are not attempting to observe their set value on a different thread.
-pub unsafe fn set_errno(error: i32) {
-    // SAFETY: Calling C API as documented, with no special requirements.
+/// Change the value of errno for the current thread.
+fn set_errno(error: i32) {
+    // SAFETY: __errno_location returns a valid pointer to the calling thread's
+    // errno.
     unsafe {
         *libc::__errno_location() = error;
     }
 }
 
 pub fn stat_fs(file: &std::fs::File) -> lx::Result<lx::StatFs> {
-    // SAFETY: Calling C API as documented, with no special requirements.
-    let stat_fs = unsafe {
-        let mut stat_fs = mem::zeroed();
-        check_lx_errno(libc::fstatfs(file.as_raw_fd(), &mut stat_fs))?;
-        stat_fs
-    };
+    // lx::StatFs has the same layout as libc's version.
+    const _: () = assert!(size_of::<lx::StatFs>() == size_of::<libc::statfs>());
 
-    // SAFETY: lx::StatFs is identical to libc's version, and padding bytes are not exposed, so just transmute it.
-    // N.B. This call won't compile if the two aren't the same size.
-    Ok(unsafe { mem::transmute::<libc::statfs, lx::StatFs>(stat_fs) })
+    let mut stat_fs = lx::StatFs::new_zeroed();
+    // SAFETY: The descriptor is owned by `file`, and `stat_fs` is a valid,
+    // writable buffer with the layout of libc::statfs, whose fields are all
+    // integers, so any contents are valid.
+    unsafe {
+        check_lx_errno(libc::fstatfs(
+            file.as_raw_fd(),
+            ptr::from_mut(&mut stat_fs).cast(),
+        ))?
+    };
+    Ok(stat_fs)
 }
 
 #[repr(C)]
@@ -254,9 +269,9 @@ fn get_proc_fd_path(fd: &std::fs::File) -> PathBuf {
 
 pub fn stat_at(fd: &std::fs::File, path: &Path) -> lx::Result<lx::StatEx> {
     let path = path_to_cstr(path)?;
+    let mut stat = lx::StatEx::new_zeroed();
     // SAFETY: The output buffer has the Linux statx layout and remains valid throughout the call.
     unsafe {
-        let mut stat: lx::StatEx = mem::zeroed();
         check_lx_errno(libc::syscall(
             libc::SYS_statx,
             fd.as_raw_fd(),
@@ -265,8 +280,8 @@ pub fn stat_at(fd: &std::fs::File, path: &Path) -> lx::Result<lx::StatEx> {
             0x000007ff | 0x00000800, // STATX_BASIC_STATS | STATX_BTIME.
             &mut stat,
         ))?;
-        Ok(stat)
     }
+    Ok(stat)
 }
 
 fn chmod_at(fd: &std::fs::File, path: &Path, mode: lx::mode_t) -> lx::Result<()> {
@@ -305,66 +320,61 @@ fn chmod_at_fallback(fd: &std::fs::File, path: &Path, mode: lx::mode_t) -> lx::R
 /// Linux will remove the set-user-ID and set-group-ID bits as appropriate, so unlike the Windows
 /// version this doesn't need to be done explicitly.
 pub fn set_attr(fd: &std::fs::File, path: Option<&Path>, attr: &SetAttributes) -> lx::Result<()> {
-    unsafe {
-        // Ctime is updated by most of the operations below, so don't explicitly
-        // update it if not needed.
-        let mut need_ctime_update = !attr.ctime.is_omit();
+    // Ctime is updated by most of the operations below, so don't explicitly
+    // update it if not needed.
+    let mut need_ctime_update = !attr.ctime.is_omit();
 
-        if let Some(size) = attr.size {
-            if let Some(path) = path {
-                // We must open the file since truncate always follows symlinks.
-                let file = openat(fd, path, libc::O_WRONLY | libc::O_NOFOLLOW, None)?;
-                check_lx_errno(libc::ftruncate(file.as_raw_fd(), size))?;
-            } else {
-                check_lx_errno(libc::ftruncate(fd.as_raw_fd(), size))?;
-            }
-
-            need_ctime_update = false;
-        }
-
-        let cpath = if let Some(path) = path {
-            path_to_cstr(path)?
+    if let Some(size) = attr.size {
+        if let Some(path) = path {
+            // We must open the file since truncate always follows symlinks.
+            let file = openat(fd, path, libc::O_WRONLY | libc::O_NOFOLLOW, None)?;
+            truncate(&file, size)?;
         } else {
-            ffi::CString::default()
-        };
-
-        if let Some(mode) = attr.mode {
-            if let Some(path) = path {
-                chmod_at(fd, path, mode)?;
-            } else {
-                check_lx_errno(libc::fchmod(fd.as_raw_fd(), mode))?;
-            }
-
-            need_ctime_update = false;
+            truncate(fd, size)?;
         }
 
-        if attr.uid.is_some() || attr.gid.is_some() {
-            let uid = attr.uid.unwrap_or(lx::UID_INVALID);
-            let gid = attr.gid.unwrap_or(lx::GID_INVALID);
-            if path.is_none() {
-                check_lx_errno(libc::fchown(fd.as_raw_fd(), uid, gid))?;
-            } else {
-                check_lx_errno(libc::fchownat(
-                    fd.as_raw_fd(),
-                    cpath.as_ptr(),
-                    uid,
-                    gid,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                ))?;
-            }
+        need_ctime_update = false;
+    }
 
-            need_ctime_update = false;
+    let cpath = if let Some(path) = path {
+        path_to_cstr(path)?
+    } else {
+        ffi::CString::default()
+    };
+
+    if let Some(mode) = attr.mode {
+        if let Some(path) = path {
+            chmod_at(fd, path, mode)?;
+        } else {
+            fd.set_permissions(std::fs::Permissions::from_mode(mode))
+                .map_err(io_to_lx)?;
         }
 
-        if !attr.atime.is_omit() || !attr.mtime.is_omit() {
-            let times = [
-                set_time_to_timespec(&attr.atime),
-                set_time_to_timespec(&attr.mtime),
-            ];
+        need_ctime_update = false;
+    }
 
-            if path.is_none() {
+    if attr.uid.is_some() || attr.gid.is_some() {
+        chown_at(fd, path.map(|_| cpath.as_c_str()), attr.uid, attr.gid)?;
+        need_ctime_update = false;
+    }
+
+    if !attr.atime.is_omit() || !attr.mtime.is_omit() {
+        let times = [
+            set_time_to_timespec(&attr.atime),
+            set_time_to_timespec(&attr.mtime),
+        ];
+
+        if path.is_none() {
+            // SAFETY: The descriptor is owned by `fd`, and `times` is an array
+            // of two timespecs, as required.
+            unsafe {
                 check_lx_errno(libc::futimens(fd.as_raw_fd(), times.as_ptr()))?;
-            } else {
+            }
+        } else {
+            // SAFETY: The descriptor is owned by `fd`, the pathname is
+            // NUL-terminated, and `times` is an array of two timespecs; all
+            // outlive the call.
+            unsafe {
                 check_lx_errno(libc::utimensat(
                     fd.as_raw_fd(),
                     cpath.as_ptr(),
@@ -372,33 +382,60 @@ pub fn set_attr(fd: &std::fs::File, path: Option<&Path>, attr: &SetAttributes) -
                     libc::AT_SYMLINK_NOFOLLOW,
                 ))?;
             }
-
-            need_ctime_update = false;
         }
 
-        // If a ctime update was requested and didn't already happen, perform a no-op operation that
-        // has a ctime update as a side-effect.
-        // N.B. There is no way to explicitly set ctime, so any SetTime::Some also sets the value to
-        //      the current time.
-        if need_ctime_update {
-            if path.is_none() {
-                check_lx_errno(libc::fchown(
-                    fd.as_raw_fd(),
-                    lx::UID_INVALID,
-                    lx::GID_INVALID,
-                ))?;
-            } else {
-                check_lx_errno(libc::fchownat(
-                    fd.as_raw_fd(),
-                    cpath.as_ptr(),
-                    lx::UID_INVALID,
-                    lx::GID_INVALID,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                ))?;
-            }
-        }
+        need_ctime_update = false;
+    }
 
-        Ok(())
+    // If a ctime update was requested and didn't already happen, perform a no-op operation that
+    // has a ctime update as a side-effect.
+    // N.B. There is no way to explicitly set ctime, so any SetTime::Some also sets the value to
+    //      the current time.
+    if need_ctime_update {
+        chown_at(fd, path.map(|_| cpath.as_c_str()), None, None)?;
+    }
+
+    Ok(())
+}
+
+/// Truncates or extends `file` to `size` bytes.
+fn truncate(file: &std::fs::File, size: lx::off_t) -> lx::Result<()> {
+    // A negative size fails the conversion, as ftruncate would with EINVAL.
+    let size = u64::try_from(size).map_err(|_| lx::Error::EINVAL)?;
+    file.set_len(size).map_err(io_to_lx)
+}
+
+/// Changes the owner of `fd`, or of `path` relative to `fd` without following a final symlink.
+/// `None` leaves the corresponding ID unchanged.
+fn chown_at(
+    fd: &std::fs::File,
+    path: Option<&ffi::CStr>,
+    uid: Option<lx::uid_t>,
+    gid: Option<lx::gid_t>,
+) -> lx::Result<()> {
+    if let Some(path) = path {
+        // SAFETY: The descriptor is owned by `fd`, and the pathname is
+        // NUL-terminated and outlives the call.
+        unsafe {
+            check_lx_errno(libc::fchownat(
+                fd.as_raw_fd(),
+                path.as_ptr(),
+                uid.unwrap_or(lx::UID_INVALID),
+                gid.unwrap_or(lx::GID_INVALID),
+                libc::AT_SYMLINK_NOFOLLOW,
+            ))?;
+        }
+    } else {
+        std::os::unix::fs::fchown(fd, uid, gid).map_err(io_to_lx)?;
+    }
+    Ok(())
+}
+
+/// Converts an error from a std I/O call, preserving the OS error code.
+pub fn io_to_lx(error: std::io::Error) -> lx::Error {
+    match error.raw_os_error() {
+        Some(errno) => lx::Error::from_lx(errno),
+        None => error.into(),
     }
 }
 
@@ -446,6 +483,85 @@ mod tests {
         assert_eq!(
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o640
+        );
+    }
+
+    #[test]
+    fn directory_enumerator_seek_and_fd() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(root.path().join(name), b"").unwrap();
+        }
+        let directory = std::fs::File::open(root.path()).unwrap();
+        let mut enumerator = DirectoryEnumerator::new(directory.try_clone().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::File::from(enumerator.as_fd().try_clone_to_owned().unwrap())
+                .metadata()
+                .unwrap()
+                .ino(),
+            directory.metadata().unwrap().ino()
+        );
+
+        let entries = enumerator.by_ref().collect::<lx::Result<Vec<_>>>().unwrap();
+        let mut names = entries
+            .iter()
+            .map(|e| e.name.as_bytes().to_vec())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, [&b"."[..], b"..", b"a", b"b", b"c"]);
+        assert!(enumerator.next().is_none());
+
+        // Seeking to an entry's offset resumes after that entry.
+        enumerator.seek(entries[1].offset);
+        let rest = enumerator.by_ref().collect::<lx::Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            rest.iter().map(|e| &e.name).collect::<Vec<_>>(),
+            entries[2..].iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
+
+        // Offset zero rewinds.
+        enumerator.seek(0);
+        assert_eq!(enumerator.count(), entries.len());
+    }
+
+    #[test]
+    fn directory_enumerator_tolerates_arbitrary_offsets() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"").unwrap();
+        let directory = std::fs::File::open(root.path()).unwrap();
+        let mut enumerator = DirectoryEnumerator::new(directory).unwrap();
+        // Offsets come from the guest, so bogus values must not cause memory errors.
+        for offset in [1, 12345, i64::MAX, -1, i64::MIN] {
+            enumerator.seek(offset);
+            for entry in enumerator.by_ref().take(10) {
+                let _ = entry;
+            }
+        }
+        enumerator.seek(0);
+        assert_eq!(enumerator.count(), 3);
+    }
+
+    fn open_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd").unwrap().count()
+    }
+
+    #[test]
+    fn directory_enumerator_on_non_directory_does_not_leak_fd() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"data").unwrap();
+        let before = open_fds();
+        for _ in 0..200 {
+            let fd = std::fs::File::open(&file).unwrap();
+            assert_eq!(
+                DirectoryEnumerator::new(fd).err().unwrap(),
+                lx::Error::ENOTDIR
+            );
+        }
+        let after = open_fds();
+        assert!(
+            after < before + 100,
+            "200 failed enumerations: {before} -> {after} descriptors open"
         );
     }
 }

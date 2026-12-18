@@ -64,9 +64,11 @@ pub(super) struct RaiseError(MemoryRange, #[source] std::io::Error);
 /// primary-mapper RAM on Windows; stored inline in the VA mapper's per-mapping
 /// properties and driven by the guest ([`resolve`](Self::resolve)) and host
 /// ([`on_host_write`](Self::on_host_write)) fault paths.
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
+#[inspect(transparent)]
 pub(super) struct SoftLp {
     /// Per-2 MB-window "raised" bitmap, the lock-free fast path for the raise.
+    #[inspect(skip)]
     raised: FirstFault,
     /// Serializes raising a window to read-write within this mapping. Each
     /// mapping is a single VAD, so `protect` already takes that VAD's exclusive
@@ -75,10 +77,12 @@ pub(super) struct SoftLp {
     /// same (still-read-only) window sleep here until the winner's `protect`
     /// lands rather than re-faulting in a tight loop. Only the raise takes it;
     /// the already-raised fast path is lock-free.
+    #[inspect(skip)]
     raise_lock: Mutex<()>,
     /// Whether the mapping is committed/mapped read-only at build time (so the
     /// first write faults and raises the window). False for prefetched ranges,
     /// which are populated read-write eagerly.
+    #[inspect(skip)]
     deferred_protect: bool,
     stats: SoftLpStats,
 }
@@ -240,12 +244,6 @@ impl SoftLp {
             }
         }
         Ok(true)
-    }
-}
-
-impl Inspect for SoftLp {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        self.stats.inspect(req);
     }
 }
 

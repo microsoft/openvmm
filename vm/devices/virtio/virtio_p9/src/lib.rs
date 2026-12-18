@@ -49,7 +49,7 @@ impl VirtioPlan9Device {
         // The tag uses the same format as 9p protocol strings (2 byte length followed by string).
         let length = tag.len() + size_of::<u16>();
 
-        // Round the length up to a multiple of 4 to make the read function simpler.
+        // Preserve the advertised, dword-aligned configuration length.
         let length = (length + 3) & !3;
         let mut tag_buffer = vec![0u8; length];
 
@@ -84,20 +84,9 @@ impl VirtioDevice for VirtioPlan9Device {
         }
     }
 
-    async fn read_registers_u32(&mut self, offset: u16) -> u32 {
-        assert!(self.tag.len().is_multiple_of(4));
-        assert!(offset.is_multiple_of(4));
-
-        let offset = offset as usize;
-        if offset < self.tag.len() {
-            u32::from_le_bytes(
-                self.tag[offset..offset + 4]
-                    .try_into()
-                    .expect("Incorrect length"),
-            )
-        } else {
-            0
-        }
+    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
+        virtio::read_config_bytes(&self.tag, offset, dst);
+        virtio::ConfigRevision::FIXED
     }
 
     async fn write_registers_u32(&mut self, offset: u16, val: u32) {

@@ -14,7 +14,8 @@ use inspect::InspectMut;
 
 // TODO: Enforce N <= 3 on the type when stable
 /// An array indexable by [`Vtl`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Inspect)]
+#[inspect(transparent(iter_by_index), bound = "T: Inspect")]
 pub struct VtlArray<T, const N: usize> {
     data: [T; N],
 }
@@ -101,15 +102,6 @@ where
     }
 }
 
-impl<T, const N: usize> Inspect for VtlArray<T, N>
-where
-    T: Inspect,
-{
-    fn inspect(&self, req: inspect::Request<'_>) {
-        inspect::iter_by_index(&self.data).inspect(req)
-    }
-}
-
 impl<T, const N: usize> InspectMut for VtlArray<T, N>
 where
     T: InspectMut,
@@ -151,7 +143,8 @@ impl<T, const N: usize> DerefMut for VtlArray<T, N> {
 }
 
 /// A set of [`Vtl`]s.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Inspect)]
+#[inspect(transparent(with = "|bits| inspect::iter_by_index(bits.iter().map(|v| *v))"))]
 pub struct VtlSet {
     bits: BitArray<u16>,
 }
@@ -206,12 +199,6 @@ impl VtlSet {
     pub fn with_vtl(mut self, vtl: Vtl) -> Self {
         self.set(vtl);
         self
-    }
-}
-
-impl Inspect for VtlSet {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        inspect::iter_by_index(self.bits.iter().map(|v| *v)).inspect(req)
     }
 }
 

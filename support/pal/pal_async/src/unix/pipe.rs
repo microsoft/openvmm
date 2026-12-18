@@ -11,7 +11,7 @@ use crate::interest::PollEvents;
 use crate::socket::PollReady;
 use futures::AsyncRead;
 use futures::AsyncWrite;
-use pal::unix::pipe::set_nonblocking;
+use pal::unix::SyscallResult;
 use parking_lot::Mutex;
 use std::fs::File;
 use std::io;
@@ -30,8 +30,10 @@ pub struct PolledPipe {
 }
 
 impl PolledPipe {
-    /// Creates a polled pipe from a file.
-    pub fn new(driver: &(impl ?Sized + Driver), file: File) -> io::Result<Self> {
+    /// Creates a polled pipe from a pipe-like file, such as a [`File`] or an
+    /// end of a [`std::io::pipe`].
+    pub fn new(driver: &(impl ?Sized + Driver), file: impl Into<OwnedFd>) -> io::Result<Self> {
+        let file = File::from(file.into());
         let fd_ready = driver.new_dyn_fd_ready(file.as_raw_fd())?;
         set_nonblocking(&file, true)?;
         Ok(Self { fd_ready, file })
@@ -39,14 +41,8 @@ impl PolledPipe {
 
     /// Creates a connected pair of polled pipes, returning (read pipe, write pipe).
     pub fn pair(driver: &(impl ?Sized + Driver)) -> io::Result<(Self, Self)> {
-        let (a, b) = Self::file_pair()?;
-        Ok((Self::new(driver, a)?, Self::new(driver, b)?))
-    }
-
-    /// Creates a connected pair of pipes (read pipe, write pipe) suitable for
-    /// passing to [`Self::new`].
-    pub fn file_pair() -> io::Result<(File, File)> {
-        pal::unix::pipe::pair()
+        let (read, write) = io::pipe()?;
+        Ok((Self::new(driver, read)?, Self::new(driver, write)?))
     }
 
     /// Returns the inner pipe file.
@@ -100,6 +96,23 @@ impl PolledPipe {
             }
         }
     }
+}
+
+/// Sets a file's nonblocking state.
+fn set_nonblocking(file: &File, nonblock: bool) -> Result<(), pal::unix::Errno> {
+    // SAFETY: the fd is owned, and changing the nonblocking state should not
+    // result in any memory safety issues since it just changes the conditions
+    // under which an IO will fail.
+    unsafe {
+        let mut flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL).syscall_result()?;
+        if nonblock {
+            flags |= libc::O_NONBLOCK;
+        } else {
+            flags &= !libc::O_NONBLOCK;
+        }
+        libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags).syscall_result()?;
+    }
+    Ok(())
 }
 
 impl PollReady for PolledPipe {

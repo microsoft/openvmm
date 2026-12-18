@@ -237,7 +237,8 @@ mod tests {
     use super::*;
     use crate::AsyncFileExt;
     use crate::bat::Bat;
-    use crate::create::{self, CreateParams};
+    use crate::create::CreateParams;
+    use crate::create::{self};
     use crate::format;
     use crate::format::BatEntry;
     use crate::io::ReadRange;

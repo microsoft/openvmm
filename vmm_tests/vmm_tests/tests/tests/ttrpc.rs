@@ -5,12 +5,14 @@
 
 // Tests for the resource-passing protocols, which share the TTRPC socket. The
 // UNIX fd-passing test resolves a tap `fd_name`, which is Linux-only; the
-// Windows handle-passing tests resolve a virtio-fs user token and a virtual
-// disk.
+// Windows handle-passing tests resolve a virtio-fs user token, a virtual disk
+// and a physical disk.
 #[cfg(target_os = "linux")]
 mod fd_passing;
 #[cfg(windows)]
 mod handle_passing;
+#[cfg(target_os = "linux")]
+mod snp;
 
 use anyhow::Context;
 use futures::AsyncBufReadExt;
@@ -74,7 +76,7 @@ async fn test_ttrpc_shutdown(
     let pidfile_path = tempdir.path().join("openvmm.pid");
     let (mut child, client, _stderr_task) = launch_openvmm(
         &driver,
-        &params,
+        params.log_source,
         &openvmm,
         &tempdir.path().join("ttrpc.sock"),
         &pidfile_path,
@@ -118,6 +120,7 @@ exec /bin/busybox poweroff -f
             vmservice::ShutdownVmRequest {
                 mechanism: Mechanism::HypervIc as i32,
                 force: false,
+                operation: 0,
             },
         ),
         (
@@ -125,6 +128,7 @@ exec /bin/busybox poweroff -f
             vmservice::ShutdownVmRequest {
                 mechanism: Mechanism::HypervIc as i32,
                 force: true,
+                operation: 0,
             },
         ),
     ] {
@@ -316,7 +320,7 @@ async fn test_ttrpc_shutdown_windows_guest(
     let pidfile_path = tempdir.path().join("openvmm.pid");
     let (mut child, client, _stderr_task) = launch_openvmm(
         &driver,
-        &params,
+        params.log_source,
         &openvmm,
         &tempdir.path().join("ttrpc.sock"),
         &pidfile_path,
@@ -415,6 +419,7 @@ async fn test_ttrpc_shutdown_windows_guest(
             vmservice::ShutdownVmRequest {
                 mechanism: vmservice::shutdown_vm_request::Mechanism::HypervIc as i32,
                 force: false,
+                operation: 0,
             },
         )
         .await
@@ -481,7 +486,7 @@ async fn test_ttrpc_no_vmbus(
     let tempdir = tempfile::tempdir()?;
     let (mut child, client, _stderr_task) = launch_openvmm(
         &driver,
-        &params,
+        params.log_source,
         &openvmm,
         &tempdir.path().join("ttrpc.sock"),
         &tempdir.path().join("openvmm.pid"),
@@ -615,6 +620,185 @@ async fn test_ttrpc_no_vmbus(
     Ok(())
 }
 
+petri::test!(test_ttrpc_acpi_pcie_removal, |resolver| {
+    Some([
+        resolver.require(artifacts::OPENVMM_NATIVE).erase(),
+        resolver
+            .require(artifacts::loadable::LINUX_DIRECT_TEST_KERNEL_NATIVE)
+            .erase(),
+        resolver
+            .require(artifacts::loadable::LINUX_DIRECT_TEST_INITRD_NATIVE)
+            .erase(),
+    ])
+});
+
+async fn test_ttrpc_acpi_pcie_removal(
+    params: petri::PetriTestParams<'_>,
+    driver: DefaultDriver,
+    [openvmm, kernel, initrd]: [ResolvedArtifact; 3],
+) -> anyhow::Result<()> {
+    use vmservice::get_pcie_removal_status_response::Outcome;
+
+    let tempdir = tempfile::tempdir()?;
+    let socket_path = tempdir.path().join("ttrpc.sock");
+    let (mut child, mut client, _stderr_task) = launch_openvmm(
+        &driver,
+        params.log_source,
+        &openvmm,
+        &socket_path,
+        &tempdir.path().join("openvmm.pid"),
+    )
+    .await?;
+    client
+        .call()
+        .start(
+            vmservice::Vm::CreateVm,
+            vmservice::CreateVmRequest {
+                config: Some(vmservice::VmConfig {
+                    pcie: Some(vmservice::PcieTopologyConfig {
+                        root_complexes: vec![vmservice::PcieRootComplex {
+                            name: "rc0".into(),
+                            end_bus: 255,
+                            low_mmio: 64 << 20,
+                            high_mmio: 1 << 30,
+                            root_ports: vec![vmservice::PciePort {
+                                name: "rp0".into(),
+                                hotplug_mode: vmservice::PcieHotplugMode::Acpi as i32,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    memory_config: Some(vmservice::MemoryConfig {
+                        memory_mb: 256,
+                        ..Default::default()
+                    }),
+                    boot_config: Some(vmservice::vm_config::BootConfig::DirectBoot(
+                        vmservice::DirectBoot {
+                            kernel_path: kernel.get().to_string_lossy().into(),
+                            initrd_path: initrd.get().to_string_lossy().into(),
+                            kernel_cmdline: "acpiphp.disable=1 panic=-1".into(),
+                        },
+                    )),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .call()
+        .start(vmservice::Vm::ResumeVm, ())
+        .await
+        .unwrap();
+
+    let disk = tempfile::NamedTempFile::new_in(tempdir.path())?;
+    disk.as_file().set_len(1 << 20)?;
+    let add = || vmservice::AddPcieDeviceRequest {
+        port_name: "rp0".into(),
+        device: Some(virtio_device(vmservice::virtio_device::Kind::Blk(
+            vmservice::VirtioBlk {
+                backend: Some(file_disk(disk.path())),
+                ..Default::default()
+            },
+        ))),
+    };
+    let remove = |mode: vmservice::PcieRemovalMode| vmservice::RemovePcieDeviceRequest {
+        port_name: "rp0".into(),
+        mode: mode as i32,
+        request_id: Guid::new_random().to_string(),
+    };
+    let wait = async |client: &mesh_rpc::Client, id: &str| {
+        CancelContext::new()
+            .with_timeout(Duration::from_secs(10))
+            .until_cancelled(async {
+                loop {
+                    let response = client
+                        .call()
+                        .start(
+                            vmservice::Vm::GetPcieRemovalStatus,
+                            vmservice::GetPcieRemovalStatusRequest {
+                                request_id: id.into(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    if response.outcome != Outcome::Pending as i32 {
+                        break response;
+                    }
+                    pal_async::timer::PolledTimer::new(&driver)
+                        .sleep(Duration::from_millis(10))
+                        .await;
+                }
+            })
+            .await
+            .context("waiting for PCIe removal status")
+    };
+    for orderly in [false, true] {
+        client
+            .call()
+            .start(vmservice::Vm::AddPcieDevice, add())
+            .await
+            .unwrap();
+        let eject = if orderly {
+            let eject = remove(vmservice::PcieRemovalMode::Orderly);
+            client
+                .call()
+                .start(vmservice::Vm::RemovePcieDevice, eject.clone())
+                .await
+                .unwrap();
+            drop(client);
+            client = mesh_rpc::Client::new(
+                &driver,
+                mesh_rpc::client::UnixDialier::new(driver.clone(), socket_path.clone()),
+            );
+            client
+                .call()
+                .start(vmservice::Vm::RemovePcieDevice, eject.clone())
+                .await
+                .unwrap();
+            let status = client
+                .call()
+                .start(
+                    vmservice::Vm::GetPcieRemovalStatus,
+                    vmservice::GetPcieRemovalStatusRequest {
+                        request_id: eject.request_id.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(status.outcome, Outcome::Pending as i32);
+            Some(eject)
+        } else {
+            None
+        };
+        let surprise = remove(vmservice::PcieRemovalMode::Surprise);
+        client
+            .call()
+            .start(vmservice::Vm::RemovePcieDevice, surprise.clone())
+            .await
+            .unwrap();
+        let response = wait(&client, &surprise.request_id).await?;
+        assert_eq!(
+            response.outcome,
+            Outcome::Removed as i32,
+            "{}",
+            response.error
+        );
+        if let Some(eject) = eject {
+            let response = wait(&client, &eject.request_id).await?;
+            assert_eq!(response.outcome, Outcome::Failed as i32);
+            assert!(response.error.contains("superseded by surprise removal"));
+        }
+    }
+
+    let _ = client.call().start(vmservice::Vm::Quit, ()).await;
+    assert!(child.wait().await?.success());
+    Ok(())
+}
+
 async fn test_ttrpc_interface(
     params: petri::PetriTestParams<'_>,
     driver: DefaultDriver,
@@ -630,8 +814,14 @@ async fn test_ttrpc_interface(
     let pipette_initrd_file = pipette_initrd(tempdir.path(), &initrd_path, &pipette_path)?;
     let console = linux_console();
 
-    let (mut child, client, stderr_task) =
-        launch_openvmm(&driver, &params, &openvmm, &socket_path, &pidfile_path).await?;
+    let (mut child, client, stderr_task) = launch_openvmm(
+        &driver,
+        params.log_source,
+        &openvmm,
+        &socket_path,
+        &pidfile_path,
+    )
+    .await?;
 
     let query_props = || {
         client.call().start(
@@ -800,6 +990,7 @@ async fn test_ttrpc_interface(
                     vmservice::PciePort {
                         name: "sw0-dp0".to_string(),
                         hotplug: false,
+                        hotplug_mode: 0,
                         attached: Some(attachment_device(virtio_device(
                             vmservice::virtio_device::Kind::Blk(vmservice::VirtioBlk {
                                 backend: Some(file_disk(&blk_disk_path)),
@@ -814,6 +1005,7 @@ async fn test_ttrpc_interface(
                     vmservice::PciePort {
                         name: "sw0-dp1".to_string(),
                         hotplug: false,
+                        hotplug_mode: 0,
                         attached: None,
                         devfn: None,
                         acs_capabilities_supported: None,
@@ -1077,6 +1269,7 @@ async fn test_ttrpc_interface(
                         root_path: virtiofs_root.to_string_lossy().into(),
                         mount_options: if i == 0 { "ro" } else { "" }.to_string(),
                         windows_options: None,
+                        num_queues: None,
                     }]
                 },
                 // A SCSI controller keeps a request channel
@@ -1228,6 +1421,7 @@ async fn test_ttrpc_interface(
                     vmservice::Vm::RemovePcieDevice,
                     vmservice::RemovePcieDeviceRequest {
                         port_name: "rphp".to_string(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1253,6 +1447,7 @@ async fn test_ttrpc_interface(
                     vmservice::Vm::RemovePcieDevice,
                     vmservice::RemovePcieDeviceRequest {
                         port_name: "rphp".to_string(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1298,6 +1493,7 @@ async fn test_ttrpc_interface(
                     vmservice::Vm::RemovePcieDevice,
                     vmservice::RemovePcieDeviceRequest {
                         port_name: "rphp".to_string(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1315,6 +1511,7 @@ async fn test_ttrpc_interface(
                                 root_path: hotplug_virtiofs_root.to_string_lossy().into(),
                                 mount_options: "ro".to_string(),
                                 windows_options: None,
+                                num_queues: None,
                             },
                         ))),
                     },
@@ -1328,6 +1525,7 @@ async fn test_ttrpc_interface(
                     vmservice::Vm::RemovePcieDevice,
                     vmservice::RemovePcieDeviceRequest {
                         port_name: "rphp".to_string(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1573,7 +1771,9 @@ async fn test_ttrpc_interface(
                     vmservice::VmState::Running as i32,
                     "after ResumeVm, expected RUNNING"
                 );
-                shell.run("echo PRE-$((40+2))", "PRE-42").await?;
+                shell
+                    .run("COW_MARKER=original; echo PRE-$((40+2))", "PRE-42")
+                    .await?;
 
                 // An existing destination is rejected before the VM is paused.
                 std::fs::create_dir_all(&snapshot_path).unwrap();
@@ -1678,6 +1878,29 @@ async fn test_ttrpc_interface(
 
                 waiter.await.unwrap_err();
 
+                for kind in [vmservice::RestoreKind::Unspecified as i32, 99] {
+                    let err = client
+                        .call()
+                        .start(
+                            vmservice::Vm::RestoreVm,
+                            vmservice::RestoreVmRequest {
+                                source_dir: snapshot_path.to_string_lossy().into_owned(),
+                                config: restore_config.clone(),
+                                expected_snapshot_id: None,
+                                resume: false,
+                                kind,
+                            },
+                        )
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        err.code,
+                        mesh_rpc::service::Code::InvalidArgument as i32,
+                        "RestoreVm with restore kind {kind}: {}",
+                        err.message
+                    );
+                }
+
                 let err = client
                     .call()
                     .start(
@@ -1687,6 +1910,7 @@ async fn test_ttrpc_interface(
                             config: restore_config.clone(),
                             expected_snapshot_id: Some("not-a-guid".to_string()),
                             resume: false,
+                            kind: vmservice::RestoreKind::SameVm as i32,
                         },
                     )
                     .await
@@ -1708,6 +1932,7 @@ async fn test_ttrpc_interface(
                             config: restore_config.clone(),
                             expected_snapshot_id: Some(wrong_snapshot_id),
                             resume: false,
+                            kind: vmservice::RestoreKind::SameVm as i32,
                         },
                     )
                     .await
@@ -1718,6 +1943,127 @@ async fn test_ttrpc_interface(
                     "RestoreVm with the wrong snapshot ID: {}",
                     err.message
                 );
+
+                let cow_config = || {
+                    let mut config = restore_config.clone().unwrap();
+                    let memory = config.memory_config.take().unwrap();
+                    config.numa_config = Some(vmservice::NumaConfig {
+                        nodes: vec![vmservice::NumaNode {
+                            memory: Some(vmservice::NodeMemoryConfig {
+                                memory_mb: memory.memory_mb,
+                                source: Some(vmservice::MemorySource {
+                                    kind: Some(vmservice::memory_source::Kind::Snapshot(
+                                        vmservice::SnapshotMemorySource {
+                                            population:
+                                                vmservice::SnapshotMemoryPopulation::CopyOnWrite
+                                                    as i32,
+                                        },
+                                    )),
+                                }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                    config
+                };
+                let mut conflicting_config = cow_config();
+                conflicting_config.memory_config =
+                    restore_config.as_ref().unwrap().memory_config.clone();
+                let err = client
+                    .call()
+                    .start(
+                        vmservice::Vm::RestoreVm,
+                        vmservice::RestoreVmRequest {
+                            source_dir: snapshot_path.to_string_lossy().into_owned(),
+                            config: Some(conflicting_config),
+                            expected_snapshot_id: Some(snapshot_id.clone()),
+                            resume: false,
+                            kind: vmservice::RestoreKind::Clone as i32,
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.code,
+                    mesh_rpc::service::Code::InvalidArgument as i32,
+                    "CoW RestoreVm with both memory_config and numa_config: {}",
+                    err.message
+                );
+
+                // Both clones must start from the saved shell state, not the
+                // preceding clone's writes. The in-place restore below must
+                // still start from the original snapshot too.
+                for clone in 0..2 {
+                    let restored = client
+                        .call()
+                        .start(
+                            vmservice::Vm::RestoreVm,
+                            vmservice::RestoreVmRequest {
+                                source_dir: snapshot_path.to_string_lossy().into_owned(),
+                                config: Some(cow_config()),
+                                expected_snapshot_id: Some(snapshot_id.clone()),
+                                resume: false,
+                                kind: vmservice::RestoreKind::Clone as i32,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(restored.snapshot_id, snapshot_id);
+                    assert_eq!(
+                        query_props().await.unwrap().state,
+                        vmservice::VmState::Paused as i32
+                    );
+                    let cow_save_path = tempdir.path().join(format!("cow-save-{clone}"));
+                    let err = client
+                        .call()
+                        .start(
+                            vmservice::Vm::SaveVm,
+                            vmservice::SaveVmRequest {
+                                destination_dir: cow_save_path.to_string_lossy().into_owned(),
+                            },
+                        )
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        err.code,
+                        mesh_rpc::service::Code::FailedPrecondition as i32,
+                        "SaveVm after CoW restore: {}",
+                        err.message
+                    );
+                    assert!(!cow_save_path.exists());
+                    if petri_artifacts_common::tags::MachineArch::host()
+                        == petri_artifacts_common::tags::MachineArch::X86_64
+                    {
+                        let mut shell = SerialShell::new(
+                            &driver,
+                            PolledSocket::new(&driver, UnixStream::connect(&com1_path)?)?,
+                            params.log_source.log_file(&format!("linux-cow-{clone}"))?,
+                        );
+                        client
+                            .call()
+                            .start(vmservice::Vm::ResumeVm, ())
+                            .await
+                            .unwrap();
+                        shell
+                            .run(
+                                "test \"$COW_MARKER\" = original && COW_MARKER=clone && echo COW-$COW_MARKER-$((40+7))",
+                                "COW-clone-47",
+                            )
+                            .await?;
+                        assert!(
+                            !shell.output.contains("Linux version"),
+                            "the CoW clone rebooted"
+                        );
+                    }
+                    client
+                        .call()
+                        .start(vmservice::Vm::TeardownVm, ())
+                        .await
+                        .unwrap();
+                }
+
                 let restore_result = client
                     .call()
                     .start(
@@ -1729,6 +2075,7 @@ async fn test_ttrpc_interface(
                             // doesn't matter.
                             expected_snapshot_id: Some(snapshot_id.to_uppercase()),
                             resume: false,
+                            kind: vmservice::RestoreKind::Clone as i32,
                         },
                     )
                     .await
@@ -1769,7 +2116,12 @@ async fn test_ttrpc_interface(
                         vmservice::VmState::Running as i32,
                         "after resuming the restored VM, expected RUNNING"
                     );
-                    shell.run("echo POST-$((40+3))", "POST-43").await?;
+                    shell
+                        .run(
+                            "test \"$COW_MARKER\" = original && echo POST-$((40+3))",
+                            "POST-43",
+                        )
+                        .await?;
                     assert!(
                         !shell.output.contains("Linux version"),
                         "the restored guest rebooted"
@@ -1811,6 +2163,7 @@ async fn test_ttrpc_interface(
                                 config: restore_config,
                                 expected_snapshot_id: Some(second_snapshot_id.clone()),
                                 resume: true,
+                                kind: vmservice::RestoreKind::SameVm as i32,
                             },
                         )
                         .await
@@ -1971,8 +2324,14 @@ async fn test_ttrpc_uefi_boot(
     let com1_path = tempdir.path().join("com1.sock");
     let vmgs_path = tempdir.path().join("guest.vmgs");
 
-    let (mut child, client, _stderr_task) =
-        launch_openvmm(&driver, &params, &openvmm, &socket_path, &pidfile_path).await?;
+    let (mut child, client, _stderr_task) = launch_openvmm(
+        &driver,
+        params.log_source,
+        &openvmm,
+        &socket_path,
+        &pidfile_path,
+    )
+    .await?;
 
     client
             .call()
@@ -2002,7 +2361,7 @@ async fn test_ttrpc_uefi_boot(
                             backend: Some(vmservice::DiskBackend {
                                 kind: Some(vmservice::disk_backend::Kind::File(
                                     vmservice::FileDisk {
-                                        path: vmgs_path.to_string_lossy().into(),
+                                        source: Some(vmservice::file_disk::Source::Path(vmgs_path.to_string_lossy().into())),
                                         create_size_bytes: Some(vmgs_format::VMGS_DEFAULT_CAPACITY),
                                         ..Default::default()
                                     },
@@ -2293,6 +2652,7 @@ fn pcie_root_port(
     vmservice::PciePort {
         name: name.to_string(),
         hotplug,
+        hotplug_mode: 0,
         attached,
         devfn: None,
         acs_capabilities_supported: None,
@@ -2363,6 +2723,7 @@ fn virtio_fs_vpci_request(
                 root_path: root_path.to_string_lossy().into_owned(),
                 mount_options: if read_only { "ro" } else { "" }.to_string(),
                 windows_options: None,
+                num_queues: None,
             },
         ))),
     }
@@ -2603,8 +2964,39 @@ async fn accept_pipette(
         .context("timed out connecting to pipette")?
 }
 
+/// Builds a direct-boot `CreateVm` request with the devices in `config`.
+#[cfg_attr(target_os = "macos", expect(dead_code))]
+fn create_vm_request(
+    kernel_path: &ResolvedArtifact,
+    initrd_path: &Path,
+    kernel_cmdline: String,
+    config: vmservice::VmConfig,
+) -> vmservice::CreateVmRequest {
+    vmservice::CreateVmRequest {
+        config: Some(vmservice::VmConfig {
+            memory_config: Some(vmservice::MemoryConfig {
+                memory_mb: 256,
+                ..Default::default()
+            }),
+            processor_config: Some(vmservice::ProcessorConfig {
+                processor_count: 1,
+                ..Default::default()
+            }),
+            boot_config: Some(vmservice::vm_config::BootConfig::DirectBoot(
+                vmservice::DirectBoot {
+                    kernel_path: kernel_path.get().to_string_lossy().into_owned(),
+                    initrd_path: initrd_path.to_string_lossy().into_owned(),
+                    kernel_cmdline,
+                },
+            )),
+            ..config
+        }),
+        log_id: String::new(),
+    }
+}
+
 /// Waits up to 20 seconds for the guest block device `/dev/{name}`.
-#[cfg(windows)]
+#[cfg_attr(target_os = "macos", expect(dead_code))]
 async fn wait_for_block_device(
     agent: &pipette_client::PipetteClient,
     name: &str,
@@ -2629,15 +3021,15 @@ async fn wait_for_block_device(
 /// task (which must be kept alive for the child's lifetime).
 async fn launch_openvmm(
     driver: &DefaultDriver,
-    params: &petri::PetriTestParams<'_>,
+    log_source: &petri::PetriLogSource,
     openvmm: &ResolvedArtifact,
     socket_path: &Path,
     pidfile_path: &Path,
 ) -> anyhow::Result<(TestChild, mesh_rpc::Client, Task<anyhow::Result<()>>)> {
     tracing::info!(socket_path = %socket_path.display(), "launching OpenVMM with ttrpc");
 
-    let (stderr_read, stderr_write) = pal::pipe_pair()?;
-    let (stdout_read, stdout_write) = pal::pipe_pair()?;
+    let (stderr_read, stderr_write) = std::io::pipe()?;
+    let (stdout_read, stdout_write) = std::io::pipe()?;
     let child = std::process::Command::new(openvmm)
         .arg("--rpc")
         .arg(format!("path={},transport=ttrpc", socket_path.display()))
@@ -2657,7 +3049,7 @@ async fn launch_openvmm(
     let stderr_task = driver.spawn(
         "stderr",
         petri::log_task(
-            params.log_source.log_file("stderr")?,
+            log_source.log_file("stderr")?,
             PolledPipe::new(driver, stderr_read)?,
             "openvmm stderr",
         ),
@@ -2751,7 +3143,9 @@ async fn read_resource_passing_response(
 fn file_disk(path: &Path) -> vmservice::DiskBackend {
     vmservice::DiskBackend {
         kind: Some(vmservice::disk_backend::Kind::File(vmservice::FileDisk {
-            path: path.to_string_lossy().into(),
+            source: Some(vmservice::file_disk::Source::Path(
+                path.to_string_lossy().into(),
+            )),
             direct: false,
             ..Default::default()
         })),
@@ -2807,11 +3201,15 @@ async fn validate_smbios(agent: &pipette_client::PipetteClient) -> anyhow::Resul
 
 /// Builds a virtio-pmem device backed by the host file at `path`.
 fn file_pmem(path: &Path) -> vmservice::virtio_device::Kind {
+    pmem(vmservice::pmem_backend::Kind::File(vmservice::PmemFile {
+        path: path.to_string_lossy().into(),
+    }))
+}
+
+fn pmem(backend: vmservice::pmem_backend::Kind) -> vmservice::virtio_device::Kind {
     vmservice::virtio_device::Kind::Pmem(vmservice::VirtioPmem {
         backend: Some(vmservice::PmemBackend {
-            kind: Some(vmservice::pmem_backend::Kind::File(vmservice::PmemFile {
-                path: path.to_string_lossy().into(),
-            })),
+            kind: Some(backend),
         }),
         read_only: false,
     })

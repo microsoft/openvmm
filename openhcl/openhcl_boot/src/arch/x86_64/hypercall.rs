@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use core::ptr::addr_of;
 use hvdef::HV_PAGE_SIZE;
 use hvdef::hypercall::HvGuestOsMicrosoft;
 use minimal_rt::arch::hypercall::HYPERCALL_PAGE;
@@ -9,7 +8,8 @@ use minimal_rt::arch::msr::read_msr;
 use minimal_rt::arch::msr::write_msr;
 
 fn report_os_id(guest_os_id: HvGuestOsMicrosoft) {
-    // SAFETY: Using the contract established in the Hyper-V TLFS.
+    // SAFETY: The guest OS ID MSR only identifies the guest to the hypervisor;
+    // writing it does not affect memory or processor state Rust relies on.
     unsafe {
         write_msr(hvdef::HV_X64_MSR_GUEST_OS_ID, guest_os_id.into());
     };
@@ -17,12 +17,12 @@ fn report_os_id(guest_os_id: HvGuestOsMicrosoft) {
 
 /// Writes an MSR to tell the hypervisor where the hypercall page is
 fn write_hypercall_msr(enable: bool) {
-    // SAFETY: Using the contract established in the Hyper-V TLFS.
+    // SAFETY: Reading the hypercall MSR has no side effects.
     let hypercall_contents = hvdef::hypercall::MsrHypercallContents::from(unsafe {
         read_msr(hvdef::HV_X64_MSR_HYPERCALL)
     });
 
-    let hypercall_page_num = addr_of!(HYPERCALL_PAGE) as u64 / HV_PAGE_SIZE;
+    let hypercall_page_num = (&raw const HYPERCALL_PAGE) as u64 / HV_PAGE_SIZE;
 
     assert!(
         !enable || !hypercall_contents.enable(),
@@ -35,7 +35,11 @@ fn write_hypercall_msr(enable: bool) {
         0
     });
 
-    // SAFETY: Using the contract established in the Hyper-V TLFS.
+    // SAFETY: Enabling the hypercall page makes the hypervisor overlay
+    // `HYPERCALL_PAGE` (identity mapped, so its GPN is its VA page number) with
+    // hypercall code. Rust code never reads or writes that page; it is only
+    // called by `invoke_hypercall` after it is enabled. Disabling it removes
+    // the overlay.
     unsafe { write_msr(hvdef::HV_X64_MSR_HYPERCALL, new_hv_contents.into()) };
 }
 

@@ -227,7 +227,7 @@ impl StripedDisk {
                 (cur_sector_count / sector_count_per_chunk) * sector_count_per_chunk;
         }
 
-        if total_sector_count % (devices.len() as u64 * sector_count_per_chunk) != 0 {
+        if !total_sector_count.is_multiple_of(devices.len() as u64 * sector_count_per_chunk) {
             return Err(NewDeviceError::InvalidStripingDiskSize(
                 total_sector_count,
                 devices.len() as u64 * sector_count_per_chunk,

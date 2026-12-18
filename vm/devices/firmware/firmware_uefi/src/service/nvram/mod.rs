@@ -22,6 +22,7 @@ use firmware_uefi_custom_vars::BaseTemplate;
 use firmware_uefi_custom_vars::BaseTemplateVars;
 use firmware_uefi_custom_vars::FinalVars;
 use firmware_uefi_custom_vars::Signature;
+use firmware_uefi_custom_vars::UefiVars;
 use firmware_uefi_custom_vars::UefiVarsDeltaJson;
 use firmware_uefi_resources::platform::VsmConfig;
 use guestmem::GuestMemory;
@@ -135,7 +136,7 @@ pub enum NvramSetupError {
     ),
     #[error("could not inject UEFI var '{0}': {1:?}")]
     InjectUefiVar(String, EfiStatus, #[source] Option<NvramError>),
-    #[error("UEFI variable name is not valid UCS-2")]
+    #[error("UEFI variable name contains a NUL")]
     UefiVarNotUcs2,
 }
 
@@ -235,7 +236,16 @@ impl NvramServices {
             .transpose()
             .map_err(NvramSetupError::LoadCustomUefiJson)?;
         let final_vars = FinalVars::resolve(base_template_vars.cloned(), custom_template_delta)
-            .map_err(NvramSetupError::ApplyCustomTemplate)?;
+            .map_err(NvramSetupError::ApplyCustomTemplate)?
+            .into_uefi_vars();
+
+        for (name, _) in &final_vars.non_signature_vars {
+            // Match EDK II's opaque 16-bit names: UTF-16 surrogate pairs are
+            // intentionally allowed, but embedded NULs silently truncate names.
+            if name.contains('\0') {
+                return Err(NvramSetupError::UefiVarNotUcs2);
+            }
+        }
 
         tracing::info!("No NVRAM variables (first boot). Loading in initial NVRAM values.");
 
@@ -429,7 +439,7 @@ impl NvramServices {
         Ok(())
     }
 
-    async fn inject_final_vars(&mut self, final_vars: FinalVars) -> Result<(), NvramSetupError> {
+    async fn inject_final_vars(&mut self, final_vars: UefiVars) -> Result<(), NvramSetupError> {
         use firmware_uefi_custom_vars::Sha256Digest;
         use firmware_uefi_custom_vars::Signature;
         use firmware_uefi_custom_vars::UefiVar;
@@ -439,10 +449,10 @@ impl NvramServices {
         use uefi_specs::hyperv::nvram::vars::MSFT_SECURE_BOOT_PRODUCTION_GUID;
         use uefi_specs::uefi::nvram::EFI_VARIABLE_AUTHENTICATION_2;
 
-        let firmware_uefi_custom_vars::UefiVars {
+        let UefiVars {
             signatures,
             non_signature_vars,
-        } = final_vars.into_uefi_vars();
+        } = final_vars;
 
         // Inject non-signature vars first, as some may require an auth bypass.
         for (name, UefiVar { guid, attr, value }) in non_signature_vars {
@@ -712,12 +722,12 @@ mod tests {
     use firmware_uefi_custom_vars::ApplyDeltaError;
     use pal_async::async_test;
     use ucs2::Ucs2LeSlice;
+    use ucs2::Ucs2LeVec;
     use uefi_nvram_specvars::signature_list::SignatureData;
     use uefi_nvram_specvars::signature_list::SignatureList;
     use uefi_nvram_storage::EFI_TIME;
     use uefi_nvram_storage::NvramStorage;
     use uefi_nvram_storage::in_memory::InMemoryNvram;
-    use wchar::wchz;
 
     const TEST_SIGNATURE_OWNER: Guid = guid::guid!("00000000-0000-0000-0000-000000000001");
 
@@ -760,6 +770,89 @@ mod tests {
         }
     }
 
+    fn vars_with_name(name: &str) -> UefiVars {
+        UefiVars {
+            signatures: None,
+            non_signature_vars: vec![(
+                name.to_owned(),
+                firmware_uefi_custom_vars::UefiVar {
+                    guid: TEST_SIGNATURE_OWNER,
+                    attr: EfiVariableAttributes::DEFAULT_ATTRIBUTES.into(),
+                    value: vec![1, 2, 3],
+                },
+            )],
+        }
+    }
+
+    #[async_test]
+    async fn injected_variable_names_reject_nuls() {
+        use hcl_compat_uefi_nvram_storage::HclCompatNvram;
+        use hcl_compat_uefi_nvram_storage::storage_backend::StorageBackend;
+        use hcl_compat_uefi_nvram_storage::storage_backend::StorageBackendError;
+        use std::sync::Arc;
+
+        #[derive(Clone, Default)]
+        struct TestStorage(Arc<parking_lot::Mutex<Option<Vec<u8>>>>);
+
+        #[async_trait::async_trait]
+        impl StorageBackend for TestStorage {
+            async fn persist(&mut self, data: Vec<u8>) -> Result<(), StorageBackendError> {
+                *self.0.lock() = Some(data);
+                Ok(())
+            }
+
+            async fn restore(&mut self) -> Result<Option<Vec<u8>>, StorageBackendError> {
+                Ok(self.0.lock().clone())
+            }
+        }
+
+        for name in ["\0TestVar", "Test\0Var", "TestVar\0", "Test\u{10000}\0Var"] {
+            let storage = TestStorage::default();
+            let mut nvram = nvram_services(HclCompatNvram::new(storage.clone(), None));
+            let mut vars = vars_with_name("ValidVar");
+            vars.non_signature_vars
+                .extend(vars_with_name(name).non_signature_vars);
+            let base_vars = vars.into();
+            assert!(
+                matches!(
+                    nvram.inject_initial_vars(Some(&base_vars), None).await,
+                    Err(NvramSetupError::UefiVarNotUcs2)
+                ),
+                "accepted invalid name {name:?}"
+            );
+            assert!(
+                storage.0.lock().is_none(),
+                "persisted invalid configuration {name:?}"
+            );
+            assert!(nvram.services.is_empty().await.unwrap());
+        }
+    }
+
+    #[async_test]
+    async fn injected_variable_names_preserve_valid_utf16() {
+        for name in [
+            "TestVar",
+            "Test\u{e9}\u{d7ff}\u{e000}\u{ffff}",
+            "Test\u{10000}",
+            "Test\u{1f600}Var",
+            "Test\u{10ffff}",
+        ] {
+            let mut nvram = nvram_services(InMemoryNvram::new());
+            let base_vars = vars_with_name(name).into();
+            nvram
+                .inject_initial_vars(Some(&base_vars), None)
+                .await
+                .unwrap();
+            let (attr, data) = nvram
+                .services
+                .get_variable(TEST_SIGNATURE_OWNER, name)
+                .await
+                .unwrap();
+            assert_eq!(attr, u32::from(EfiVariableAttributes::DEFAULT_ATTRIBUTES));
+            assert_eq!(data, [1, 2, 3]);
+        }
+    }
+
     #[async_test]
     async fn full_nvram_guest_writes_return_out_of_resources() {
         use hcl_compat_uefi_nvram_storage::HclCompatNvram;
@@ -792,7 +885,7 @@ mod tests {
             attributes: u32,
             data: &[u8],
         ) -> EfiStatus {
-            let name = wchz!(u16, "var").as_bytes();
+            let name: &[u8] = &Ucs2LeVec::from("var").into_inner();
             gm.write_at(0x2000, name).unwrap();
             gm.write_at(0x3000, data).unwrap();
             gm.write_plain(
@@ -830,7 +923,7 @@ mod tests {
             .with_non_volatile(true)
             .with_bootservice_access(true)
             .with_runtime_access(true);
-        let data = vec![0x5a; 32 * 1024 - 48 - wchz!(u16, "var").as_bytes().len()];
+        let data = vec![0x5a; 32 * 1024 - 48 - Ucs2LeVec::from("var").as_bytes().len()];
         nvram.services.prepare_for_boot();
 
         for &vendor in &vendors {
@@ -892,7 +985,7 @@ mod tests {
                 .await,
                 EfiStatus::INVALID_PARAMETER
             );
-            let name = Ucs2LeSlice::from_slice_with_nul(wchz!(u16, "var").as_bytes()).unwrap();
+            let name: &Ucs2LeSlice = &Ucs2LeVec::from("var");
             let (stored_attributes, stored_data) = nvram
                 .services
                 .get_variable_ucs2(vendors[0], name)
@@ -1083,7 +1176,7 @@ mod tests {
         );
 
         // A legal request still passes the gate and is stored.
-        let name = wchz!(u16, "TestVar");
+        let name = Ucs2LeVec::from("TestVar");
         let name_addr = 0x2000;
         let data_addr = 0x2200;
         let data = b"test";
@@ -1194,7 +1287,7 @@ mod tests {
     #[async_test]
     async fn invalid_templates_are_ignored_after_first_boot_without_secure_boot() {
         let mut storage = InMemoryNvram::new();
-        let name = Ucs2LeSlice::from_slice_with_nul(wchz!(u16, "existing").as_bytes()).unwrap();
+        let name: &Ucs2LeSlice = &Ucs2LeVec::from("existing");
         storage
             .set_variable(name, Guid::default(), 0, vec![1], EFI_TIME::default())
             .await
@@ -1215,7 +1308,7 @@ mod tests {
     #[async_test]
     async fn invalid_base_template_is_ignored_after_first_boot_with_secure_boot() {
         let mut storage = InMemoryNvram::new();
-        let name = Ucs2LeSlice::from_slice_with_nul(wchz!(u16, "existing").as_bytes()).unwrap();
+        let name: &Ucs2LeSlice = &Ucs2LeVec::from("existing");
         storage
             .set_variable(name, Guid::default(), 0, vec![1], EFI_TIME::default())
             .await

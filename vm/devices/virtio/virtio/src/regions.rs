@@ -119,7 +119,7 @@ pub fn try_build_gpn_list(
                 // Not GPA-contiguous. Both the previous end and this
                 // start must be page-aligned to avoid a gap or overlap
                 // within a page slot.
-                if pe % PAGE_SIZE != 0 || addr % PAGE_SIZE != 0 {
+                if !pe.is_multiple_of(PAGE_SIZE) || !addr.is_multiple_of(PAGE_SIZE) {
                     return None;
                 }
                 for gpn in first_gpn..=last_gpn {

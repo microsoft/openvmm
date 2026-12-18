@@ -61,7 +61,7 @@ impl PrpRange {
     #[cfg(test)]
     pub fn new(mut gpas: Vec<u64>, offset: usize, len: u64) -> Result<Self, &'static str> {
         for gpa in &mut gpas {
-            if *gpa % PAGE_SIZE64 != 0 {
+            if !gpa.is_multiple_of(PAGE_SIZE64) {
                 return Err("page address is not 4KB aligned");
             }
             *gpa /= PAGE_SIZE64;

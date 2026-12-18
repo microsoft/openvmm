@@ -28,6 +28,7 @@ use disk_backend::Disk;
 use futures::FutureExt;
 use futures::SinkExt;
 use futures::StreamExt;
+use futures::future::join_all;
 use futures_concurrency::future::Race;
 use guestmem::GuestMemory;
 use guid::Guid;
@@ -256,16 +257,31 @@ impl AdminState {
         state
     }
 
-    /// Stops all submission queues and drains them of any pending IO.
+    /// Stops all I/O workers, then drains their pending I/O concurrently.
     ///
     /// This future may be dropped and reissued.
     pub async fn drain(&mut self) {
         for cq in &mut self.io_cqs {
             cq.task.stop().await;
-            if let Some(state) = cq.task.state_mut() {
-                state.drain().await;
+        }
+        // I/O on one queue can hold a backend lock needed by another queue.
+        join_all(
+            self.io_cqs
+                .iter_mut()
+                .filter_map(|cq| cq.task.state_mut())
+                .map(IoState::drain),
+        )
+        .await;
+        for cq in &mut self.io_cqs {
+            if cq.task.has_state() {
                 cq.task.remove();
             }
+        }
+    }
+
+    pub async fn stop_namespace_notifiers(&mut self) {
+        for task in std::mem::take(&mut self.poll_namespace_change).into_values() {
+            task.cancel().await;
         }
     }
 
@@ -417,6 +433,9 @@ pub enum AddNamespaceError {
     /// subsystem (see the `NN` field of Identify Controller).
     #[error("namespace id {0} is out of range (must be 1..={MAX_NSID})")]
     OutOfRange(u32),
+    /// The namespace RPC did not complete.
+    #[error("NVMe controller is no longer available")]
+    ControllerStopped(#[source] mesh::rpc::RpcError),
 }
 
 /// Derive a 20-byte NVMe Serial Number from the controller's subsystem identifier.
@@ -1346,8 +1365,58 @@ impl InspectTask<AdminState> for AdminHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::derive_serial_number;
-    use guid::Guid;
+    use super::*;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use pal_async::timer::PolledTimer;
+    use std::time::Duration;
+    use vmcore::vm_task::SingleDriverBackend;
+
+    #[async_test]
+    async fn drain_polls_io_across_completion_queues(driver: DefaultDriver) {
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+        let mem = GuestMemory::allocate(0x6000);
+        let doorbells = Arc::new(RwLock::new(DoorbellMemory::new(6)));
+        let handler = AdminHandler::new(
+            driver_source.simple(),
+            AdminConfig {
+                driver_source,
+                mem: mem.clone(),
+                interrupts: vec![Interrupt::null()],
+                doorbells: doorbells.clone(),
+                subsystem_id: Guid::ZERO,
+                max_sqs: 2,
+                max_cqs: 2,
+                qe_sizes: Default::default(),
+            },
+        );
+        let mut admin = AdminState::new(&handler, 0, 2, 0x1000, 2);
+        let (release, blocked) = mesh::oneshot();
+        let (finished, completion) = mesh::oneshot();
+
+        let first = &mut admin.io_cqs[0];
+        let mut state = IoState::new(&mem, doorbells.clone(), 0x2000, 2, 1, None, BTreeMap::new());
+        let sq = state.create_sq(1, 0x3000, 2);
+        state.push_test_io(sq, async move {
+            blocked.await.unwrap();
+            finished.send(());
+        });
+        first.task.insert(&first.driver, "nvme-test-io", state);
+
+        let second = &mut admin.io_cqs[1];
+        let mut state = IoState::new(&mem, doorbells, 0x4000, 2, 2, None, BTreeMap::new());
+        let sq = state.create_sq(2, 0x5000, 2);
+        state.push_test_io(sq, async move { release.send(()) });
+        second.task.insert(&second.driver, "nvme-test-io", state);
+
+        let mut timer = PolledTimer::new(&driver);
+        futures::select! {
+            () = admin.drain().fuse() => {},
+            _ = timer.sleep(Duration::from_secs(2)).fuse() => panic!("draining NVMe I/O deadlocked"),
+        }
+        completion.await.unwrap();
+        assert!(admin.io_cqs.iter().all(|cq| !cq.task.has_state()));
+    }
 
     /// Pure-function test for the SN derivation. Pins the byte layout
     /// (lower-case ASCII hex of the first 10 bytes of SHA-256 of the

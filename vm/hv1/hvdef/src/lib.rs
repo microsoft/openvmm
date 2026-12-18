@@ -44,17 +44,23 @@ pub const VIRTUALIZATION_STACK_CPUID_VENDOR: u32 = 0x40000080;
 pub const VIRTUALIZATION_STACK_CPUID_INTERFACE: u32 = 0x40000081;
 pub const VIRTUALIZATION_STACK_CPUID_PROPERTIES: u32 = 0x40000082;
 
-/// The result of querying the VIRTUALIZATION_STACK_CPUID_PROPERTIES leaf.
-///
-/// The current partition is considered "portable": the virtualization stack may
-/// attempt to bring up the partition on another physical machine.
-pub const VS1_PARTITION_PROPERTIES_EAX_IS_PORTABLE: u32 = 0x000000001;
-/// The current partition has a synthetic debug device available to it.
-pub const VS1_PARTITION_PROPERTIES_EAX_DEBUG_DEVICE_PRESENT: u32 = 0x000000002;
-/// Extended I/O APIC RTEs are supported for the current partition.
-pub const VS1_PARTITION_PROPERTIES_EAX_EXTENDED_IOAPIC_RTE: u32 = 0x000000004;
-/// Confidential VMBus is available.
-pub const VS1_PARTITION_PROPERTIES_EAX_CONFIDENTIAL_VMBUS_AVAILABLE: u32 = 0x000000008;
+/// EAX of the VIRTUALIZATION_STACK_CPUID_PROPERTIES leaf.
+#[bitfield(u32)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct Vs1PartitionPropertiesEax {
+    /// The current partition is considered "portable": the virtualization
+    /// stack may attempt to bring up the partition on another physical
+    /// machine.
+    pub is_portable: bool,
+    /// The current partition has a synthetic debug device available to it.
+    pub debug_device_present: bool,
+    /// Extended I/O APIC RTEs are supported for the current partition.
+    pub extended_ioapic_rte: bool,
+    /// Confidential VMBus is available.
+    pub confidential_vmbus_available: bool,
+    #[bits(28)]
+    _reserved: u32,
+}
 
 /// SMCCC UID for the Microsoft Hypervisor.
 pub const VENDOR_HYP_UID_MS_HYPERVISOR: [u32; 4] = [0x4d32ba58, 0xcd244764, 0x8eef6c75, 0x16597024];
@@ -773,6 +779,7 @@ open_enum! {
 
         // VBS guest calls.
         HvCallVbsVmCallReport = 0xC001,
+        HvCallVbsVmCallAuthorizeDeviceIo = 0xC003,
     }
 }
 
@@ -1218,12 +1225,6 @@ open_enum! {
     }
 }
 
-impl Default for HvMessageType {
-    fn default() -> Self {
-        HvMessageType::HvMessageTypeNone
-    }
-}
-
 pub const HV_SYNIC_INTERCEPTION_SINT_INDEX: u8 = 0;
 
 pub const NUM_SINTS: usize = 16;
@@ -1260,10 +1261,7 @@ pub struct HvMessage {
 
 impl Default for HvMessage {
     fn default() -> Self {
-        Self {
-            header: FromZeros::new_zeroed(),
-            payload_buffer: [0; 240],
-        }
+        Self::new_zeroed()
     }
 }
 
@@ -2277,6 +2275,17 @@ pub mod hypercall {
     pub struct VbsVmCallReportOutput {
         pub report: [u8; VBS_VM_MAX_REPORT_SIZE],
     }
+
+    /// Input for [`HypercallCode::HvCallVbsVmCallAuthorizeDeviceIo`].
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
+    pub struct VbsVmCallAuthorizeDeviceIo {
+        pub logical_device_id: u64,
+        /// 1 to authorize the device's DMA, and 0 to unauthorize it.
+        pub authorize: u8,
+        pub reserved: [u8; 7],
+    }
+    const_assert!(size_of::<VbsVmCallAuthorizeDeviceIo>() == 16);
 
     #[bitfield(u8)]
     #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]

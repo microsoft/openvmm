@@ -341,7 +341,7 @@ impl Debug for PagePoolInner {
             .field("state", &self.state)
             .field("pfn_bias", &self.pfn_bias)
             .field("mapping", &self.mapping)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

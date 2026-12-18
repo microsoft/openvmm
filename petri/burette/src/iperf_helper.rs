@@ -8,10 +8,6 @@
 //! same helper — the TAP variant just does `unshare` before connecting
 //! to mesh (see `run_tap_helper`).
 
-// UNSAFETY: Calling libc functions for namespace setup (unshare) and
-// network interface configuration (socket, ioctls).
-#![cfg_attr(target_os = "linux", expect(unsafe_code))]
-
 use mesh::MeshPayload;
 use mesh::rpc::FailableRpc;
 
@@ -127,7 +123,6 @@ async fn serve_requests(mut recv: mesh::Receiver<IperfRequest>) {
 pub mod linux {
     use anyhow::Context as _;
     use std::os::fd::AsRawFd;
-    use std::os::fd::FromRawFd;
 
     /// Entry point for the TAP namespace helper.
     ///
@@ -174,20 +169,16 @@ pub mod linux {
             !0u32 << (32 - prefix_len)
         };
 
-        // SAFETY: Creating an AF_INET/SOCK_DGRAM socket for ioctls.
-        let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-        anyhow::ensure!(
-            sock >= 0,
-            "socket() failed: {}",
-            std::io::Error::last_os_error()
-        );
-        // SAFETY: `sock` is a valid, newly created file descriptor.
-        let sock = unsafe { std::os::fd::OwnedFd::from_raw_fd(sock) };
+        // Any AF_INET socket can issue the interface configuration ioctls.
+        let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+            .context("failed to create socket for interface ioctls")?;
         let fd = sock.as_raw_fd();
 
         let mut ifr = new_ifreq(name)?;
 
-        // SAFETY: SIOCGIFFLAGS / SIOCSIFFLAGS are standard Linux ioctls.
+        // SAFETY: `fd` is a valid socket and `ifr` is a valid, writable
+        // `ifreq`. SIOCGIFFLAGS succeeded before `ifru_flags` is read, so it is
+        // the initialized union member.
         unsafe {
             anyhow::ensure!(
                 libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut ifr) == 0,
@@ -202,7 +193,8 @@ pub mod linux {
             );
         }
 
-        // SAFETY: SIOCSIFADDR writes the `ifru_addr` field of an `ifreq`.
+        // SAFETY: `fd` is a valid socket, and SIOCSIFADDR reads the interface
+        // name and `ifru_addr` from the valid `ifreq` passed by pointer.
         unsafe {
             ifr.ifr_ifru.ifru_addr = sockaddr_in4(addr);
             anyhow::ensure!(
@@ -212,7 +204,9 @@ pub mod linux {
             );
         }
 
-        // SAFETY: SIOCSIFNETMASK writes the `ifru_netmask` field of an `ifreq`.
+        // SAFETY: `fd` is a valid socket, and SIOCSIFNETMASK reads the
+        // interface name and `ifru_netmask` from the valid `ifreq` passed by
+        // pointer.
         unsafe {
             ifr.ifr_ifru.ifru_netmask = sockaddr_in4(std::net::Ipv4Addr::from(netmask));
             anyhow::ensure!(
@@ -239,12 +233,16 @@ pub mod linux {
         Ok(ifr)
     }
 
+    /// Encodes `addr` (with port 0) as a generic `sockaddr`, using the
+    /// `sockaddr_in` layout: port, then address, both in network byte order.
     fn sockaddr_in4(addr: std::net::Ipv4Addr) -> libc::sockaddr {
-        // SAFETY: All-zero is a valid `sockaddr_in`.
-        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        sa.sin_family = libc::AF_INET as libc::sa_family_t;
-        sa.sin_addr.s_addr = u32::from(addr).to_be();
-        // SAFETY: `sockaddr_in` and `sockaddr` have compatible layout.
-        unsafe { std::ptr::from_ref(&sa).cast::<libc::sockaddr>().read() }
+        let mut sa_data = [0; 14];
+        for (dst, src) in sa_data[2..6].iter_mut().zip(addr.octets()) {
+            *dst = src as libc::c_char;
+        }
+        libc::sockaddr {
+            sa_family: libc::AF_INET as libc::sa_family_t,
+            sa_data,
+        }
     }
 }

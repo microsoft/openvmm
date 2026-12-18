@@ -126,7 +126,7 @@ impl<R> MessageDecode<'_, Duration, R> for DurationEncoding {
         inplace_some!(message);
         TableEncoder::read_message(&mut message, reader)?;
         let (secs, nanos) = message.take().unwrap();
-        if (secs as i64) < 0 || nanos >= NANOS_PER_SEC {
+        if secs.cast_signed() < 0 || nanos >= NANOS_PER_SEC {
             return Err(DecodeError::DurationRange.into());
         }
         item.set(Duration::new(secs, nanos));

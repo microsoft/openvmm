@@ -147,7 +147,7 @@ struct InterruptInner<T: ?Sized = dyn InterruptTarget> {
 
 impl Debug for InterruptInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad("InterruptInner")
+        f.debug_struct("InterruptInner").finish_non_exhaustive()
     }
 }
 
@@ -286,7 +286,8 @@ mod tests {
     use pal_async::async_test;
     use pal_event::Event;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn test_interrupt_event() {

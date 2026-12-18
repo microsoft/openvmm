@@ -388,12 +388,6 @@ struct SmallTask {
     future: BoxFuture<'static, ()>,
 }
 
-impl Debug for SmallTask {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad("SmallTask")
-    }
-}
-
 impl SmallTask {
     fn new(name: &'static str, f: impl 'static + Send + Future<Output = ()>) -> Self {
         Self {

@@ -112,6 +112,41 @@ impl<T: PetriVmmBackend> PetriVmArtifacts<T> {
         with_vtl0_pipette: bool,
         nested_test: Option<NestedTestDeps>,
     ) -> Option<Self> {
+        if !T::check_default_compat(&firmware, arch) {
+            return None;
+        }
+        Self::new_inner(
+            resolver,
+            firmware,
+            arch,
+            with_vtl0_pipette,
+            nested_test,
+            || T::new(resolver, arch),
+        )
+    }
+
+    /// Resolve guest artifacts using a caller-supplied backend, without resolving
+    /// the backend's default executable artifact.
+    pub fn new_with_backend(
+        resolver: &ArtifactResolver<'_>,
+        firmware: Firmware,
+        arch: MachineArch,
+        with_vtl0_pipette: bool,
+        backend: T,
+    ) -> Option<Self> {
+        Self::new_inner(resolver, firmware, arch, with_vtl0_pipette, None, || {
+            backend
+        })
+    }
+
+    fn new_inner(
+        resolver: &ArtifactResolver<'_>,
+        firmware: Firmware,
+        arch: MachineArch,
+        with_vtl0_pipette: bool,
+        nested_test: Option<NestedTestDeps>,
+        backend: impl FnOnce() -> T,
+    ) -> Option<Self> {
         // Cross-OS nesting needs shared artifacts because the host cannot query
         // the nested binary.
         let different_nested_target = nested_test
@@ -140,7 +175,7 @@ impl<T: PetriVmmBackend> PetriVmArtifacts<T> {
         };
 
         Some(Self {
-            backend: T::new(resolver, arch),
+            backend: backend(),
             arch,
             agent_image: (!firmware.is_isolated_without_paravisor()).then(|| {
                 if with_vtl0_pipette {
@@ -249,26 +284,62 @@ const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl<T: PetriVmmBackend> Debug for PetriVmBuilder<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PetriVmBuilder")
-            .field("backend", &self.backend)
-            .field("config", &self.config)
-            .field("modify_vmm_config", &self.modify_vmm_config.is_some())
-            .field("resources", &self.resources)
-            .field("guest_quirks", &self.guest_quirks)
-            .field("vmm_quirks", &self.vmm_quirks)
-            .field("expected_boot_event", &self.expected_boot_event)
-            .field("override_expect_reset", &self.override_expect_reset)
-            .field("agent_image", &self.agent_image)
-            .field("openhcl_agent_image", &self.openhcl_agent_image)
-            .field("boot_device_type", &self.boot_device_type)
-            .field("pcie_boot_port", &self.pcie_boot_port)
-            .field("minimal_mode", &self.minimal_mode)
-            .field("enable_serial", &self.enable_serial)
-            .field("use_virtio_console", &self.use_virtio_console)
-            .field("enable_screenshots", &self.enable_screenshots)
-            .field("use_virtio_vsock", &self.use_virtio_vsock)
-            .field("no_vmbus", &self.no_vmbus)
-            .field("no_hv", &self.no_hv)
+        let Self {
+            backend,
+            config,
+            modify_vmm_config,
+            resources,
+            guest_quirks,
+            vmm_quirks,
+            expected_boot_event,
+            override_expect_reset,
+            agent_image,
+            openhcl_agent_image,
+            boot_device_type,
+            pcie_boot_port,
+            minimal_mode,
+            pipette_binary,
+            enable_serial,
+            use_virtio_console,
+            enable_screenshots,
+            use_virtio_vsock,
+            #[cfg(target_os = "linux")]
+            vhost_vsock_guest_cid,
+            no_vmbus,
+            no_hv,
+            capture_inspect_on_failure,
+            watchdog_timeout,
+            external_pipette,
+            nested_test,
+        } = self;
+
+        let mut s = f.debug_struct("PetriVmBuilder");
+        s.field("backend", backend)
+            .field("config", config)
+            .field("modify_vmm_config", modify_vmm_config)
+            .field("resources", resources)
+            .field("guest_quirks", guest_quirks)
+            .field("vmm_quirks", vmm_quirks)
+            .field("expected_boot_event", expected_boot_event)
+            .field("override_expect_reset", override_expect_reset)
+            .field("agent_image", agent_image)
+            .field("openhcl_agent_image", openhcl_agent_image)
+            .field("boot_device_type", boot_device_type)
+            .field("pcie_boot_port", pcie_boot_port)
+            .field("minimal_mode", minimal_mode)
+            .field("pipette_binary", pipette_binary)
+            .field("enable_serial", enable_serial)
+            .field("use_virtio_console", use_virtio_console)
+            .field("enable_screenshots", enable_screenshots)
+            .field("use_virtio_vsock", use_virtio_vsock);
+        #[cfg(target_os = "linux")]
+        s.field("vhost_vsock_guest_cid", vhost_vsock_guest_cid);
+        s.field("no_vmbus", no_vmbus)
+            .field("no_hv", no_hv)
+            .field("capture_inspect_on_failure", capture_inspect_on_failure)
+            .field("watchdog_timeout", watchdog_timeout)
+            .field("external_pipette", external_pipette)
+            .field("nested_test", nested_test)
             .finish()
     }
 }
@@ -448,6 +519,12 @@ pub trait PetriVmmBackend: Debug {
     /// configuration is sometimes valid (for example, OpenVMM + OpenHCL is only
     /// valid on Windows X64 hosts).
     fn check_compat(firmware: &Firmware, arch: MachineArch) -> bool;
+
+    /// Check compatibility with the executable selected by [`Self::new`].
+    /// Caller-supplied backends use [`Self::check_compat`] instead.
+    fn check_default_compat(firmware: &Firmware, arch: MachineArch) -> bool {
+        Self::check_compat(firmware, arch)
+    }
 
     /// Select backend specific quirks guest and vmm quirks.
     fn quirks(firmware: &Firmware) -> (GuestQuirksInner, VmmQuirks);
@@ -1008,7 +1085,7 @@ impl<T: PetriVmmBackend> PetriVmBuilder<T> {
     ///
     /// This also disables VMBus, since VMBus depends on the hypervisor. On
     /// aarch64 UEFI this causes the loader to pass the generic SEC platform
-    /// type to the firmware. This mode is not supported on x86_64 UEFI.
+    /// type to the firmware.
     pub fn with_no_hv(mut self) -> Self {
         self.no_hv = true;
         self.with_no_vmbus()
@@ -2376,6 +2453,21 @@ impl<T: PetriVmmBackend> PetriVm<T> {
         inspector.inspect(path).await
     }
 
+    /// Updates a mutable field through the VMM's inspection interface.
+    pub async fn inspect_update_vmm(
+        &self,
+        path: &str,
+        value: &str,
+    ) -> anyhow::Result<inspect::Value> {
+        use anyhow::Context;
+
+        self.runtime
+            .inspector()
+            .context("this VMM backend does not support inspect")?
+            .update(path, value)
+            .await
+    }
+
     /// Wait for VTL 2 to report that it is ready to respond to commands.
     /// Will fail if the VM is not running OpenHCL.
     ///
@@ -2912,6 +3004,11 @@ pub trait PetriVmInspector: Send + Sync + 'static {
     /// Get information about the state of the VM at the given inspect `path`.
     /// Pass `""` to inspect the entire tree.
     async fn inspect(&self, path: &str) -> anyhow::Result<inspect::Node>;
+
+    /// Updates a mutable field, or reports that mutation is unsupported.
+    async fn update(&self, _path: &str, _value: &str) -> anyhow::Result<inspect::Value> {
+        anyhow::bail!("this VMM inspector does not support updates")
+    }
 }
 
 /// Use this for the associated type if not supported
@@ -4289,7 +4386,7 @@ pub struct ModifyFn<T>(pub Box<dyn FnOnce(T) -> T + Send>);
 
 impl<T> Debug for ModifyFn<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "_")
+        f.debug_tuple("ModifyFn").finish_non_exhaustive()
     }
 }
 
@@ -4397,8 +4494,8 @@ pub(crate) fn petri_disk_cache_dir() -> String {
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{home}/Library/Caches/petri");
+        if let Some(home) = std::env::home_dir() {
+            return home.join("Library/Caches/petri").display().to_string();
         }
     }
 
@@ -4413,8 +4510,8 @@ pub(crate) fn petri_disk_cache_dir() -> String {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         return format!("{xdg}/petri");
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return format!("{home}/.cache/petri");
+    if let Some(home) = std::env::home_dir() {
+        return home.join(".cache/petri").display().to_string();
     }
 
     ".cache/petri".to_string()
@@ -4446,6 +4543,7 @@ impl NestedTestDeps {
 }
 
 /// All the information needed to locate and run a particular Nextest test
+#[derive(Debug)]
 pub struct ResolvedNestedTestDeps {
     /// Extracted test binary
     pub test_binary: TempPath,

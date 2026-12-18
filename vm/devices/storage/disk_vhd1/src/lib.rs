@@ -90,9 +90,9 @@ impl Metadata {
         if footer.disk_type != VhdFooter::DISK_TYPE_FIXED.to_be_bytes() {
             return Err(OpenError::NotFixed);
         }
-        let disk_size = footer.current_size.into();
+        let disk_size: u64 = footer.current_size.into();
         let sector_size = DEFAULT_SECTOR_SIZE;
-        if disk_size > file_size - VhdFooter::LEN || disk_size % (sector_size as u64) != 0 {
+        if disk_size > file_size - VhdFooter::LEN || !disk_size.is_multiple_of(sector_size as u64) {
             return Err(OpenError::InvalidDiskSize(disk_size));
         }
 
@@ -130,7 +130,7 @@ impl Vhd1Disk {
     pub fn make_fixed(mut file: &File) -> Result<(), OpenError> {
         let meta = file.metadata()?;
         let len = meta.len();
-        if len % VhdFooter::ALIGNMENT != 0 {
+        if !len.is_multiple_of(VhdFooter::ALIGNMENT) {
             return Err(OpenError::InvalidDiskSize(len));
         }
         file.seek(io::SeekFrom::End(0))?;
@@ -142,7 +142,7 @@ impl Vhd1Disk {
     pub fn open_fixed(mut file: File, read_only: bool) -> Result<Self, OpenError> {
         let meta = file.metadata()?;
         let len = meta.len();
-        if len < VhdFooter::LEN || len % VhdFooter::ALIGNMENT != 0 {
+        if len < VhdFooter::LEN || !len.is_multiple_of(VhdFooter::ALIGNMENT) {
             return Err(OpenError::InvalidFileSize(len));
         }
         file.seek(io::SeekFrom::End(-512))?;

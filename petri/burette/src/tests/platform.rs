@@ -321,9 +321,6 @@ mod linux {
 
 #[cfg(target_os = "windows")]
 mod win_impl {
-    // UNSAFETY: FFI calls to Win32 API.
-    #![expect(unsafe_code)]
-
     use super::*;
     use anyhow::Context as _;
 

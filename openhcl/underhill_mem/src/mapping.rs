@@ -111,15 +111,19 @@ enum BitmapFailure {
     Vtl1ProtectionsViolation,
 }
 
-/// SAFETY: Implementing the `GuestMemoryAccess` contract, including the
-/// size and lifetime of the mappings and bitmaps.
+// SAFETY: `mapping` is the base of a `SparseMapping` reservation of at least
+// `max_address` bytes, and the bitmaps are `SparseMapping`s with at least one
+// bit per page of that range (asserted in `GuestMemoryMappingBuilder::build`).
+// The bitmaps are fully mapped when created. All are owned by the
+// `GuestMemoryMapping` (or the `GuestValidMemory` it holds), which `self` keeps
+// alive, so they stay reserved and readable for the lifetime of `self`.
 unsafe impl GuestMemoryAccess for GuestMemoryView {
     fn mapping(&self) -> Option<NonNull<u8>> {
         NonNull::new(self.memory_mapping.mapping.as_ptr().cast())
     }
 
     fn max_address(&self) -> u64 {
-        self.memory_mapping.mapping.len() as u64
+        self.memory_mapping.address_space_size
     }
 
     fn expose_va(&self, address: u64, len: u64) -> Result<(), GuestMemoryBackingError> {
@@ -364,6 +368,8 @@ impl GuestValidMemory {
 pub struct GuestMemoryMapping {
     #[inspect(skip)]
     mapping: SparseMapping,
+    /// Logical end of guest memory, excluding padding in the VA reservation.
+    address_space_size: u64,
     iova_offset: Option<u64>,
     #[inspect(with = "Option::is_some")]
     valid_memory: Option<Arc<GuestValidMemory>>,
@@ -513,6 +519,13 @@ impl GuestMemoryBitmap {
 
     fn as_ptr(&self) -> *mut u8 {
         self.bitmap.as_ptr().cast()
+    }
+
+    /// Returns whether the bitmap has a bit for every page of an address
+    /// space of `address_space_size` bytes.
+    fn covers(&self, address_space_size: u64) -> bool {
+        self.bitmap.len() as u64 * Self::PAGES_PER_CHUNK
+            >= address_space_size.div_ceil(PAGE_SIZE as u64)
     }
 }
 
@@ -729,8 +742,26 @@ impl GuestMemoryMappingBuilder {
             None
         };
 
+        // The bitmaps must cover the logical address space exposed by
+        // `GuestMemoryAccess::max_address`, not the rounded VA reservation.
+        // The valid memory bitmap may have been created for a different layout.
+        if let Some(valid_memory) = &self.valid_memory {
+            assert!(valid_memory.valid_bitmap.covers(address_space_size));
+        }
+        if let Some(bitmaps) = &permission_bitmaps {
+            for bitmap in [
+                &bitmaps.read_bitmap,
+                &bitmaps.write_bitmap,
+                &bitmaps.kernel_execute_bitmap,
+                &bitmaps.user_execute_bitmap,
+            ] {
+                assert!(bitmap.covers(address_space_size));
+            }
+        }
+
         Ok(GuestMemoryMapping {
             mapping,
+            address_space_size,
             iova_offset: self.dma_base_address,
             valid_memory: self.valid_memory.clone(),
             permission_bitmaps,
@@ -816,12 +847,327 @@ impl GuestMemoryMapping {
 #[cfg(test)]
 mod tests {
     use crate::mapping::GuestMemoryBitmap;
+    use crate::mapping::GuestMemoryMapping;
+    use crate::mapping::GuestMemoryView;
+    use crate::mapping::GuestMemoryViewReadType;
     use crate::mapping::GuestValidMemory;
     use crate::mapping::GuestValidMemoryType;
+    use crate::mapping::PermissionBitmaps;
+    use guestmem::GuestMemory;
+    use guestmem::GuestMemoryAccess;
+    use guestmem::GuestMemoryErrorKind;
     use guestmem::PAGE_SIZE;
+    use hcl::GuestVtl;
+    use hvdef::HvMapGpaFlags;
     use memory_range::MemoryRange;
+    use sparse_mmap::SparseMapping;
+    use std::sync::Arc;
+    use test_with_tracing::test;
     use vm_topology::memory::MemoryLayout;
     use vm_topology::memory::MemoryRangeWithNode;
+
+    #[test]
+    fn bitmap_covers_address_space() {
+        let bitmap = GuestMemoryBitmap::new(8 * PAGE_SIZE).unwrap();
+        let covered_pages = bitmap.bitmap.len() as u64 * GuestMemoryBitmap::PAGES_PER_CHUNK;
+        assert!(covered_pages >= 8);
+        assert!(bitmap.covers(0));
+        assert!(bitmap.covers(covered_pages * PAGE_SIZE as u64));
+        // A partial page beyond the bitmap still needs a bit.
+        assert!(!bitmap.covers(covered_pages * PAGE_SIZE as u64 + 1));
+    }
+
+    fn test_mapping(
+        memory_type: GuestValidMemoryType,
+        valid: bool,
+        permissions: Option<HvMapGpaFlags>,
+    ) -> Arc<GuestMemoryMapping> {
+        test_mapping_at(
+            MemoryRange::from_4k_gpn_range(0..8),
+            memory_type,
+            valid,
+            permissions,
+        )
+    }
+
+    fn test_mapping_at(
+        range: MemoryRange,
+        memory_type: GuestValidMemoryType,
+        valid: bool,
+        permissions: Option<HvMapGpaFlags>,
+    ) -> Arc<GuestMemoryMapping> {
+        let layout =
+            MemoryLayout::new_from_ranges(&[MemoryRangeWithNode { range, vnode: 0 }], &[]).unwrap();
+        let address_space_size = range.end();
+        let mapping = SparseMapping::new(address_space_size as usize).unwrap();
+        mapping
+            .alloc(range.start() as usize, range.len() as usize)
+            .unwrap();
+
+        let permission_bitmaps = permissions.map(|flags| {
+            let bitmap = |enabled| {
+                let mut bitmap = GuestMemoryBitmap::new(address_space_size as usize).unwrap();
+                bitmap.init(range, enabled).unwrap();
+                bitmap
+            };
+            PermissionBitmaps {
+                permission_update_lock: Default::default(),
+                read_bitmap: bitmap(flags.readable()),
+                write_bitmap: bitmap(flags.writable()),
+                kernel_execute_bitmap: bitmap(flags.kernel_executable()),
+                user_execute_bitmap: bitmap(flags.user_executable()),
+            }
+        });
+
+        Arc::new(GuestMemoryMapping {
+            mapping,
+            address_space_size,
+            iova_offset: None,
+            valid_memory: Some(Arc::new(
+                GuestValidMemory::new(&layout, memory_type, valid).unwrap(),
+            )),
+            permission_bitmaps,
+            registrar: None,
+        })
+    }
+
+    fn test_view(
+        mapping: &Arc<GuestMemoryMapping>,
+        view_type: GuestMemoryViewReadType,
+    ) -> GuestMemory {
+        GuestMemory::new(
+            "test",
+            GuestMemoryView::new(None, Arc::clone(mapping), view_type, GuestVtl::Vtl0),
+        )
+    }
+
+    #[test]
+    fn memory_access_excludes_reservation_padding() {
+        let range = MemoryRange::new((1 << 30)..(1 << 30) + 8 * PAGE_SIZE as u64);
+        for permissions in [
+            None,
+            Some(
+                HvMapGpaFlags::new()
+                    .with_readable(true)
+                    .with_writable(true)
+                    .with_kernel_executable(true)
+                    .with_user_executable(true),
+            ),
+        ] {
+            let mapping =
+                test_mapping_at(range, GuestValidMemoryType::Encrypted, true, permissions);
+            assert!(mapping.mapping.len() as u64 > range.end());
+            mapping
+                .mapping
+                .write_at(range.end() as usize - 1, &[0x5a])
+                .unwrap();
+
+            for view_type in [
+                GuestMemoryViewReadType::Read,
+                GuestMemoryViewReadType::KernelExecute,
+                GuestMemoryViewReadType::UserExecute,
+            ] {
+                let view =
+                    GuestMemoryView::new(None, Arc::clone(&mapping), view_type, GuestVtl::Vtl0);
+                assert_eq!(view.max_address(), range.end());
+                assert!(
+                    mapping
+                        .valid_memory
+                        .as_ref()
+                        .unwrap()
+                        .valid_bitmap
+                        .covers(view.max_address())
+                );
+                if let Some(bitmaps) = &mapping.permission_bitmaps {
+                    for bitmap in [
+                        &bitmaps.read_bitmap,
+                        &bitmaps.write_bitmap,
+                        &bitmaps.kernel_execute_bitmap,
+                        &bitmaps.user_execute_bitmap,
+                    ] {
+                        assert!(bitmap.covers(view.max_address()));
+                    }
+                }
+
+                let memory = GuestMemory::new("test", view);
+                let mut data = [0];
+                memory.read_at(range.end() - 1, &mut data).unwrap();
+                assert_eq!(data, [0x5a]);
+                assert_eq!(
+                    memory
+                        .read_at(range.end() - 1, &mut [0; 2])
+                        .unwrap_err()
+                        .kind(),
+                    GuestMemoryErrorKind::OutOfRange
+                );
+                for address in [range.end(), mapping.mapping.len() as u64 - 1] {
+                    assert_eq!(
+                        memory.read_at(address, &mut data).unwrap_err().kind(),
+                        GuestMemoryErrorKind::OutOfRange
+                    );
+                    assert_eq!(
+                        memory.write_at(address, &[0xff]).unwrap_err().kind(),
+                        GuestMemoryErrorKind::OutOfRange
+                    );
+                }
+            }
+        }
+    }
+
+    // Test: Read and write pages while granting and revoking permissions.
+    // Expected: Denials return VtlProtected; data and neighbors remain unchanged.
+    #[test]
+    fn memory_access_enforces_read_write_permissions() {
+        let mapping = test_mapping(
+            GuestValidMemoryType::Encrypted,
+            true,
+            Some(HvMapGpaFlags::new().with_readable(true)),
+        );
+        mapping.mapping.write_at(0, b"original").unwrap();
+        mapping.mapping.write_at(PAGE_SIZE, b"neighbor").unwrap();
+        let memory = test_view(&mapping, GuestMemoryViewReadType::Read);
+        let mut data = [0; 8];
+
+        memory.read_at(0, &mut data).unwrap();
+        assert_eq!(&data, b"original");
+        assert_eq!(
+            memory.write_at(0, b"modified").unwrap_err().kind(),
+            GuestMemoryErrorKind::VtlProtected
+        );
+        memory.read_at(0, &mut data).unwrap();
+        assert_eq!(&data, b"original");
+
+        let page = MemoryRange::from_4k_gpn_range(0..1);
+        mapping.update_permission_bitmaps(
+            page,
+            HvMapGpaFlags::new().with_readable(true).with_writable(true),
+        );
+        memory.write_at(0, b"modified").unwrap();
+        memory.read_at(0, &mut data).unwrap();
+        assert_eq!(&data, b"modified");
+
+        assert_eq!(
+            memory
+                .write_at(PAGE_SIZE as u64, b"modified")
+                .unwrap_err()
+                .kind(),
+            GuestMemoryErrorKind::VtlProtected
+        );
+        memory.read_at(PAGE_SIZE as u64, &mut data).unwrap();
+        assert_eq!(&data, b"neighbor");
+
+        mapping.update_permission_bitmaps(page, HvMapGpaFlags::new());
+        assert_eq!(
+            memory.read_at(0, &mut data).unwrap_err().kind(),
+            GuestMemoryErrorKind::VtlProtected
+        );
+        assert_eq!(
+            memory.write_at(0, b"original").unwrap_err().kind(),
+            GuestMemoryErrorKind::VtlProtected
+        );
+        memory.read_at(PAGE_SIZE as u64, &mut data).unwrap();
+        assert_eq!(&data, b"neighbor");
+
+        mapping.update_permission_bitmaps(page, HvMapGpaFlags::new().with_readable(true));
+        memory.read_at(0, &mut data).unwrap();
+        assert_eq!(&data, b"modified");
+    }
+
+    // Test: Read through normal, kernel-execute, and user-execute views.
+    // Expected: Only permitted execute views succeed; normal reads stay allowed.
+    #[test]
+    fn memory_views_distinguish_kernel_and_user_execute_permissions() {
+        let mapping = test_mapping(
+            GuestValidMemoryType::Encrypted,
+            true,
+            Some(
+                HvMapGpaFlags::new()
+                    .with_readable(true)
+                    .with_kernel_executable(true),
+            ),
+        );
+        mapping.mapping.write_at(0, b"original").unwrap();
+        let read = test_view(&mapping, GuestMemoryViewReadType::Read);
+        let kernel = test_view(&mapping, GuestMemoryViewReadType::KernelExecute);
+        let user = test_view(&mapping, GuestMemoryViewReadType::UserExecute);
+        let mut data = [0; 8];
+
+        for memory in [&read, &kernel] {
+            memory.read_at(0, &mut data).unwrap();
+            assert_eq!(&data, b"original");
+        }
+        assert_eq!(
+            user.read_at(0, &mut data).unwrap_err().kind(),
+            GuestMemoryErrorKind::VtlProtected
+        );
+
+        mapping.update_permission_bitmaps(
+            MemoryRange::from_4k_gpn_range(0..1),
+            HvMapGpaFlags::new()
+                .with_readable(true)
+                .with_user_executable(true),
+        );
+        for memory in [&read, &user] {
+            memory.read_at(0, &mut data).unwrap();
+            assert_eq!(&data, b"original");
+        }
+        assert_eq!(
+            kernel.read_at(0, &mut data).unwrap_err().kind(),
+            GuestMemoryErrorKind::VtlProtected
+        );
+    }
+
+    // Test: Read and write through both incorrect visibility mappings.
+    // Expected: NotShared/NotPrivate errors; denied writes leave data unchanged.
+    #[test]
+    fn memory_access_reports_wrong_visibility_without_modifying_data() {
+        for (memory_type, expected_error) in [
+            (
+                GuestValidMemoryType::Shared,
+                GuestMemoryErrorKind::NotShared,
+            ),
+            (
+                GuestValidMemoryType::Encrypted,
+                GuestMemoryErrorKind::NotPrivate,
+            ),
+        ] {
+            let mapping = test_mapping(memory_type, false, None);
+            mapping.mapping.write_at(0, b"original").unwrap();
+            let memory = test_view(&mapping, GuestMemoryViewReadType::Read);
+            let mut data = [0; 8];
+
+            assert_eq!(
+                memory.read_at(0, &mut data).unwrap_err().kind(),
+                expected_error
+            );
+            assert_eq!(
+                memory.write_at(0, b"modified").unwrap_err().kind(),
+                expected_error
+            );
+
+            let page = MemoryRange::from_4k_gpn_range(0..1);
+            mapping
+                .valid_memory
+                .as_ref()
+                .unwrap()
+                .update_valid(page, true);
+            memory.read_at(0, &mut data).unwrap();
+            assert_eq!(&data, b"original");
+            memory.write_at(0, b"modified").unwrap();
+            memory.read_at(0, &mut data).unwrap();
+            assert_eq!(&data, b"modified");
+
+            mapping
+                .valid_memory
+                .as_ref()
+                .unwrap()
+                .update_valid(page, false);
+            assert_eq!(
+                memory.read_at(0, &mut data).unwrap_err().kind(),
+                expected_error
+            );
+        }
+    }
 
     // Ensure a bitmap initialized with ranges whose bitmap backings overlap
     // does not cause any issues.

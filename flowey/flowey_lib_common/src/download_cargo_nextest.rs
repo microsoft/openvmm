@@ -111,7 +111,7 @@ impl FlowNodeWithConfig for Node {
                     }
 
                     let cached_bin_path = cached_bin_path.absolute()?;
-                    log::info!("downloaded to {}", cached_bin_path.to_string_lossy());
+                    log::info!("downloaded to {}", cached_bin_path.display());
                     anyhow::ensure!(
                         cached_bin_path.is_file(),
                         "cargo-nextest cache entry is missing {}",

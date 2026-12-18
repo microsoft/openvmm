@@ -20,6 +20,7 @@ use crate::servicing::EmuplatSavedState;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use vm_resource::register_static_resolvers;
+use vmcore::save_restore::AsyncSaveRestore;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SaveRestore;
 
@@ -30,7 +31,7 @@ register_static_resolvers! {
 }
 
 pub struct EmuplatServicing {
-    pub rtc_local_clock: Arc<Mutex<local_clock::UnderhillLocalClock>>,
+    pub rtc_local_clock: local_clock::ArcMutexUnderhillLocalClock,
     pub get_backed_adjust_gpa_range:
         Option<Arc<Mutex<i440bx_host_pci_bridge::GetBackedAdjustGpaRange>>>,
     pub netvsp_state: Vec<netvsp::RuntimeSavedState>,
@@ -38,13 +39,21 @@ pub struct EmuplatServicing {
 }
 
 impl EmuplatServicing {
-    pub fn save(&mut self) -> Result<EmuplatSavedState, SaveError> {
+    pub async fn flush(&mut self) -> Result<(), SaveError> {
+        self.rtc_local_clock
+            .flush()
+            .await
+            .map_err(|err| SaveError::Other(err.context("RTC skew flush failed")))
+    }
+
+    pub async fn save(&mut self) -> Result<EmuplatSavedState, SaveError> {
+        self.flush().await?;
         Ok(EmuplatSavedState {
-            rtc_local_clock: self.rtc_local_clock.lock().save()?,
+            rtc_local_clock: self.rtc_local_clock.save().await?,
             get_backed_adjust_gpa_range: {
                 self.get_backed_adjust_gpa_range
                     .as_ref()
-                    .map(|x| x.lock().save())
+                    .map(|x| SaveRestore::save(&mut *x.lock()))
                     .transpose()?
             },
             netvsp_state: self.netvsp_state.iter().map(|x| x.into()).collect(),

@@ -11,7 +11,6 @@ use mesh::error::RemoteError;
 use mesh::payload::message::ProtobufMessage;
 use mesh::rpc::FailableRpc;
 use mesh::rpc::Rpc;
-use std::fmt;
 use std::fs::File;
 use vm_resource::Resource;
 use vm_resource::kind::PciDeviceHandleKind;
@@ -24,6 +23,11 @@ pub enum VmRpc {
     Pause(Rpc<(), bool>),
     ClearHalt(Rpc<(), bool>),
     Reset(FailableRpc<(), ()>),
+    /// Sets a NUMA node's total RAM target in bytes, including startup RAM.
+    /// Success acknowledges acceptance, not guest convergence.
+    ResizeRam(FailableRpc<(u32, u64), ()>),
+    /// Queries per-node configured, requested and actually plugged RAM.
+    QueryMemory(FailableRpc<(), Vec<NodeMemoryState>>),
     Nmi(Rpc<u32, ()>),
     AddVmbusDevice(FailableRpc<(DeviceVtl, Resource<VmbusDeviceHandleKind>), ()>),
     ConnectHvsock(FailableRpc<(CancelContext, Guid, DeviceVtl), unix_socket::UnixStream>),
@@ -41,7 +45,7 @@ pub enum VmRpc {
     /// Tuple is (port_name, device_resource).
     AddPcieDevice(FailableRpc<(String, Resource<PciDeviceHandleKind>), ()>),
     /// Hot-remove a PCIe device from a named port at runtime.
-    RemovePcieDevice(FailableRpc<String, ()>),
+    RemovePcieDevice(FailableRpc<(String, PcieRemovalMode), ()>),
     /// Hot-add a VPCI device to VTL0 at runtime with the supplied instance ID.
     AddVpciDevice(FailableRpc<(Guid, Resource<PciDeviceHandleKind>), ()>),
     /// Hot-remove a dynamically added VPCI device by instance ID.
@@ -55,6 +59,25 @@ pub enum VmRpc {
     DumpState(FailableRpc<File, ()>),
 }
 
+#[derive(Debug, MeshPayload)]
+pub struct NodeMemoryState {
+    pub node: u32,
+    pub startup_bytes: u64,
+    pub maximum_bytes: u64,
+    pub requested_bytes: u64,
+    pub plugged_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, MeshPayload)]
+pub enum PcieRemovalMode {
+    /// Preserve the original native-only removal behavior.
+    Legacy,
+    /// Wait for ACPI guest acknowledgment and host cleanup.
+    Orderly,
+    /// Remove without guest acknowledgment and wait for host cleanup.
+    Surprise,
+}
+
 #[derive(Debug, MeshPayload, thiserror::Error)]
 pub enum PulseSaveRestoreError {
     #[error("reset not supported")]
@@ -66,34 +89,5 @@ pub enum PulseSaveRestoreError {
 impl From<anyhow::Error> for PulseSaveRestoreError {
     fn from(err: anyhow::Error) -> Self {
         Self::Other(RemoteError::new(err))
-    }
-}
-
-impl fmt::Debug for VmRpc {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            VmRpc::Reset(_) => "Reset",
-            VmRpc::Save(_) => "Save",
-            VmRpc::Resume(_) => "Resume",
-            VmRpc::Pause(_) => "Pause",
-            VmRpc::ClearHalt(_) => "ClearHalt",
-            VmRpc::Nmi(_) => "Nmi",
-            VmRpc::AddVmbusDevice(_) => "AddVmbusDevice",
-            VmRpc::ConnectHvsock(_) => "ConnectHvsock",
-            VmRpc::AddHvsockListener(_) => "AddHvsockListener",
-            VmRpc::RemoveHvsockListener(_) => "RemoveHvsockListener",
-            VmRpc::PulseSaveRestore(_) => "PulseSaveRestore",
-            VmRpc::StartReloadIgvm(_) => "StartReloadIgvm",
-            VmRpc::CompleteReloadIgvm(_) => "CompleteReloadIgvm",
-            VmRpc::ReadMemory(_) => "ReadMemory",
-            VmRpc::WriteMemory(_) => "WriteMemory",
-            VmRpc::UpdateCliParams(_) => "UpdateCliParams",
-            VmRpc::AddPcieDevice(_) => "AddPcieDevice",
-            VmRpc::RemovePcieDevice(_) => "RemovePcieDevice",
-            VmRpc::AddVpciDevice(_) => "AddVpciDevice",
-            VmRpc::RemoveVpciDevice(_) => "RemoveVpciDevice",
-            VmRpc::DumpState(_) => "DumpState",
-        };
-        f.pad(s)
     }
 }

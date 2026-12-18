@@ -42,8 +42,7 @@ pub(crate) fn read_varint(v: &mut &[u8]) -> Result<u64> {
     let mut shift = 0;
     let mut r = 0;
     loop {
-        let (b, rest) = v.split_first().ok_or(DecodeError::EofVarInt)?;
-        *v = rest;
+        let b = v.split_off_first().ok_or(DecodeError::EofVarInt)?;
         // Only one payload bit fits in the tenth byte of a u64 varint.
         if shift == 63 && *b > 1 {
             return Err(DecodeError::VarIntTooBig.into());
@@ -62,12 +61,12 @@ pub(crate) fn read_varint(v: &mut &[u8]) -> Result<u64> {
 /// This is used when writing a variable-sized signed integer to keep the
 /// encoding small.
 fn zigzag(n: i64) -> u64 {
-    ((n << 1) ^ (n >> 63)) as u64
+    ((n << 1) ^ (n >> 63)).cast_unsigned()
 }
 
 /// Reverses the zigzag encoding.
 fn unzigzag(n: u64) -> i64 {
-    ((n >> 1) as i64) ^ -((n & 1) as i64)
+    (n >> 1).cast_signed() ^ -(n & 1).cast_signed()
 }
 
 /// The protobuf wire type.
@@ -686,11 +685,7 @@ impl<'a, 'b, R> MessageReader<'a, 'b, R> {
         let field = match wire_type {
             0 => Value::Varint(read_varint(&mut self.data)?),
             1 => {
-                if self.data.len() < 8 {
-                    return Err(DecodeError::EofFixed64.into());
-                }
-                let (n, rest) = self.data.split_at(8);
-                self.data = rest;
+                let n = self.data.split_off(..8).ok_or(DecodeError::EofFixed64)?;
                 Value::Fixed64(u64::from_le_bytes(n.try_into().unwrap()))
             }
             2 => {
@@ -703,11 +698,7 @@ impl<'a, 'b, R> MessageReader<'a, 'b, R> {
                 Value::Variable(data)
             }
             5 => {
-                if self.data.len() < 4 {
-                    return Err(DecodeError::EofFixed32.into());
-                }
-                let (n, rest) = self.data.split_at(4);
-                self.data = rest;
+                let n = self.data.split_off(..4).ok_or(DecodeError::EofFixed32)?;
                 Value::Fixed32(u32::from_le_bytes(n.try_into().unwrap()))
             }
             6 => {
@@ -865,11 +856,8 @@ impl<'a> PackedReader<'a> {
     pub fn fixed64(&mut self) -> Result<Option<u64>> {
         if self.data.is_empty() {
             Ok(None)
-        } else if self.data.len() < 8 {
-            Err(DecodeError::EofFixed64.into())
         } else {
-            let (b, data) = self.data.split_at(8);
-            self.data = data;
+            let b = self.data.split_off(..8).ok_or(DecodeError::EofFixed64)?;
             Ok(Some(u64::from_le_bytes(b.try_into().unwrap())))
         }
     }
@@ -880,11 +868,8 @@ impl<'a> PackedReader<'a> {
     pub fn fixed32(&mut self) -> Result<Option<u32>> {
         if self.data.is_empty() {
             Ok(None)
-        } else if self.data.len() < 4 {
-            Err(DecodeError::EofFixed32.into())
         } else {
-            let (b, data) = self.data.split_at(4);
-            self.data = data;
+            let b = self.data.split_off(..4).ok_or(DecodeError::EofFixed32)?;
             Ok(Some(u32::from_le_bytes(b.try_into().unwrap())))
         }
     }

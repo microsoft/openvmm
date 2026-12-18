@@ -1,10 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// UNSAFETY: Calling libc file APIs.
-#![expect(unsafe_code)]
-#![expect(clippy::undocumented_unsafe_blocks)]
-
 pub(crate) mod path;
 mod util;
 
@@ -25,18 +21,12 @@ impl LxVolume {
         root_path: &Path,
         _options: &super::LxVolumeOptions,
     ) -> Result<Self, super::VolumeError> {
-        let path = util::path_to_cstr(root_path)?;
-
-        // SAFETY: Calling C API as documented, with no special requirements.
-        let root = unsafe {
-            // Open a file descriptor to the root to use with "*at" functions.
-            let fd = util::check_lx_errno(libc::open(
-                path.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            ))?;
-
-            std::fs::File::from_raw_fd(fd)
-        };
+        // Open a file descriptor to the root to use with "*at" functions.
+        let root = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(root_path)
+            .map_err(util::io_to_lx)?;
         // Check the required syscall and resolution flags before exposing the volume.
         // A missing syscall or a seccomp denial must fail setup, not a later guest request.
         util::openat(&root, Path::new(""), libc::O_PATH | libc::O_DIRECTORY, None)
@@ -49,6 +39,10 @@ impl LxVolume {
     }
 
     pub fn is_sandbox(&self) -> bool {
+        false
+    }
+
+    pub fn emulates_kill_priv(&self) -> bool {
         false
     }
 
@@ -98,7 +92,8 @@ impl LxVolume {
     fn mkdir_at(parent: &util::Parent<'_>, options: super::LxCreateOptions) -> lx::Result<()> {
         let path = util::path_to_cstr(parent.name)?;
 
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: The directory descriptor is owned by `parent`, and the
+        // pathname is NUL-terminated and outlives the call.
         unsafe {
             util::check_lx_errno(libc::mkdirat(
                 parent.directory().as_raw_fd(),
@@ -132,7 +127,8 @@ impl LxVolume {
         let path = util::path_to_cstr(parent.name)?;
         let target = util::create_cstr(target.as_bytes())?;
 
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: The directory descriptor is owned by `parent`, and the target
+        // and pathname are NUL-terminated and outlive the call.
         unsafe {
             util::check_lx_errno(libc::symlinkat(
                 target.as_ptr(),
@@ -160,7 +156,9 @@ impl LxVolume {
         let mut buffer = [0u8; libc::PATH_MAX as usize];
         let path = util::path_to_cstr(parent.name)?;
 
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: The directory descriptor is owned by `parent`, the pathname
+        // is NUL-terminated, and `buffer` is writable for `buffer.len()` bytes;
+        // all outlive the call.
         let size = unsafe {
             util::check_lx_errno(libc::readlinkat(
                 parent.directory().as_raw_fd(),
@@ -178,7 +176,8 @@ impl LxVolume {
         let parent = util::Parent::new(&self.root, path)?;
         let path = util::path_to_cstr(parent.name)?;
 
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: The directory descriptor is owned by `parent`, and the
+        // pathname is NUL-terminated and outlives the call.
         unsafe {
             util::check_lx_errno(libc::unlinkat(
                 parent.directory().as_raw_fd(),
@@ -207,7 +206,8 @@ impl LxVolume {
     ) -> lx::Result<()> {
         let path = util::path_to_cstr(parent.name)?;
 
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: The directory descriptor is owned by `parent`, and the
+        // pathname is NUL-terminated and outlives the call.
         unsafe {
             util::check_lx_errno(libc::mknodat(
                 parent.directory().as_raw_fd(),
@@ -246,8 +246,9 @@ impl LxVolume {
         let new_path = util::path_to_cstr(new_parent.name)?;
 
         // renameat2 does not have a wrapper in musl, though it does in glibc. Call it using syscall directly instead.
-        // SAFETY: Our arguments are valid for this syscall. We are passing arguments in the
-        // correct order and as the correct types. We are casting the return value to the correct type.
+        // SAFETY: The arguments match renameat2's (dirfd, path, dirfd, path,
+        // flags) signature. The directory descriptors are owned by the
+        // parents, and the pathnames are NUL-terminated and outlive the call.
         unsafe {
             util::check_lx_errno(libc::syscall(
                 libc::SYS_renameat2,
@@ -272,7 +273,8 @@ impl LxVolume {
         let path = util::path_to_cstr(parent.name)?;
         let new_path = util::path_to_cstr(new_parent.name)?;
 
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: The directory descriptors are owned by the parents, and the
+        // pathnames are NUL-terminated and outlive the call.
         unsafe {
             util::check_lx_errno(libc::linkat(
                 parent.directory().as_raw_fd(),
@@ -314,7 +316,8 @@ impl LxVolume {
         let path = parent.proc_path()?;
         let name = util::create_cstr(name.as_bytes())?;
 
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: The path and name are NUL-terminated, and `value` is
+        // readable for `value.len()` bytes; all outlive the call.
         unsafe {
             util::check_lx_errno(libc::lsetxattr(
                 path.as_ptr(),
@@ -345,7 +348,9 @@ impl LxVolume {
             (std::ptr::null_mut(), 0)
         };
 
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: The path and name are NUL-terminated, and `value_ptr` is
+        // either null with a zero size or writable for `size` bytes; all
+        // outlive the call.
         let size = unsafe {
             util::check_lx_errno(libc::lgetxattr(
                 path.as_ptr(),
@@ -370,7 +375,8 @@ impl LxVolume {
             (std::ptr::null_mut(), 0)
         };
 
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: The path is NUL-terminated, and `list_ptr` is either null
+        // with a zero size or writable for `size` bytes; all outlive the call.
         let size = unsafe {
             util::check_lx_errno(libc::llistxattr(path.as_ptr(), list_ptr.cast(), size))?
         };
@@ -384,7 +390,7 @@ impl LxVolume {
         let path = parent.proc_path()?;
         let name = util::create_cstr(name.as_bytes())?;
 
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: The path and name are NUL-terminated and outlive the call.
         unsafe {
             util::check_lx_errno(libc::lremovexattr(path.as_ptr(), name.as_ptr()))?;
         }
@@ -414,35 +420,19 @@ impl LxFile {
     }
 
     pub fn pread(&self, buffer: &mut [u8], offset: lx::off_t) -> lx::Result<usize> {
-        // SAFETY: Calling C API as documented, with no special requirements.
-        let size = unsafe {
-            util::check_lx_errno(libc::pread(
-                self.fd.as_raw_fd(),
-                buffer.as_mut_ptr().cast::<ffi::c_void>(),
-                buffer.len(),
-                offset,
-            ))?
-        };
-
-        // After checking for error, size is guaranteed positive.
-        Ok(size as usize)
+        // A negative offset wraps to the same off_t, which the kernel rejects.
+        self.fd
+            .read_at(buffer, offset as u64)
+            .map_err(util::io_to_lx)
     }
 
     pub fn pwrite(&self, buffer: &[u8], offset: lx::off_t, _: lx::uid_t) -> lx::Result<usize> {
         // Linux will clear the set-user-ID and set-group-ID version on write, so unlike the
         // Windows version, that doesn't need to be done here explicitly.
-        // SAFETY: Calling C API as documented, with no special requirements.
-        let size = unsafe {
-            util::check_lx_errno(libc::pwrite(
-                self.fd.as_raw_fd(),
-                buffer.as_ptr() as *mut ffi::c_void,
-                buffer.len(),
-                offset,
-            ))?
-        };
-
-        // After checking for error, size is guaranteed positive.
-        Ok(size as usize)
+        // A negative offset wraps to the same off_t, which the kernel rejects.
+        self.fd
+            .write_at(buffer, offset as u64)
+            .map_err(util::io_to_lx)
     }
 
     pub fn read_dir<F>(&mut self, offset: lx::off_t, mut callback: F) -> lx::Result<()>
@@ -469,16 +459,12 @@ impl LxFile {
     }
 
     pub fn fsync(&self, data_only: bool) -> lx::Result<()> {
-        // SAFETY: Calling C APIs as documented, with no special requirements.
-        unsafe {
-            if data_only {
-                util::check_lx_errno(libc::fdatasync(self.fd.as_raw_fd()))?;
-            } else {
-                util::check_lx_errno(libc::fsync(self.fd.as_raw_fd()))?;
-            }
+        if data_only {
+            self.fd.sync_data()
+        } else {
+            self.fd.sync_all()
         }
-
-        Ok(())
+        .map_err(util::io_to_lx)
     }
 
     pub fn fsync_dir(&self, data_only: bool) -> lx::Result<()> {
@@ -509,46 +495,99 @@ mod tests {
             return;
         }
 
-        // SAFETY: Session and signal changes are isolated to this child process.
-        unsafe {
-            assert_ne!(libc::signal(libc::SIGHUP, libc::SIG_IGN), libc::SIG_ERR);
-            assert!(libc::setsid() >= 0);
-        }
-        // SAFETY: Calling the PTY APIs with a valid owned descriptor and output pointer.
-        let (_master, number) = unsafe {
-            let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
-            assert!(fd >= 0);
-            let master = OwnedFd::from_raw_fd(fd);
-            assert_eq!(libc::grantpt(master.as_raw_fd()), 0);
-            assert_eq!(libc::unlockpt(master.as_raw_fd()), 0);
-            let mut number = 0u32;
-            assert_eq!(
-                libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &mut number),
-                0
-            );
-            (master, number)
-        };
+        // SAFETY: Ignoring SIGHUP installs no handler; this only affects this
+        // child process.
+        let previous = unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        assert_ne!(previous, libc::SIG_ERR);
+        // SAFETY: setsid takes no arguments; this only affects this child process.
+        assert!(unsafe { libc::setsid() } >= 0);
+        // SAFETY: posix_openpt takes no pointers.
+        let fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        assert!(fd >= 0);
+        // SAFETY: posix_openpt succeeded, so `fd` is a new descriptor owned by us.
+        let master = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: The descriptor is owned by `master`.
+        assert_eq!(unsafe { libc::grantpt(master.as_raw_fd()) }, 0);
+        // SAFETY: The descriptor is owned by `master`.
+        assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
+        let mut number = 0u32;
+        // SAFETY: The descriptor is owned by `master`, and TIOCGPTN writes an
+        // unsigned int to the valid out pointer.
+        let ret = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &mut number) };
+        assert_eq!(ret, 0);
         let name = number.to_string();
         let volume =
             LxVolume::new(Path::new("/dev/pts"), &super::super::LxVolumeOptions::new()).unwrap();
         let _file = volume.open(Path::new(&name), lx::O_RDWR, None).unwrap();
-        // SAFETY: The strings are valid and each successful descriptor is owned below.
-        unsafe {
-            assert_eq!(
-                libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC),
-                -1
-            );
-            assert_eq!(lx::Error::last_os_error(), lx::Error::ENXIO);
+        // N.B. std does not pass O_NOCTTY.
+        let open = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+        };
+        assert_eq!(
+            open(Path::new("/dev/tty")).unwrap_err().raw_os_error(),
+            Some(libc::ENXIO)
+        );
 
-            // Prove this PTY can become the controlling terminal without O_NOCTTY.
-            let path = util::path_to_cstr(&Path::new("/dev/pts").join(name)).unwrap();
-            let control = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
-            assert!(control >= 0);
-            let _control = OwnedFd::from_raw_fd(control);
-            let tty = libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
-            assert!(tty >= 0);
-            let _tty = OwnedFd::from_raw_fd(tty);
+        // Prove this PTY can become the controlling terminal without O_NOCTTY.
+        let _control = open(&Path::new("/dev/pts").join(name)).unwrap();
+        let _tty = open(Path::new("/dev/tty")).unwrap();
+    }
+
+    #[test]
+    fn negative_offsets_and_sizes_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"data").unwrap();
+        let volume = LxVolume::new(root.path(), &super::super::LxVolumeOptions::new()).unwrap();
+        let file = volume.open(Path::new("file"), lx::O_RDWR, None).unwrap();
+        let mut buffer = [0; 4];
+        assert_eq!(file.pread(&mut buffer, -1).unwrap_err(), lx::Error::EINVAL);
+        assert_eq!(file.pwrite(b"x", -1, 0).unwrap_err(), lx::Error::EINVAL);
+        for result in [
+            file.set_attr(SetAttributes {
+                size: Some(-1),
+                ..Default::default()
+            }),
+            volume.set_attr(
+                Path::new("file"),
+                SetAttributes {
+                    size: Some(-1),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert_eq!(result.unwrap_err(), lx::Error::EINVAL);
         }
+        assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn stat_fs_matches_statfs_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = LxVolume::new(root.path(), &super::super::LxVolumeOptions::new()).unwrap();
+        let stat_fs = volume.stat_fs(Path::new("")).unwrap();
+        let file = volume.open(Path::new(""), lx::O_RDONLY, None).unwrap();
+        // Free counts can change between calls on a live filesystem, so only
+        // compare the fields that are fixed for the mount.
+        let fd_stat_fs = file.stat_fs().unwrap();
+        assert_eq!(fd_stat_fs.fs_type, stat_fs.fs_type);
+        assert_eq!(fd_stat_fs.block_size, stat_fs.block_size);
+        assert_eq!(fd_stat_fs.block_count, stat_fs.block_count);
+        assert_eq!(fd_stat_fs.file_system_id, stat_fs.file_system_id);
+        assert_eq!(
+            fd_stat_fs.maximum_file_name_length,
+            stat_fs.maximum_file_name_length
+        );
+        assert_eq!(fd_stat_fs.flags, stat_fs.flags);
+        // Fields after the 8-byte fsid would be misplaced by a layout mismatch.
+        assert!(stat_fs.block_size > 0);
+        assert!(stat_fs.free_block_count <= stat_fs.block_count);
+        assert!(stat_fs.available_block_count <= stat_fs.free_block_count);
+        assert!((1..=4096).contains(&stat_fs.maximum_file_name_length));
+        assert!(stat_fs.file_record_size > 0);
+        assert_eq!(stat_fs.spare, [0; 4]);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use vm_resource::ResourceResolver;
 use vm_resource::declare_static_async_resolver;
 use vm_resource::kind::VirtioDeviceHandle;
 
-/// Resolver for virtio-pmem devices.
+/// Resolver for virtio-net devices.
 pub struct VirtioNetResolver;
 
 declare_static_async_resolver! {
@@ -33,7 +33,7 @@ impl AsyncResolveResource<VirtioDeviceHandle, VirtioNetHandle> for VirtioNetReso
         resource: VirtioNetHandle,
         input: VirtioResolveInput<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        let mut builder = Device::builder();
+        let mut builder = Device::builder(input.control.clone());
         if let Some(max_queues) = resource.max_queues {
             builder = builder.max_queues(max_queues);
         }

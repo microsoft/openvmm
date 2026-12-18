@@ -49,8 +49,9 @@ pub struct CxlPortDvsecExtendedCapability {
     pub(crate) supports_viral: bool,
 }
 
-impl Default for CxlPortDvsecExtendedCapability {
-    fn default() -> Self {
+impl CxlPortDvsecExtendedCapability {
+    /// Creates a new CXL Port DVSEC capability.
+    pub fn new() -> Self {
         Self {
             status: CxlPortDvsecStatus::new(),
             control: CxlPortDvsecControl::new(),
@@ -67,13 +68,6 @@ impl Default for CxlPortDvsecExtendedCapability {
             supports_uio_to_hdm_enable: false,
             supports_viral: false,
         }
-    }
-}
-
-impl CxlPortDvsecExtendedCapability {
-    /// Creates a new CXL Port DVSEC capability.
-    pub fn new() -> Self {
-        Self::default()
     }
 
     /// Enables support for the `uio_to_hdm_enable` control bit.
@@ -216,7 +210,7 @@ impl CxlPortDvsecExtendedCapability {
     }
 
     fn reset_state(&mut self) {
-        *self = Self::default();
+        *self = Self::new();
     }
 
     fn dvsec_header1() -> DvsecHeader1 {

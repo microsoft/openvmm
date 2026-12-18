@@ -13,6 +13,9 @@
 //! debugging a scenario selected with `--test-config`; non-Windows builds
 //! return an unsupported-platform failure.
 
+// UNSAFETY: Windows RPC runtime FFI and raw RPC parameter pointers.
+#![cfg_attr(windows, expect(unsafe_code))]
+
 #[cfg(target_os = "windows")]
 mod rpc;
 

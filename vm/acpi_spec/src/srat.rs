@@ -225,8 +225,8 @@ pub struct SratMemory {
 impl core::fmt::Debug for SratMemory {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let address =
-            u64::read_from_bytes([self.low_address, self.high_address].as_bytes()).unwrap();
-        let length = u64::read_from_bytes([self.low_length, self.high_length].as_bytes()).unwrap();
+            u64::from(self.low_address.get()) | (u64::from(self.high_address.get()) << 32);
+        let length = u64::from(self.low_length.get()) | (u64::from(self.high_length.get()) << 32);
 
         f.debug_struct("SratMemory")
             .field("typ", &self.typ)
@@ -234,8 +234,8 @@ impl core::fmt::Debug for SratMemory {
             .field("proximity_domain", &self.proximity_domain)
             .field("rsvd1", &self.rsvd1)
             .field("address", &address)
-            .field("_end_address", &(address + length))
-            .field("length", &length)
+            .field("_end_address", &address.wrapping_add(length))
+            .field("region_length", &length)
             .field("rsvd2", &self.rsvd2)
             .field("flags", &self.flags)
             .field("rsvd3", &self.rsvd3)
@@ -271,36 +271,23 @@ impl SratMemory {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ParseSratError {
+    #[error("could not read standard ACPI header")]
     MissingAcpiHeader,
+    #[error("invalid signature. expected b\"SRAT\", found {0:?}")]
     InvalidSignature([u8; 4]),
+    #[error("mismatched len. in_header: {in_header}, actual {actual}")]
     MismatchedLength { in_header: usize, actual: usize },
+    #[error("missing fixed SRAT header")]
     MissingFixedHeader,
+    #[error("could not read APIC structure")]
     BadApic,
+    #[error("could not read MEMORY structure")]
     BadMemory,
+    #[error("unknown SRAT structure type: {0}")]
     UnknownType(u8),
 }
-
-impl core::fmt::Display for ParseSratError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::MissingAcpiHeader => write!(f, "could not read standard ACPI header"),
-            Self::InvalidSignature(sig) => {
-                write!(f, "invalid signature. expected b\"SRAT\", found {sig:?}")
-            }
-            Self::MismatchedLength { in_header, actual } => {
-                write!(f, "mismatched len. in_header: {in_header}, actual {actual}")
-            }
-            Self::MissingFixedHeader => write!(f, "missing fixed SRAT header"),
-            Self::BadApic => write!(f, "could not read APIC structure"),
-            Self::BadMemory => write!(f, "could not read MEMORY structure"),
-            Self::UnknownType(ty) => write!(f, "unknown SRAT structure type: {ty}"),
-        }
-    }
-}
-
-impl core::error::Error for ParseSratError {}
 
 pub fn parse_srat<'a>(
     raw_srat: &'a [u8],

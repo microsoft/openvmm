@@ -26,4 +26,6 @@ impl<T: 'static + VirtioDevice> From<T> for ResolvedVirtioDevice {
 pub struct VirtioResolveInput<'a> {
     /// The VM driver source.
     pub driver_source: &'a VmTaskDriverSource,
+    /// Control for this attachment, available before queue or feature negotiation.
+    pub control: &'a crate::VirtioDeviceControl,
 }

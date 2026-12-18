@@ -76,6 +76,12 @@ impl AesKeyWrapCtxInner<'_> {
 
 impl AesKeyUnwrapCtxInner<'_> {
     pub fn unwrap(&mut self, wrapped_payload: &[u8]) -> Result<Vec<u8>, AesKeyWrapError> {
+        if wrapped_payload.len() < 16 || !wrapped_payload.len().is_multiple_of(8) {
+            return Err(err(
+                openssl::error::ErrorStack::get(),
+                "checking the wrapped key size",
+            ));
+        }
         let mut output = Vec::with_capacity(wrapped_payload.len() + 16);
         self.ctx
             .cipher_update_vec(wrapped_payload, &mut output)

@@ -3,6 +3,7 @@
 
 #![expect(dead_code)]
 
+use bitfield_struct::bitfield;
 use inspect::Inspect;
 use open_enum::open_enum;
 
@@ -238,8 +239,26 @@ impl From<u8> for VgaAttribReg {
     }
 }
 
-pub const ATTRIBUTE_CONTROLLER_MODE_CONTROL_IPS_MASK: u8 = 0x80;
-pub const ATTRIBUTE_CONTROLLER_MODE_CONTROL_AG_MASK: u8 = 0x01;
+/// Attribute controller mode control register
+/// ([`VgaAttribReg::MODE_CONTROL_REGISTER`]).
+#[bitfield(u8)]
+pub struct AttribModeControl {
+    /// Graphics (rather than alphanumeric) mode.
+    pub graphics_enable: bool,
+    /// Monochrome emulation.
+    pub mono_emulation: bool,
+    /// Line graphics enable.
+    pub line_graphics_enable: bool,
+    /// Blink enable.
+    pub blink_enable: bool,
+    _reserved: bool,
+    /// Pixel panning mode.
+    pub pixel_panning_mode: bool,
+    /// 8-bit color enable.
+    pub color_8bit_enable: bool,
+    /// Palette bits 5-4 select.
+    pub palette_bits_5_4_select: bool,
+}
 
 open_enum! {
     #[derive(Inspect)]
@@ -287,21 +306,151 @@ impl From<u8> for VgaSequencerReg {
     }
 }
 
-pub const SEQ_MODE_ODD_EVEN_MASK: u8 = 0x04;
-pub const GC_MODE_ODD_EVEN_MASK: u8 = 0x10;
+/// Sequencer memory mode register
+/// ([`VgaSequencerReg::MEMORY_MODE_CONTROL_REGISTER`]).
+#[bitfield(u8)]
+pub struct SeqMemoryMode {
+    _reserved: bool,
+    /// Extended memory.
+    pub extended_memory: bool,
+    /// Odd/even host memory addressing disable.
+    pub odd_even_disable: bool,
+    /// Chain 4 enable.
+    pub chain4: bool,
+    #[bits(4)]
+    _reserved2: u8,
+}
 
-pub const CRT_UNDERLINE_MODE_DWMASK: u8 = 0x40;
-pub const CRT_UNDERLINE_MODE_CB4_MASK: u8 = 0x20;
-pub const CRT_MODE_CONTROL_WBMASK: u8 = 0x40;
-pub const CRT_MODE_CONTROL_AWMASK: u8 = 0x20;
-pub const CRT_MAX_SCAN_LINE_MASK: u8 = 0x1F;
+/// Graphics controller mode register ([`VgaGraphicsReg::MODE_REGISTER`]).
+#[bitfield(u8)]
+pub struct GraphicsMode {
+    /// Write mode (`VGA_WRITE_MODE_*`).
+    #[bits(2)]
+    pub write_mode: u8,
+    _reserved: bool,
+    /// Read mode (`VGA_READ_MODE_*`).
+    #[bits(1)]
+    pub read_mode: u8,
+    /// Host odd/even memory addressing enable.
+    pub host_odd_even: bool,
+    /// Shift register interleave mode (bit 0) and 256-color shift mode (bit 1).
+    #[bits(2)]
+    pub shift_mode: u8,
+    _reserved2: bool,
+}
 
-pub const SEQ_MEM_MODE_CHAIN4_MASK: u8 = 0x08;
+/// CRT controller maximum scan line register
+/// ([`CrtControlReg::MAX_SCANLINE_REGISTER`]).
+#[bitfield(u8)]
+pub struct CrtMaxScanLine {
+    /// Maximum scan line (character height minus one).
+    #[bits(5)]
+    pub max_scan_line: u8,
+    /// Bit 9 of the start vertical blank register.
+    pub start_vertical_blank_bit9: bool,
+    /// Bit 9 of the line compare register.
+    pub line_compare_bit9: bool,
+    /// Scan doubling.
+    pub scan_doubling: bool,
+}
+
+/// CRT controller cursor start register
+/// ([`CrtControlReg::CURSOR_START_REGISTER`]).
+#[bitfield(u8)]
+pub struct CrtCursorStart {
+    /// Cursor scan line start.
+    #[bits(5)]
+    pub scan_line_start: u8,
+    /// Cursor disable.
+    pub cursor_disable: bool,
+    #[bits(2)]
+    _reserved: u8,
+}
+
+/// CRT controller cursor end register ([`CrtControlReg::CURSOR_END_REGISTER`]).
+#[bitfield(u8)]
+pub struct CrtCursorEnd {
+    /// Cursor scan line end.
+    #[bits(5)]
+    pub scan_line_end: u8,
+    /// Cursor skew.
+    #[bits(2)]
+    pub cursor_skew: u8,
+    _reserved: bool,
+}
+
+/// CRT controller vertical retrace end register
+/// ([`CrtControlReg::VERTICAL_RETRACE_LO_REGISTER`]).
+#[bitfield(u8)]
+pub struct CrtVerticalRetraceEnd {
+    /// Vertical retrace end.
+    #[bits(4)]
+    pub vertical_retrace_end: u8,
+    /// Clear vertical interrupt.
+    pub clear_vertical_interrupt: bool,
+    /// Disable vertical interrupt.
+    pub disable_vertical_interrupt: bool,
+    /// Memory refresh bandwidth.
+    pub memory_refresh_bandwidth: bool,
+    /// CRTC registers 0-7 protect.
+    pub protect: bool,
+}
+
+/// CRT controller underline location register
+/// ([`CrtControlReg::UNDERLINE_LOCATION_REGISTER`]).
+#[bitfield(u8)]
+pub struct CrtUnderlineLocation {
+    /// Underline location.
+    #[bits(5)]
+    pub underline_location: u8,
+    /// Count by 4.
+    pub count_by_4: bool,
+    /// Double-word addressing.
+    pub double_word: bool,
+    _reserved: bool,
+}
+
+/// CRT controller mode control register
+/// ([`CrtControlReg::MODE_CONTROL_REGISTER`]).
+#[bitfield(u8)]
+pub struct CrtModeControl {
+    /// Map display address 13.
+    pub map_13: bool,
+    /// Map display address 14.
+    pub map_14: bool,
+    /// Divide scan line clock by 2.
+    pub scan_line_clock_div2: bool,
+    /// Divide memory address clock by 2.
+    pub count_by_2: bool,
+    _reserved: bool,
+    /// Address wrap select.
+    pub address_wrap: bool,
+    /// Word/byte mode select (set for byte mode).
+    pub byte_mode: bool,
+    /// Sync enable.
+    pub sync_enable: bool,
+}
+
+/// Miscellaneous output register ([`VgaPort::MISC_OUTPUT_WRITE_PORT`]).
+#[bitfield(u8)]
+pub struct MiscOutput {
+    /// Input/output address select (CGA emulation at 0x3Dx when set).
+    pub io_address_select: bool,
+    /// RAM enable.
+    pub ram_enable: bool,
+    /// Clock select.
+    #[bits(2)]
+    pub clock_select: u8,
+    _reserved: bool,
+    /// Odd/even page select.
+    pub odd_even_page_select: bool,
+    /// Horizontal sync polarity.
+    pub hsync_polarity: bool,
+    /// Vertical sync polarity.
+    pub vsync_polarity: bool,
+}
 
 pub const DEFAULT_MISC_OUTPUT_REG_VALUE: u8 = 0x40;
-pub const MISC_OUTPUT_EMULATE_CGAMASK: u8 = 0x01;
-
-pub const CRT_DISABLE_RETRACE_ITRP_MASK: u8 = 0x20;
 
 pub const MAX_VGA_PIXELS_PER_ROW: u16 = 800;
 
@@ -314,12 +463,21 @@ pub const TOTAL_VGA_LORES_TEXT_COLUMNS: u8 = 40;
 pub const TOTAL_VGA_NORMAL_TEXT_ROWS: u8 = 25;
 pub const TOTAL_VGA_MAX_TEXT_ROWS: u8 = 60;
 
-pub const CGA_CHARACTER_BLINKING_MASK: u16 = 0x80;
-pub const CGA_CHARACTER_BACKGROUND_COLOR_MASK: u16 = 0xF0;
-pub const CGA_CHARACTER_FOREGROUND_COLOR_MASK: u16 = 0x0F;
-
-pub const CURSOR_SCAN_LINE_MASK: u8 = 0x1F;
-pub const CURSOR_ENABLED_FLAG: u8 = 0x20;
+/// A text mode character cell: the character code in the high byte and its
+/// CGA attribute in the low byte.
+#[bitfield(u16)]
+pub struct TextCell {
+    /// Foreground color.
+    #[bits(4)]
+    pub foreground: u8,
+    /// Background color.
+    #[bits(3)]
+    pub background: u8,
+    /// Blink, or background intensity when blinking is disabled.
+    pub blink: bool,
+    /// Character code.
+    pub character: u8,
+}
 
 pub const CGA_BLINK_TIME_US: u32 = 250000;
 pub const CURSOR_BLINK_TIME_US: u32 = 120000;

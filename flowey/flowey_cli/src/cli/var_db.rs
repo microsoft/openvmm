@@ -20,13 +20,20 @@ pub struct VarDbRequest<'a> {
     condvar: Option<&'a str>,
 }
 
+#[derive(Copy, Clone)]
+enum UpdateSource<'a> {
+    Stdin,
+    File(&'a Path),
+    Env(&'a str),
+}
+
 enum RequestAction<'a> {
     WriteToEnv {
         backend: EnvBackend,
         env: &'a str,
     },
     Update {
-        file: Option<&'a Path>,
+        source: UpdateSource<'a>,
         is_secret: bool,
         env_source: Option<&'a str>,
     },
@@ -73,7 +80,23 @@ impl<'a> VarDbRequestBuilder<'a> {
         self.req(
             var_name,
             RequestAction::Update {
-                file: None,
+                source: UpdateSource::Stdin,
+                is_secret,
+                env_source: None,
+            },
+        )
+    }
+
+    pub fn update_from_env<'b>(
+        &'b self,
+        var_name: &'b str,
+        env: &'b str,
+        is_secret: bool,
+    ) -> VarDbRequest<'b> {
+        self.req(
+            var_name,
+            RequestAction::Update {
+                source: UpdateSource::Env(env),
                 is_secret,
                 env_source: None,
             },
@@ -90,7 +113,7 @@ impl<'a> VarDbRequestBuilder<'a> {
         self.req(
             var_name,
             RequestAction::Update {
-                file: Some(file),
+                source: UpdateSource::File(file),
                 is_secret,
                 env_source: None,
             },
@@ -166,7 +189,7 @@ impl std::fmt::Display for VarDbRequest<'_> {
                 )?;
             }
             RequestAction::Update {
-                file,
+                source,
                 is_secret,
                 env_source,
             } => {
@@ -177,8 +200,14 @@ impl std::fmt::Display for VarDbRequest<'_> {
                 if let Some(env_source) = env_source {
                     write!(f, " --env-source {env_source}")?;
                 }
-                if let Some(file) = file {
-                    write!(f, " {}", file.to_str().unwrap())?;
+                match source {
+                    UpdateSource::Stdin => {}
+                    UpdateSource::File(file) => {
+                        write!(f, " {}", file.to_str().unwrap())?;
+                    }
+                    UpdateSource::Env(env) => {
+                        write!(f, " --from-env {env}")?;
+                    }
                 }
             }
         }
@@ -219,6 +248,8 @@ enum VarDbAction {
         env_source: Option<String>,
         #[clap(long)]
         is_secret: bool,
+        #[clap(long, conflicts_with = "file")]
+        from_env: Option<String>,
         file: Option<PathBuf>,
     },
 }
@@ -301,6 +332,7 @@ impl VarDb {
             Some(VarDbAction::Update {
                 env_source,
                 mut is_secret,
+                from_env,
                 file,
             }) => {
                 if !is_secret {
@@ -312,7 +344,9 @@ impl VarDb {
                             .is_some();
                     }
                 }
-                let data = if let Some(file) = file {
+                let data = if let Some(from_env) = from_env {
+                    read_env_var_data(&from_env, is_raw_string, |k| std::env::var(k))?
+                } else if let Some(file) = file {
                     let mut data = fs_err::read(file)?;
                     // HACK: only one kind of db, so we know what routine to use
                     if is_raw_string {
@@ -327,9 +361,7 @@ impl VarDb {
                     if is_raw_string {
                         // account for bash HEREDOCs including a trailing newline
                         // TODO: probably want this to be configurable.
-                        if matches!(data.last(), Some(b'\n')) {
-                            data.pop();
-                        }
+                        data.pop_if(|byte| *byte == b'\n');
 
                         let s = String::from_utf8(data).unwrap();
                         data = serde_json::to_vec(&s).unwrap();
@@ -370,4 +402,99 @@ pub(crate) fn open_var_db(job_idx: usize) -> anyhow::Result<Box<dyn RuntimeVarDb
             )?)
         }
     })
+}
+
+fn read_env_var_data(
+    env_name: &str,
+    is_raw_string: bool,
+    get_env: impl FnOnce(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<Vec<u8>> {
+    // On Windows, setting an environment variable to the empty string removes
+    // it from the environment block, so treat NotPresent as an empty string.
+    let val = match get_env(env_name) {
+        Ok(v) => v,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(e) => anyhow::bail!("failed to read env var {env_name}: {e}"),
+    };
+    Ok(if is_raw_string {
+        serde_json::to_vec(&val).unwrap()
+    } else {
+        val.into_bytes()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(clap::Parser)]
+    struct TestCli {
+        #[clap(flatten)]
+        var_db: VarDb,
+    }
+
+    #[test]
+    fn format_and_parse_update_from_env() {
+        let builder = VarDbRequestBuilder::new("flowey", 3);
+        let req = builder
+            .update_from_env("my::var", "FLOWEY_GH_VAR_0", true)
+            .raw_string(true)
+            .env_source(Some("github.base_ref"));
+        assert_eq!(
+            req.to_string(),
+            "flowey v 3 'my::var' --is-raw-string update --is-secret --env-source github.base_ref --from-env FLOWEY_GH_VAR_0"
+        );
+
+        let parsed = TestCli::try_parse_from([
+            "test",
+            "3",
+            "my::var",
+            "--is-raw-string",
+            "update",
+            "--is-secret",
+            "--env-source",
+            "github.base_ref",
+            "--from-env",
+            "FLOWEY_GH_VAR_0",
+        ])
+        .expect("CLI args should parse");
+        assert_eq!(parsed.var_db.job_idx, 3);
+        assert_eq!(parsed.var_db.var_name, "my::var");
+        assert!(parsed.var_db.is_raw_string);
+        match parsed.var_db.action {
+            Some(VarDbAction::Update {
+                env_source,
+                is_secret,
+                from_env,
+                file,
+            }) => {
+                assert_eq!(env_source.as_deref(), Some("github.base_ref"));
+                assert!(is_secret);
+                assert_eq!(from_env.as_deref(), Some("FLOWEY_GH_VAR_0"));
+                assert!(file.is_none());
+            }
+            _ => panic!("expected Update action"),
+        }
+    }
+
+    #[test]
+    fn read_env_var_data_handles_missing_and_special_chars() {
+        // Missing env var (Windows empty-string behavior) -> JSON empty string.
+        let missing = read_env_var_data("FLOWEY_GH_VAR_0", true, |_| {
+            Err(std::env::VarError::NotPresent)
+        })
+        .unwrap();
+        assert_eq!(serde_json::from_slice::<String>(&missing).unwrap(), "");
+
+        // Raw string with shell metacharacters and newlines preserved verbatim.
+        let tricky = "main\n$(touch /tmp/pwned)\nEOF\n";
+        let raw = read_env_var_data("FLOWEY_GH_VAR_0", true, |_| Ok(tricky.into())).unwrap();
+        assert_eq!(serde_json::from_slice::<String>(&raw).unwrap(), tricky);
+
+        // Non-raw JSON object passed through untouched.
+        let json = r#"{"a":1}"#;
+        let obj = read_env_var_data("FLOWEY_GH_VAR_0", false, |_| Ok(json.into())).unwrap();
+        assert_eq!(obj, json.as_bytes());
+    }
 }

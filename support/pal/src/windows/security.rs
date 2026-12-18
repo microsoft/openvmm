@@ -43,9 +43,11 @@ use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
 use windows_sys::Win32::Security::SID_AND_ATTRIBUTES;
 use windows_sys::Win32::Security::SecurityImpersonation;
 use windows_sys::Win32::Security::TOKEN_DUPLICATE;
+use windows_sys::Win32::Security::TOKEN_ELEVATION;
 use windows_sys::Win32::Security::TOKEN_IMPERSONATE;
 use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::Security::TOKEN_USER;
+use windows_sys::Win32::Security::TokenElevation;
 use windows_sys::Win32::Security::TokenImpersonation;
 use windows_sys::Win32::Security::TokenUser;
 use windows_sys::Win32::Storage::FileSystem::CREATE_NEW;
@@ -441,6 +443,28 @@ pub fn open_process_token(access: u32) -> std::io::Result<OwnedHandle> {
     }
 }
 
+/// Returns whether the current process token is elevated.
+pub fn is_process_elevated() -> std::io::Result<bool> {
+    let token = open_process_token(TOKEN_QUERY)?;
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned = 0;
+    // SAFETY: The token handle is valid for TOKEN_QUERY, and the output buffer
+    // is a properly sized and aligned TOKEN_ELEVATION.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            std::ptr::from_mut(&mut elevation).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
 /// Creates an impersonation token, owned by this process, from `token`, with
 /// `TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_DUPLICATE` access.
 ///
@@ -646,17 +670,16 @@ pub fn process_user_sid(process_id: u32) -> std::io::Result<MaximumSid> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
     use std::fs;
     use std::fs::OpenOptions;
     use std::io;
     use std::io::Read;
     use std::io::Seek;
     use std::io::Write;
-    use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
     use test_with_tracing::test;
     use widestring::U16CStr;
+    use widestring::u16str;
     use windows_sys::Win32::Foundation::ERROR_NO_TOKEN;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
@@ -860,12 +883,7 @@ mod tests {
     fn rejects_paths_with_interior_nul() {
         let root = TestDirectory::new();
         let descriptor = protected_descriptor();
-        let path = root.join(OsString::from_wide(&[
-            b'n' as u16,
-            0,
-            b'u' as u16,
-            b'l' as u16,
-        ]));
+        let path = root.join(u16str!("n\0ul").to_os_string());
 
         assert_eq!(
             create_directory_with_security(&path, &descriptor)

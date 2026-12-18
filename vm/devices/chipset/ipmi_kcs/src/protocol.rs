@@ -5,8 +5,7 @@
 
 use crate::IpmiKcs;
 use crate::KCS_MESSAGE_MAX;
-use crate::KCS_STATE_READ;
-use crate::STATUS_OBF;
+use crate::KcsState;
 use core::mem::size_of;
 use ipmi_protocol::COMMAND_GET_DEVICE_ID;
 use ipmi_protocol::COMPLETION_INVALID_COMMAND;
@@ -56,8 +55,8 @@ impl IpmiKcs {
         self.transaction.response_len = body_len + header_len;
         self.transaction.response_pos = 1;
         self.transaction.data_out = self.transaction.response[0];
-        self.transaction.status |= STATUS_OBF;
-        self.transaction.set_state(KCS_STATE_READ);
+        self.transaction.status.set_obf(true);
+        self.transaction.set_state(KcsState::READ);
     }
 
     /// Handles commands in the IPMI application network function.

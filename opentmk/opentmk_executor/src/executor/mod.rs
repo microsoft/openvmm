@@ -25,17 +25,27 @@ use spin::Mutex;
 #[cfg(test)]
 mod test;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ExecutorError {
+    #[error("invalid handshake SYN magic")]
     HandshakeInvalidSynMagic,
+    #[error("invalid handshake SYN-ACK magic")]
     HandshakeInvalidSynAckMagic,
+    #[error("invalid packet header magic")]
     PacketInvalidHeaderMagic,
+    #[error("invalid packet footer magic")]
     PacketInvalidFooterMagic,
+    #[error("failed to deserialize packet payload")]
     PacketPayloadDeserializeFailed,
+    #[error("failed to serialize packet payload")]
     PacketPayloadSerializeFailed,
+    #[error("unexpected packet received")]
     UnexpectedPacketReceived,
+    #[error("no deserializer enabled")]
     NoDeserializerEnabled,
+    #[error("syzlang deserialization failed: {0}")]
     SyzlangDeserializerFailed(String),
+    #[error("failed to deserialize decoder mappings")]
     DecoderMappingsDeserializeFailed,
 }
 

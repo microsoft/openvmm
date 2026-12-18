@@ -67,7 +67,7 @@ impl AsyncResolveResource<ChipsetDeviceHandleKind, SerialPl011DeviceHandle>
             resource.debugger_mode,
             input.task_driver_source.simple(),
             input.device_name,
-            io.0.into_io(),
+            io.0,
         );
 
         let debugger_poll_timer = resource

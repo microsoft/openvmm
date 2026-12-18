@@ -83,6 +83,7 @@ impl SimpleFlowNode for Node {
                         --exclude openvmm_hcl_resources
                         --exclude openvmm_resources
                         check
+                        --all-targets
                         --profile {profile}
                     "
                 )
@@ -101,6 +102,7 @@ impl SimpleFlowNode for Node {
                         --keep-going
                         --exclude-features tpm
                         check
+                        --all-targets
                         --profile {profile}
                     "
                 )

@@ -6,31 +6,60 @@
 //! Based on OASIS VIRTIO v1.2, Section 5.2.
 //! <https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html>
 
+use bitfield_struct::bitfield;
 use inspect::Inspect;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
-// Feature bits (spec §5.2.3). These are device-specific bits in bank 0 (bits 0..23).
-/// Maximum size of any single segment is in `size_max`.
-pub const VIRTIO_BLK_F_SIZE_MAX: u32 = 1 << 1;
-/// Maximum number of segments in a request is in `seg_max`.
-pub const VIRTIO_BLK_F_SEG_MAX: u32 = 1 << 2;
-/// Device is read-only.
-pub const VIRTIO_BLK_F_RO: u32 = 1 << 5;
-/// Block size of disk is in `blk_size`.
-pub const VIRTIO_BLK_F_BLK_SIZE: u32 = 1 << 6;
-/// Cache flush command support.
-pub const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
-/// Device exports information on optimal I/O alignment.
-pub const VIRTIO_BLK_F_TOPOLOGY: u32 = 1 << 10;
-/// Device supports multiple request queues.
-pub const VIRTIO_BLK_F_MQ: u32 = 1 << 12;
-/// Device can support discard command.
-pub const VIRTIO_BLK_F_DISCARD: u32 = 1 << 13;
-/// Device can support write zeroes command (not currently advertised).
-pub const VIRTIO_BLK_F_WRITE_ZEROES: u32 = 1 << 14;
+/// Block device feature bits in feature bank 0 (spec §5.2.3).
+///
+/// Bits 0..23 are device-specific; the remaining bits are owned by the
+/// transport-level feature definitions.
+#[bitfield(u32)]
+#[derive(PartialEq, Eq)]
+pub struct BlkFeatures {
+    _reserved: bool,
+    /// Maximum size of any single segment is in `size_max`
+    /// (`VIRTIO_BLK_F_SIZE_MAX`).
+    pub size_max: bool,
+    /// Maximum number of segments in a request is in `seg_max`
+    /// (`VIRTIO_BLK_F_SEG_MAX`).
+    pub seg_max: bool,
+    _reserved2: bool,
+    /// Disk-style geometry is in `geometry` (`VIRTIO_BLK_F_GEOMETRY`).
+    pub geometry: bool,
+    /// Device is read-only (`VIRTIO_BLK_F_RO`).
+    pub ro: bool,
+    /// Block size of disk is in `blk_size` (`VIRTIO_BLK_F_BLK_SIZE`).
+    pub blk_size: bool,
+    #[bits(2)]
+    _reserved3: u8,
+    /// Cache flush command support (`VIRTIO_BLK_F_FLUSH`).
+    pub flush: bool,
+    /// Device exports information on optimal I/O alignment
+    /// (`VIRTIO_BLK_F_TOPOLOGY`).
+    pub topology: bool,
+    /// Device can toggle its cache between writeback and writethrough modes
+    /// (`VIRTIO_BLK_F_CONFIG_WCE`).
+    pub config_wce: bool,
+    /// Device supports multiple request queues (`VIRTIO_BLK_F_MQ`).
+    pub mq: bool,
+    /// Device can support discard command (`VIRTIO_BLK_F_DISCARD`).
+    pub discard: bool,
+    /// Device can support write zeroes command (`VIRTIO_BLK_F_WRITE_ZEROES`).
+    pub write_zeroes: bool,
+    /// Device supports providing storage lifetime information
+    /// (`VIRTIO_BLK_F_LIFETIME`).
+    pub lifetime: bool,
+    /// Device supports secure erase command (`VIRTIO_BLK_F_SECURE_ERASE`).
+    pub secure_erase: bool,
+    #[bits(7)]
+    _reserved4: u8,
+    #[bits(8)]
+    _unavailable: u8,
+}
 
 // Request types (spec §5.2.6).
 pub const VIRTIO_BLK_T_IN: u32 = 0;

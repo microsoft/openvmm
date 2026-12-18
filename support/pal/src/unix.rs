@@ -8,7 +8,6 @@
 pub mod affinity;
 pub mod credentials;
 pub mod fs;
-pub mod pipe;
 pub mod process;
 pub mod pthread;
 

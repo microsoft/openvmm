@@ -56,7 +56,7 @@ impl AsyncResolveResource<ChipsetDeviceHandleKind, SerialDebugconDeviceHandle>
             .await
             .map_err(ResolveDebugconError::ResolveBackend)?;
 
-        let device = SerialDebugcon::new(resource.port, io.0.into_io());
+        let device = SerialDebugcon::new(resource.port, io.0);
         Ok(device.into())
     }
 }

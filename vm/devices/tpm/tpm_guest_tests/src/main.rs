@@ -836,6 +836,7 @@ mod tests {
     use crate::report::IgvmAttestRequestBase;
     use clap::Parser;
     use serde_json::json;
+    use zerocopy::FromZeros;
     use zerocopy::IntoBytes;
 
     #[test]
@@ -856,7 +857,7 @@ mod tests {
         }))
         .expect("serialize runtime claims");
 
-        let mut request = IgvmAttestRequestBase::default();
+        let mut request = IgvmAttestRequestBase::new_zeroed();
         request.header.signature = IGVM_ATTESTATION_SIGNATURE;
         request.header.version = IGVM_ATTESTATION_VERSION;
         request.header.report_size = (IGVM_REQUEST_BASE_SIZE + runtime_json.len()) as u32;
@@ -895,7 +896,7 @@ mod tests {
         .expect("serialize runtime claims");
         runtime_json.extend_from_slice(&[0, 0]);
 
-        let mut request = IgvmAttestRequestBase::default();
+        let mut request = IgvmAttestRequestBase::new_zeroed();
         request.header.signature = IGVM_ATTESTATION_SIGNATURE;
         request.header.version = IGVM_ATTESTATION_VERSION;
         request.header.report_size = (IGVM_REQUEST_BASE_SIZE + runtime_json.len()) as u32;

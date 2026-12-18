@@ -340,8 +340,7 @@ pub fn vtl2_memory_info(igvm_file: &IgvmFile) -> Result<MemoryRange, Error> {
     for header in igvm_file.directives().iter().filter(|header| {
         header
             .compatibility_mask()
-            .map(|header_mask| header_mask & mask == mask)
-            .unwrap_or(true)
+            .is_none_or(|header_mask| header_mask & mask == mask)
     }) {
         if let IgvmDirectiveHeader::RequiredMemory {
             gpa,
@@ -401,7 +400,7 @@ pub fn vtl2_memory_layout_request(
     let size = match vtl2_size {
         Some(vtl2_size) => {
             const TWO_MB: u64 = 2 * 1024 * 1024;
-            if vtl2_size % TWO_MB != 0 {
+            if !vtl2_size.is_multiple_of(TWO_MB) {
                 return Err(Error::Vtl2MemoryAligned(vtl2_size));
             }
 
@@ -849,7 +848,7 @@ fn load_igvm_x86(
                 parameter_area_index,
                 ref initial_data,
             } => {
-                debug_assert!(number_of_bytes % HV_PAGE_SIZE == 0);
+                debug_assert!(number_of_bytes.is_multiple_of(HV_PAGE_SIZE));
                 debug_assert!(
                     initial_data.is_empty() || initial_data.len() as u64 == number_of_bytes
                 );
@@ -1123,7 +1122,7 @@ fn load_igvm_x86(
                 page_data.flush(&mut loader)?;
                 let gpa = relocate_gpa(gpa);
 
-                debug_assert!(gpa % HV_PAGE_SIZE == 0);
+                debug_assert!(gpa.is_multiple_of(HV_PAGE_SIZE));
 
                 let area = parameter_areas
                     .get_mut(&parameter_area_index)

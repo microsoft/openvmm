@@ -2111,13 +2111,13 @@ impl<T: ?Sized + Inspect + ToOwned> Inspect for Cow<'_, T> {
 
 impl<T> Inspect for *mut T {
     fn inspect(&self, req: Request<'_>) {
-        req.with_hex_format().value(*self as usize)
+        req.with_hex_format().value(self.addr())
     }
 }
 
 impl<T> Inspect for *const T {
     fn inspect(&self, req: Request<'_>) {
-        req.with_hex_format().value(*self as usize)
+        req.with_hex_format().value(self.addr())
     }
 }
 

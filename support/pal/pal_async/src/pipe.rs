@@ -31,7 +31,9 @@ mod tests {
     #[cfg(windows)] // relies on pipes being bidirectional
     #[async_test]
     async fn pipe_relay(driver: DefaultDriver) {
-        let (a, b) = PolledPipe::pair(&driver).unwrap();
+        let (a, b) = pal::windows::pipe::bidirectional_pair(false).unwrap();
+        let a = PolledPipe::new(&driver, a).unwrap();
+        let b = PolledPipe::new(&driver, b).unwrap();
         let (a_r, mut a_w) = a.split();
         let (b_r, mut b_w) = b.split();
         let relay = async move {

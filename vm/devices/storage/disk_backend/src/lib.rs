@@ -59,6 +59,7 @@
 //! | Backend | Crate | Description |
 //! |---------|-------|-------------|
 //! | `FileDisk` | `disk_file` | Host file, cross-platform |
+//! | `PhysicalDisk` | `disk_physical` | Windows physical disk |
 //! | `Vhd1Disk` | `disk_vhd1` | VHD1 fixed format |
 //! | `VhdmpDisk` | `disk_vhdmp` | Windows vhdmp driver |
 //! | `BlobDisk` | `disk_blob` | Read-only HTTP / Azure Blob |
@@ -299,7 +300,7 @@ impl Disk {
 
 impl Debug for Disk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Disk").finish()
+        f.debug_tuple("Disk").finish_non_exhaustive()
     }
 }
 

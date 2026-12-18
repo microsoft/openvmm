@@ -30,6 +30,7 @@ use std::future::poll_fn;
 use std::io;
 use std::io::IoSlice;
 use std::io::IoSliceMut;
+use std::io::Read as _;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
@@ -413,9 +414,7 @@ impl AsyncRead for VmbusSerialDriver {
         assert!(!self.tx_only);
 
         let n = buf.len().min(self.rx_buffer.len());
-        for (s, d) in self.rx_buffer.drain(..n).zip(buf) {
-            *d = s;
-        }
+        self.rx_buffer.read_exact(&mut buf[..n])?;
         Poll::Ready(Ok(n))
     }
 }
@@ -473,6 +472,7 @@ mod tests {
     use pal_async::socket::PolledSocket;
     use pal_async::task::Spawn;
     use serial_core::serial_io::Connected;
+    use std::collections::VecDeque;
     use test_with_tracing::test;
     use unix_socket::UnixStream;
     use vmbus_async::async_dgram::AsyncRecvExt;
@@ -480,6 +480,7 @@ mod tests {
     use vmbus_serial_host::Serial;
     use vmbus_serial_host::SerialChannel;
     use vmbus_serial_protocol::*;
+    use zerocopy::FromZeros;
     use zerocopy::IntoBytes;
 
     #[async_test]
@@ -487,7 +488,7 @@ mod tests {
         let (mut host_vmbus, guest_vmbus) = vmbus_async::pipe::connected_message_pipes(4096);
 
         let host_task = driver.spawn("test", async move {
-            let mut version_request = VersionRequestMessage::default();
+            let mut version_request = VersionRequestMessage::new_zeroed();
             let len = host_vmbus
                 .recv(version_request.as_mut_bytes())
                 .await
@@ -567,6 +568,23 @@ mod tests {
         host_io.read_exact(&mut data_recv2).await.unwrap();
         assert_eq!(data, data_recv);
         assert_eq!(data2, data_recv2);
+    }
+
+    #[async_test]
+    async fn test_read_spans_wrapped_buffer(driver: DefaultDriver) {
+        let (_host_io, mut guest_io) = new_transport_pair(&driver, false).await;
+        guest_io.rx_buffer = VecDeque::with_capacity(8);
+        guest_io.rx_buffer.extend(b"abcdef");
+        guest_io.rx_buffer.drain(..4);
+        guest_io.rx_buffer.extend(b"ghijkl");
+        assert!(!guest_io.rx_buffer.as_slices().1.is_empty());
+
+        let mut buf = [0; 5];
+        assert_eq!(guest_io.read(&mut buf).await.unwrap(), 5);
+        assert_eq!(&buf, b"efghi");
+        let mut tail = [0; 3];
+        assert_eq!(guest_io.read(&mut tail).await.unwrap(), 3);
+        assert_eq!(&tail, b"jkl");
     }
 
     #[async_test]

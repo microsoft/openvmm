@@ -8,6 +8,7 @@ use crate::build_guest_test_uefi::GuestTestUefiOutput;
 use crate::build_mshv_host_boot::MshvHostBootOutput;
 use crate::build_nextest_vmm_tests::NextestVmmTestsArchive;
 use crate::build_openhcl_igvm_from_recipe::OpenhclIgvmOutput;
+use crate::build_openhcl_igvm_from_recipe::OpenhclIgvmRecipe;
 use crate::build_openvmm::OpenvmmOutput;
 use crate::build_openvmm_vhost::OpenvmmVhostOutput;
 use crate::build_pipette::PipetteOutput;
@@ -610,6 +611,22 @@ define_vmm_tests_built_artifacts!(
             QEMU_SYSTEM_AARCH64_LINUX_X64
         ),
     ) => PathBuf,
+    release_openhcl_standard(
+        x64(
+            (OpenhclIgvmOutput::X64 { igvm_bin }, igvm_bin),
+            openhcl_igvm::LATEST_RELEASE_STANDARD_X64
+        ),
+        aarch64(
+            (OpenhclIgvmOutput::Aarch64 { igvm_bin }, igvm_bin),
+            openhcl_igvm::LATEST_RELEASE_STANDARD_AARCH64
+        ),
+    ) => OpenhclIgvmOutput,
+    release_openhcl_linux_direct(
+        x64(
+            (OpenhclIgvmOutput::X64TestLinuxDirect { igvm_bin }, igvm_bin),
+            openhcl_igvm::LATEST_RELEASE_LINUX_DIRECT_X64
+        ),
+    ) => OpenhclIgvmOutput,
 );
 
 flowey_request! {
@@ -617,11 +634,6 @@ flowey_request! {
         /// Directory to symlink / copy test contents into. Does not need to be
         /// empty.
         pub test_content_dir: ReadVar<PathBuf>,
-        /// What triple VMM tests are built for.
-        ///
-        /// Used to detect cases of running Windows VMM tests via WSL2, and adjusting
-        /// reported paths appropriately.
-        pub vmm_tests_target: target_lexicon::Triple,
         /// Artifacts used by the tests that are built in the openvmm repo
         pub built_artifacts: VmmTestsBuiltArtifacts,
         /// Artifacts to download that are pre-built as part of OpenVMM deps
@@ -633,10 +645,9 @@ flowey_request! {
         /// This is useful for running tests on machines without a local clone.
         pub is_repo_root: bool,
 
-        // TODO: refactor these last two to use one artifact per arch so that
-        // they can be part of `VmmTestsPreBuiltArtifactsSelections`.
+        // TODO: use one virtio-win artifact per arch so that it can be part of
+        // `VmmTestsPreBuiltArtifactsSelections`.
         pub needs_virtio_win_drivers: bool,
-        pub needs_release_igvm: bool,
 
         pub done: WriteVar<SideEffect>
     }
@@ -660,20 +671,16 @@ impl SimpleFlowNode for Node {
     fn process_request(request: Self::Request, ctx: &mut NodeCtx<'_>) -> anyhow::Result<()> {
         let Request {
             test_content_dir,
-            vmm_tests_target,
             built_artifacts,
             prebuilt_artifacts,
             uefi_firmware_flavor,
             is_repo_root,
             needs_virtio_win_drivers,
-            needs_release_igvm,
             done,
         } = request;
 
         let openvmm_repo_path =
             is_repo_root.then(|| ctx.reqv(crate::git_checkout_openvmm_repo::req::GetRepoDir));
-
-        let arch = CommonArch::from_architecture(vmm_tests_target.architecture)?;
 
         let test_linux_initrd_x64 = prebuilt_artifacts.test_linux_initrd_x64.then(|| {
             ctx.reqv(|v| crate::resolve_openvmm_test_initrd::Request::Get(CommonArch::X86_64, v))
@@ -759,6 +766,25 @@ impl SimpleFlowNode for Node {
                 })
             });
 
+        let mut release_igvm = |recipe| {
+            ctx.reqv(
+                |igvm| crate::download_release_igvm_files_from_gh::resolve::Request {
+                    recipe,
+                    igvm,
+                    release_version: OpenhclReleaseVersion::latest(),
+                },
+            )
+        };
+        let release_openhcl_standard_x64 = prebuilt_artifacts
+            .release_openhcl_standard_x64
+            .then(|| release_igvm(OpenhclIgvmRecipe::X64));
+        let release_openhcl_standard_aarch64 = prebuilt_artifacts
+            .release_openhcl_standard_aarch64
+            .then(|| release_igvm(OpenhclIgvmRecipe::Aarch64));
+        let release_openhcl_linux_direct_x64 = prebuilt_artifacts
+            .release_openhcl_linux_direct_x64
+            .then(|| release_igvm(OpenhclIgvmRecipe::X64TestLinuxDirect));
+
         let prebuilt_artifacts = VmmTestsPreBuiltArtifacts {
             mshv_test_kernel_x64,
             test_linux_kernel_x64,
@@ -770,20 +796,13 @@ impl SimpleFlowNode for Node {
             uefi_x64,
             uefi_aarch64,
             qemu_system_aarch64_linux_x64,
+            release_openhcl_standard_x64,
+            release_openhcl_standard_aarch64,
+            release_openhcl_linux_direct_x64,
         };
 
         let virtio_win_dir = needs_virtio_win_drivers
             .then(|| ctx.reqv(crate::resolve_openvmm_test_virtio_win::Request::Get));
-
-        let release_igvm_files = needs_release_igvm.then(|| {
-            ctx.reqv(
-                |v| crate::download_release_igvm_files_from_gh::resolve::Request {
-                    arch,
-                    release_igvm_files: v,
-                    release_version: OpenhclReleaseVersion::latest(),
-                },
-            )
-        });
 
         ctx.emit_rust_step("setting up vmm_tests content dir", |ctx| {
             claim_vars!(
@@ -796,14 +815,13 @@ impl SimpleFlowNode for Node {
                     // downloaded artifacts
                     prebuilt_artifacts,
                     virtio_win_dir,
-                    release_igvm_files,
                 )
             );
 
             done.claim(ctx);
 
             move |rt| {
-                read_vars!(rt, (release_igvm_files, test_content_dir));
+                read_vars!(rt, (test_content_dir));
 
                 if !test_content_dir.exists() {
                     fs_err::create_dir_all(&test_content_dir)?
@@ -849,34 +867,6 @@ impl SimpleFlowNode for Node {
                 built_artifacts.write(rt, &test_content_dir)?;
 
                 prebuilt_artifacts.write(rt, &test_content_dir)?;
-
-                if let Some(release_igvm_files) = release_igvm_files {
-                    if let Some(src) = &release_igvm_files.openhcl {
-                        fs_err::copy(
-                            src,
-                            test_content_dir
-                                .join(openhcl_igvm::LATEST_RELEASE_STANDARD_X64::relative_path()),
-                        )?;
-                    }
-
-                    if let Some(src) = &release_igvm_files.openhcl_aarch64 {
-                        fs_err::copy(
-                            src,
-                            test_content_dir.join(
-                                openhcl_igvm::LATEST_RELEASE_STANDARD_AARCH64::relative_path(),
-                            ),
-                        )?;
-                    }
-
-                    if let Some(src) = &release_igvm_files.openhcl_direct {
-                        fs_err::copy(
-                            src,
-                            test_content_dir.join(
-                                openhcl_igvm::LATEST_RELEASE_LINUX_DIRECT_X64::relative_path(),
-                            ),
-                        )?;
-                    }
-                }
 
                 if let Some(virtio_win_dir) = virtio_win_dir {
                     let src = rt.read(virtio_win_dir);

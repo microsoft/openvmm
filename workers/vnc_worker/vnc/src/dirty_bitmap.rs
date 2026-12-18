@@ -504,7 +504,7 @@ mod tests {
         let mut expected = 0;
         for ty in 0..15u16 {
             for tx in 0..20u16 {
-                if (tx + ty) % 2 == 0 {
+                if (tx + ty).is_multiple_of(2) {
                     let x = tx * 16;
                     let y = ty * 16;
                     bm.mark_rect(x as i32, y as i32, (x + 1) as i32, (y + 1) as i32);

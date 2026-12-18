@@ -14,6 +14,9 @@
 //!
 //! This implementation includes a small DHCP server for address assignment.
 
+// UNSAFETY: Calling platform DNS, network interface, and socket APIs.
+#![expect(unsafe_code)]
+
 mod arp;
 mod dhcp;
 mod dhcpv6;

@@ -75,10 +75,6 @@ impl VirtioDevice for VirtioRtcDevice {
         }
     }
 
-    async fn read_registers_u32(&mut self, _offset: u16) -> u32 {
-        0
-    }
-
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
 
     async fn start_queue(
@@ -222,7 +218,7 @@ fn handle_request(mem: &GuestMemory, work: &VirtioQueueCallbackWork) -> u32 {
             }
             let response = spec::RespClockCap {
                 head: ok_head(),
-                clock_type: spec::CLOCK_UTC_MAYBE_SMEARED,
+                clock_type: spec::CLOCK_UTC_SMEARED,
                 leap_second_smearing: spec::SMEAR_UNSPECIFIED,
                 flags: 0,
                 reserved: [0; 5],

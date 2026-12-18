@@ -38,6 +38,7 @@
 
 pub mod loopback;
 pub mod null;
+pub mod quiesce;
 pub mod resolve;
 pub mod tests;
 
@@ -124,6 +125,14 @@ pub trait Endpoint: Send + Sync + InspectMut {
     /// allow eliding tx notifications from the guest when there are already
     /// some tx packets in flight.
     fn tx_fast_completions(&self) -> bool {
+        false
+    }
+
+    /// If true, every queue created by this endpoint supports quiesce, so
+    /// [`Queue::supports_quiesce`] returns `Some`. Frontends can check this
+    /// before they stop any queue. The value must not change for the lifetime
+    /// of the endpoint.
+    fn supports_queue_quiesce(&self) -> bool {
         false
     }
 
@@ -219,6 +228,15 @@ pub trait Queue: Send + InspectMut {
     fn tx_poll(&mut self, pool: &mut dyn BufferAccess, done: &mut [TxId])
     -> Result<usize, TxError>;
 
+    /// Returns the queue's quiesce support, if any.
+    ///
+    /// Must return `Some` if the endpoint that created this queue returns
+    /// `true` from [`Endpoint::supports_queue_quiesce`]. Frontends quiesce a
+    /// queue through [`quiesce::QuiescedQueue`].
+    fn supports_quiesce(&mut self) -> Option<&mut dyn quiesce::QueueQuiesce> {
+        None
+    }
+
     /// Get queue statistics
     fn queue_stats(&self) -> Option<&dyn BackendQueueStats> {
         None // Default implementation - not all queues implement stats
@@ -235,7 +253,7 @@ pub trait Queue: Send + InspectMut {
 /// to [`Queue`] methods. This means no `Arc`/`Mutex` is needed
 /// between the frontend and backend for buffer access—the borrow
 /// checker enforces exclusive access statically.
-pub trait BufferAccess {
+pub trait BufferAccess: Send {
     /// The associated guest memory accessor.
     fn guest_memory(&self) -> &GuestMemory;
 
@@ -444,6 +462,12 @@ impl Endpoint for DisconnectableEndpoint {
             .as_ref()
             .expect("Endpoint needs connected at least once before use")
             .tx_fast_completions
+    }
+
+    fn supports_queue_quiesce(&self) -> bool {
+        // The connected endpoint can be replaced at any time, including by the
+        // null endpoint, so quiesce support can't be promised for future queues.
+        false
     }
 
     async fn set_data_path_to_guest_vf(&self, use_vf: bool) -> anyhow::Result<()> {

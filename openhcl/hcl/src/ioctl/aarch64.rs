@@ -64,14 +64,18 @@ impl<'a> ProcessorRunner<'a, MshvArm64<'a>> {
     /// Returns a reference to the current VTL's CPU context.
     pub fn cpu_context(&self) -> &hcl_cpu_context_aarch64 {
         // SAFETY: the cpu context will not be concurrently accessed by the
-        // hypervisor while this VP is in VTL2.
+        // hypervisor while this VP is in VTL2. The context is an
+        // `hcl_cpu_context_aarch64`, which fits in and is aligned within the
+        // context field and is valid for any bit pattern.
         unsafe { &*(&raw mut (*self.run.get()).context).cast() }
     }
 
     /// Returns a mutable reference to the current VTL's CPU context.
     pub fn cpu_context_mut(&mut self) -> &mut hcl_cpu_context_aarch64 {
         // SAFETY: the cpu context will not be concurrently accessed by the
-        // hypervisor while this VP is in VTL2.
+        // hypervisor while this VP is in VTL2. The context is an
+        // `hcl_cpu_context_aarch64`, which fits in and is aligned within the
+        // context field and is valid for any bit pattern.
         unsafe { &mut *(&raw mut (*self.run.get()).context).cast() }
     }
 

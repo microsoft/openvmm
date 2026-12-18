@@ -22,6 +22,10 @@ use pal_async::DefaultDriver;
 use parking_lot::Mutex;
 use std::borrow::Borrow;
 use std::io;
+use std::marker::PhantomData;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::sync::Arc;
 use test_with_tracing::test;
@@ -30,6 +34,7 @@ use vhdx::ReadRange;
 use vhdx::TrimMode;
 use vhdx::TrimRequest;
 use vhdx::WriteRange;
+use widestring::U16CString;
 
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Foundation::HANDLE;
@@ -170,18 +175,6 @@ const VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT: windows::core::GUID = windows::core
 };
 
 // ---------------------------------------------------------------------
-// Path helper
-// ---------------------------------------------------------------------
-
-fn to_wide(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-// ---------------------------------------------------------------------
 // NativeVhdx — RAII wrapper around Windows virtual disk APIs
 // ---------------------------------------------------------------------
 
@@ -198,7 +191,7 @@ impl NativeVhdx {
             VendorId: VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
         };
 
-        let wide = to_wide(path);
+        let wide = U16CString::from_os_str(path).unwrap();
 
         let mut params = CREATE_VIRTUAL_DISK_PARAMETERS {
             Version: CREATE_VIRTUAL_DISK_VERSION_2,
@@ -240,7 +233,7 @@ impl NativeVhdx {
             VendorId: VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
         };
 
-        let wide = to_wide(path);
+        let wide = U16CString::from_os_str(path).unwrap();
 
         let params = OPEN_VIRTUAL_DISK_PARAMETERS {
             Version: OPEN_VIRTUAL_DISK_VERSION_2,
@@ -272,7 +265,10 @@ impl NativeVhdx {
     /// Attach with NO_LOCAL_HOST for raw byte-level I/O.
     /// With NO_LOCAL_HOST, no PhysicalDrive device is surfaced — instead,
     /// ReadFile/WriteFile work directly on the virtual disk handle.
-    fn attach_raw(&mut self) -> RawDiskHandle {
+    ///
+    /// The returned handle borrows `self`, so the virtual disk handle cannot
+    /// be closed while it is in use.
+    fn attach_raw(&mut self) -> RawDiskHandle<'_> {
         let flags = ATTACH_VIRTUAL_DISK_FLAG(
             ATTACH_VIRTUAL_DISK_FLAG_NO_LOCAL_HOST.0 | ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER.0,
         );
@@ -286,7 +282,7 @@ impl NativeVhdx {
         // ReadFile/WriteFile at virtual-disk offsets. No PhysicalDrive path.
         RawDiskHandle {
             handle: self.handle,
-            owned: false,
+            _vhdx: PhantomData,
         }
     }
 }
@@ -294,12 +290,14 @@ impl NativeVhdx {
 impl Drop for NativeVhdx {
     fn drop(&mut self) {
         if self.attached {
-            // SAFETY: Handle is valid and was successfully attached.
+            // SAFETY: The handle is open and was successfully attached; no
+            // `RawDiskHandle` borrowing it can outlive `self`.
             let _ = unsafe { DetachVirtualDisk(self.handle, Default::default(), 0) };
             self.attached = false;
         }
         if !self.handle.is_invalid() {
-            // SAFETY: Handle is valid (from Create/OpenVirtualDisk).
+            // SAFETY: The handle came from Create/OpenVirtualDisk, is owned
+            // by `self`, and is closed only here.
             let _ = unsafe { CloseHandle(self.handle) };
         }
     }
@@ -309,28 +307,38 @@ impl Drop for NativeVhdx {
 // RawDiskHandle — read/write at byte offsets on attached virtual disk
 // ---------------------------------------------------------------------
 
-struct RawDiskHandle {
+/// The attached virtual disk handle, borrowed from [`NativeVhdx`]
+/// (NO_LOCAL_HOST attach).
+struct RawDiskHandle<'a> {
     handle: HANDLE,
-    /// Whether this handle is owned (should be closed on drop).
-    /// When borrowed from NativeVhdx (NO_LOCAL_HOST attach), this is false.
-    owned: bool,
+    _vhdx: PhantomData<&'a NativeVhdx>,
 }
 
-impl RawDiskHandle {
+/// Creates a manual-reset event for overlapped I/O.
+fn create_event() -> io::Result<OwnedHandle> {
+    // SAFETY: No security attributes or name are passed.
+    let event = unsafe { CreateEventW(None, true, false, None) }
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+    // SAFETY: `event` was just created and is owned by nothing else.
+    Ok(unsafe { OwnedHandle::from_raw_handle(event.0) })
+}
+
+impl RawDiskHandle<'_> {
     /// Read `buf.len()` bytes from the raw disk at the given byte offset.
     /// Offset and length must be sector-aligned (multiples of 512).
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: Creating a manual-reset event for overlapped I/O.
-        let event = unsafe { CreateEventW(None, true, false, None) }
-            .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+        let event = create_event()?;
         let mut overlapped: OVERLAPPED = Default::default();
         overlapped.Anonymous.Anonymous.Offset = (offset & 0xFFFF_FFFF) as u32;
         overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-        overlapped.hEvent = event;
+        overlapped.hEvent = HANDLE(event.as_raw_handle());
 
         let mut bytes_read = 0u32;
-        // SAFETY: Handle is valid, buf is valid for buf.len() bytes,
-        // overlapped is correctly initialized with event and offset.
+        // SAFETY: The disk handle is kept open by the borrowed `NativeVhdx`,
+        // `buf` is valid for writes of `buf.len()` bytes, and `overlapped` is
+        // initialized with the event and offset. `buf`, `overlapped`, and the
+        // event outlive the I/O, which completes before returning (either
+        // synchronously or via the waiting `GetOverlappedResult` below).
         let result = unsafe {
             ReadFile(
                 self.handle,
@@ -343,35 +351,31 @@ impl RawDiskHandle {
             Ok(()) => {}
             Err(e) if e.code() == windows::Win32::Foundation::ERROR_IO_PENDING.into() => {
                 // ERROR_IO_PENDING — wait for completion.
-                // SAFETY: Handle and overlapped are valid; bWait=true blocks.
+                // SAFETY: `overlapped` describes the pending I/O on this
+                // handle; bWait=true blocks until it completes.
                 unsafe { GetOverlappedResult(self.handle, &overlapped, &mut bytes_read, true) }
                     .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
             }
-            Err(e) => {
-                // SAFETY: Event handle is valid.
-                let _ = unsafe { CloseHandle(event) };
-                return Err(io::Error::from_raw_os_error(e.code().0));
-            }
+            Err(e) => return Err(io::Error::from_raw_os_error(e.code().0)),
         }
-        // SAFETY: Event handle is valid.
-        let _ = unsafe { CloseHandle(event) };
         Ok(bytes_read as usize)
     }
 
     /// Write `data.len()` bytes to the raw disk at the given byte offset.
     /// Offset and length must be sector-aligned (multiples of 512).
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<usize> {
-        // SAFETY: Creating a manual-reset event for overlapped I/O.
-        let event = unsafe { CreateEventW(None, true, false, None) }
-            .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+        let event = create_event()?;
         let mut overlapped: OVERLAPPED = Default::default();
         overlapped.Anonymous.Anonymous.Offset = (offset & 0xFFFF_FFFF) as u32;
         overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-        overlapped.hEvent = event;
+        overlapped.hEvent = HANDLE(event.as_raw_handle());
 
         let mut bytes_written = 0u32;
-        // SAFETY: Handle is valid, data is valid for data.len() bytes,
-        // overlapped is correctly initialized with event and offset.
+        // SAFETY: The disk handle is kept open by the borrowed `NativeVhdx`,
+        // `data` is valid for reads of `data.len()` bytes, and `overlapped` is
+        // initialized with the event and offset. `data`, `overlapped`, and the
+        // event outlive the I/O, which completes before returning (either
+        // synchronously or via the waiting `GetOverlappedResult` below).
         let result = unsafe {
             WriteFile(
                 self.handle,
@@ -384,28 +388,14 @@ impl RawDiskHandle {
             Ok(()) => {}
             Err(e) if e.code() == windows::Win32::Foundation::ERROR_IO_PENDING.into() => {
                 // ERROR_IO_PENDING — wait for completion.
-                // SAFETY: Handle and overlapped are valid; bWait=true blocks.
+                // SAFETY: `overlapped` describes the pending I/O on this
+                // handle; bWait=true blocks until it completes.
                 unsafe { GetOverlappedResult(self.handle, &overlapped, &mut bytes_written, true) }
                     .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
             }
-            Err(e) => {
-                // SAFETY: Event handle is valid.
-                let _ = unsafe { CloseHandle(event) };
-                return Err(io::Error::from_raw_os_error(e.code().0));
-            }
+            Err(e) => return Err(io::Error::from_raw_os_error(e.code().0)),
         }
-        // SAFETY: Event handle is valid.
-        let _ = unsafe { CloseHandle(event) };
         Ok(bytes_written as usize)
-    }
-}
-
-impl Drop for RawDiskHandle {
-    fn drop(&mut self) {
-        if self.owned && !self.handle.is_invalid() {
-            // SAFETY: Handle is valid and owned by this struct.
-            let _ = unsafe { CloseHandle(self.handle) };
-        }
     }
 }
 
@@ -1137,8 +1127,8 @@ impl NativeVhdx {
             VendorId: VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
         };
 
-        let wide = to_wide(path);
-        let parent_wide = to_wide(parent_path);
+        let wide = U16CString::from_os_str(path).unwrap();
+        let parent_wide = U16CString::from_os_str(parent_path).unwrap();
 
         let mut params = CREATE_VIRTUAL_DISK_PARAMETERS {
             Version: CREATE_VIRTUAL_DISK_VERSION_2,

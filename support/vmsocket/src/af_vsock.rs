@@ -3,9 +3,6 @@
 
 //! AF_VSOCK support.
 
-// UNSAFETY: Calling libc functions on a raw socket fd.
-#![expect(unsafe_code)]
-
 use crate::VmListener;
 use crate::VmSocket;
 use crate::VmStream;

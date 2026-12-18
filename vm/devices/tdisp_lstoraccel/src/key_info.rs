@@ -4,12 +4,18 @@
 //! Reading and writing the key information section, the first section of the
 //! DEVICE_SPECIFIC_INFO field reported by a local storage accelerator.
 
-use anyhow::Context;
 use zerocopy::FromBytes;
 
 /// Size of the SHA-384 digests reported in this section, which uses the same
 /// hash the device negotiated as its SPDM MeasurementHashAlgo.
 pub const SHA384_DIGEST_SIZE: usize = 48;
+
+/// Size of one P-384 coordinate.
+pub const P384_COORD_LEN: usize = 48;
+
+/// Size of a raw P-384 public key, such as the reported wrapping key: the
+/// big-endian Qx and Qy coordinates, without a SEC 1 tag.
+pub const P384_PUB_KEY_LEN: usize = 2 * P384_COORD_LEN;
 
 /// MEK present flag value reported when the device holds no key.
 const MEK_NOT_LOADED: u8 = 0;
@@ -21,75 +27,72 @@ const MEK_LOADED: u8 = 1;
 ///
 /// The two forms correspond to the two reports the key provisioning flow reads.
 /// Before a key is provisioned the device reports the wrapping key it has
-/// generated, so that a key can be wrapped for it. Once one is provisioned the
-/// device reports a digest binding the key it was given to the certificate that
-/// key was wrapped under, which is what lets us confirm the device holds
-/// the key we believe it holds.
+/// generated, so that an auth credential can be wrapped for it. Once one is
+/// provisioned the device reports a digest over the wrapped auth credential
+/// and the CSP public key, which is what lets us confirm the device holds the
+/// key we believe it holds.
 ///
 /// Both forms begin at offset 1, immediately after the present flag.
 ///
-/// The certificate and confirmation digest borrow from the report buffer.
+/// The wrapping key and confirmation digest borrow from the report buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyInfo<'a> {
     /// The device holds no key, and reports the wrapping key to use when
     /// provisioning one.
     NotLoaded {
-        /// X509 certificate carrying the wrapping key, with the length prefix
-        /// already consumed.
-        mek_wrapping_key_cert: &'a [u8],
+        /// The device's P-384 public key (tdi_pub) as big-endian Qx || Qy,
+        /// called the authorization wrapping key in the MVNI command.
+        ///
+        /// The key is endorsed by the signature over DEVICE_SPECIFIC_INFO, not
+        /// by a certificate. The device generates a new key whenever the TDI
+        /// leaves the RUN state.
+        wrapping_key: &'a [u8; P384_PUB_KEY_LEN],
     },
 
     /// The device holds a key, and reports its confirmation of that key.
     Loaded {
-        /// SHA-384 over the CSP X509 certificate and the wrapped MEK.
-        mek_confirmation_digest: &'a [u8; SHA384_DIGEST_SIZE],
+        /// SHA-384 binding the wrapped auth credential to the CSP public key.
+        confirmation_digest: &'a [u8; SHA384_DIGEST_SIZE],
     },
 }
 
 /// Reads the key information section from the start of the DEVICE_SPECIFIC_INFO
 /// field of a local storage accelerator's TDI interface report.
 ///
-/// Returns the section along with the bytes that follow it, which are the NVMe
-/// controller section and are not examined here.
+/// Returns the section along with the bytes that follow it, which are not
+/// examined here.
 ///
-/// * `data` - The whole DEVICE_SPECIFIC_INFO field, as reported by the device.
+/// * `data` - DEVICE_SPECIFIC_INFO, starting at the key information section.
 pub fn deserialize_key_info(data: &[u8]) -> anyhow::Result<(KeyInfo<'_>, &[u8])> {
     let (mek_present, trailing_bytes) = u8::read_from_prefix(data)
         .map_err(|e| anyhow::anyhow!("failed to deserialize MEK present flag: {e:?}"))?;
 
     match mek_present {
         MEK_NOT_LOADED => {
-            let (wrapping_key_size, trailing_bytes) = u16::read_from_prefix(trailing_bytes)
-                .map_err(|e| {
-                    anyhow::anyhow!("failed to deserialize MEK wrapping key size: {e:?}")
-                })?;
+            let (size, trailing_bytes) = <[u8; 2]>::read_from_prefix(trailing_bytes)
+                .map_err(|e| anyhow::anyhow!("failed to deserialize wrapping key size: {e:?}"))?;
 
-            let wrapping_key_size = wrapping_key_size as usize;
-            let (mek_wrapping_key_cert, trailing_bytes) = trailing_bytes
-                .split_at_checked(wrapping_key_size)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "key information section claims a {wrapping_key_size} byte wrapping key certificate, but only {} bytes follow",
-                        trailing_bytes.len()
-                    )
-                })?;
+            let wrapping_key_size = u16::from_le_bytes(size);
+            anyhow::ensure!(
+                usize::from(wrapping_key_size) == P384_PUB_KEY_LEN,
+                "wrapping key is {wrapping_key_size} bytes, expected {P384_PUB_KEY_LEN}"
+            );
 
-            Ok((
-                KeyInfo::NotLoaded {
-                    mek_wrapping_key_cert,
-                },
-                trailing_bytes,
-            ))
+            let (wrapping_key, trailing_bytes) =
+                <[u8; P384_PUB_KEY_LEN]>::ref_from_prefix(trailing_bytes)
+                    .map_err(|e| anyhow::anyhow!("failed to deserialize wrapping key: {e:?}"))?;
+
+            Ok((KeyInfo::NotLoaded { wrapping_key }, trailing_bytes))
         }
         MEK_LOADED => {
-            let (mek_confirmation_digest, trailing_bytes) =
+            let (confirmation_digest, trailing_bytes) =
                 <[u8; SHA384_DIGEST_SIZE]>::ref_from_prefix(trailing_bytes).map_err(|e| {
-                    anyhow::anyhow!("failed to deserialize MEK confirmation digest: {e:?}")
+                    anyhow::anyhow!("failed to deserialize confirmation digest: {e:?}")
                 })?;
 
             Ok((
                 KeyInfo::Loaded {
-                    mek_confirmation_digest,
+                    confirmation_digest,
                 },
                 trailing_bytes,
             ))
@@ -103,160 +106,85 @@ pub fn deserialize_key_info(data: &[u8]) -> anyhow::Result<(KeyInfo<'_>, &[u8])>
 /// Writes a key information section out in the form a device reports it, so
 /// that an emulated local storage accelerator can describe its key state.
 ///
-/// * `key_info` - The key state to write out. The wrapping key certificate's
-///   length is taken from the certificate itself rather than being supplied
-///   separately.
-///
-/// Returns an error if the wrapping key certificate exceeds the 16-bit
-/// length field.
-pub fn serialize_key_info(key_info: &KeyInfo<'_>) -> anyhow::Result<Vec<u8>> {
+/// * `key_info` - The key state to write out.
+pub fn serialize_key_info(key_info: &KeyInfo<'_>) -> Vec<u8> {
     let mut buffer = Vec::new();
 
     match key_info {
-        KeyInfo::NotLoaded {
-            mek_wrapping_key_cert,
-        } => {
-            let wrapping_key_size = u16::try_from(mek_wrapping_key_cert.len())
-                .context("wrapping key certificate does not fit the 16-bit size field")?;
-
+        KeyInfo::NotLoaded { wrapping_key } => {
             buffer.push(MEK_NOT_LOADED);
-            buffer.extend_from_slice(&wrapping_key_size.to_ne_bytes());
-            buffer.extend_from_slice(mek_wrapping_key_cert);
+            buffer.extend_from_slice(&(P384_PUB_KEY_LEN as u16).to_le_bytes());
+            buffer.extend_from_slice(*wrapping_key);
         }
         KeyInfo::Loaded {
-            mek_confirmation_digest,
+            confirmation_digest,
         } => {
             buffer.push(MEK_LOADED);
-            buffer.extend_from_slice(*mek_confirmation_digest);
+            buffer.extend_from_slice(*confirmation_digest);
         }
     }
 
-    Ok(buffer)
+    buffer
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const TEST_WRAPPING_KEY: [u8; P384_PUB_KEY_LEN] = [0xee; P384_PUB_KEY_LEN];
+
     /// The DEVICE_SPECIFIC_INFO field of a device holding no key, with
-    /// `trailing` bytes standing in for the NVMe controller section.
-    fn not_loaded(wrapping_key_size: usize, trailing: usize) -> Vec<u8> {
-        let certificate = vec![0xee; wrapping_key_size];
+    /// `trailing` bytes standing in for the rest of the field.
+    fn not_loaded(trailing: usize) -> Vec<u8> {
         let mut buffer = serialize_key_info(&KeyInfo::NotLoaded {
-            mek_wrapping_key_cert: &certificate,
-        })
-        .unwrap();
+            wrapping_key: &TEST_WRAPPING_KEY,
+        });
         buffer.extend(std::iter::repeat_n(0x11, trailing));
         buffer
     }
 
-    /// The DEVICE_SPECIFIC_INFO field of a device holding a key, with
-    /// `trailing` bytes standing in for the NVMe controller section.
-    fn loaded(trailing: usize) -> Vec<u8> {
-        let mut buffer = serialize_key_info(&KeyInfo::Loaded {
-            mek_confirmation_digest: &[0x5a; SHA384_DIGEST_SIZE],
+    /// The DEVICE_SPECIFIC_INFO field of a device holding a key.
+    fn loaded() -> Vec<u8> {
+        serialize_key_info(&KeyInfo::Loaded {
+            confirmation_digest: &[0x5a; SHA384_DIGEST_SIZE],
         })
-        .unwrap();
-        buffer.extend(std::iter::repeat_n(0x22, trailing));
-        buffer
     }
 
     #[test]
-    fn wrapping_key_survives_a_round_trip() {
-        for len in [0, 600, usize::from(u16::MAX)] {
-            let certificate = vec![0xee; len];
-            let key_info = KeyInfo::NotLoaded {
-                mek_wrapping_key_cert: &certificate,
-            };
-            let buffer = serialize_key_info(&key_info).unwrap();
-            assert_eq!(buffer.len(), 3 + len);
-            let (parsed, nvme_section) = deserialize_key_info(&buffer).unwrap();
+    fn key_info_survives_a_round_trip() {
+        let digest = [0x5a; SHA384_DIGEST_SIZE];
+        let trailing = [0x11; 128];
+        for (key_info, prefix) in [
+            (
+                KeyInfo::NotLoaded {
+                    wrapping_key: &TEST_WRAPPING_KEY,
+                },
+                &[MEK_NOT_LOADED, 0x60, 0x00][..],
+            ),
+            (
+                KeyInfo::Loaded {
+                    confirmation_digest: &digest,
+                },
+                &[MEK_LOADED][..],
+            ),
+        ] {
+            let mut buffer = serialize_key_info(&key_info);
+            assert_eq!(buffer[..prefix.len()], *prefix);
+            buffer.extend_from_slice(&trailing);
 
+            let (parsed, rest) = deserialize_key_info(&buffer).unwrap();
             assert_eq!(parsed, key_info);
-            assert!(nvme_section.is_empty());
+            assert_eq!(rest, trailing);
         }
     }
 
     #[test]
-    fn wrapping_key_certificate_borrows_the_report_buffer() {
-        let buffer = not_loaded(16, 0);
-        let (key_info, _) = deserialize_key_info(&buffer).unwrap();
-        let KeyInfo::NotLoaded {
-            mek_wrapping_key_cert,
-        } = key_info
-        else {
-            panic!("expected a wrapping-key certificate");
-        };
-
-        let certificate_offset = size_of::<u8>() + size_of::<u16>();
-        assert_eq!(
-            mek_wrapping_key_cert.as_ptr(),
-            buffer[certificate_offset..].as_ptr()
-        );
-    }
-
-    #[test]
-    fn oversized_wrapping_key_certificate_cannot_be_serialized() {
-        let certificate = vec![0xee; usize::from(u16::MAX) + 1];
-        let key_info = KeyInfo::NotLoaded {
-            mek_wrapping_key_cert: &certificate,
-        };
-
-        assert!(serialize_key_info(&key_info).is_err());
-    }
-
-    #[test]
-    fn confirmation_digest_survives_a_round_trip() {
-        let key_info = KeyInfo::Loaded {
-            mek_confirmation_digest: &[0x5a; SHA384_DIGEST_SIZE],
-        };
-        let buffer = serialize_key_info(&key_info).unwrap();
-        let (parsed, nvme_section) = deserialize_key_info(&buffer).unwrap();
-
-        assert_eq!(parsed, key_info);
-        assert!(nvme_section.is_empty());
-    }
-
-    #[test]
-    fn confirmation_digest_borrows_the_report_buffer() {
-        let buffer = loaded(0);
-        let (key_info, _) = deserialize_key_info(&buffer).unwrap();
-        let KeyInfo::Loaded {
-            mek_confirmation_digest,
-        } = key_info
-        else {
-            panic!("expected a confirmation digest");
-        };
-
-        assert_eq!(
-            mek_confirmation_digest.as_ptr(),
-            buffer[size_of::<u8>()..].as_ptr()
-        );
-    }
-
-    /// Nothing in the layout pads the wrapping key certificate, so the NVMe
-    /// controller section begins wherever the certificate leaves off. Whatever
-    /// reads that section must tolerate any offset, and this pins the
-    /// arithmetic it will rely on.
-    #[test]
-    fn trailing_nvme_section_is_returned_unchanged_at_the_expected_offset() {
-        for wrapping_key_size in [0, 1, 2, 3, 5, 7, 11, 600, 1023, 4096] {
-            let buffer = not_loaded(wrapping_key_size, 128);
-            let (_, nvme_section) = deserialize_key_info(&buffer).unwrap();
-
-            assert_eq!(buffer.len() - nvme_section.len(), 3 + wrapping_key_size);
-            assert_eq!(nvme_section, [0x11; 128]);
+    fn wrapping_key_of_another_size_is_rejected() {
+        for claimed_size in [0_u16, 95, 97, 600, u16::MAX] {
+            let mut buffer = not_loaded(1024);
+            buffer[1..3].copy_from_slice(&claimed_size.to_le_bytes());
+            assert!(deserialize_key_info(&buffer).is_err());
         }
-
-        let buffer = loaded(128);
-        let (_, nvme_section) = deserialize_key_info(&buffer).unwrap();
-        assert_eq!(buffer.len() - nvme_section.len(), 1 + SHA384_DIGEST_SIZE);
-        assert_eq!(nvme_section, [0x22; 128]);
-    }
-
-    #[test]
-    fn empty_device_specific_info_is_rejected() {
-        assert!(deserialize_key_info(&[]).is_err());
     }
 
     #[test]
@@ -269,29 +197,11 @@ mod tests {
     }
 
     #[test]
-    fn truncation_before_the_wrapping_key_size_is_rejected() {
-        let buffer = not_loaded(16, 0);
-        for len in 1..3 {
-            assert!(deserialize_key_info(&buffer[..len]).is_err());
-        }
-    }
-
-    /// Reject both partial and absent certificates when the length claims more
-    /// bytes than the field contains.
-    #[test]
-    fn overlong_wrapping_key_size_is_rejected() {
-        for (actual_size, claimed_size) in [(16, 4096_u16), (0, u16::MAX)] {
-            let mut buffer = not_loaded(actual_size, 0);
-            buffer[1..3].copy_from_slice(&claimed_size.to_ne_bytes());
-            assert!(deserialize_key_info(&buffer).is_err());
-        }
-    }
-
-    #[test]
-    fn truncated_confirmation_digest_is_rejected() {
-        let buffer = loaded(0);
-        for len in 1..buffer.len() {
-            assert!(deserialize_key_info(&buffer[..len]).is_err());
+    fn truncated_key_info_is_rejected() {
+        for buffer in [not_loaded(0), loaded()] {
+            for len in 0..buffer.len() {
+                assert!(deserialize_key_info(&buffer[..len]).is_err());
+            }
         }
     }
 }

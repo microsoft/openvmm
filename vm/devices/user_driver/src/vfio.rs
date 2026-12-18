@@ -517,15 +517,20 @@ impl DeviceRegisterIo for vfio_sys::MappedRegion {
 }
 
 impl MappedRegionWithFallback {
+    /// Returns a pointer to the `T` at `offset` in the BAR mapping, which is
+    /// in bounds and aligned for `T`.
     fn mapping<T>(&self, offset: usize) -> *mut T {
         assert!(
-            offset <= self.mapping.len() - size_of::<T>() && offset.is_multiple_of(align_of::<T>())
+            offset
+                .checked_add(size_of::<T>())
+                .is_some_and(|end| end <= self.mapping.len())
+                && offset.is_multiple_of(align_of::<T>())
         );
         if cfg!(feature = "mmio_simulate_fallback") {
-            return std::ptr::NonNull::dangling().as_ptr();
+            return std::ptr::dangling_mut();
         }
-        // SAFETY: the offset is validated to be in bounds.
-        unsafe { self.mapping.as_ptr().byte_add(offset).cast() }
+        // In bounds of the mapping, as checked above.
+        self.mapping.as_ptr().wrapping_byte_add(offset).cast()
     }
 
     fn read_from_mapping<T: IntoBytes + FromBytes + Immutable + KnownLayout>(

@@ -141,9 +141,14 @@ impl DynamicRequest<'_> {
 
 struct RamRequest<'a> {
     tag: Arc<str>,
-    target: &'a mut Vec<MemoryRange>,
+    target: RamTarget<'a>,
     size: u64,
     alignment: u64,
+}
+
+enum RamTarget<'a> {
+    Splittable(&'a mut Vec<MemoryRange>),
+    Contiguous(&'a mut MemoryRange),
 }
 
 struct AllocationState {
@@ -230,6 +235,30 @@ impl AllocationState {
         // ranges only shifts vnodes whose own span actually covers them.
         for request in requests {
             let floor = self.ram_end;
+            if let RamTarget::Contiguous(target) = &mut request.target {
+                let start = find_lowest_fit(
+                    &self.free,
+                    request.size,
+                    request.alignment,
+                    floor,
+                    ADDRESS_LIMIT,
+                )
+                .ok_or_else(|| {
+                    exhausted_error(
+                        &request.tag,
+                        request.size,
+                        request.alignment,
+                        AllocationPhase::Ram,
+                        &self.free,
+                        floor,
+                        ADDRESS_LIMIT,
+                    )
+                })?;
+                let range = MemoryRange::new(start..start + request.size);
+                **target = range;
+                self.allocate_range(&request.tag, PlacedRangeKind::Ram, range);
+                continue;
+            }
             let ranges = find_lowest_splittable_fit(
                 &self.free,
                 request.size,
@@ -249,8 +278,10 @@ impl AllocationState {
                 )
             })?;
 
-            request.target.clear();
-            request.target.extend_from_slice(&ranges);
+            if let RamTarget::Splittable(target) = &mut request.target {
+                target.clear();
+                target.extend_from_slice(&ranges);
+            }
             for range in ranges {
                 self.allocate_range(&request.tag, PlacedRangeKind::Ram, range);
             }
@@ -505,7 +536,26 @@ impl<'a> LayoutBuilder<'a> {
     ) {
         self.ram.push(RamRequest {
             tag: tag.into(),
-            target,
+            target: RamTarget::Splittable(target),
+            size,
+            alignment,
+        });
+    }
+
+    /// Adds a contiguous RAM window in the same placement sequence as [`Self::ram`].
+    ///
+    /// The window starts after preceding RAM requests and is skipped over by
+    /// subsequent RAM and high-MMIO allocations.
+    pub fn contiguous_ram(
+        &mut self,
+        tag: impl Into<Arc<str>>,
+        target: &'a mut MemoryRange,
+        size: u64,
+        alignment: u64,
+    ) {
+        self.ram.push(RamRequest {
+            tag: tag.into(),
+            target: RamTarget::Contiguous(target),
             size,
             alignment,
         });
@@ -538,18 +588,10 @@ impl<'a> LayoutBuilder<'a> {
         // allocations are still reported.
         while state
             .allocations
-            .last()
-            .is_some_and(|allocation| allocation.kind == PlacedRangeKind::Reserved)
-        {
-            state.allocations.pop();
-        }
+            .pop_if(|allocation| allocation.kind == PlacedRangeKind::Reserved)
+            .is_some()
+        {}
         Ok(state.allocations)
-    }
-}
-
-impl Default for LayoutBuilder<'_> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -873,6 +915,26 @@ mod tests {
     }
 
     #[test]
+    fn contiguous_ram_windows_share_node_order_and_skip_fixed_holes() {
+        let range = |start, end| MemoryRange::new(start..end);
+        let mut builder = LayoutBuilder::new();
+        builder.fixed("hole", range(2 * GIB, 4 * GIB));
+        let mut first_boot = Vec::new();
+        let mut first_growth = MemoryRange::EMPTY;
+        let mut second_boot = Vec::new();
+        let mut high_mmio = MemoryRange::EMPTY;
+        builder.ram("node0-boot", &mut first_boot, GIB, GIB);
+        builder.contiguous_ram("node0-growth", &mut first_growth, 2 * GIB, GIB);
+        builder.ram("node1-boot", &mut second_boot, GIB, GIB);
+        builder.request("mmio", &mut high_mmio, GIB, GIB, Placement::Mmio64);
+        builder.allocate().unwrap();
+        assert_eq!(first_boot, [range(0, GIB)]);
+        assert_eq!(first_growth, range(4 * GIB, 6 * GIB));
+        assert_eq!(second_boot, [range(6 * GIB, 7 * GIB)]);
+        assert_eq!(high_mmio, range(7 * GIB, 8 * GIB));
+    }
+
+    #[test]
     fn ram_splits_around_fixed_ranges_and_mmio32() {
         let mut mmio32 = MemoryRange::EMPTY;
         let mut ram = Vec::new();
@@ -983,15 +1045,12 @@ mod tests {
             "second vnode placed below first vnode's end: first={first:?} second={second:?}"
         );
 
-        let mut all: Vec<_> = first.iter().chain(second.iter()).copied().collect();
-        let sorted = {
-            let mut s = all.clone();
-            s.sort_by_key(|r| r.start());
-            s
-        };
-        assert_eq!(all, sorted, "flattened RAM list must be sorted");
+        let all: Vec<_> = first.iter().chain(second.iter()).copied().collect();
+        assert!(
+            all.is_sorted_by_key(|r| r.start()),
+            "flattened RAM list must be sorted: {all:?}"
+        );
         // Sanity: no overlaps either.
-        all.sort_by_key(|r| r.start());
         for pair in all.array_windows::<2>() {
             assert!(
                 pair[0].end() <= pair[1].start(),

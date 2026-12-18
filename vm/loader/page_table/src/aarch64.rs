@@ -248,7 +248,7 @@ pub struct VirtualAddress {
 impl VirtualAddress {
     pub fn is_canonical(&self) -> bool {
         // The 16 most significant bits must be eqial to the 47th one.
-        ((self.0 as i64) << 16 >> 16) == self.0 as i64
+        ((self.0.cast_signed() << 16) >> 16) == self.0.cast_signed()
     }
 
     pub fn lvl_index(&self, index: usize) -> usize {
@@ -270,14 +270,21 @@ const PAGE_SIZE_4K: u64 = 1 << PAGE_SHIFT_4K;
 const PAGE_SIZE_2M: u64 = 1 << PAGE_SHIFT_2M;
 const PAGE_SIZE_1G: u64 = 1 << PAGE_SHIFT_1G;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Arm64PageMapError {
+    #[error("out of page table memory")]
     OutOfMemory,
+    #[error("non-canonical virtual address")]
     NonCanonicalVirtAddress,
+    #[error("misaligned virtual address")]
     MisalignedVirtAddress,
+    #[error("misaligned physical address")]
     MisalignedPhysAddress,
+    #[error("invalid mapping size")]
     InvalidMappingSize,
+    #[error("empty mapping")]
     EmptyMapping,
+    #[error("address already mapped")]
     AlreadyMapped,
 }
 

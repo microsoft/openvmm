@@ -70,6 +70,7 @@ ide.workspace = true
 floppy.workspace = true
 input_core.workspace = true
 missing_dev.workspace = true
+nvme_resources.workspace = true
 pci_bus.workspace = true
 pci_core.workspace = true
 pci_resource_assignment.workspace = true

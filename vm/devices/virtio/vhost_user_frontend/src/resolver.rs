@@ -45,7 +45,7 @@ async fn connect_frontend(
         PolledSocket::new(&driver, stream).context("failed to register vhost-user socket")?;
     let socket = VhostUserSocket::new(polled);
 
-    VhostUserFrontend::from_socket(driver, socket, config)
+    VhostUserFrontend::from_socket(driver, socket, config, input.control)
         .await
         .context("vhost-user handshake failed")
 }

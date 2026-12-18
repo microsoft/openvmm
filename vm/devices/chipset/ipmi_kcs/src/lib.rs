@@ -22,29 +22,27 @@ pub use ipmi_protocol::KCS_COMMAND_GET_STATUS_ABORT;
 pub use ipmi_protocol::KCS_COMMAND_WRITE_END;
 pub use ipmi_protocol::KCS_COMMAND_WRITE_START;
 pub use ipmi_protocol::KCS_DATA_READ_NEXT;
-pub use ipmi_protocol::KCS_STATE_ERROR;
-pub use ipmi_protocol::KCS_STATE_IDLE;
-pub use ipmi_protocol::KCS_STATE_READ;
-pub use ipmi_protocol::KCS_STATE_WRITE;
-pub use ipmi_protocol::STATUS_CD;
-pub use ipmi_protocol::STATUS_IBF;
-pub use ipmi_protocol::STATUS_OBF;
-pub use ipmi_protocol::STATUS_SMS_ATN;
-pub use ipmi_protocol::STATUS_STATE_MASK;
+pub use ipmi_protocol::KCS_STATUS_ABORTED_BY_COMMAND;
+pub use ipmi_protocol::KCS_STATUS_ILLEGAL_CONTROL_CODE;
+pub use ipmi_protocol::KcsState;
+pub use ipmi_protocol::KcsStatus;
 use ipmi_protocol::SelRecord;
 use sel::RateLimiter;
 use sel::SelState;
+use vmcore::vmtime::VmTimeAccess;
 
 /// Maximum KCS request or response size.
 pub const KCS_MESSAGE_MAX: usize = 64;
 
-/// Trusted wall-clock source used for SEL timestamps and rate limiting.
+/// Wall-clock source used for SEL timestamps and the SEL time commands.
 ///
 /// Implementations must return UTC seconds since the Unix epoch. Negative
 /// values are accepted so that startup and test clocks can be represented
-/// without lossy conversion.
-pub trait TrustedClock: Send {
-    /// Returns the current trusted host time in Unix seconds.
+/// without lossy conversion. Like a physical BMC clock, this may be
+/// guest-adjustable (for example, the platform RTC), so it must not be used to
+/// enforce host-facing limits.
+pub trait WallClock: Send {
+    /// Returns the current wall-clock time in Unix seconds.
     fn unix_seconds(&mut self) -> i64;
 }
 
@@ -65,7 +63,7 @@ pub struct SelStats {
 
 #[derive(Clone)]
 struct KcsTransaction {
-    status: u8,
+    status: KcsStatus,
     data_out: u8,
     request: [u8; KCS_MESSAGE_MAX],
     request_len: usize,
@@ -73,12 +71,13 @@ struct KcsTransaction {
     response_len: usize,
     response_pos: usize,
     write_end_pending: bool,
+    abort_pending: bool,
 }
 
 impl Default for KcsTransaction {
     fn default() -> Self {
         Self {
-            status: KCS_STATE_IDLE,
+            status: KcsStatus::new(),
             data_out: 0,
             request: [0; KCS_MESSAGE_MAX],
             request_len: 0,
@@ -86,22 +85,23 @@ impl Default for KcsTransaction {
             response_len: 0,
             response_pos: 0,
             write_end_pending: false,
+            abort_pending: false,
         }
     }
 }
 
 impl KcsTransaction {
-    fn state(&self) -> u8 {
-        self.status & STATUS_STATE_MASK
+    fn state(&self) -> KcsState {
+        self.status.state()
     }
 
-    fn set_state(&mut self, state: u8) {
-        self.status = (self.status & !STATUS_STATE_MASK) | state;
+    fn set_state(&mut self, state: KcsState) {
+        self.status.set_state(state);
     }
 
     fn stage_dummy(&mut self) {
         self.data_out = 0;
-        self.status |= STATUS_OBF;
+        self.status.set_obf(true);
     }
 
     fn clear_buffers(&mut self) {
@@ -111,37 +111,57 @@ impl KcsTransaction {
         self.response_len = 0;
         self.response_pos = 0;
         self.write_end_pending = false;
+        self.abort_pending = false;
     }
+}
+
+/// Best-effort SEL forwarding with a per-second budget.
+struct SelForwarder {
+    sink: Box<dyn SelEventSink>,
+    vmtime: VmTimeAccess,
+    rate_limiter: RateLimiter,
 }
 
 /// A minimal virtual IPMI BMC exposed through byte-oriented KCS registers.
 pub struct IpmiKcs {
     transaction: KcsTransaction,
     sel: SelState,
-    clock: Box<dyn TrustedClock>,
-    sink: Option<Box<dyn SelEventSink>>,
-    rate_limiter: RateLimiter,
+    clock: Box<dyn WallClock>,
+    forwarder: Option<SelForwarder>,
     stats: SelStats,
 }
 
 impl IpmiKcs {
     /// Creates a virtual BMC without a SEL event sink.
-    pub fn new(clock: Box<dyn TrustedClock>) -> Self {
+    pub fn new(clock: Box<dyn WallClock>) -> Self {
         Self::from_parts(clock, None)
     }
 
     /// Creates a virtual BMC with a best-effort SEL event sink.
-    pub fn with_event_sink(clock: Box<dyn TrustedClock>, sink: Box<dyn SelEventSink>) -> Self {
-        Self::from_parts(clock, Some(sink))
+    ///
+    /// Forwarding is rate-limited using `vmtime` so that the guest cannot
+    /// replenish the budget by adjusting its RTC.
+    pub fn with_event_sink(
+        clock: Box<dyn WallClock>,
+        vmtime: VmTimeAccess,
+        sink: Box<dyn SelEventSink>,
+    ) -> Self {
+        Self::from_parts(
+            clock,
+            Some(SelForwarder {
+                sink,
+                vmtime,
+                rate_limiter: RateLimiter::default(),
+            }),
+        )
     }
 
-    fn from_parts(clock: Box<dyn TrustedClock>, sink: Option<Box<dyn SelEventSink>>) -> Self {
+    fn from_parts(clock: Box<dyn WallClock>, forwarder: Option<SelForwarder>) -> Self {
         Self {
             transaction: KcsTransaction::default(),
             sel: SelState::new(),
             clock,
-            sink,
-            rate_limiter: RateLimiter::default(),
+            forwarder,
             stats: SelStats::default(),
         }
     }
@@ -149,54 +169,57 @@ impl IpmiKcs {
     /// Reads the KCS data register and clears OBF.
     pub fn read_data(&mut self) -> u8 {
         let value = self.transaction.data_out;
-        self.transaction.status &= !STATUS_OBF;
+        self.transaction.status.set_obf(false);
         value
     }
 
     /// Reads the KCS status register without changing device state.
-    pub fn read_status(&self) -> u8 {
+    pub fn read_status(&self) -> KcsStatus {
         self.transaction.status
     }
 
     /// Writes one byte to the KCS command register.
     pub fn write_command(&mut self, command: u8) {
-        self.transaction.status |= STATUS_IBF | STATUS_CD;
+        self.transaction.status.set_ibf(true);
+        self.transaction.status.set_cd(true);
 
         match command {
             KCS_COMMAND_WRITE_START => {
                 self.transaction.request.fill(0);
                 self.transaction.request_len = 0;
                 self.transaction.write_end_pending = false;
-                self.transaction.set_state(KCS_STATE_WRITE);
+                self.transaction.abort_pending = false;
+                self.transaction.set_state(KcsState::WRITE);
                 self.transaction.stage_dummy();
             }
             KCS_COMMAND_WRITE_END => {
                 self.transaction.write_end_pending = true;
-                self.transaction.set_state(KCS_STATE_WRITE);
+                self.transaction.abort_pending = false;
+                self.transaction.set_state(KcsState::WRITE);
                 self.transaction.stage_dummy();
             }
-            KCS_COMMAND_GET_STATUS_ABORT => self.handle_abort(),
+            KCS_COMMAND_GET_STATUS_ABORT => self.handle_abort(KCS_STATUS_ABORTED_BY_COMMAND),
             KCS_DATA_READ_NEXT => {}
-            _ => self.handle_abort(),
+            _ => self.handle_abort(KCS_STATUS_ILLEGAL_CONTROL_CODE),
         }
 
-        self.transaction.status &= !STATUS_IBF;
+        self.transaction.status.set_ibf(false);
     }
 
     /// Writes one byte to the KCS data register.
     pub fn write_data(&mut self, byte: u8) {
-        self.transaction.status |= STATUS_IBF;
-        self.transaction.status &= !STATUS_CD;
+        self.transaction.status.set_ibf(true);
+        self.transaction.status.set_cd(false);
 
         match self.transaction.state() {
-            KCS_STATE_WRITE => self.handle_write_data(byte),
-            KCS_STATE_READ if byte == KCS_DATA_READ_NEXT => self.handle_read_next(),
-            KCS_STATE_READ => self.enter_error_state(),
-            KCS_STATE_IDLE | KCS_STATE_ERROR => {}
+            KcsState::WRITE => self.handle_write_data(byte),
+            KcsState::READ if byte == KCS_DATA_READ_NEXT => self.handle_read_next(),
+            KcsState::READ => self.enter_error_state(),
+            KcsState::IDLE | KcsState::ERROR => {}
             _ => {}
         }
 
-        self.transaction.status &= !STATUS_IBF;
+        self.transaction.status.set_ibf(false);
     }
 
     /// Resets volatile KCS transaction state while preserving SEL and BMC time.
@@ -225,6 +248,11 @@ impl IpmiKcs {
     }
 
     fn handle_write_data(&mut self, byte: u8) {
+        if self.transaction.abort_pending {
+            self.complete_abort();
+            return;
+        }
+
         if self.transaction.request_len < KCS_MESSAGE_MAX {
             self.transaction.request[self.transaction.request_len] = byte;
             self.transaction.request_len += 1;
@@ -242,27 +270,41 @@ impl IpmiKcs {
         if self.transaction.response_pos < self.transaction.response_len {
             self.transaction.data_out = self.transaction.response[self.transaction.response_pos];
             self.transaction.response_pos += 1;
-            self.transaction.status |= STATUS_OBF;
+            self.transaction.status.set_obf(true);
         } else {
             self.transaction.stage_dummy();
-            self.transaction.set_state(KCS_STATE_IDLE);
+            self.transaction.set_state(KcsState::IDLE);
         }
     }
 
-    fn handle_abort(&mut self) {
+    /// Starts the KCS error-recovery handshake.
+    ///
+    /// `status` is the KCS interface status code. The host clears OBF and
+    /// writes a dummy data byte, which [`Self::complete_abort`] answers with
+    /// that status code.
+    fn handle_abort(&mut self, status: u8) {
         self.transaction.clear_buffers();
-        self.transaction.response[0] = 0xff;
+        self.transaction.response[0] = status;
         self.transaction.response_len = 1;
-        self.transaction.response_pos = 0;
-        self.transaction.data_out = 0;
-        self.transaction.status |= STATUS_OBF;
-        self.transaction.set_state(KCS_STATE_READ);
+        self.transaction.abort_pending = true;
+        self.transaction.set_state(KcsState::WRITE);
+        self.transaction.stage_dummy();
+    }
+
+    /// Exposes the staged status code in READ state; the host's next
+    /// READ_NEXT returns the interface to IDLE.
+    fn complete_abort(&mut self) {
+        self.transaction.abort_pending = false;
+        self.transaction.response_pos = 1;
+        self.transaction.data_out = self.transaction.response[0];
+        self.transaction.status.set_obf(true);
+        self.transaction.set_state(KcsState::READ);
     }
 
     fn enter_error_state(&mut self) {
         self.transaction.clear_buffers();
         self.transaction.data_out = 0xff;
-        self.transaction.status |= STATUS_OBF;
-        self.transaction.set_state(KCS_STATE_ERROR);
+        self.transaction.status.set_obf(true);
+        self.transaction.set_state(KcsState::ERROR);
     }
 }

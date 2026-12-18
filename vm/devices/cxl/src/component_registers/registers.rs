@@ -412,12 +412,6 @@ impl CxlComponentRegisters {
     }
 }
 
-impl Default for CxlComponentRegisters {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Inspect for CxlComponentRegisters {
     fn inspect(&self, req: inspect::Request<'_>) {
         let mut resp = req.respond();

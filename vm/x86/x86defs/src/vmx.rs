@@ -73,7 +73,46 @@ pub struct VmxExit {
     pub vm_enter_failed: bool,
 }
 
-pub const VMX_ENTRY_CONTROL_LONG_MODE_GUEST: u32 = 0x00000200;
+/// VM-entry controls (VMCS field `VMX_VMCS_ENTRY_CONTROLS`).
+#[bitfield(u32)]
+#[derive(PartialEq, Eq)]
+pub struct VmxEntryControls {
+    #[bits(2)]
+    _reserved0: u8,
+    /// Load debug controls (DR7 and IA32_DEBUGCTL).
+    pub load_debug_controls: bool,
+    #[bits(6)]
+    _reserved3: u8,
+    /// The guest is in IA-32e mode (long mode) after VM entry.
+    pub ia32e_mode_guest: bool,
+    /// Entry to SMM.
+    pub entry_to_smm: bool,
+    /// Deactivate dual-monitor treatment.
+    pub deactivate_dual_monitor_treatment: bool,
+    _reserved12: bool,
+    /// Load IA32_PERF_GLOBAL_CTRL.
+    pub load_ia32_perf_global_ctrl: bool,
+    /// Load IA32_PAT.
+    pub load_ia32_pat: bool,
+    /// Load IA32_EFER.
+    pub load_ia32_efer: bool,
+    /// Load IA32_BNDCFGS.
+    pub load_ia32_bndcfgs: bool,
+    /// Conceal VMX from Intel PT.
+    pub conceal_vmx_from_pt: bool,
+    /// Load IA32_RTIT_CTL.
+    pub load_ia32_rtit_ctl: bool,
+    /// Load UINV.
+    pub load_uinv: bool,
+    /// Load CET state.
+    pub load_cet_state: bool,
+    /// Load guest IA32_LBR_CTL.
+    pub load_guest_ia32_lbr_ctl: bool,
+    /// Load IA32_PKRS.
+    pub load_pkrs: bool,
+    #[bits(9)]
+    _reserved23: u16,
+}
 
 /// IA32_FEATURE_CONTROL MSR (0x3A) layout.
 #[bitfield(u64)]

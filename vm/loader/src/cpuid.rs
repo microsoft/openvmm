@@ -5,7 +5,6 @@
 
 use x86defs::cpuid::CpuidFunction;
 use zerocopy::FromBytes;
-use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
@@ -115,15 +114,4 @@ pub struct HV_PSP_CPUID_PAGE {
     pub reserved_z1: u32,
     pub reserved_z2: u64,
     pub cpuid_leaf_info: [HV_PSP_CPUID_LEAF; HV_PSP_CPUID_LEAF_COUNT_MAX],
-}
-
-impl Default for HV_PSP_CPUID_PAGE {
-    fn default() -> Self {
-        HV_PSP_CPUID_PAGE {
-            count: 0,
-            reserved_z1: 0,
-            reserved_z2: 0,
-            cpuid_leaf_info: [HV_PSP_CPUID_LEAF::new_zeroed(); HV_PSP_CPUID_LEAF_COUNT_MAX],
-        }
-    }
 }

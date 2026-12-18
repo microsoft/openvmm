@@ -344,8 +344,30 @@ impl PetriVmOpenVmm {
         ) -> anyhow::Result<()>
     );
     petri_vm_fn!(
+        /// Request an orderly eject on an ACPI managed PCIe port.
+        ///
+        /// The timeout only bounds how long the caller waits.
+        pub async fn eject_pcie_device(
+            &mut self,
+            port_name: String,
+            timeout: Duration
+        ) -> anyhow::Result<()>
+    );
+    petri_vm_fn!(
+        /// Force ACPI PCIe removal without waiting for guest acknowledgment.
+        pub async fn force_remove_pcie_device(&mut self, port_name: String) -> anyhow::Result<()>
+    );
+    petri_vm_fn!(
         /// Resets the hardware state of the VM, simulating a power cycle.
         pub async fn reset(&mut self) -> anyhow::Result<()>
+    );
+    petri_vm_fn!(
+        /// Requests a NUMA node's total RAM target in bytes, without waiting for convergence.
+        pub async fn resize_ram(&mut self, node: u32, memory_bytes: u64) -> anyhow::Result<()>
+    );
+    petri_vm_fn!(
+        /// Queries per-node configured, requested and actually plugged RAM.
+        pub async fn query_memory(&mut self) -> anyhow::Result<Vec<openvmm_defs::rpc::NodeMemoryState>>
     );
     petri_vm_fn!(
         /// Hot-add a VPCI device to VTL0 with the supplied instance ID.
@@ -518,6 +540,7 @@ impl PetriVmInner {
                         }
                     },
                     force: false,
+                    message: "Petri shutdown request".into(),
                 },
             )
             .await?;
@@ -593,6 +616,18 @@ impl PetriVmInner {
         self.worker.remove_pcie_device(port_name).await
     }
 
+    async fn eject_pcie_device(
+        &mut self,
+        port_name: String,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        self.worker.eject_pcie_device(port_name, timeout).await
+    }
+
+    async fn force_remove_pcie_device(&mut self, port_name: String) -> anyhow::Result<()> {
+        self.worker.force_remove_pcie_device(port_name).await
+    }
+
     async fn add_vpci_device(
         &mut self,
         instance_id: guid::Guid,
@@ -648,6 +683,14 @@ impl PetriVmInner {
             )
             .await
             .context("failed to receive OpenHCL VTL0 start report")
+    }
+
+    async fn resize_ram(&mut self, node: u32, memory_bytes: u64) -> anyhow::Result<()> {
+        self.worker.resize_ram(node, memory_bytes).await
+    }
+
+    async fn query_memory(&mut self) -> anyhow::Result<Vec<openvmm_defs::rpc::NodeMemoryState>> {
+        self.worker.query_memory().await
     }
 
     async fn reset(&mut self) -> anyhow::Result<()> {
@@ -907,6 +950,10 @@ pub struct OpenVmmInspector {
 impl PetriVmInspector for OpenVmmInspector {
     async fn inspect(&self, path: &str) -> anyhow::Result<inspect::Node> {
         Ok(self.worker.inspect(path).await)
+    }
+
+    async fn update(&self, path: &str, value: &str) -> anyhow::Result<inspect::Value> {
+        self.worker.inspect_update(path, value).await
     }
 }
 
