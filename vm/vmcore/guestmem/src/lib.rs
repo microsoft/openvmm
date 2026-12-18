@@ -500,12 +500,11 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
 
     /// Returns the notification bitmap and callback captured at construction.
     ///
-    /// Choose a notifier before exposing writable pointers or sharing handles
-    /// and keep it stable. Attaching one later cannot intercept writes through
-    /// pointers that callers already hold.
+    /// Keep the notifier stable for the lifetime of this backing. Writes through
+    /// raw pointers or shared handles are not intercepted by this hook.
     ///
     /// The notifier translates backing-relative addresses into the observer's
-    /// address space. Construction panics if adding the tracker's offset to
+    /// address space. Construction panics if adding the notifier's offset to
     /// [`Self::max_address`] exceeds its fixed bitmap extent.
     #[cfg(feature = "write-observation")]
     fn write_notifier(&self) -> Option<WriteNotifier> {
@@ -1425,9 +1424,8 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
 ///
 /// With `write-observation`, a backing can attach a `WriteNotifier`. A nonempty
 /// write through this view that consumes an armed page bit notifies the observer
-/// after the attempt, even on failure. The view and its subranges reject page
-/// locks, sharing, and access to raw mappings or IOVAs because writes through
-/// those interfaces would bypass notification.
+/// after the attempt, even on failure. Writes through raw mappings, locked
+/// pages, shared handles or IOVAs bypass these methods and do not notify.
 // NOTE: this type uses `inspect(skip)`, as it end up being a dependency of
 // _many_ objects, and littering the inspect graph with references to the same
 // node would be silly.
@@ -1655,7 +1653,7 @@ impl GuestMemory {
     ///
     /// # Panics
     ///
-    /// Panics if the backing's write tracker cannot translate its entire range.
+    /// Panics if the backing's write notifier cannot translate its entire range.
     pub fn new(debug_name: impl Into<Arc<str>>, imp: impl GuestMemoryAccess) -> Self {
         // Install signal handlers on unix if a mapping is present.
         //
@@ -1671,10 +1669,8 @@ impl GuestMemory {
         let regions = vec![MemoryRegion::new(&imp)];
         #[cfg(feature = "write-observation")]
         let observed = regions[0].write_notifier.is_some();
-        #[cfg(not(feature = "write-observation"))]
-        let observed = false;
-        let supports_kernel_lock = !observed && imp.supports_kernel_lock();
-        let supports_user_lock = !observed && imp.supports_user_lock();
+        let supports_kernel_lock = imp.supports_kernel_lock();
+        let supports_user_lock = imp.supports_user_lock();
         Self {
             inner: Arc::new(GuestMemoryInner {
                 imp,
@@ -1712,7 +1708,7 @@ impl GuestMemory {
     ///
     /// # Panics
     ///
-    /// Panics if a backing's write tracker cannot translate its entire range.
+    /// Panics if a backing's write notifier cannot translate its entire range.
     pub fn new_multi_region(
         debug_name: impl Into<Arc<str>>,
         region_size: u64,
@@ -1766,18 +1762,14 @@ impl GuestMemory {
         imps.resize_with(region_count, || None);
         #[cfg(feature = "write-observation")]
         let observed = regions.iter().any(|region| region.write_notifier.is_some());
-        #[cfg(not(feature = "write-observation"))]
-        let observed = false;
-        let supports_kernel_lock = !observed
-            && imps
-                .iter()
-                .flatten()
-                .all(GuestMemoryAccess::supports_kernel_lock);
-        let supports_user_lock = !observed
-            && imps
-                .iter()
-                .flatten()
-                .all(GuestMemoryAccess::supports_user_lock);
+        let supports_kernel_lock = imps
+            .iter()
+            .flatten()
+            .all(GuestMemoryAccess::supports_kernel_lock);
+        let supports_user_lock = imps
+            .iter()
+            .flatten()
+            .all(GuestMemoryAccess::supports_user_lock);
         let imp = MultiRegionGuestMemoryAccess { imps, region_def };
 
         let inner = GuestMemoryInner {
@@ -1819,10 +1811,6 @@ impl GuestMemory {
         if !self.inner.allocated {
             return Err(self);
         }
-        #[cfg(feature = "write-observation")]
-        if self.inner.observed {
-            return Err(self);
-        }
         let Some(inner) = Arc::get_mut(&mut self.inner) else {
             return Err(self);
         };
@@ -1840,10 +1828,6 @@ impl GuestMemory {
         if !self.inner.allocated {
             return None;
         }
-        #[cfg(feature = "write-observation")]
-        if self.inner.observed {
-            return None;
-        }
         let imp: &dyn Any = &self.inner.imp;
         Some(imp.downcast_ref::<AlignedHeapMemory>()?)
     }
@@ -1853,10 +1837,6 @@ impl GuestMemory {
     /// buffer.
     pub fn inner_buf_mut(&mut self) -> Option<&mut [u8]> {
         if !self.inner.allocated {
-            return None;
-        }
-        #[cfg(feature = "write-observation")]
-        if self.inner.observed {
             return None;
         }
         let inner = Arc::get_mut(&mut self.inner)?;
@@ -1901,10 +1881,15 @@ impl GuestMemory {
     ) -> Result<GuestMemory, GuestMemoryError> {
         self.with_op(Some((offset, len)), GuestMemoryOperation::Subrange, || {
             let allow_preemptive_locking = allow_preemptive_locking && self.supports_kernel_lock();
-            // A custom view could lock or expose memory without observation.
+            // Preserve the notifier even if a custom subrange omits it.
             #[cfg(feature = "write-observation")]
             if self.inner.observed {
-                return create_memory_subrange(self.inner.clone(), offset, len, false);
+                return create_memory_subrange(
+                    self.inner.clone(),
+                    offset,
+                    len,
+                    allow_preemptive_locking,
+                );
             }
             if let Some(guest_memory) =
                 self.inner
@@ -1955,13 +1940,10 @@ impl GuestMemory {
     /// Returns the mapping for all of guest memory.
     ///
     /// Returns `None` if there is more than one region or if the memory is not
-    /// mapped, usermode locking is unsupported, or external writes are observed.
+    /// mapped or usermode locking is unsupported.
+    /// Writes through the returned pointer do not produce write notifications.
     pub fn full_mapping(&self) -> Option<(*mut u8, usize)> {
         if !self.inner.supports_user_lock {
-            return None;
-        }
-        #[cfg(feature = "write-observation")]
-        if self.inner.observed {
             return None;
         }
         if let [region] = self.inner.regions.as_slice() {
@@ -1979,22 +1961,16 @@ impl GuestMemory {
 
     /// Gets the IO address for DMAing to `gpa` from a user-mode driver not
     /// going through an IOMMU.
+    /// DMA writes do not produce write notifications.
     pub fn iova(&self, gpa: u64) -> Option<u64> {
-        #[cfg(feature = "write-observation")]
-        if self.inner.observed {
-            return None;
-        }
         let (region, offset, _) = self.inner.region(gpa, 1).ok()?;
         Some(region.base_iova? + offset)
     }
 
     /// Returns a sharing object if this memory supports
     /// file-based sharing. See [`GuestMemorySharing`].
+    /// Writes through shared handles do not produce write notifications.
     pub fn sharing(&self) -> Option<GuestMemorySharing> {
-        #[cfg(feature = "write-observation")]
-        if self.inner.observed {
-            return None;
-        }
         self.inner.imp.sharing()
     }
 
@@ -2006,7 +1982,6 @@ impl GuestMemory {
     /// copying path when it returns `false`. This is authoritative: when it
     /// returns `false`, [`lock_kernel_gpns`](Self::lock_kernel_gpns) and
     /// [`lock_range`](Self::lock_range) fail with a `NotLockable` error.
-    /// Observed memory also rejects locks, even if its backing supports them.
     pub fn supports_kernel_lock(&self) -> bool {
         self.inner.supports_kernel_lock
     }

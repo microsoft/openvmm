@@ -234,8 +234,7 @@ impl GuestMemory {
                 .region(gpa, len as u64)
                 .ok()
                 .and_then(|(region, offset, index)| {
-                    let cache = region.cache.as_ref()?;
-                    Some(CachedRangeBacking {
+                    region.cache.as_ref().map(|cache| CachedRangeBacking {
                         invalidation: cache.invalidation.clone(),
                         region: index,
                         offset,

@@ -105,18 +105,6 @@ pub type RemoteProcess = sys::RemoteProcess;
 
 pub use mapping_manager::FileMappingMode;
 
-/// Invalid or unsupported configurations for local, eagerly mapped write observation.
-#[derive(Debug, thiserror::Error)]
-pub enum MemoryObservationError {
-    /// A configuration can bypass or cannot safely deliver local notifications.
-    #[error("write observation does not support {0}")]
-    UnsupportedConfiguration(&'static str),
-    /// The fixed notification bitmap could not be created.
-    #[cfg(feature = "write-observation")]
-    #[error("creating write notification bitmap")]
-    Bitmap(#[source] guestmem::WriteNotifierError),
-}
-
 pub use mapping_manager::Mappable;
 pub use memory_manager::DeviceMemoryMapper;
 pub use memory_manager::GuestMemoryBuilder;

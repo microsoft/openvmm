@@ -13,7 +13,7 @@
 //! The consumer owns all watch records, invalidation policy, and callback-state
 //! synchronization.
 
-use crate::MemoryObservationError;
+use crate::mapping_manager::VaMapperError;
 use memory_range::MemoryRange;
 
 #[derive(Default)]
@@ -47,7 +47,7 @@ impl WriteObserverConfig {
         }
     }
 
-    pub(crate) fn bind(self, len: u64) -> Result<WriteObservation, MemoryObservationError> {
+    pub(crate) fn bind(self, len: u64) -> Result<WriteObservation, VaMapperError> {
         #[cfg(feature = "write-observation")]
         {
             Ok(WriteObservation {
@@ -55,7 +55,7 @@ impl WriteObserverConfig {
                     .observer
                     .map(|observer| guestmem::WriteNotifier::new(0..len, observer))
                     .transpose()
-                    .map_err(MemoryObservationError::Bitmap)?,
+                    .map_err(VaMapperError::WriteObservation)?,
             })
         }
         #[cfg(not(feature = "write-observation"))]
@@ -78,18 +78,6 @@ impl WriteObservation {
         self.notifier.clone()
     }
 
-    pub(crate) fn is_observed(&self) -> bool {
-        self.notifier.is_some()
-    }
-
-    /// Run `during` and notify before returning, including on errors.
-    /// Notifications are not guaranteed if `during` unwinds.
-    pub(crate) fn modify<T>(&self, range: MemoryRange, during: impl FnOnce() -> T) -> T {
-        let result = during();
-        self.notify_mapping_change(range);
-        result
-    }
-
     pub(crate) fn notify_mapping_change(&self, range: MemoryRange) {
         // Callbacks may inspect local mappings; call outside the index lock.
         if let Some(notifier) = &self.notifier {
@@ -102,76 +90,5 @@ impl WriteObservation {
 
 #[cfg(not(feature = "write-observation"))]
 impl WriteObservation {
-    pub(crate) fn is_observed(&self) -> bool {
-        false
-    }
-
     pub(crate) fn notify_mapping_change(&self, _range: MemoryRange) {}
-
-    pub(crate) fn modify<T>(&self, _range: MemoryRange, during: impl FnOnce() -> T) -> T {
-        during()
-    }
-}
-
-#[cfg(all(test, feature = "write-observation"))]
-mod tests {
-    use super::*;
-    use std::ops::Range;
-    use std::sync::Arc;
-    use std::sync::mpsc;
-    use std::time::Duration;
-    use test_with_tracing::test;
-
-    #[derive(Default)]
-    struct Observer(parking_lot::Mutex<Vec<Range<u64>>>);
-
-    impl guestmem::WriteObserver for Observer {
-        fn write_bitmap(
-            &self,
-            range: Range<u64>,
-        ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
-            guestmem::WriteBitmap::new(range)
-        }
-
-        fn notify_write(&self, range: Range<u64>) {
-            self.0.lock().push(range);
-        }
-    }
-
-    #[test]
-    fn backing_mutation_errors_preserve_notification() {
-        let observer = Arc::new(Observer::default());
-        let observation = WriteObserverConfig::new(Some(observer.clone()))
-            .bind(4096)
-            .unwrap();
-        observation.notifier().unwrap().arm(0..4096).unwrap();
-        let range = MemoryRange::new(0..4096);
-        let result = observation.modify(range, || Err::<(), _>("partial failure"));
-        assert_eq!(result, Err("partial failure"));
-        assert_eq!(*observer.0.lock(), [0..4096]);
-    }
-
-    #[test]
-    fn arming_during_a_raw_backing_mutation_notifies_before_it_returns() {
-        let observer = Arc::new(Observer::default());
-        let observation = WriteObserverConfig::new(Some(observer.clone()))
-            .bind(4096)
-            .unwrap();
-        let notifier = observation.notifier().unwrap();
-        let (started, writing) = mpsc::channel();
-        let (release, resume) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(move || {
-                observation.modify(MemoryRange::new(0..4096), || {
-                    started.send(()).unwrap();
-                    resume.recv_timeout(Duration::from_secs(3)).unwrap();
-                })
-            });
-            writing.recv_timeout(Duration::from_secs(3)).unwrap();
-            notifier.arm(0..4096).unwrap();
-            release.send(()).unwrap();
-            writer.join().unwrap();
-        });
-        assert_eq!(*observer.0.lock(), [0..4096]);
-    }
 }

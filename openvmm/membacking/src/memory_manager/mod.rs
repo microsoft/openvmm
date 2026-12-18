@@ -8,7 +8,6 @@ pub(crate) mod dynamic_ram;
 
 pub use device_memory::DeviceMemoryMapper;
 
-use crate::MemoryObservationError;
 use crate::RemoteProcess;
 use crate::mapping_manager::FileMappingMode;
 use crate::mapping_manager::Mappable;
@@ -98,9 +97,6 @@ struct RamRegion {
 /// Errors when attaching a partition to a [`GuestMemoryManager`].
 #[derive(Error, Debug)]
 pub enum PartitionAttachError {
-    /// The attachment would permit writes outside the observer.
-    #[error(transparent)]
-    WriteObservation(#[from] MemoryObservationError),
     /// Failure to allocate a VA mapper.
     #[error("failed to reserve VA range for partition mapping")]
     VaMapper(#[source] VaMapperError),
@@ -112,9 +108,6 @@ pub enum PartitionAttachError {
 /// Errors creating a [`GuestMemoryManager`].
 #[derive(Error, Debug)]
 pub enum MemoryBuildError {
-    /// The configuration cannot provide complete local write observation.
-    #[error(transparent)]
-    WriteObservation(#[from] MemoryObservationError),
     /// Unsupported dynamic RAM geometry or backing policy.
     #[error("invalid dynamic RAM configuration")]
     DynamicRam(#[source] anyhow::Error),
@@ -564,12 +557,12 @@ impl GuestMemoryBuilder {
     ///
     /// Keep the original local mapper alive and map memory eagerly. Mesh
     /// clients carry the requirement to notify, not the callback itself.
-    /// A client that cannot reuse the original mapper fails rather than
-    /// creating a second mapper that could bypass notification.
+    /// A GuestMemory client that cannot reuse the original mapper fails rather
+    /// than creating an unobserved view.
     ///
-    /// Observation does not support backing or VTL0 aliases, existing backing,
-    /// device mappings, DMA targets, or fault-driven access. It also disables
-    /// shared backing export, raw guest-memory access, and page locking.
+    /// Notifications use the primary mapper's addresses, without VTL0 alias
+    /// offsets. The consumer must account for aliases and writes made through
+    /// raw pointers, exported backing handles, native VPs, or hardware DMA.
     #[cfg(feature = "write-observation")]
     pub fn write_observer(mut self, observer: Option<Arc<dyn guestmem::WriteObserver>>) -> Self {
         self.observation = WriteObserverConfig::new(observer);
@@ -611,29 +604,6 @@ impl GuestMemoryBuilder {
     pub async fn build(self, max_addr: u64) -> Result<GuestMemoryManager, MemoryBuildError> {
         let backing_requests = self.backing_requests;
 
-        if self.observation.is_observed() {
-            if self.vtl0_alias_map.is_some() {
-                return Err(MemoryObservationError::UnsupportedConfiguration(
-                    "VTL0 alias mappings",
-                )
-                .into());
-            }
-            if self.supports_memory_fault_resolution {
-                return Err(MemoryObservationError::UnsupportedConfiguration(
-                    "memory fault resolution",
-                )
-                .into());
-            }
-            if backing_requests
-                .iter()
-                .any(|req| req.existing_mappable.is_some())
-            {
-                return Err(MemoryObservationError::UnsupportedConfiguration(
-                    "existing memory backing",
-                )
-                .into());
-            }
-        }
         let mut reclaim = self.reclaim;
         if let Some(reclaim) = &mut reclaim {
             if !cfg!(target_os = "linux")
@@ -1023,10 +993,7 @@ impl GuestMemoryManager {
 
     /// Returns an object to map device memory into the VM.
     pub fn device_memory_mapper(&self) -> DeviceMemoryMapper {
-        DeviceMemoryMapper::new(
-            self.region_manager.client().clone(),
-            self.mapping_manager.client().is_observed(),
-        )
+        DeviceMemoryMapper::new(self.region_manager.client().clone())
     }
 
     /// Returns a client for registering DMA mappers (VFIO, iommufd), unless
@@ -1057,14 +1024,11 @@ impl GuestMemoryManager {
     /// should be managing a given memory backing at a time, though, or the
     /// guest may see unpredictable results.
     ///
-    /// Requires exactly one shared file backing with reclaim and observation
-    /// disabled. An exported file cannot express RAM plug state, participate
-    /// in withdrawal or guarantee write notification.
+    /// Requires exactly one shared file backing with reclaim disabled. An
+    /// exported file cannot express RAM plug state or participate in withdrawal.
+    /// Writes through the exported handle do not produce local write notifications.
     pub fn shared_memory_backing(&self) -> Option<SharedMemoryBacking> {
         if !self.va_mapper.supports_locking() {
-            return None;
-        }
-        if self.mapping_manager.client().is_observed() {
             return None;
         }
         // Require exactly one backing, and it must be file-backed.
@@ -1106,12 +1070,6 @@ impl GuestMemoryManager {
         host_access: Option<Arc<dyn virt::PartitionHostAccess>>,
         supports_device_memory: bool,
     ) -> Result<(), PartitionAttachError> {
-        if self.mapping_manager.client().is_observed() && host_access.is_some() {
-            return Err(MemoryObservationError::UnsupportedConfiguration(
-                "fault-driven host access",
-            )
-            .into());
-        }
         if let Some(host_access) = host_access {
             assert_eq!(
                 vtl,
@@ -1305,20 +1263,29 @@ mod tests {
                 .unwrap()
                 .subrange(8, 16, true)
                 .unwrap();
-            for view in [&first, &second, &nested] {
-                assert!(!view.supports_kernel_lock());
-                assert!(!view.supports_user_lock());
-                assert!(view.lock_kernel_gpns(AccessType::Write, &[0]).is_err());
-                assert!(view.lock_user_gpns(AccessType::Write, &[0]).is_err());
-                assert!(view.full_mapping().is_none());
-                assert!(view.sharing().is_none());
+            for view in [&first, &second] {
+                assert!(view.supports_kernel_lock());
+                assert!(view.supports_user_lock());
+                view.lock_kernel_gpns(AccessType::Write, &[0]).unwrap();
+                view.lock_user_gpns(AccessType::Write, &[0]).unwrap();
+                assert!(view.full_mapping().is_some());
+                assert!(view.sharing().is_some());
             }
-            assert!(mgr.shared_memory_backing().is_none());
-            assert!(
-                mgr.device_memory_mapper()
-                    .new_region(page as usize, "test".into())
-                    .is_err()
-            );
+            assert!(!nested.supports_kernel_lock());
+            assert!(!nested.supports_user_lock());
+            assert!(mgr.shared_memory_backing().is_some());
+            mgr.device_memory_mapper()
+                .new_region(page as usize, "test".into())
+                .unwrap();
+
+            let locked = first.lock_user_gpns(AccessType::Write, &[0]).unwrap();
+            first.arm_write_notifications(0..1).unwrap();
+            locked.pages()[0][0].store(9, std::sync::atomic::Ordering::Relaxed);
+            drop(locked);
+            assert!(observer.0.lock().is_empty());
+            first.write_plain(0, &10u8).unwrap();
+            assert_eq!(*observer.0.lock(), [0..4096]);
+            observer.0.lock().clear();
 
             first.arm_write_notifications(4..6).unwrap();
             first.write_at(4, &[1, 2]).unwrap();
@@ -1395,43 +1362,33 @@ mod tests {
         }
 
         #[async_test]
-        async fn test_observed_builder_rejects_untracked_modes() {
+        async fn test_observed_builder_supports_aliases_faults_and_existing_backing() {
             let observer = Arc::new(ObservedWrites::default());
-            for (alias, faults, expected) in [
-                (true, false, "VTL0 alias mappings"),
-                (false, true, "memory fault resolution"),
-            ] {
-                let error = GuestMemoryBuilder::new()
-                    .write_observer(Some(observer.clone()))
-                    .vtl0_alias_map(alias.then_some(0x10000))
-                    .supports_memory_fault_resolution(faults)
-                    .build(0x1000)
-                    .await
-                    .unwrap_err();
-                assert!(matches!(
-                    error,
-                    MemoryBuildError::WriteObservation(
-                        MemoryObservationError::UnsupportedConfiguration(reason)
-                    ) if reason == expected
-                ));
+            let page = SparseMapping::page_size() as u64;
+            for (alias, faults) in [(false, false), (true, false), (false, true), (true, true)] {
+                for mode in [FileMappingMode::Shared, FileMappingMode::CopyOnWrite] {
+                    let mappable =
+                        sparse_mmap::alloc_shared_memory(page as usize, "observed-test").unwrap();
+                    let manager = GuestMemoryBuilder::new()
+                        .write_observer(Some(observer.clone()))
+                        .vtl0_alias_map(alias.then_some(2 * page))
+                        .supports_memory_fault_resolution(faults)
+                        .add_backing(
+                            RamBackingRequest::new(vec![MemoryRange::new(0..page)])
+                                .existing_mappable(mappable.into())
+                                .file_mapping_mode(mode),
+                        )
+                        .build(page)
+                        .await
+                        .unwrap();
+                    let memory = manager.client().guest_memory().await.unwrap();
+                    memory.arm_write_notifications(0..1).unwrap();
+                    memory.write_plain(0, &42u8).unwrap();
+                    assert_eq!(memory.read_plain::<u8>(0).unwrap(), 42);
+                    assert_eq!(*observer.0.lock(), [0..4096]);
+                    observer.0.lock().clear();
+                }
             }
-            let page = SparseMapping::page_size();
-            let mappable = sparse_mmap::alloc_shared_memory(page, "observed-test").unwrap();
-            let error = GuestMemoryBuilder::new()
-                .write_observer(Some(observer))
-                .add_backing(
-                    RamBackingRequest::new(vec![MemoryRange::new(0..page as u64)])
-                        .existing_mappable(mappable.into()),
-                )
-                .build(page as u64)
-                .await
-                .unwrap_err();
-            assert!(matches!(
-                error,
-                MemoryBuildError::WriteObservation(
-                    MemoryObservationError::UnsupportedConfiguration("existing memory backing")
-                )
-            ));
         }
     }
 
