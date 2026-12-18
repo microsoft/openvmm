@@ -443,6 +443,9 @@ impl RegionManagerTask {
         target: Arc<dyn DmaTarget>,
         needs_fd: bool,
     ) -> anyhow::Result<DmaMapperId> {
+        if self.inner.mapping_manager.is_observed() {
+            return Err(crate::mapping_manager::VaMapperError::UntrackedWriteAccess.into());
+        }
         anyhow::ensure!(
             self.inner.dynamic_ram.is_none(),
             "device assignment is incompatible with dynamic RAM"
@@ -1466,7 +1469,7 @@ mod tests {
 
     #[cfg(feature = "write-observation")]
     #[async_test]
-    async fn test_observed_memory_allows_dma_targets(spawn: impl Spawn) {
+    async fn test_observed_memory_rejects_dma_targets(spawn: impl Spawn) {
         struct Observer;
         impl guestmem::WriteObserver for Observer {
             fn write_bitmap(
@@ -1494,10 +1497,15 @@ mod tests {
         let region_manager =
             super::RegionManager::new(&spawn, mapping_manager.client().clone(), None);
         let target = Arc::new(RecordingDmaTarget::default());
-        super::DmaMapperClient::new(region_manager.client())
+        let error = super::DmaMapperClient::new(region_manager.client())
             .add_dma_mapper(target.clone(), false)
             .await
-            .unwrap();
+            .err()
+            .expect("observed backing must reject DMA");
+        assert!(matches!(
+            error.downcast_ref::<crate::mapping_manager::VaMapperError>(),
+            Some(crate::mapping_manager::VaMapperError::UntrackedWriteAccess)
+        ));
         assert!(target.take_events().is_empty());
     }
 

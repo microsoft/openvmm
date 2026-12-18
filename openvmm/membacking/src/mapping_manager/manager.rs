@@ -279,6 +279,10 @@ impl MappingManagerClient {
         Ok(result)
     }
 
+    pub(crate) fn is_observed(&self) -> bool {
+        self.observed
+    }
+
     async fn get_or_create_mapper(
         &self,
         eager: bool,
@@ -1285,7 +1289,7 @@ mod tests {
                 assert!(Arc::ptr_eq(&cached, &primary));
                 assert!(cached.is_eager());
                 assert!(cached.write_notifier().is_some());
-                assert!(cached.sharing().is_some());
+                assert!(cached.sharing().is_none());
             }
 
             // A remote process has no entry in this process-local cache. Give the

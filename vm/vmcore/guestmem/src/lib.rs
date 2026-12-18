@@ -1424,8 +1424,9 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
 ///
 /// With `write-observation`, a backing can attach a `WriteNotifier`. A nonempty
 /// write through this view that consumes an armed page bit notifies the observer
-/// after the attempt, even on failure. Writes through raw mappings, locked
-/// pages, shared handles or IOVAs bypass these methods and do not notify.
+/// after the attempt, even on failure. Observed views reject page locks,
+/// sharing, raw mappings and IOVAs because these interfaces permit writes
+/// that bypass notification.
 // NOTE: this type uses `inspect(skip)`, as it end up being a dependency of
 // _many_ objects, and littering the inspect graph with references to the same
 // node would be silly.
@@ -1669,8 +1670,10 @@ impl GuestMemory {
         let regions = vec![MemoryRegion::new(&imp)];
         #[cfg(feature = "write-observation")]
         let observed = regions[0].write_notifier.is_some();
-        let supports_kernel_lock = imp.supports_kernel_lock();
-        let supports_user_lock = imp.supports_user_lock();
+        #[cfg(not(feature = "write-observation"))]
+        let observed = false;
+        let supports_kernel_lock = !observed && imp.supports_kernel_lock();
+        let supports_user_lock = !observed && imp.supports_user_lock();
         Self {
             inner: Arc::new(GuestMemoryInner {
                 imp,
@@ -1762,14 +1765,18 @@ impl GuestMemory {
         imps.resize_with(region_count, || None);
         #[cfg(feature = "write-observation")]
         let observed = regions.iter().any(|region| region.write_notifier.is_some());
-        let supports_kernel_lock = imps
-            .iter()
-            .flatten()
-            .all(GuestMemoryAccess::supports_kernel_lock);
-        let supports_user_lock = imps
-            .iter()
-            .flatten()
-            .all(GuestMemoryAccess::supports_user_lock);
+        #[cfg(not(feature = "write-observation"))]
+        let observed = false;
+        let supports_kernel_lock = !observed
+            && imps
+                .iter()
+                .flatten()
+                .all(GuestMemoryAccess::supports_kernel_lock);
+        let supports_user_lock = !observed
+            && imps
+                .iter()
+                .flatten()
+                .all(GuestMemoryAccess::supports_user_lock);
         let imp = MultiRegionGuestMemoryAccess { imps, region_def };
 
         let inner = GuestMemoryInner {
@@ -1940,8 +1947,7 @@ impl GuestMemory {
     /// Returns the mapping for all of guest memory.
     ///
     /// Returns `None` if there is more than one region or if the memory is not
-    /// mapped or usermode locking is unsupported.
-    /// Writes through the returned pointer do not produce write notifications.
+    /// mapped, usermode locking is unsupported, or writes are observed.
     pub fn full_mapping(&self) -> Option<(*mut u8, usize)> {
         if !self.inner.supports_user_lock {
             return None;
@@ -1961,16 +1967,24 @@ impl GuestMemory {
 
     /// Gets the IO address for DMAing to `gpa` from a user-mode driver not
     /// going through an IOMMU.
-    /// DMA writes do not produce write notifications.
+    /// Returns `None` when writes are observed, since DMA bypasses notification.
     pub fn iova(&self, gpa: u64) -> Option<u64> {
+        #[cfg(feature = "write-observation")]
+        if self.inner.observed {
+            return None;
+        }
         let (region, offset, _) = self.inner.region(gpa, 1).ok()?;
         Some(region.base_iova? + offset)
     }
 
     /// Returns a sharing object if this memory supports
     /// file-based sharing. See [`GuestMemorySharing`].
-    /// Writes through shared handles do not produce write notifications.
+    /// Returns `None` when writes are observed, since shared writes bypass notification.
     pub fn sharing(&self) -> Option<GuestMemorySharing> {
+        #[cfg(feature = "write-observation")]
+        if self.inner.observed {
+            return None;
+        }
         self.inner.imp.sharing()
     }
 
@@ -1982,6 +1996,7 @@ impl GuestMemory {
     /// copying path when it returns `false`. This is authoritative: when it
     /// returns `false`, [`lock_kernel_gpns`](Self::lock_kernel_gpns) and
     /// [`lock_range`](Self::lock_range) fail with a `NotLockable` error.
+    /// Observed memory also rejects locks, even if its backing supports them.
     pub fn supports_kernel_lock(&self) -> bool {
         self.inner.supports_kernel_lock
     }

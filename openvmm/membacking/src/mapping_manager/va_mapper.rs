@@ -1161,6 +1161,8 @@ pub enum VaMapperError {
     WriteObservation(#[source] guestmem::WriteNotifierError),
     #[error("write observation requires the original local mapper")]
     WriteObserverUnavailable,
+    #[error("write observation does not support access that bypasses notifications")]
+    UntrackedWriteAccess,
     #[error("failed to communicate with the memory manager")]
     MemoryManagerGone(#[source] RpcError),
     #[error("failed to register mapper")]
@@ -1661,6 +1663,9 @@ unsafe impl GuestMemoryAccess for VaMapper {
         // An external consumer cannot participate in pin withdrawal, even if
         // this lazy mapper has not materialized a RAM view yet.
         if !self.inner.supports_locking || self.inner.mappings.supports_reclaim() {
+            return None;
+        }
+        if self.inner.observation.is_observed() {
             return None;
         }
         // Private memory cannot be shared to a remote DMA process: anonymous

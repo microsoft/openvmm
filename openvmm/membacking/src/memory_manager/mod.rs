@@ -561,8 +561,9 @@ impl GuestMemoryBuilder {
     /// than creating an unobserved view.
     ///
     /// Notifications use the primary mapper's addresses, without VTL0 alias
-    /// offsets. The consumer must account for aliases and writes made through
-    /// raw pointers, exported backing handles, native VPs, or hardware DMA.
+    /// offsets. The consumer must account for aliases and native VP stores.
+    /// Page locks, raw exports, device memory and DMA targets are rejected
+    /// because writes through those interfaces bypass notification.
     #[cfg(feature = "write-observation")]
     pub fn write_observer(mut self, observer: Option<Arc<dyn guestmem::WriteObserver>>) -> Self {
         self.observation = WriteObserverConfig::new(observer);
@@ -993,7 +994,10 @@ impl GuestMemoryManager {
 
     /// Returns an object to map device memory into the VM.
     pub fn device_memory_mapper(&self) -> DeviceMemoryMapper {
-        DeviceMemoryMapper::new(self.region_manager.client().clone())
+        DeviceMemoryMapper::new(
+            self.region_manager.client().clone(),
+            self.mapping_manager.client().is_observed(),
+        )
     }
 
     /// Returns a client for registering DMA mappers (VFIO, iommufd), unless
@@ -1024,11 +1028,14 @@ impl GuestMemoryManager {
     /// should be managing a given memory backing at a time, though, or the
     /// guest may see unpredictable results.
     ///
-    /// Requires exactly one shared file backing with reclaim disabled. An
-    /// exported file cannot express RAM plug state or participate in withdrawal.
-    /// Writes through the exported handle do not produce local write notifications.
+    /// Requires exactly one shared file backing with reclaim and observation
+    /// disabled. An exported file cannot express RAM plug state, participate
+    /// in withdrawal or guarantee write notification.
     pub fn shared_memory_backing(&self) -> Option<SharedMemoryBacking> {
         if !self.va_mapper.supports_locking() {
+            return None;
+        }
+        if self.mapping_manager.client().is_observed() {
             return None;
         }
         // Require exactly one backing, and it must be file-backed.
@@ -1263,29 +1270,20 @@ mod tests {
                 .unwrap()
                 .subrange(8, 16, true)
                 .unwrap();
-            for view in [&first, &second] {
-                assert!(view.supports_kernel_lock());
-                assert!(view.supports_user_lock());
-                view.lock_kernel_gpns(AccessType::Write, &[0]).unwrap();
-                view.lock_user_gpns(AccessType::Write, &[0]).unwrap();
-                assert!(view.full_mapping().is_some());
-                assert!(view.sharing().is_some());
+            for view in [&first, &second, &nested] {
+                assert!(!view.supports_kernel_lock());
+                assert!(!view.supports_user_lock());
+                assert!(view.lock_kernel_gpns(AccessType::Write, &[0]).is_err());
+                assert!(view.lock_user_gpns(AccessType::Write, &[0]).is_err());
+                assert!(view.full_mapping().is_none());
+                assert!(view.sharing().is_none());
             }
-            assert!(!nested.supports_kernel_lock());
-            assert!(!nested.supports_user_lock());
-            assert!(mgr.shared_memory_backing().is_some());
-            mgr.device_memory_mapper()
-                .new_region(page as usize, "test".into())
-                .unwrap();
-
-            let locked = first.lock_user_gpns(AccessType::Write, &[0]).unwrap();
-            first.arm_write_notifications(0..1).unwrap();
-            locked.pages()[0][0].store(9, std::sync::atomic::Ordering::Relaxed);
-            drop(locked);
-            assert!(observer.0.lock().is_empty());
-            first.write_plain(0, &10u8).unwrap();
-            assert_eq!(*observer.0.lock(), [0..4096]);
-            observer.0.lock().clear();
+            assert!(mgr.shared_memory_backing().is_none());
+            assert!(
+                mgr.device_memory_mapper()
+                    .new_region(page as usize, "test".into())
+                    .is_err()
+            );
 
             first.arm_write_notifications(4..6).unwrap();
             first.write_at(4, &[1, 2]).unwrap();

@@ -78,6 +78,10 @@ impl WriteObservation {
         self.notifier.clone()
     }
 
+    pub(crate) fn is_observed(&self) -> bool {
+        self.notifier.is_some()
+    }
+
     pub(crate) fn notify_mapping_change(&self, range: MemoryRange) {
         // Callbacks may inspect local mappings; call outside the index lock.
         if let Some(notifier) = &self.notifier {
@@ -90,5 +94,9 @@ impl WriteObservation {
 
 #[cfg(not(feature = "write-observation"))]
 impl WriteObservation {
+    pub(crate) fn is_observed(&self) -> bool {
+        false
+    }
+
     pub(crate) fn notify_mapping_change(&self, _range: MemoryRange) {}
 }
