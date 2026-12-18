@@ -92,6 +92,7 @@ use openvmm_defs::config::NumaNode;
 use openvmm_defs::config::NumaTopology;
 use openvmm_defs::config::PcieDeviceConfig;
 use openvmm_defs::config::PcieGenericInitiatorConfig;
+use openvmm_defs::config::PcieHotplugMode;
 use openvmm_defs::config::PcieMmioRangeConfig;
 use openvmm_defs::config::PciePortConfig;
 use openvmm_defs::config::PcieRootComplexConfig;
@@ -2899,7 +2900,7 @@ async fn build_pcie_topology(
         for root_port in root_ports {
             let vmservice::PciePort {
                 name: port_name,
-                hotplug,
+                hotplug: native_hotplug,
                 attached,
                 devfn,
                 acs_capabilities_supported,
@@ -2910,8 +2911,7 @@ async fn build_pcie_topology(
                 devfn: devfn
                     .map(|d| d.try_into().context("devfn out of range"))
                     .transpose()?,
-                hotplug,
-                acpi_hotplug: false,
+                hotplug: native_hotplug.then_some(PcieHotplugMode::Native),
                 acs_capabilities_supported: acs_capabilities_supported
                     .map(|acs| acs.try_into().context("ACS capability mask out of range"))
                     .transpose()?,
@@ -3037,7 +3037,7 @@ fn walk_pcie_attachment(
             for downstream in downstream_ports {
                 let vmservice::PciePort {
                     name: downstream_name,
-                    hotplug,
+                    hotplug: native_hotplug,
                     attached,
                     devfn,
                     acs_capabilities_supported,
@@ -3048,8 +3048,7 @@ fn walk_pcie_attachment(
                     devfn: devfn
                         .map(|d| d.try_into().context("devfn out of range"))
                         .transpose()?,
-                    hotplug,
-                    acpi_hotplug: false,
+                    hotplug: native_hotplug.then_some(PcieHotplugMode::Native),
                     acs_capabilities_supported: acs_capabilities_supported
                         .map(|acs| acs.try_into().context("ACS capability mask out of range"))
                         .transpose()?,
