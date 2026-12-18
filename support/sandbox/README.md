@@ -1,14 +1,22 @@
 # sandbox
 
 Worker-process confinement with a Linux backend and optional PAL/Mesh launch
-integration. Existing OpenVMM workers still use ordinary launches; adding this
-crate does not enable sandboxing automatically.
+integration. OpenVMM's `--sandbox` option enables the VM and TPM worker profiles
+for separate Linux workers and calls `sandbox::apply` before worker
+initialization. Sandboxing is disabled by default. RPC servers also require
+`--multi-process`; without it, their workers run in-process. Sandboxing conflicts
+with single-process mode and worker tracing.
 
 - [Architecture overview](../../Guide/src/reference/architecture/sandbox.md):
   trust boundary, component responsibilities, launch lifecycle, and limits.
 - [Crate API documentation](https://openvmm.dev/rustdoc/linux/sandbox/index.html):
   profile authoring and the `prepare`, `apply`, and `tighten` contracts.
 - [Profile definitions](src/profiles): OpenVMM VM/TPM policies and shared bases.
+- [Worker tracing and profile generation](../sandbox_profiler/README.md):
+  trace collection and candidate policy generation.
+
+Arbitrary virtio-fs share roots, including roots introduced by hotplug, need
+explicit policy and resource-handoff integration.
 
 ## Platform support
 

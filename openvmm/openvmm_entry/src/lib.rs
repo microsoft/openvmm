@@ -108,6 +108,7 @@ use pal_async::DefaultPool;
 use pal_async::socket::PolledSocket;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
+use sandbox::profiles::SandboxRole;
 use serial_16550_resources::ComPort;
 use serial_core::resources::DisconnectedSerialBackendHandle;
 use serial_core::resources::NullSerialBackendHandle;
@@ -168,7 +169,11 @@ pub fn openvmm_main() {
         Ok(code) => code,
         Err(err) => {
             eprintln!("fatal error: {:?}", err);
-            1
+            if err.downcast_ref::<sandbox::Error>().is_some() {
+                sandbox::EXIT_SANDBOX_FAILED
+            } else {
+                1
+            }
         }
     };
 
@@ -1775,7 +1780,7 @@ async fn vm_config_from_command_line(
                     bios_guid,
                 }
                 .into_resource(),
-                worker_host: mesh.make_host("tpm", None).await?,
+                worker_host: mesh.make_worker_host(SandboxRole::Tpm, None).await?,
             }
             .into_resource(),
         });
@@ -2842,6 +2847,8 @@ fn prepare_snapshot_restore(
 }
 
 fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> {
+    meshworker::apply_vmm_mesh_host_sandbox()?;
+
     #[cfg(windows)]
     pal::windows::disable_hard_error_dialog();
 
@@ -2908,6 +2915,11 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
                         listener,
                         transport,
                         exit_code: exit_code_send,
+                        worker_mode: opt.worker_mode()?,
+                        trace_dir: opt
+                            .trace_dir
+                            .as_ref()
+                            .map(|path| path.as_os_str().as_encoded_bytes().to_vec()),
                     })
                     .await?;
 
@@ -2938,7 +2950,11 @@ fn new_hvsock_service_id(port: u32) -> Guid {
 }
 
 async fn run_control(driver: &DefaultDriver, opt: Options) -> anyhow::Result<i32> {
-    let mut mesh = Some(VmmMesh::new(&driver, opt.single_process)?);
+    let mut mesh = Some(VmmMesh::new(
+        &driver,
+        opt.worker_mode()?,
+        opt.trace_dir.clone(),
+    )?);
     let result = run_control_inner(driver, &mut mesh, opt).await;
     // If setup failed before the mesh was handed to the controller, shut it
     // down so the child host process exits cleanly without noisy logs.
@@ -3081,7 +3097,9 @@ async fn run_control_inner(
     let (vm_rpc, rpc_recv) = mesh::channel();
     let (notify_send, notify_recv) = mesh::channel();
     let vm_worker = {
-        let vm_host = mesh.make_host("vm", opt.log_file.clone()).await?;
+        let vm_host = mesh
+            .make_worker_host(SandboxRole::Vm, opt.log_file.clone())
+            .await?;
 
         let (shared_memory, restore) = if let Some(restore) = &opt.restore {
             let (fd, saved_state) = prepare_snapshot_restore(&restore.path, &opt)?;
@@ -3325,6 +3343,7 @@ impl InspectMut for DiagInspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meshworker::WorkerMode;
     use clap::Parser;
     use std::fs::File;
     use test_with_tracing::test;
@@ -3363,7 +3382,7 @@ mod tests {
                         args.extend(["--restore", restore_options.as_str()]);
                     }
                     let opt = Options::try_parse_from(&args).unwrap();
-                    let mesh = VmmMesh::new(&driver, true).unwrap();
+                    let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
                     let (config, _) = vm_config_from_command_line(driver.clone(), &mesh, &opt)
                         .await
                         .unwrap();
@@ -3836,7 +3855,7 @@ mod tests {
             let igvm_path = temp_dir.path().join("guest.igvm");
             File::create(&igvm_path).unwrap();
             let igvm_options = format!("firmware={},personality=openhcl", igvm_path.display());
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             for (extra, expected_alias, expected_policy) in [
                 (vec![], true, Some(LateMapVtl0MemoryPolicy::Halt)),
@@ -3956,7 +3975,7 @@ mod tests {
             File::create(&kernel_path).unwrap();
             let initrd_path = temp_dir.path().join("initrd");
             File::create(&initrd_path).unwrap();
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
             for bus in [None, Some("pcie:mem0"), Some("mmio")] {
                 let mut args = vec![
                     "openvmm",
@@ -4025,7 +4044,7 @@ mod tests {
                 "--single-process",
             ])
             .unwrap();
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             let (config, _resources) = vm_config_from_command_line(driver, &mesh, &opt)
                 .await
@@ -4062,7 +4081,7 @@ mod tests {
                 "--single-process",
             ])
             .unwrap();
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             let (config, _resources) = vm_config_from_command_line(driver, &mesh, &opt)
                 .await
@@ -4101,7 +4120,7 @@ mod tests {
                 "--single-process",
             ])
             .unwrap();
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             let error = vm_config_from_command_line(driver, &mesh, &opt)
                 .await
@@ -4135,7 +4154,7 @@ mod tests {
                 "--single-process",
             ])
             .unwrap();
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             let error = vm_config_from_command_line(driver, &mesh, &opt)
                 .await
@@ -4156,7 +4175,7 @@ mod tests {
             let igvm_path = temp_dir.path().join("guest.igvm");
             File::create(&igvm_path).unwrap();
             let igvm_options = format!("firmware={},personality=openhcl", igvm_path.display());
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
             let opt = Options::try_parse_from([
                 "openvmm",
                 "--igvm",

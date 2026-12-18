@@ -19,6 +19,20 @@ describes the source definitions.
   `MAJOR.MINOR.PATCH`. On Windows, the executable's `VERSIONINFO` uses the
   product version as `MAJOR.MINOR.PATCH.0`.
 * `--processors <COUNT>`: The number of processors. Defaults to 1.
+* `--single-process`: Run workers in the control process. This is the default
+  for RPC servers (`--rpc`, `--ttrpc`, and `--grpc`).
+* `--multi-process`: Run workers in separate child processes. This is the
+  default for normal CLI execution and an explicit opt-in for RPC servers.
+  Conflicts with `--single-process`.
+* `--sandbox`: Opt in to Linux confinement of VM and TPM worker processes.
+  Disabled by default. RPC servers also require `--multi-process`.
+  Conflicts with `--single-process` and `--trace-dir`. See
+  [Worker sandboxing](../../architecture/sandbox.md) for requirements and limits.
+* `--trace-dir <DIR>`: In Linux debug builds, write structured syscall traces for
+  separate Mesh worker processes to this directory. Incompatible with
+  single-process mode and sandboxing; RPC servers require `--multi-process`.
+  See `support/sandbox_profiler/README.md` for trace
+  collection and candidate sandbox profile generation.
 * `--memory <SPEC>`: Configure guest RAM. Defaults to `size=1G`.
   `SPEC` can be a size-only shorthand, such as `--memory 4G`, or a
   comma-separated key/value list:
