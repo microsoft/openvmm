@@ -1,10 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Allocate one fixed notification bitmap with the primary mapper. Mapping
-//! changes and raw backing mutations consume the same bits as GuestMemory writes.
-//! Callbacks run after mutation and outside mapping-index locks. The consumer
-//! owns all watches and invalidation policy.
+//! Connects `membacking` to `guestmem`'s optional page-level write
+//! notifications.
+//!
+//! When an observer is configured, this module binds one fixed notification
+//! bitmap to the primary `VaMapper` for the full guest address reservation.
+//! Ordinary `GuestMemory` writes and out-of-band backing changes (mapping,
+//! unmapping, decommitting, and discarding RAM) consume the same one-shot page
+//! bits. Backing mutations notify after the change and outside the mapper's
+//! index lock, including after errors; delivery is not guaranteed on unwind.
+//! The consumer owns all watch records, invalidation policy, and callback-state
+//! synchronization.
 
 use crate::MemoryObservationError;
 use memory_range::MemoryRange;

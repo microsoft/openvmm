@@ -1302,7 +1302,10 @@ impl VaMapper {
                         supports_memory_fault_resolution: false,
                     }))
         {
-            return Err(MemoryObservationError::SecondaryMapper.into());
+            return Err(MemoryObservationError::UnsupportedConfiguration(
+                "secondary, remote or lazy mappers",
+            )
+            .into());
         }
         // Soft large pages apply only to the primary mapper, and only when the
         // partition resolves faults; `supports_memory_fault_resolution` rides on

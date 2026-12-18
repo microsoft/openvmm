@@ -613,16 +613,25 @@ impl GuestMemoryBuilder {
 
         if self.observation.is_observed() {
             if self.vtl0_alias_map.is_some() {
-                return Err(MemoryObservationError::AliasMap.into());
+                return Err(MemoryObservationError::UnsupportedConfiguration(
+                    "VTL0 alias mappings",
+                )
+                .into());
             }
             if self.supports_memory_fault_resolution {
-                return Err(MemoryObservationError::FaultResolution.into());
+                return Err(MemoryObservationError::UnsupportedConfiguration(
+                    "memory fault resolution",
+                )
+                .into());
             }
             if backing_requests
                 .iter()
                 .any(|req| req.existing_mappable.is_some())
             {
-                return Err(MemoryObservationError::ExistingBacking.into());
+                return Err(MemoryObservationError::UnsupportedConfiguration(
+                    "existing memory backing",
+                )
+                .into());
             }
         }
         let mut reclaim = self.reclaim;
@@ -1098,7 +1107,10 @@ impl GuestMemoryManager {
         supports_device_memory: bool,
     ) -> Result<(), PartitionAttachError> {
         if self.mapping_manager.client().is_observed() && host_access.is_some() {
-            return Err(MemoryObservationError::HostAccess.into());
+            return Err(MemoryObservationError::UnsupportedConfiguration(
+                "fault-driven host access",
+            )
+            .into());
         }
         if let Some(host_access) = host_access {
             assert_eq!(
@@ -1385,7 +1397,10 @@ mod tests {
         #[async_test]
         async fn test_observed_builder_rejects_untracked_modes() {
             let observer = Arc::new(ObservedWrites::default());
-            for (alias, faults, expected) in [(true, false, "alias"), (false, true, "fault")] {
+            for (alias, faults, expected) in [
+                (true, false, "VTL0 alias mappings"),
+                (false, true, "memory fault resolution"),
+            ] {
                 let error = GuestMemoryBuilder::new()
                     .write_observer(Some(observer.clone()))
                     .vtl0_alias_map(alias.then_some(0x10000))
@@ -1394,14 +1409,10 @@ mod tests {
                     .await
                     .unwrap_err();
                 assert!(matches!(
-                    (&error, expected),
-                    (
-                        MemoryBuildError::WriteObservation(MemoryObservationError::AliasMap),
-                        "alias"
-                    ) | (
-                        MemoryBuildError::WriteObservation(MemoryObservationError::FaultResolution),
-                        "fault"
-                    )
+                    error,
+                    MemoryBuildError::WriteObservation(
+                        MemoryObservationError::UnsupportedConfiguration(reason)
+                    ) if reason == expected
                 ));
             }
             let page = SparseMapping::page_size();
@@ -1417,7 +1428,9 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(
                 error,
-                MemoryBuildError::WriteObservation(MemoryObservationError::ExistingBacking)
+                MemoryBuildError::WriteObservation(
+                    MemoryObservationError::UnsupportedConfiguration("existing memory backing")
+                )
             ));
         }
     }

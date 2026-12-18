@@ -47,7 +47,7 @@ impl MemoryMapper for DeviceMemoryMapper {
         if self.observed {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                MemoryObservationError::DeviceMemory,
+                MemoryObservationError::UnsupportedConfiguration("externally backed device memory"),
             ));
         }
         let region = Arc::new(DeviceMemoryRegion {

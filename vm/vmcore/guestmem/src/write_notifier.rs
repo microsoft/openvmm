@@ -1,20 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! One-shot notifications for writes to pages selected by the backing owner.
+//! Notifies a caller when guest memory pages are written so it can invalidate
+//! cached copies of those bytes, such as translated code.
 //!
-//! The bitmap has one bit per 4 KiB page and a fixed extent. The owner arms a
-//! page before reading bytes it wants to cache. After touching memory, a write
-//! atomically clears those bits and calls the owner if any were armed.
-//! The callback must invalidate everything it observes on the notified pages.
-//! Guestmem owns no watches, validity tokens, registrations, or cache policy.
-//!
-//! Clearing releases the write and arming acquires it, even when a bit was
-//! already clear. A write either precedes the arm and is ordered before the
-//! owner's read, or consumes the armed bit and notifies before returning.
-//! The owner must synchronize its callback state separately from the bitmap.
-//! Concurrent writes can still invalidate a result after its bytes were read.
-//! Notifications are not guaranteed if a write unwinds.
+//! A [`WriteBitmap`] keeps one armed bit per 4 KiB page over a fixed address
+//! range. A consumer installs the state its callback will invalidate, arms the
+//! pages it cares about, reads the bytes, and checks whether the callback ran.
+//! Writes atomically clear touched bits after attempting the write and call
+//! [`WriteObserver::notify_write`] before returning if any were armed,
+//! including after partial errors. Notifications are one-shot per page—the
+//! consumer owns all watches, cache policy, and callback-state synchronization.
+//! Delivery is not guaranteed if a write unwinds.
 
 use std::ops::Range;
 use std::sync::Arc;

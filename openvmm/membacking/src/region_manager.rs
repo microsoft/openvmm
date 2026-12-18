@@ -444,7 +444,9 @@ impl RegionManagerTask {
         needs_fd: bool,
     ) -> anyhow::Result<DmaMapperId> {
         if self.inner.mapping_manager.is_observed() {
-            return Err(crate::MemoryObservationError::Dma.into());
+            return Err(
+                crate::MemoryObservationError::UnsupportedConfiguration("DMA targets").into(),
+            );
         }
         anyhow::ensure!(
             self.inner.dynamic_ram.is_none(),
@@ -1503,7 +1505,9 @@ mod tests {
         let error = result.err().expect("observed backing must reject DMA");
         assert!(matches!(
             error.downcast_ref::<crate::MemoryObservationError>(),
-            Some(crate::MemoryObservationError::Dma)
+            Some(crate::MemoryObservationError::UnsupportedConfiguration(
+                "DMA targets"
+            ))
         ));
         assert!(target.take_events().is_empty());
     }

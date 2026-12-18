@@ -82,7 +82,10 @@ impl MappingManager {
         observation: WriteObserverConfig,
     ) -> Result<(Self, Arc<VaMapper>), VaMapperError> {
         if observation.is_observed() && config.supports_memory_fault_resolution {
-            return Err(MemoryObservationError::FaultResolution.into());
+            return Err(MemoryObservationError::UnsupportedConfiguration(
+                "memory fault resolution",
+            )
+            .into());
         }
         let this = Self::new_bare(
             spawn,
@@ -294,7 +297,10 @@ impl MappingManagerClient {
         let mapper = MAPPER_CACHE
             .get_or_insert_with(&self.id, async {
                 if self.observed && !observation.is_observed() {
-                    return Err(MemoryObservationError::SecondaryMapper.into());
+                    return Err(MemoryObservationError::UnsupportedConfiguration(
+                        "secondary or remote mappers",
+                    )
+                    .into());
                 }
                 VaMapper::new(
                     self.req_send.clone(),
@@ -340,7 +346,10 @@ impl MappingManagerClient {
         process: RemoteProcess,
     ) -> Result<Arc<VaMapper>, VaMapperError> {
         if self.observed {
-            return Err(MemoryObservationError::SecondaryMapper.into());
+            return Err(MemoryObservationError::UnsupportedConfiguration(
+                "secondary or remote mappers",
+            )
+            .into());
         }
         Ok(Arc::new(
             VaMapper::new(
@@ -1241,7 +1250,7 @@ mod tests {
         assert!(matches!(
             client.new_mapper(true).await,
             Err(VaMapperError::WriteObservation(
-                MemoryObservationError::SecondaryMapper
+                MemoryObservationError::UnsupportedConfiguration("secondary or remote mappers")
             ))
         ));
     }
@@ -1299,7 +1308,9 @@ mod tests {
                 assert!(matches!(
                     uncached.new_mapper(eager).await,
                     Err(VaMapperError::WriteObservation(
-                        MemoryObservationError::SecondaryMapper
+                        MemoryObservationError::UnsupportedConfiguration(
+                            "secondary or remote mappers"
+                        )
                     ))
                 ));
             }
@@ -1307,7 +1318,7 @@ mod tests {
             assert!(matches!(
                 client.new_mapper(false).await,
                 Err(VaMapperError::WriteObservation(
-                    MemoryObservationError::SecondaryMapper
+                    MemoryObservationError::UnsupportedConfiguration("secondary or remote mappers")
                 ))
             ));
         }
