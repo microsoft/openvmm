@@ -832,6 +832,7 @@ pub mod payload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "linux", windows))]
     use pal_async::DefaultPool;
 
     fn profile() -> Profile {
