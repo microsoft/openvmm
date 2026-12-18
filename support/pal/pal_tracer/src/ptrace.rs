@@ -222,12 +222,7 @@ fn trace_process(
     let mut output = BufWriter::with_capacity(TRACE_BUFFER_CAPACITY, File::create(&trace_path)?);
 
     wait_for_initial_stop(child_pid, child_state)?;
-    ptrace(
-        libc::PTRACE_SEIZE as _,
-        child_pid,
-        0,
-        trace_options() as usize,
-    )?;
+    ptrace_seize(child_pid, trace_options())?;
     *child_state = ChildState::Traced;
 
     let initial_cwd = fd_target(child_pid, libc::AT_FDCWD as u64);
@@ -292,10 +287,10 @@ fn trace_process(
         // generate entry/exit stops.
         if signal == (libc::SIGTRAP | 0x80) {
             handle_syscall_exit(&mut output, child_pid, tid, tasks.entry(tid).or_default())?;
-            resume_cont(tid, 0)?;
+            ptrace_cont(tid, 0)?;
         } else if signal == libc::SIGTRAP && event == libc::PTRACE_EVENT_SECCOMP {
             handle_seccomp_stop(tid, tasks.entry(tid).or_default(), &config.syscalls)?;
-            resume_syscall(tid, 0)?;
+            ptrace_syscall(tid, 0)?;
         } else if signal == libc::SIGTRAP && event != 0 {
             handle_ptrace_event(&mut output, child_pid, tid, event)?;
             resume_task(tid, tasks.get(&tid).is_some_and(Option::is_some), 0)?;
@@ -380,14 +375,14 @@ fn reap_child_on_trace_failure(child_pid: i32, child_state: ChildState) -> io::R
             }
             Ok(tid) if libc::WIFSTOPPED(status) => {
                 // Send SIGKILL, then resume the stopped task so it can finish
-                // terminating. If it has already died, resume_cont ignores ESRCH.
+                // terminating. If it has already died, ptrace_cont ignores ESRCH.
                 // SAFETY: tid identifies a stopped task owned by this tracer.
                 if let Err(error) = syscall_result(unsafe { libc::kill(tid, libc::SIGKILL) }) {
                     if error.raw_os_error() != Some(libc::ESRCH) {
                         return Err(error);
                     }
                 }
-                resume_cont(tid, 0)?;
+                ptrace_cont(tid, 0)?;
             }
             Ok(_) => {}
             // A signal interrupted the wait; retry instead of abandoning cleanup.
@@ -420,13 +415,7 @@ fn handle_ptrace_event(
         event,
         libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK | libc::PTRACE_EVENT_CLONE
     ) {
-        let mut message = 0usize;
-        ptrace(
-            libc::PTRACE_GETEVENTMSG as _,
-            tid,
-            0,
-            std::ptr::from_mut(&mut message) as usize,
-        )?;
+        let message = ptrace_get_event_msg(tid)?;
         let child_tid = i32::try_from(message)
             .map_err(|_| io::Error::other("ptrace returned an invalid child tid"))?;
         new_tid = Some(child_tid);
@@ -451,16 +440,7 @@ fn handle_seccomp_stop(
     pending: &mut Option<PendingSyscall>,
     traced_syscall_map: &BTreeMap<libc::c_long, String>,
 ) -> io::Result<()> {
-    let mut info = MaybeUninit::<PtraceSyscallInfo>::zeroed();
-    let size = size_of::<PtraceSyscallInfo>();
-    ptrace(
-        PTRACE_GET_SYSCALL_INFO,
-        tid,
-        size,
-        info.as_mut_ptr() as usize,
-    )?;
-    // SAFETY: the kernel initialized the structure after a successful ptrace.
-    let info = unsafe { info.assume_init() };
+    let info = ptrace_get_syscall_info(tid)?;
 
     if info.op != PTRACE_SYSCALL_INFO_SECCOMP {
         return Err(io::Error::other(format!(
@@ -504,16 +484,7 @@ fn handle_syscall_exit(
     tid: i32,
     pending: &mut Option<PendingSyscall>,
 ) -> io::Result<()> {
-    let mut info = MaybeUninit::<PtraceSyscallInfo>::zeroed();
-    let size = size_of::<PtraceSyscallInfo>();
-    ptrace(
-        PTRACE_GET_SYSCALL_INFO,
-        tid,
-        size,
-        info.as_mut_ptr() as usize,
-    )?;
-    // SAFETY: the kernel initialized the structure after a successful ptrace.
-    let info = unsafe { info.assume_init() };
+    let info = ptrace_get_syscall_info(tid)?;
     if info.op != PTRACE_SYSCALL_INFO_EXIT {
         return Err(io::Error::other(format!(
             "unexpected syscall info operation {} at syscall exit stop",
@@ -845,42 +816,114 @@ fn resume_task(tid: i32, awaiting_syscall_exit: bool, signal: i32) -> io::Result
     // PTRACE_SYSCALL is used only long enough to collect the return value for a
     // selected syscall; otherwise the task runs until its next real event.
     if awaiting_syscall_exit {
-        resume_syscall(tid, signal)
+        ptrace_syscall(tid, signal)
     } else {
-        resume_cont(tid, signal)
+        ptrace_cont(tid, signal)
     }
 }
 
-fn resume_cont(tid: i32, signal: i32) -> io::Result<()> {
-    resume_ptrace(libc::PTRACE_CONT as _, tid, signal)
+fn ptrace_seize(pid: i32, options: libc::c_long) -> io::Result<()> {
+    // SAFETY: PTRACE_SEIZE ignores the `addr` argument and reads only option bits
+    // from the `data` argument, so the kernel does not access tracer memory at all.
+    unsafe {
+        ptrace(
+            libc::PTRACE_SEIZE as _,
+            pid,
+            std::ptr::null_mut(),
+            options as usize as *mut c_void,
+        )
+    }
 }
 
-fn resume_syscall(tid: i32, signal: i32) -> io::Result<()> {
-    resume_ptrace(libc::PTRACE_SYSCALL as _, tid, signal)
+fn ptrace_cont(tid: i32, signal: i32) -> io::Result<()> {
+    ptrace_resume(PtraceResume::Cont, tid, signal)
 }
 
-fn resume_ptrace(request: libc::c_uint, tid: i32, signal: i32) -> io::Result<()> {
+fn ptrace_syscall(tid: i32, signal: i32) -> io::Result<()> {
+    ptrace_resume(PtraceResume::Syscall, tid, signal)
+}
+
+enum PtraceResume {
+    Cont,
+    Syscall,
+}
+
+fn ptrace_resume(request: PtraceResume, tid: i32, signal: i32) -> io::Result<()> {
+    let request = match request {
+        PtraceResume::Cont => libc::PTRACE_CONT,
+        PtraceResume::Syscall => libc::PTRACE_SYSCALL,
+    };
+    // SAFETY: PTRACE_CONT and PTRACE_SYSCALL ignore the `addr` argument and read
+    // only a signal number from the `data` argument, so the kernel does not access
+    // tracer memory at all.
+    let result = unsafe {
+        ptrace(
+            request as _,
+            tid,
+            std::ptr::null_mut(),
+            signal as usize as *mut c_void,
+        )
+    };
     // A task may exit between waitpid reporting its stop and this resume.
     // Treat that race as normal completion; all other ptrace errors are fatal.
-    match ptrace(request, tid, 0, signal as usize) {
+    match result {
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
         result => result,
     }
 }
 
-fn ptrace(request: libc::c_uint, pid: i32, address: usize, data: usize) -> io::Result<()> {
+fn ptrace_get_event_msg(tid: i32) -> io::Result<libc::c_ulong> {
+    let mut message: libc::c_ulong = 0;
+    // SAFETY: PTRACE_GETEVENTMSG writes one `unsigned long` to the `data`
+    // argument, which points to `message`, a writable `c_ulong`, so the kernel
+    // writes only within `message`.
+    unsafe {
+        ptrace(
+            libc::PTRACE_GETEVENTMSG as _,
+            tid,
+            std::ptr::null_mut(),
+            std::ptr::from_mut(&mut message).cast(),
+        )?;
+    }
+    Ok(message)
+}
+
+fn ptrace_get_syscall_info(tid: i32) -> io::Result<PtraceSyscallInfo> {
+    let mut info = MaybeUninit::<PtraceSyscallInfo>::zeroed();
+    let size = size_of::<PtraceSyscallInfo>();
+    // SAFETY: the kernel writes at most `size` bytes (the `addr` argument) into
+    // `info` (the `data` argument), which is `size` bytes long.
+    unsafe {
+        ptrace(
+            PTRACE_GET_SYSCALL_INFO,
+            tid,
+            size as *mut c_void,
+            info.as_mut_ptr().cast(),
+        )?;
+    }
+    // SAFETY: the buffer is zero-initialized and the kernel fills in `info`.
+    Ok(unsafe { info.assume_init() })
+}
+
+/// Issues a raw ptrace request.
+///
+/// # Safety
+///
+/// The `address` and `data` arguments must satisfy the requirements of
+/// `request` as described in ptrace(2). When `request` makes the kernel write
+/// to tracer memory, the pointer argument must be valid for writes of the size
+/// that `request` requires.
+unsafe fn ptrace(
+    request: libc::c_uint,
+    pid: i32,
+    address: *mut c_void,
+    data: *mut c_void,
+) -> io::Result<()> {
     // GNU takes c_uint requests, musl takes c_int. All requests used here fit
     // both types; normalize to c_uint internally and cast at the libc boundary.
-    // SAFETY: each caller supplies the address and data layout required by the
-    // specific ptrace request; kernel errors are returned through errno.
-    let result = unsafe {
-        libc::ptrace(
-            request as _,
-            pid,
-            address as *mut c_void,
-            data as *mut c_void,
-        )
-    };
+    // SAFETY: the caller guarantees that the `address` and `data` arguments are
+    // valid for `request`; kernel errors are returned through errno.
+    let result = unsafe { libc::ptrace(request as _, pid, address, data) };
     if result < 0 {
         Err(io::Error::last_os_error())
     } else {
