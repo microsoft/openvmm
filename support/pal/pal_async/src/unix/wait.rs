@@ -53,7 +53,10 @@ impl<T: 'static + PollFdReady> PollWait for FdWait<T> {
 
             // Consume the event's signal state so that we can get subsequent signals.
             //
-            // SAFETY: calling with owned fd and appropriately sized buffer.
+            // SAFETY: `buf` is valid for writes of `self.read_size` bytes
+            // (asserted above), and any byte pattern is a valid `u64`. `self.fd`
+            // is not dereferenced by this process; the caller is responsible
+            // for it referring to the object being waited on.
             let r = unsafe {
                 libc::read(self.fd, buf.as_mut_ptr().cast(), self.read_size).syscall_result()
             };

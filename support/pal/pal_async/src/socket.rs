@@ -3,10 +3,6 @@
 
 //! Socket-related functionality.
 
-// UNSAFETY: Reinterpreting an initialized `&mut [u8]` as
-// `&mut [MaybeUninit<u8>]` to pass to `socket2::Socket::peek`.
-#![expect(unsafe_code)]
-
 cfg_select! {
     unix => {
         use super::fd;

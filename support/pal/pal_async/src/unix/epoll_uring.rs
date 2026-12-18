@@ -20,15 +20,13 @@
 //! io-uring `user_data` is a pointer to the pinned future's completion
 //! state, so no slab or index tracking is needed.
 
-// UNSAFETY: interacts with the io-uring kernel interface, raw pointers for
-// intrusive completion tracking, and Pin projections.
-#![expect(unsafe_code)]
-
+use super::epoll::EpollFd;
 use crate::io_uring::IoUringSubmit;
 use crate::waker::WakerList;
 use io_uring::IoUring;
 use io_uring::squeue;
 use loan_cell::LoanCell;
+use pal_event::Event;
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::cell::RefMut;
@@ -73,31 +71,27 @@ impl EpollUringThreadState {
     ///
     /// # Safety
     /// The caller must be the sole thread accessing the ring's submission and
-    /// completion queues for the lifetime of the returned `LocalUring`. In
-    /// practice this means it must only be called from the epoll event loop.
+    /// completion queues for as long as `self` records `ring` (that is, until
+    /// `set_ring` is called with a different ring or `self` is dropped). In
+    /// practice this means it must only be called from the epoll event loop
+    /// that owns `ring`, with `self` lent to that thread's
+    /// [`EPOLL_URING_STATE`] only while the loop is running.
     pub(crate) unsafe fn set_ring<'a>(&'a self, ring: &'a EpollIoUring) -> LocalUring<'a> {
         let mut r = self.ring.borrow_mut();
         *r = ring;
-        LocalUring(r)
+        LocalUring { ring, _token: r }
     }
 
     /// Returns ring set with `set_ring`, returning an accessor that allows
     /// exclusive access to the submission and completion queues.
-    pub(crate) fn matching_ring(&self, ring: &EpollIoUring) -> Option<LocalUring<'_>> {
+    pub(crate) fn matching_ring<'a>(&'a self, ring: &'a EpollIoUring) -> Option<LocalUring<'a>> {
         let r = self.ring.borrow_mut();
         if !std::ptr::eq(*r, ring) {
             return None;
         }
-        Some(LocalUring(r))
+        Some(LocalUring { ring, _token: r })
     }
 }
-
-// SAFETY: The raw pointer is only dereferenced on the thread that owns the
-// loan, which is the same thread that created the `EpollIoUring`.
-unsafe impl Send for EpollUringThreadState {}
-// SAFETY: Interior mutability is provided by Cell, which is only
-// accessed on the owning thread via the LoanCell loan.
-unsafe impl Sync for EpollUringThreadState {}
 
 thread_local! {
     pub(crate) static EPOLL_URING_STATE: LoanCell<EpollUringThreadState> =
@@ -118,17 +112,9 @@ pub struct EpollIoUring {
     /// mutability). `probe()` and `submit()` use the submitter, which is
     /// a thread-safe syscall wrapper.
     ring: IoUring,
-    /// Wake event fd to signal the epoll thread. Set during creation.
-    wake_fd: i32,
+    /// Wake event used to signal the epoll thread.
+    wake_event: Event,
 }
-
-// SAFETY: `IoUring` is not `Sync` because its SQ/CQ are not thread-safe.
-// We guarantee that SQ/CQ access (via `submission_shared`/`completion_shared`)
-// only happens on the epoll thread. Off-thread callers only touch
-// `remote_queue` (Mutex), `has_remote` (AtomicBool), and `submitter()`
-// (thread-safe syscall). `probe()` uses `submitter().register_probe()`,
-// which is a thread-safe `io_uring_register` syscall.
-unsafe impl Sync for EpollIoUring {}
 
 impl std::fmt::Debug for EpollIoUring {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -137,29 +123,24 @@ impl std::fmt::Debug for EpollIoUring {
 }
 
 impl EpollIoUring {
-    /// Creates a new standalone ring and registers its fd with the given
-    /// epoll fd. `wake_fd` is the raw fd of the wake event, used to signal
-    /// the epoll thread from off-thread callers.
-    pub(crate) fn new(epoll_fd: i32, wake_fd: i32) -> io::Result<Self> {
+    /// Creates a new standalone ring and registers its fd with `epfd`.
+    /// `wake_event` is signaled to wake the epoll thread when off-thread
+    /// callers queue SQEs.
+    pub(super) fn new(epfd: &EpollFd, wake_event: Event) -> io::Result<Self> {
         let ring = IoUring::builder().build(DEFAULT_RING_SIZE)?;
 
         // Register the ring fd with epoll for edge-triggered readable events.
-        let mut event = libc::epoll_event {
-            events: (libc::EPOLLIN | libc::EPOLLET) as u32,
-            u64: EPOLL_URING_TOKEN,
-        };
-        // SAFETY: valid epoll and ring fds.
-        let ret =
-            unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, ring.as_raw_fd(), &mut event) };
-        if ret < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        epfd.add(
+            ring.as_raw_fd(),
+            libc::EPOLLIN | libc::EPOLLET,
+            EPOLL_URING_TOKEN,
+        )?;
 
         Ok(Self {
             remote_queue: Mutex::new(VecDeque::new()),
             has_remote: AtomicBool::new(false),
             ring,
-            wake_fd,
+            wake_event,
         })
     }
 
@@ -173,9 +154,10 @@ impl EpollIoUring {
     /// break the epoll thread out of `epoll_wait`.
     ///
     /// # Safety
-    /// The caller must ensure that `sqe` is valid, including that any buffers
-    /// it references must outlive the request and `user_data` must refer to a
-    /// valid completion state buffer.
+    /// The caller must ensure that `sqe` is valid and produces exactly one
+    /// completion, that any buffers it references outlive the request, and
+    /// that `user_data` is the address of a `Mutex<CompletionState>` that
+    /// stays valid (and is not moved) until the completion is processed.
     unsafe fn queue_sqe(&self, sqe: &squeue::Entry) {
         let queued = EPOLL_URING_STATE.with(|cell| {
             cell.borrow(|state| {
@@ -207,15 +189,7 @@ impl EpollIoUring {
         };
         if needs_wake {
             // Signal the epoll thread to flush.
-            //
-            // SAFETY: writing 1u64 to an eventfd is safe and signals it.
-            unsafe {
-                let val: u64 = 1;
-                let r = libc::write(self.wake_fd, std::ptr::from_ref(&val).cast(), 8);
-                if r != size_of_val(&val) as isize {
-                    panic!("eventfd write failed: {}", io::Error::last_os_error());
-                }
-            }
+            self.wake_event.signal();
         }
     }
 
@@ -239,13 +213,14 @@ impl EpollIoUring {
 /// `RefMut` is `!Send` and `!Sync`, the token cannot escape the epoll thread.
 /// The mutable borrow also prevents a second `LocalUring` from being created
 /// concurrently (the `RefCell` would panic).
-pub(crate) struct LocalUring<'a>(RefMut<'a, *const EpollIoUring>);
+pub(crate) struct LocalUring<'a> {
+    ring: &'a EpollIoUring,
+    _token: RefMut<'a, *const EpollIoUring>,
+}
 
 impl<'a> LocalUring<'a> {
     fn ring(&self) -> &'a EpollIoUring {
-        // SAFETY: The pointer is valid for 'a because set_ring/matching_ring
-        // tie the pointer's validity to the EpollIoUring borrow lifetime.
-        unsafe { &**self.0 }
+        self.ring
     }
 
     fn submission(&mut self) -> squeue::SubmissionQueue<'_> {
@@ -274,11 +249,17 @@ impl<'a> LocalUring<'a> {
             let mut found = false;
             for cqe in self.completion() {
                 found = true;
-                let ptr = cqe.user_data() as *const Mutex<CompletionState>;
+                let ptr = std::ptr::with_exposed_provenance::<Mutex<CompletionState>>(
+                    cqe.user_data() as usize,
+                );
                 let result = cqe.result();
-                // SAFETY: The pointer is valid because IoFuture aborts on
-                // drop if the IO is in flight, guaranteeing the
-                // CompletionState outlives the IO.
+                // SAFETY: every SQE queued to this ring has `user_data` set
+                // to the exposed address of the `completion` field of a pinned
+                // `IoFuture` (see `IoFuture::poll`), and each SQE produces a
+                // single completion (a `submit` requirement). That
+                // `IoFuture` aborts the process rather than dropping its
+                // completion state while the IO is in flight, so the pointee
+                // is still alive. It is only accessed through its mutex.
                 let completion = unsafe { &*ptr };
                 let CompletionState::Waiting(waker) =
                     std::mem::replace(&mut *completion.lock(), CompletionState::Complete(result))
@@ -322,7 +303,9 @@ impl<'a> LocalUring<'a> {
             // ordering, so a relaxed store suffices.
             ring.has_remote.store(false, Ordering::Relaxed);
             while let Some(sqe) = remote.pop_front() {
-                // SAFETY: only called on the epoll thread, sole SQ accessor.
+                // SAFETY: entries are only added to the remote queue by
+                // `EpollIoUring::queue_sqe`, whose caller guarantees that the
+                // entry is valid.
                 unsafe {
                     if self.submission().push(&sqe).is_err() {
                         self.ring().ring.submit().expect("io_uring submit failed");
@@ -412,16 +395,15 @@ enum CompletionState {
     Complete(i32),
 }
 
-// SAFETY: All fields are Send. The Mutex<CompletionState> is shared with
-// the completion path but is itself Send+Sync.
-unsafe impl Send for IoFuture<'_> {}
-
 impl Future for IoFuture<'_> {
     type Output = io::Result<i32>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<i32>> {
-        // SAFETY: we never move out of the pinned future. We only access
-        // fields through shared references or take from Option.
+        // SAFETY: the only data that relies on being pinned is the
+        // `Submitted` state's `completion`, whose address is given to the
+        // kernel. It is never moved: `state` is only replaced while it is
+        // `Init` (whose fields are `Unpin` and unaliased), and is never
+        // replaced or moved out of once it is `Submitted`.
         let this = unsafe { self.get_unchecked_mut() };
 
         match this.state {
@@ -443,9 +425,13 @@ impl Future for IoFuture<'_> {
                     unreachable!()
                 };
                 let completion: &Mutex<CompletionState> = completion;
-                let completion_ptr = std::ptr::from_ref(completion);
-                sqe.set_user_data(completion_ptr as u64);
-                // SAFETY: The caller guarantees that `sqe` is valid.
+                let completion_addr = std::ptr::from_ref(completion).expose_provenance();
+                sqe.set_user_data(completion_addr as u64);
+                // SAFETY: the caller of `submit` guarantees that `sqe` is valid,
+                // produces a single completion, and that its buffers outlive
+                // this future. `user_data` is the address of `completion`,
+                // which is pinned along with this future and is not dropped
+                // while the IO is in flight (see `Drop`).
                 unsafe { ring.queue_sqe(&sqe) };
                 Poll::Pending
             }
