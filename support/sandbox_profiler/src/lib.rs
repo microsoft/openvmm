@@ -401,7 +401,18 @@ fn track_filesystem_access(
         );
     }
 
-    // Process accessed path if it differs from the requested path.
+    // Grant both the requested path and its resolved target. For example:
+    //   /aliases/item -> /targets/item
+    //
+    // If /aliases/item is bind-mounted individually, mount resolves symlinks,
+    // and the target file appears directly at that path pointed to by the symlink,
+    // so a separate /targets/item grant is redundant.
+    //
+    // However, if /aliases is also granted, normalization may remove the
+    // /aliases/item grant because its parent already covers it. The sandbox
+    // then bind-mounts the directory, preserving the symlink. Reading
+    // /aliases/item now requires /targets/item to be visible separately
+    // so that the sandboxed process can follow the symlink.
     if let Some(accessed_path) = accessed_path.as_ref()
         && requested_path.as_ref() != Some(accessed_path)
     {

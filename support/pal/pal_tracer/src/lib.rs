@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// Syscall tracing for child processes.
+//! Syscall tracing for child processes.
 
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
@@ -15,8 +15,8 @@ pub use ptrace::TracedChild;
 #[cfg(target_os = "linux")]
 pub use ptrace::build_seccomp_filter;
 
-// Syscalls used to infer filesystem and network policy, including descriptor tracking.
-// C-style syscall argument signatures; mode and fcntl's arg are shown explicitly.
+/// Syscalls used to infer filesystem and network policy, including file descriptor
+/// lifecycle operations.
 #[rustfmt::skip]
 pub const RESOURCE_ACCESS_SYSCALLS: &[&str] = &[
     // Filesystem access
@@ -49,26 +49,29 @@ pub const RESOURCE_ACCESS_SYSCALLS: &[&str] = &[
     "recvmsg",        // ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags)
 ];
 
-// Error returned when a syscall cannot be selected for profile tracing.
+/// An error selecting a syscall for profile tracing.
 #[derive(Debug, thiserror::Error)]
 pub enum TraceSyscallError {
-    // A built-in profile syscall has no native syscall number.
+    /// A preconfigured resource access syscall has no native number and is not
+    /// known to be unavailable on this architecture.
     #[error("worker trace parsing support needs to be added for built-in syscall {0:?}")]
     UnsupportedBuiltIn(&'static str),
-    // A configured syscall name is not recognized.
+    /// A configured syscall name has no native number and is not known to be
+    /// unavailable on this architecture.
     #[error("worker trace parsing support needs to be added for configured syscall {0:?}")]
     UnsupportedConfigured(String),
 }
 
-// Return whether `syscall` is needed to derive filesystem or network policy.
+/// Returns whether the named syscall is a preconfigured resource access syscall
+/// used to infer filesystem or network policy.
 pub fn is_resource_access_syscall(syscall: &str) -> bool {
     RESOURCE_ACCESS_SYSCALLS.contains(&syscall)
 }
 
-// Build a number-to-name map combining filesystem and network syscalls
-// with optional entries from the platform syscall denylist.
-// Return an error for unsupported syscall names and skip syscalls unavailable
-// on the current architecture.
+/// Returns a map from native syscall numbers to names for resource access and
+/// optionally denied syscalls.
+///
+/// Skips syscalls known to be unavailable on the target architecture and reports unsupported names.
 #[cfg(target_os = "linux")]
 pub fn get_syscalls_to_trace() -> Result<BTreeMap<i64, String>, TraceSyscallError> {
     // Read optional platform syscall denials and validate their syscall names.
@@ -101,9 +104,10 @@ pub fn get_syscalls_to_trace() -> Result<BTreeMap<i64, String>, TraceSyscallErro
     Ok(syscall_number_to_name_map)
 }
 
-// Check if syscall names resolve to syscall numbers,
-// and are available on the current architecture.
-// Return an error for the first unsupported name.
+/// Checks that each name resolves to a native syscall number or is known to be
+/// unavailable on the target architecture.
+///
+/// Returns the first unsupported name as an error.
 #[cfg(target_os = "linux")]
 pub fn validate_syscall_names(syscall_names: &[String]) -> Result<(), TraceSyscallError> {
     if let Some(syscall_name) = syscall_names
@@ -137,10 +141,10 @@ fn is_syscall_unavailable_on_arch(syscall: &str) -> bool {
     }
 }
 
-// Child-process syscall-tracing configuration.
+/// Configuration for tracing child-process syscalls.
 #[derive(Debug, Clone)]
 pub struct TraceConfig {
-    // Directory in which the per-process JSONL trace is written.
+    /// Directory where per-process JSONL traces are written.
     pub output_dir: PathBuf,
     // Prefix used for trace file names.
     #[cfg(target_os = "linux")]
@@ -150,7 +154,7 @@ pub struct TraceConfig {
 }
 
 impl TraceConfig {
-    // Creates a tracing configuration for the supplied native syscall map.
+    /// Creates a child-process trace configuration.
     #[cfg(target_os = "linux")]
     pub fn new(
         output_dir: PathBuf,
