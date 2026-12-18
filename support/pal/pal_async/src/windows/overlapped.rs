@@ -512,9 +512,9 @@ unsafe impl<T: IntoBytes + Immutable + KnownLayout> IoBuf for &'static [T] {
 
 // SAFETY: the pointer and length describe the Vec's heap buffer, which stays
 // valid (and does not move when the Vec is moved) until the Vec is mutated or
-// dropped. `Immutable` rules out interior mutability. `IntoBytes` types
-// contain no pointers, so dropping the Vec is safe on any thread.
-unsafe impl<T: IntoBytes + Immutable + KnownLayout> IoBuf for Vec<T> {
+// dropped. `Immutable` rules out interior mutability. `T: Send` ensures that
+// dropping the elements (and thus the Vec) is safe on any thread.
+unsafe impl<T: IntoBytes + Immutable + KnownLayout + Send> IoBuf for Vec<T> {
     fn as_ptr(&self) -> *const u8 {
         self.as_bytes().as_ptr()
     }
@@ -526,7 +526,7 @@ unsafe impl<T: IntoBytes + Immutable + KnownLayout> IoBuf for Vec<T> {
 
 // SAFETY: as above, and `FromBytes` ensures that any bytes written by the
 // kernel are valid values of `T`.
-unsafe impl<T: IntoBytes + FromBytes + Immutable + KnownLayout> IoBufMut for Vec<T> {
+unsafe impl<T: IntoBytes + FromBytes + Immutable + KnownLayout + Send> IoBufMut for Vec<T> {
     fn as_mut_ptr(&mut self) -> *mut u8 {
         self.as_mut_bytes().as_mut_ptr()
     }
