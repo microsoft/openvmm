@@ -3,6 +3,7 @@
 
 use crate::NvmeDriver;
 use crate::RequestError;
+use crate::driver::ResetReason;
 use crate::queue_pair::AdminAerHandler;
 use crate::queue_pair::AerHandler;
 use chipset_device::mmio::ExternallyManagedMmioIntercepts;
@@ -56,6 +57,8 @@ use vmcore::vm_task::VmTaskDriverSource;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
+mod reset;
+
 /// When given a failed AER completion this test ensures that the AER handler
 /// responds to the RPC with the appropriate error and stops issuing further AERs.
 #[async_test]
@@ -108,6 +111,46 @@ async fn test_admin_aer_handler_failed_completion(_driver: DefaultDriver) {
         !handler.poll_send_aer(),
         "handler should stop issuing AERs after a failed completion"
     );
+}
+
+/// A reset that the AER handler requested but that had not run is saved, and
+/// requested again after restore, so that it is not lost if the driver saves
+/// before running it.
+#[async_test]
+async fn test_admin_aer_handler_saves_pending_reset(_driver: DefaultDriver) {
+    let (reset_send, mut reset_recv) = mesh::channel();
+    let mut handler = AdminAerHandler::new().with_reset(reset_send);
+    let cid = 5;
+    handler.update_awaiting_cid(cid);
+    handler.handle_completion(&nvme_spec::Completion {
+        dw0: AsynchronousEventRequestDw0::new()
+            .with_event_type(nvme_spec::AsynchronousEventType::ERROR_STATUS.0)
+            .with_information(
+                nvme_spec::AsynchronousEventInformationErrorStatus::PERSISTENT_INTERNAL_ERROR.0,
+            )
+            .into(),
+        dw1: 0,
+        sqhd: 0,
+        sqid: 0,
+        cid,
+        status: nvme_spec::CompletionStatus::new(),
+    });
+    let (reason, _) = reset_recv.next().await.unwrap().split();
+    assert!(matches!(reason, ResetReason::AsyncEvent { .. }));
+    assert!(!handler.poll_send_aer(), "no AER until the reset runs");
+
+    let saved = handler.save();
+    assert!(saved.as_ref().unwrap().reset_pending);
+
+    let (reset_send, mut reset_recv) = mesh::channel();
+    let mut restored = AdminAerHandler::new().with_reset(reset_send);
+    restored.restore(&saved);
+    let (reason, _) = reset_recv.next().await.unwrap().split();
+    assert!(matches!(reason, ResetReason::Restore));
+    assert!(!restored.poll_send_aer(), "no AER until the reset runs");
+
+    restored.reset_outstanding();
+    assert!(restored.poll_send_aer());
 }
 
 #[async_test]
@@ -243,7 +286,7 @@ async fn test_nvme_ioqueue_max_mqes(driver: DefaultDriver) {
     let cap: Cap = Cap::new().with_mqes_z(max_u16);
     device.set_mock_response_u64(Some((0, cap.into())));
 
-    let driver = NvmeDriver::new(&driver_source, CPU_COUNT, device, false, false).await;
+    let driver = NvmeDriver::new(&driver_source, CPU_COUNT, device, false, false, false).await;
     assert!(driver.is_ok());
 }
 
@@ -278,7 +321,7 @@ async fn test_nvme_ioqueue_invalid_mqes(driver: DefaultDriver) {
     // Setup mock response at offset 0
     let cap: Cap = Cap::new().with_mqes_z(0);
     device.set_mock_response_u64(Some((0, cap.into())));
-    let driver = NvmeDriver::new(&driver_source, CPU_COUNT, device, false, false).await;
+    let driver = NvmeDriver::new(&driver_source, CPU_COUNT, device, false, false, false).await;
 
     assert!(driver.is_err());
 }
@@ -337,12 +380,13 @@ async fn test_nvme_driver(driver: DefaultDriver, config: NvmeTestConfig) {
 
     if fail_at_driver_create {
         fail_alloc.store(true, Ordering::SeqCst);
-        let driver_result = NvmeDriver::new(&driver_source, CPU_COUNT, device, false, false).await;
+        let driver_result =
+            NvmeDriver::new(&driver_source, CPU_COUNT, device, false, false, false).await;
         assert!(driver_result.is_err());
         return;
     }
 
-    let mut driver = NvmeDriver::new(&driver_source, CPU_COUNT, device, false, false)
+    let mut driver = NvmeDriver::new(&driver_source, CPU_COUNT, device, false, false, false)
         .await
         .unwrap();
     let namespace = driver.namespace(1).await.unwrap();
@@ -486,7 +530,7 @@ async fn test_nvme_fault_injection(driver: DefaultDriver, fault_configuration: F
         .await
         .unwrap();
     let device = NvmeTestEmulatedDevice::new(nvme, msi_conn, dma_client.clone());
-    let mut driver = NvmeDriver::new(&driver_source, CPU_COUNT, device, false, false)
+    let mut driver = NvmeDriver::new(&driver_source, CPU_COUNT, device, false, false, false)
         .await
         .unwrap();
     let namespace = driver.namespace(1).await.unwrap();

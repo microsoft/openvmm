@@ -84,7 +84,7 @@ impl EmulatedNvme {
             .unwrap();
 
         let device = EmulatedDevice::new(nvme, msi_conn, dma_client);
-        let driver = NvmeDriver::new(&driver_source, CPU_COUNT, device, false, false)
+        let driver = NvmeDriver::new(&driver_source, CPU_COUNT, device, false, false, false)
             .await
             .unwrap();
 
