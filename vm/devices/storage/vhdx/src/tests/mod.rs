@@ -16,7 +16,8 @@ mod trim_tests;
 mod integration {
     use crate::AsyncFile;
     use crate::cache::PageCache;
-    use crate::create::{self, CreateParams};
+    use crate::create::CreateParams;
+    use crate::create::{self};
     use crate::format;
     use crate::header;
     use crate::known_meta;
@@ -112,10 +113,11 @@ mod integration {
 
 #[cfg(test)]
 mod log_task_integration {
+    use crate::AsyncFile;
+    use crate::AsyncFileExt;
     use crate::format;
     use crate::open::VhdxFile;
     use crate::tests::support::InMemoryFile;
-    use crate::{AsyncFile, AsyncFileExt};
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use zerocopy::FromBytes;

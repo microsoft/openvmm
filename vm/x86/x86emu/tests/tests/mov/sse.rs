@@ -1,8 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use crate::tests::common::SingleCellCpu;
+use crate::tests::common::TestCpu;
 use crate::tests::common::run_u128_test;
-use crate::tests::common::{SingleCellCpu, TestCpu};
 use futures::FutureExt;
 use iced_x86::code_asm::*;
 use test_with_tracing::test;

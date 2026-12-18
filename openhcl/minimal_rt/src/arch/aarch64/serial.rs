@@ -173,12 +173,14 @@ const _PL011_HYPER_V_BASE_2: u64 = 0xeffeb000;
 const PL011_BASE: u64 = PL011_HYPER_V_BASE_1;
 
 fn read_register(reg: Pl011Register) -> u32 {
-    // SAFETY: using the PL011 MMIO address.
+    // SAFETY: The register is a 4-byte-aligned offset in the PL011 MMIO
+    // page, which is identity mapped and not used as Rust memory.
     unsafe { core::ptr::read_volatile((PL011_BASE + reg as u64) as *const u32) }
 }
 
 fn write_register(reg: Pl011Register, val: u32) {
-    // SAFETY: using the PL011 MMIO address.
+    // SAFETY: The register is a 4-byte-aligned offset in the PL011 MMIO
+    // page, which is identity mapped and not used as Rust memory.
     unsafe {
         core::ptr::write_volatile((PL011_BASE + reg as u64) as *mut u32, val);
     }

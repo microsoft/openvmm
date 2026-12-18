@@ -17,9 +17,7 @@
 //! Callers are responsible for protecting them and clearing them when no longer
 //! needed. The returned byte vectors are not automatically zeroized.
 
-// UNSAFETY: calling BCrypt APIs on Windows, Security.framework APIs on macOS,
-// and defining/referencing an extern symbol for the backend-selection
-// link-time check.
+// UNSAFETY: Calling platform crypto APIs and exporting the backend link-time check.
 #![allow(unsafe_code)]
 
 // Backend-selection link-time check.
@@ -39,6 +37,8 @@
 // clear, named symbol.
 
 #[cfg(single_backend)]
+// SAFETY: the name is unique to this crate, so it cannot clash with another
+// symbol.
 #[unsafe(no_mangle)]
 extern "C" fn __openvmm_crypto_ensure_single_backend__enable_exactly_one__see_support_crypto() {}
 

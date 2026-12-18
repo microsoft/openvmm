@@ -28,6 +28,7 @@ use net_backend_resources::mac_address::MacAddress;
 use openvmm_defs::config::DEFAULT_PCAT_BOOT_ORDER;
 use openvmm_defs::config::DeviceVtl;
 use openvmm_defs::config::PcatBootDevice;
+use openvmm_defs::config::PcieHotplugMode;
 use openvmm_defs::config::Vtl2BaseAddressType;
 use openvmm_defs::config::X2ApicConfig;
 use std::ffi::OsString;
@@ -78,6 +79,8 @@ const DEFAULT_MEMORY_SIZE: u64 = 1024 * 1024 * 1024;
 pub struct MemoryCli {
     /// Guest RAM size. Defaults to [`DEFAULT_MEMORY_SIZE`] when unset.
     pub size: Option<vmm_cli::MemorySize>,
+    /// Maximum total guest RAM, including the startup size.
+    pub max: Option<vmm_cli::MemorySize>,
     /// Whether shared file-backed memory was explicitly requested (tri-state:
     /// unset / `on` / `off`).
     #[kv(flag)]
@@ -101,6 +104,11 @@ pub struct MemoryCli {
 impl MemoryCli {
     /// Validate cross-field constraints shared by `--memory` and `--numa`.
     pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max
+                .is_none_or(|max| max.0 >= self.size.map_or(DEFAULT_MEMORY_SIZE, |size| size.0)),
+            "memory max must be at least size"
+        );
         if self.hugepage_size.is_some() && !self.hugepages {
             anyhow::bail!("hugepage_size requires hugepages=on");
         }
@@ -179,6 +187,7 @@ Size suffixes accept K, M, G, and T, optionally followed by B.
 
 Options:
     size=<SIZE>              guest RAM size, default 1GB
+    max=<SIZE>               total RAM limit; growth requires an explicit --virtio-mem device
     shared[=on|off]          use shared file-backed RAM, default on
     prefetch[=on|off]        pre-populate guest RAM mappings
     thp[=on|off]             mark guest RAM as THP-eligible (Linux), default on
@@ -193,6 +202,15 @@ Examples:
     --memory size=4G,thp=off"#
     )]
     pub memory: MemoryCli,
+
+    /// Attach virtio-mem (`node=<INDEX>,bus=pcie:<PORT>|mmio|pci|vpci|auto`).
+    ///
+    /// The node must have max greater than size. Declare exactly one device
+    /// for each node with growth capacity and select its transport explicitly.
+    /// PCIe attachments require an existing named port. The device starts with
+    /// zero dynamic RAM requested.
+    #[clap(long, value_name = "PARAMS")]
+    pub virtio_mem: Vec<VirtioMemCli>,
 
     /// NUMA node configuration (repeatable, one per node).
     ///
@@ -209,6 +227,7 @@ Syntax: key=value[,key=value...]
 
 Options:
     size=<SIZE>              RAM for this node (required)
+    max=<SIZE>               total RAM limit for this node; defaults to size
     shared[=on|off]          use shared file-backed RAM, default on
     prefetch[=on|off]        pre-populate guest RAM mappings
     thp[=on|off]             mark node RAM as THP-eligible (Linux), default on
@@ -262,13 +281,13 @@ Examples:
     /// The same boot and device flags used at save time must also be supplied.
     #[clap(
         long,
-        value_name = "DIR",
+        value_name = "path=DIR,kind=same-vm|clone",
         conflicts_with_all = ["deprecated_memory_backing_file", "numa"]
     )]
-    pub restore_snapshot: Option<PathBuf>,
+    pub restore: Option<RestoreCli>,
 
     /// use private anonymous memory for guest RAM
-    #[clap(long = "private-memory", hide = true, conflicts_with_all = ["deprecated_memory_backing_file", "restore_snapshot", "numa"])]
+    #[clap(long = "private-memory", hide = true, conflicts_with_all = ["deprecated_memory_backing_file", "restore", "numa"])]
     pub deprecated_private_memory: bool,
 
     /// enable transparent huge pages for guest RAM (Linux only; deprecated, THP is on by default)
@@ -825,7 +844,9 @@ The openhcl personality requires explicit --hv --vtl2."#
     /// add a virtio_fs device (e.g. myfs,C:\,uid=1000,gid=2000)
     ///
     /// Prefix with `pcie_port=<port_name>:` to expose the device over
-    /// emulated PCIe at the specified port.
+    /// emulated PCIe at the specified port. The `num_queues=<count>` option
+    /// sets the number of request queues, each served by its own worker
+    /// thread; other options are passed to the file system.
     #[clap(long, value_name = "[pcie_port=PORT:]tag,root_path,[options]")]
     pub virtio_fs: Vec<FsArgsWithOptions>,
 
@@ -1295,7 +1316,7 @@ Examples:
     --pcie-root-port rc0:rc0rp0
 
     # Attach root port rc0rp1 to root complex rc0 with hotplug support
-    --pcie-root-port rc0:rc0rp1,hotplug
+    --pcie-root-port rc0:rc0rp1,hotplug=native
 
     # Attach root port rc0rp2 at device 5, function 0
     --pcie-root-port rc0:rc0rp2,addr=5
@@ -1308,7 +1329,8 @@ Syntax: <root_complex_name>:<name>[,opt,opt=arg,...]
 Options:
     `addr=<dev>[.<fn>]`            device/function to place this port at (default:
                                    lowest available); dev 0-31, fn 0-7
-    `hotplug`                      enable hotplug support for this root port
+    `hotplug=<mode>`               enable hotplug support for this root port
+        `<mode>`: `native` or `acpi`
     `acs=<mask>`                   ACS capability bitmask (u16, decimal or 0x-prefixed hex)
     `cxl`                          configure this root port as CXL-capable
     `pasid`                        configure this port to support PASID for downstream devices
@@ -1333,7 +1355,7 @@ Examples:
     --pcie-switch switch1-downstream-1:switch2
 
     # Enable hotplug on all downstream switch ports of switch0
-    --pcie-switch rp0:switch0,hotplug
+    --pcie-switch rp0:switch0,hotplug=native
 
     # Enable PASID on all downstream switch ports of switch0
     --pcie-switch rp0:switch0,pasid
@@ -1345,7 +1367,7 @@ Syntax: <port_name>:<name>[,opt,opt=arg,...]
         - Downstream port name (e.g., "switch0-downstream-1") to connect to another switch
 
 Options:
-    `hotplug`                       enable hotplug support for all downstream switch ports
+    `hotplug=native`                enable native hotplug for all downstream switch ports
     `num_downstream_ports=<value>`  number of downstream ports, default 4
     `acs=<mask>`                    ACS capability bitmask for downstream switch ports
     `pasid`                         configure this port to support PASID for downstream devices
@@ -1486,6 +1508,12 @@ Syntax: id=<name>
     pub iommu: Vec<IommuCli>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, vmm_cli::KeyValueArgs)]
+pub struct VirtioMemCli {
+    pub node: u32,
+    pub bus: VirtioBusCli,
+}
+
 impl Options {
     /// Returns the structured UEFI configuration with deprecated options merged in.
     pub fn effective_uefi(&self) -> anyhow::Result<Option<UefiCli>> {
@@ -1561,11 +1589,21 @@ impl Options {
     /// vs. legacy RAM, etc.) are enforced by the membacking builder at VM
     /// build time; those are not duplicated here.
     pub fn validate_memory_options(&self) -> anyhow::Result<()> {
+        if self.memory_backing_file().is_some() || self.restore.is_some() {
+            anyhow::ensure!(
+                !std::iter::once(&self.memory)
+                    .chain(self.numa.iter().flatten().map(|n| &n.memory))
+                    .any(|m| m.max.is_some_and(
+                        |max| max.0 > m.size.map_or(DEFAULT_MEMORY_SIZE, |size| size.0)
+                    )),
+                "memory growth does not support existing RAM files or restore"
+            );
+        }
         if self.memory.file.is_some() && self.deprecated_memory_backing_file.is_some() {
             anyhow::bail!("--memory file=... conflicts with --memory-backing-file");
         }
-        if self.memory.file.is_some() && self.restore_snapshot.is_some() {
-            anyhow::bail!("--memory file=... conflicts with --restore-snapshot");
+        if self.memory.file.is_some() && self.restore.is_some() {
+            anyhow::bail!("--memory file=... conflicts with --restore");
         }
         if self.memory.shared == Some(true) && self.deprecated_private_memory {
             anyhow::bail!("--memory shared=on conflicts with --private-memory");
@@ -1588,10 +1626,7 @@ impl Options {
             anyhow::bail!("--snp-restricted-injection requires --hypervisor mshv");
         }
         if self.snp_restricted_injection
-            && (self.uefi.is_some()
-                || self.pcat
-                || self.igvm.is_some()
-                || self.restore_snapshot.is_some())
+            && (self.uefi.is_some() || self.pcat || self.igvm.is_some() || self.restore.is_some())
         {
             anyhow::bail!("--snp-restricted-injection requires Linux direct boot");
         }
@@ -1710,6 +1745,8 @@ pub struct FsArgsWithOptions {
     pub path: String,
     /// The extra options, joined with ';'.
     pub options: String,
+    /// The number of request queues, from the `num_queues=<count>` option.
+    pub num_queues: Option<u32>,
     /// Optional PCIe port name.
     pub pcie_port: Option<String>,
 }
@@ -1723,11 +1760,25 @@ impl FromStr for FsArgsWithOptions {
         let (Some(tag), Some(path)) = (s.next(), s.next()) else {
             anyhow::bail!("expected [pcie_port=<port>:]<tag>,<path>[,<options>]");
         };
-        let options = s.collect::<Vec<_>>().join(";");
+        let mut options = Vec::new();
+        let mut num_queues = None;
+        for option in s {
+            if let Some(count) = option.strip_prefix("num_queues=") {
+                anyhow::ensure!(num_queues.is_none(), "num_queues specified more than once");
+                num_queues = Some(
+                    count
+                        .parse()
+                        .with_context(|| format!("invalid num_queues '{count}'"))?,
+                );
+            } else {
+                options.push(option);
+            }
+        }
         Ok(Self {
             tag: tag.to_owned(),
             path: path.to_owned(),
-            options,
+            options: options.join(";"),
+            num_queues,
             pcie_port,
         })
     }
@@ -1866,6 +1917,32 @@ impl FromStr for VirtioPmemArgs {
 pub enum SecureBootTemplateCli {
     Windows,
     UefiCa,
+}
+
+/// Options for `--restore`.
+#[derive(Clone, Debug, PartialEq, vmm_cli::KeyValueArgs)]
+pub struct RestoreCli {
+    /// Snapshot directory.
+    pub path: PathBuf,
+    /// Whether the restored VM is the saved VM (`same-vm`) or a new copy of it (`clone`).
+    pub kind: RestoreKindCli,
+}
+
+/// Kind of snapshot restore selected by `--restore kind=...`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum RestoreKindCli {
+    /// The VM that was saved, continuing where it left off.
+    SameVm,
+    /// A new copy of the saved VM.
+    Clone,
+}
+
+impl FromStr for RestoreKindCli {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        ValueEnum::from_str(value, false)
+    }
 }
 
 /// TPM reference implementation version selected by `--tpm`.
@@ -3563,7 +3640,7 @@ pub struct PcieRootPortCli {
     pub root_complex_name: String,
     pub name: String,
     pub devfn: Option<u8>,
-    pub hotplug: bool,
+    pub hotplug: Option<PcieHotplugMode>,
     pub acs_capabilities_supported: Option<u16>,
     pub cxl: bool,
     pub pasid: bool,
@@ -3619,14 +3696,27 @@ impl FromStr for AcsMask {
     }
 }
 
+struct PcieHotplug(PcieHotplugMode);
+
+impl FromStr for PcieHotplug {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        Ok(match s {
+            "native" => Self(PcieHotplugMode::Native),
+            "acpi" => Self(PcieHotplugMode::Acpi),
+            _ => anyhow::bail!("invalid hotplug mode '{s}'"),
+        })
+    }
+}
+
 /// Raw `--pcie-root-port` options, mapped into [`PcieRootPortCli`].
 #[derive(vmm_cli::KeyValueArgs)]
 struct RootPortArgs {
     #[kv(positional)]
     names: PortNamePair,
     addr: Option<PcieAddr>,
-    #[kv(flag)]
-    hotplug: bool,
+    hotplug: Option<PcieHotplug>,
     acs: Option<AcsMask>,
     #[kv(flag)]
     cxl: bool,
@@ -3643,7 +3733,7 @@ impl FromStr for PcieRootPortCli {
             root_complex_name: args.names.parent,
             name: args.names.child,
             devfn: args.addr.map(|a| a.0),
-            hotplug: args.hotplug,
+            hotplug: args.hotplug.map(|h| h.0),
             acs_capabilities_supported: args.acs.map(|a| a.0),
             cxl: args.cxl,
             pasid: args.pasid,
@@ -3686,7 +3776,7 @@ pub struct GenericPcieSwitchCli {
     pub port_name: String,
     pub name: String,
     pub num_downstream_ports: u8,
-    pub hotplug: bool,
+    pub hotplug: Option<PcieHotplugMode>,
     pub acs_capabilities_supported: Option<u16>,
     pub pasid: bool,
 }
@@ -3698,8 +3788,7 @@ struct SwitchArgs {
     names: PortNamePair,
     #[kv(default = 4)]
     num_downstream_ports: u8,
-    #[kv(flag)]
-    hotplug: bool,
+    hotplug: Option<PcieHotplug>,
     acs: Option<AcsMask>,
     #[kv(flag)]
     pasid: bool,
@@ -3710,11 +3799,15 @@ impl FromStr for GenericPcieSwitchCli {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let args: SwitchArgs = s.parse()?;
+        anyhow::ensure!(
+            args.hotplug.as_ref().map(|h| h.0) != Some(PcieHotplugMode::Acpi),
+            "ACPI PCIe hotplug is only supported on root ports"
+        );
         Ok(GenericPcieSwitchCli {
             port_name: args.names.parent,
             name: args.names.child,
             num_downstream_ports: args.num_downstream_ports,
-            hotplug: args.hotplug,
+            hotplug: args.hotplug.map(|h| h.0),
             acs_capabilities_supported: args.acs.map(|a| a.0),
             pasid: args.pasid,
         })
@@ -4826,9 +4919,18 @@ mod tests {
         assert_eq!(args.tag, "tag1");
         assert_eq!(args.path, "/path/to/fs");
         assert_eq!(args.options, "");
+        assert_eq!(args.num_queues, None);
+
+        // num_queues is taken out of the file system options.
+        let args =
+            FsArgsWithOptions::from_str("tag1,/path/to/fs,uid=1000,num_queues=4,ro").unwrap();
+        assert_eq!(args.options, "uid=1000;ro");
+        assert_eq!(args.num_queues, Some(4));
 
         // Test error case
         assert!(FsArgsWithOptions::from_str("tag1").is_err());
+        assert!(FsArgsWithOptions::from_str("tag1,/path,num_queues=x").is_err());
+        assert!(FsArgsWithOptions::from_str("tag1,/path,num_queues=1,num_queues=2").is_err());
     }
 
     #[test]
@@ -5494,7 +5596,7 @@ mod tests {
                 root_complex_name: "rc0".to_string(),
                 name: "rc0rp0".to_string(),
                 devfn: None,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: None,
                 cxl: false,
                 pasid: false,
@@ -5507,21 +5609,33 @@ mod tests {
                 root_complex_name: "my_rc".to_string(),
                 name: "port2".to_string(),
                 devfn: None,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: None,
                 cxl: false,
                 pasid: false,
             }
         );
 
-        // Test with hotplug flag
+        // Test with hotplug parameter
         assert_eq!(
-            PcieRootPortCli::from_str("my_rc:port2,hotplug").unwrap(),
+            PcieRootPortCli::from_str("my_rc:port2,hotplug=native").unwrap(),
             PcieRootPortCli {
                 root_complex_name: "my_rc".to_string(),
                 name: "port2".to_string(),
                 devfn: None,
-                hotplug: true,
+                hotplug: Some(PcieHotplugMode::Native),
+                acs_capabilities_supported: None,
+                cxl: false,
+                pasid: false,
+            }
+        );
+        assert_eq!(
+            PcieRootPortCli::from_str("my_rc:port2,hotplug=acpi").unwrap(),
+            PcieRootPortCli {
+                root_complex_name: "my_rc".to_string(),
+                name: "port2".to_string(),
+                devfn: None,
+                hotplug: Some(PcieHotplugMode::Acpi),
                 acs_capabilities_supported: None,
                 cxl: false,
                 pasid: false,
@@ -5534,7 +5648,7 @@ mod tests {
                 root_complex_name: "my_rc".to_string(),
                 name: "port3".to_string(),
                 devfn: None,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: Some(0),
                 cxl: false,
                 pasid: false,
@@ -5547,7 +5661,7 @@ mod tests {
                 root_complex_name: "my_rc".to_string(),
                 name: "port3".to_string(),
                 devfn: None,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: Some(0x005f),
                 cxl: false,
                 pasid: false,
@@ -5560,7 +5674,7 @@ mod tests {
                 root_complex_name: "my_rc".to_string(),
                 name: "port4".to_string(),
                 devfn: None,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: None,
                 cxl: true,
                 pasid: false,
@@ -5574,7 +5688,7 @@ mod tests {
                 root_complex_name: "my_rc".to_string(),
                 name: "port5".to_string(),
                 devfn: Some(5 << 3),
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: None,
                 cxl: false,
                 pasid: false,
@@ -5586,7 +5700,7 @@ mod tests {
                 root_complex_name: "my_rc".to_string(),
                 name: "port6".to_string(),
                 devfn: Some((5 << 3) | 1),
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: None,
                 cxl: false,
                 pasid: false,
@@ -5598,7 +5712,7 @@ mod tests {
                 root_complex_name: "my_rc".to_string(),
                 name: "port7".to_string(),
                 devfn: Some(0xff),
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: None,
                 cxl: false,
                 pasid: false,
@@ -5611,7 +5725,7 @@ mod tests {
                 root_complex_name: "my_rc".to_string(),
                 name: "port8".to_string(),
                 devfn: None,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: None,
                 cxl: false,
                 pasid: true,
@@ -5630,6 +5744,7 @@ mod tests {
         assert!(PcieRootPortCli::from_str("rc0:rp0,addr=1.2.3").is_err());
         assert!(PcieRootPortCli::from_str("rc0:rp0,addr").is_err());
         assert!(PcieRootPortCli::from_str("rc0:rp0,pasid=foo").is_err());
+        assert!(PcieRootPortCli::from_str("rc0:rp0,hotplug=foo").is_err());
     }
 
     #[test]
@@ -5669,7 +5784,7 @@ mod tests {
                 port_name: "rp0".to_string(),
                 name: "switch0".to_string(),
                 num_downstream_ports: 4,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: None,
                 pasid: false,
             }
@@ -5681,7 +5796,7 @@ mod tests {
                 port_name: "port1".to_string(),
                 name: "my_switch".to_string(),
                 num_downstream_ports: 4,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: None,
                 pasid: false,
             }
@@ -5693,7 +5808,7 @@ mod tests {
                 port_name: "rp2".to_string(),
                 name: "sw".to_string(),
                 num_downstream_ports: 8,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: None,
                 pasid: false,
             }
@@ -5706,33 +5821,33 @@ mod tests {
                 port_name: "switch0-downstream-1".to_string(),
                 name: "child_switch".to_string(),
                 num_downstream_ports: 4,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: None,
                 pasid: false,
             }
         );
 
-        // Test hotplug flag
+        // Test hotplug parameter
         assert_eq!(
-            GenericPcieSwitchCli::from_str("rp0:switch0,hotplug").unwrap(),
+            GenericPcieSwitchCli::from_str("rp0:switch0,hotplug=native").unwrap(),
             GenericPcieSwitchCli {
                 port_name: "rp0".to_string(),
                 name: "switch0".to_string(),
                 num_downstream_ports: 4,
-                hotplug: true,
+                hotplug: Some(PcieHotplugMode::Native),
                 acs_capabilities_supported: None,
                 pasid: false,
             }
         );
-
         // Test hotplug with num_downstream_ports
         assert_eq!(
-            GenericPcieSwitchCli::from_str("rp0:switch0,num_downstream_ports=8,hotplug").unwrap(),
+            GenericPcieSwitchCli::from_str("rp0:switch0,num_downstream_ports=8,hotplug=native")
+                .unwrap(),
             GenericPcieSwitchCli {
                 port_name: "rp0".to_string(),
                 name: "switch0".to_string(),
                 num_downstream_ports: 8,
-                hotplug: true,
+                hotplug: Some(PcieHotplugMode::Native),
                 acs_capabilities_supported: None,
                 pasid: false,
             }
@@ -5744,7 +5859,7 @@ mod tests {
                 port_name: "rp0".to_string(),
                 name: "switch0".to_string(),
                 num_downstream_ports: 4,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: Some(0),
                 pasid: false,
             }
@@ -5756,7 +5871,7 @@ mod tests {
                 port_name: "rp0".to_string(),
                 name: "switch0".to_string(),
                 num_downstream_ports: 4,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: Some(95),
                 pasid: false,
             }
@@ -5768,7 +5883,7 @@ mod tests {
                 port_name: "rp0".to_string(),
                 name: "switch0".to_string(),
                 num_downstream_ports: 4,
-                hotplug: false,
+                hotplug: None,
                 acs_capabilities_supported: None,
                 pasid: true,
             }
@@ -5783,6 +5898,7 @@ mod tests {
         assert!(GenericPcieSwitchCli::from_str("rp0:switch0,num_downstream_ports=").is_err());
         assert!(GenericPcieSwitchCli::from_str("rp0:switch0,invalid_flag").is_err());
         assert!(GenericPcieSwitchCli::from_str("rp0:switch0,pasid=bar").is_err());
+        assert!(GenericPcieSwitchCli::from_str("rp0:switch0,hotplug=acpi").is_err());
     }
 
     #[test]
@@ -5862,7 +5978,62 @@ mod tests {
     }
 
     #[test]
+    fn virtio_mem_requires_explicit_node_and_bus() {
+        let defaults = Options::try_parse_from(["openvmm", "--memory", "size=1G,max=2G"]).unwrap();
+        assert!(defaults.virtio_mem.is_empty());
+        let selected = Options::try_parse_from([
+            "openvmm",
+            "--virtio-mem",
+            "node=0,bus=pcie:mem0",
+            "--virtio-mem",
+            "node=1,bus=mmio",
+        ])
+        .unwrap();
+        assert_eq!(
+            selected.virtio_mem,
+            [
+                VirtioMemCli {
+                    node: 0,
+                    bus: VirtioBusCli::Pcie("mem0".into())
+                },
+                VirtioMemCli {
+                    node: 1,
+                    bus: VirtioBusCli::Mmio
+                },
+            ]
+        );
+        for value in [
+            "node=0",
+            "bus=mmio",
+            "node=bad,bus=mmio",
+            "node=0,bus=pcie:",
+            "node=0,bus=unknown",
+            "node=0,port=mem0",
+        ] {
+            assert!(Options::try_parse_from(["openvmm", "--virtio-mem", value]).is_err());
+        }
+    }
+
+    #[test]
     fn test_memory_config_key_value() {
+        assert_eq!(
+            parse_numa_node("size=0,max=1G,vps=[]")
+                .unwrap()
+                .memory
+                .max
+                .unwrap()
+                .0,
+            1 << 30
+        );
+        assert_eq!(
+            parse_memory_config("size=1G,max=2G")
+                .unwrap()
+                .max
+                .unwrap()
+                .0,
+            2 << 30
+        );
+        assert!(parse_memory_config("size=2G,max=1G").is_err());
         assert_eq!(
             parse_memory_config("size=2G,shared=off,prefetch=on,thp=on").unwrap(),
             MemoryCli {
@@ -6278,13 +6449,29 @@ mod tests {
             "--isolation",
             "snp",
             "--snp-restricted-injection",
-            "--restore-snapshot",
-            "snapshot",
+            "--restore",
+            "path=snapshot,kind=same-vm",
         ])
         .unwrap();
         assert_eq!(
             opt.validate_isolation_options().unwrap_err().to_string(),
             "--snp-restricted-injection requires Linux direct boot"
+        );
+    }
+
+    #[test]
+    fn test_restore_requires_path_and_kind() {
+        assert!(Options::try_parse_from(["openvmm", "--restore", "path=snapshot"]).is_err());
+        assert!(Options::try_parse_from(["openvmm", "--restore", "kind=clone"]).is_err());
+
+        let opt =
+            Options::try_parse_from(["openvmm", "--restore", "path=snapshot,kind=clone"]).unwrap();
+        assert_eq!(
+            opt.restore,
+            Some(RestoreCli {
+                path: "snapshot".into(),
+                kind: RestoreKindCli::Clone,
+            })
         );
     }
 

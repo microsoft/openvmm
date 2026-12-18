@@ -3,7 +3,9 @@
 
 use super::*;
 use hvdef::hypercall::HvGuestOsOpenSourceType;
-use net_backend::{ETHERNET_HEADER_LEN, IPV4_MIN_HEADER_LEN, IPV6_MIN_HEADER_LEN};
+use net_backend::ETHERNET_HEADER_LEN;
+use net_backend::IPV4_MIN_HEADER_LEN;
+use net_backend::IPV6_MIN_HEADER_LEN;
 use rndisprot::Oid;
 use test_with_tracing::test;
 

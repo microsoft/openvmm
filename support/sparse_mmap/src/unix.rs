@@ -23,6 +23,7 @@ pub(crate) fn page_size() -> usize {
     if s != 0 {
         s
     } else {
+        // SAFETY: `sysconf` has no memory-safety preconditions.
         let s = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
         PAGE_SIZE.store(s, Ordering::Relaxed);
         s
@@ -69,6 +70,13 @@ unsafe impl Send for SparseMapping {}
 // SAFETY: See above comment
 unsafe impl Sync for SparseMapping {}
 
+/// Calls `mmap`, converting failures to errors.
+///
+/// # Safety
+///
+/// If `flags` contains `MAP_FIXED`, `addr..addr + len` must be a range owned by
+/// the caller that may be replaced, with no live references to it other than
+/// atomic slices of a `SparseMapping` reservation.
 unsafe fn mmap(
     addr: *mut c_void,
     len: usize,
@@ -77,6 +85,8 @@ unsafe fn mmap(
     fd: i32,
     offset: i64,
 ) -> Result<*mut c_void, Error> {
+    // SAFETY: the caller guarantees that any existing memory replaced by this
+    // call may be replaced.
     let address = unsafe { libc::mmap(addr, len, prot, flags, fd, offset) };
     if address == libc::MAP_FAILED {
         return Err(Error::last_os_error());
@@ -84,7 +94,14 @@ unsafe fn mmap(
     Ok(address)
 }
 
+/// Calls `munmap`, converting failures to errors.
+///
+/// # Safety
+///
+/// `addr..addr + len` must be a range owned by the caller that is no longer in
+/// use, with no live references to it.
 unsafe fn munmap(addr: *mut c_void, len: usize) -> Result<(), Error> {
+    // SAFETY: the caller guarantees the range is owned and unused.
     if unsafe { libc::munmap(addr, len) } < 0 {
         return Err(Error::last_os_error());
     }
@@ -191,7 +208,7 @@ impl SparseMapping {
 
     /// Allocates private, writable memory at the given offset within the mapping.
     pub fn alloc(&self, offset: usize, len: usize) -> Result<(), Error> {
-        // SAFETY: The flags passed in are guaranteed to be valid
+        // SAFETY: `MAP_PRIVATE` does not make the range non-unmappable.
         unsafe {
             self.mmap_anonymous(
                 offset,
@@ -204,7 +221,7 @@ impl SparseMapping {
 
     /// Maps read-only zero pages at the given offset within the mapping.
     pub fn map_zero(&self, offset: usize, len: usize) -> Result<(), Error> {
-        // SAFETY: The flags passed in are guaranteed to be valid
+        // SAFETY: `MAP_PRIVATE` does not make the range non-unmappable.
         unsafe { self.mmap_anonymous(offset, len, libc::PROT_READ, libc::MAP_PRIVATE) }
     }
 
@@ -229,7 +246,9 @@ impl SparseMapping {
                 "unsupported protection flags",
             ));
         }
-        // SAFETY: The flags and address passed in are guaranteed to be valid.
+        // SAFETY: `validate_offset_len` confirmed the range is within this
+        // object's reservation, which is only accessed via trycopy or atomic
+        // slices, and `prot` only grants read and/or write access.
         unsafe {
             if libc::mprotect(self.address.add(offset), len, prot) < 0 {
                 return Err(Error::last_os_error());
@@ -247,19 +266,58 @@ impl SparseMapping {
         file_offset: u64,
         writable: bool,
     ) -> Result<(), Error> {
+        self.map_file_with_flags(
+            offset,
+            len,
+            file_mapping,
+            file_offset,
+            writable,
+            libc::MAP_SHARED,
+        )
+    }
+
+    /// Maps shared file backing without reserving unpopulated hugetlb pages.
+    #[cfg(target_os = "linux")]
+    pub fn map_file_no_reserve(
+        &self,
+        offset: usize,
+        len: usize,
+        file_mapping: impl AsFd,
+        file_offset: u64,
+        writable: bool,
+    ) -> Result<(), Error> {
+        self.map_file_with_flags(
+            offset,
+            len,
+            file_mapping,
+            file_offset,
+            writable,
+            libc::MAP_SHARED | libc::MAP_NORESERVE,
+        )
+    }
+
+    fn map_file_with_flags(
+        &self,
+        offset: usize,
+        len: usize,
+        file_mapping: impl AsFd,
+        file_offset: u64,
+        writable: bool,
+        flags: i32,
+    ) -> Result<(), Error> {
         let prot = if writable {
             libc::PROT_READ | libc::PROT_WRITE
         } else {
             libc::PROT_READ
         };
 
-        // SAFETY: The flags passed in are guaranteed to be valid. MAP_SHARED is required.
+        // SAFETY: `MAP_SHARED` does not make the range non-unmappable.
         unsafe {
             self.mmap(
                 offset,
                 len,
                 prot,
-                libc::MAP_SHARED,
+                flags,
                 file_mapping.as_fd(),
                 file_offset as i64,
             )
@@ -274,9 +332,8 @@ impl SparseMapping {
     #[cfg(target_os = "linux")]
     pub fn mbind_at(&self, offset: usize, len: usize, numa_node: u32) -> Result<(), Error> {
         let _ = self.validate_offset_len(offset, len)?;
-        // SAFETY: validate_offset_len confirmed offset+len is within the
-        // mapping, so `self.address + offset` is valid for `len` bytes.
-        unsafe { mbind_range(self.address.add(offset), len, numa_node) }
+        // `validate_offset_len` confirmed offset+len is within the mapping.
+        mbind_range(self.address.wrapping_add(offset), len, numa_node)
     }
 
     /// Maps memory into the mapping, passing parameters through to the mmap
@@ -299,7 +356,10 @@ impl SparseMapping {
     ) -> Result<(), Error> {
         let _ = self.validate_offset_len(offset, len)?;
 
-        // SAFETY: guaranteed by caller and offset + len checks above
+        // SAFETY: `validate_offset_len` confirmed `address..address + len` is
+        // within this object's reservation, which may be replaced since it is
+        // only accessed via trycopy or atomic slices. The caller guarantees
+        // `map_flags` is appropriate.
         unsafe {
             let address = self.address.add(offset);
             let mapped_address = mmap(
@@ -332,7 +392,10 @@ impl SparseMapping {
     ) -> io::Result<()> {
         let _ = self.validate_offset_len(offset, len)?;
 
-        // SAFETY: guaranteed by caller and offset + len checks above
+        // SAFETY: `validate_offset_len` confirmed `address..address + len` is
+        // within this object's reservation, which may be replaced since it is
+        // only accessed via trycopy or atomic slices. The caller guarantees
+        // `map_flags` is appropriate.
         unsafe {
             let address = self.address.add(offset);
             let mapped_address = mmap(
@@ -357,7 +420,9 @@ impl SparseMapping {
         if len == 0 {
             return Ok(());
         }
-        // SAFETY: the address and length have been validated above.
+        // SAFETY: the range is within this object's reservation, as validated
+        // above. Discarding its contents is permitted since it is only
+        // accessed via trycopy or atomic slices.
         unsafe {
             let addr = self.address.add(offset);
             if libc::madvise(addr, len, libc::MADV_DONTNEED) < 0 {
@@ -442,7 +507,9 @@ impl SparseMapping {
         }
 
         // Remap to PROT_NONE to preserve the reservation.
-        // SAFETY: guaranteed by caller and offset + len checks above
+        // SAFETY: `validate_offset_len` confirmed `address..address + len` is
+        // within this object's reservation, which may be replaced since it is
+        // only accessed via trycopy or atomic slices.
         unsafe {
             let address = self.address.add(offset);
             let mapped_address = mmap(
@@ -462,6 +529,8 @@ impl SparseMapping {
 
 impl Drop for SparseMapping {
     fn drop(&mut self) {
+        // SAFETY: the reservation is owned by `self`, and no borrows of it
+        // (such as atomic slices) can outlive `self`.
         unsafe {
             libc::munmap(self.address, self.len)
                 .syscall_result()
@@ -473,8 +542,8 @@ impl Drop for SparseMapping {
 fn new_memfd(name: &str, flags: libc::c_uint) -> io::Result<File> {
     let name =
         std::ffi::CString::new(name).map_err(|e| Error::new(io::ErrorKind::InvalidInput, e))?;
-    // SAFETY: creating and truncating a new file descriptor according to
-    // the documented contract.
+    // SAFETY: `name` is a valid NUL-terminated string that outlives the call,
+    // and `fd` is a newly created file descriptor that nothing else owns.
     unsafe {
         let fd = libc::memfd_create(name.as_ptr(), flags).syscall_result()?;
         Ok(File::from_raw_fd(fd))
@@ -492,6 +561,8 @@ fn new_memfd(_name: &str) -> io::Result<File> {
     // macOS limits the name length to 31 bytes, which is sufficient to ensure uniqueness.
     name.truncate(31);
     let name = std::ffi::CString::new(name).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated string that outlives the calls,
+    // and `fd` is a newly created file descriptor that nothing else owns.
     unsafe {
         // Create a new shared memory object.
         let fd = libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_EXCL | libc::O_CREAT)
@@ -534,17 +605,34 @@ pub fn discard_shared_memory(file: impl AsFd, offset: u64, len: u64) -> io::Resu
     Ok(())
 }
 
-/// Allocates a hugetlb mappable shared memory object of `size` bytes.
+/// Allocates shared memory of `size` bytes backed by explicit Linux hugetlb pages.
 ///
 /// If `hugepage_size` is specified, it is encoded in the memfd flags using
 /// the Linux `MFD_HUGE_*` convention.
 #[cfg(target_os = "linux")]
-pub fn alloc_shared_memory_hugetlb(
+pub fn alloc_shared_memory_large_pages(
     size: usize,
     name: &str,
     hugepage_size: Option<usize>,
-    _numa_node: Option<u32>,
+    numa_node: Option<u32>,
 ) -> io::Result<Mappable> {
+    let fd = alloc_shared_memory_hugetlb_sparse(size, name, hugepage_size)?;
+    allocate_shared_memory_hugetlb_range(&fd, 0, size as u64, numa_node).map_err(|error| {
+        match error {
+            HugepageAllocationError::Allocation(error) => error,
+            error @ HugepageAllocationError::Setup(_) => Error::other(error),
+        }
+    })?;
+    Ok(fd)
+}
+
+/// Creates a sized hugetlb backing without allocating its capacity.
+#[cfg(target_os = "linux")]
+pub fn alloc_shared_memory_hugetlb_sparse(
+    size: usize,
+    name: &str,
+    hugepage_size: Option<usize>,
+) -> io::Result<OwnedFd> {
     const MFD_HUGE_SHIFT: libc::c_uint = 26;
 
     let mut flags = libc::MFD_CLOEXEC | libc::MFD_HUGETLB;
@@ -566,16 +654,86 @@ pub fn alloc_shared_memory_hugetlb(
         )
     })?;
 
-    // Unlike ftruncate, fallocate forces hugetlb page reservation now, so
-    // insufficient hugepage pools fail during guest RAM allocation instead of
-    // later when the lazy VA mapper first mmaps the memfd.
-    unsafe { libc::fallocate(fd.as_raw_fd(), 0, 0, size).syscall_result()? };
+    // SAFETY: ftruncate borrows the fd and does not access userspace pointers.
+    unsafe { libc::ftruncate(fd.as_raw_fd(), size).syscall_result()? };
     Ok(fd.into())
 }
 
-/// Allocates a hugetlb mappable shared memory object of `size` bytes.
+/// Distinguishes allocation pressure from failure to establish host policy.
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+pub enum HugepageAllocationError {
+    /// A range allocation failed and may have made partial progress.
+    #[error("hugetlb range allocation failed")]
+    Allocation(#[source] Error),
+    /// Host placement or the isolated allocation worker could not be established.
+    #[error("hugetlb allocation setup failed")]
+    Setup(#[source] Error),
+}
+
+/// Allocates backing before exposing a hugetlb range. Node policy is confined
+/// to a short-lived native thread, never the calling executor or blocking pool.
+#[cfg(target_os = "linux")]
+pub fn allocate_shared_memory_hugetlb_range(
+    file: impl AsFd + Sync,
+    offset: u64,
+    len: u64,
+    numa_node: Option<u32>,
+) -> Result<(), HugepageAllocationError> {
+    use HugepageAllocationError::{Allocation, Setup};
+    let offset =
+        libc::off_t::try_from(offset).map_err(|_| Setup(io::ErrorKind::InvalidInput.into()))?;
+    let len = libc::off_t::try_from(len).map_err(|_| Setup(io::ErrorKind::InvalidInput.into()))?;
+    offset
+        .checked_add(len)
+        .ok_or_else(|| Setup(io::ErrorKind::InvalidInput.into()))?;
+    let allocate = || {
+        // SAFETY: fallocate borrows the fd and does not access userspace pointers.
+        unsafe {
+            libc::fallocate(
+                file.as_fd().as_raw_fd(),
+                libc::FALLOC_FL_KEEP_SIZE,
+                offset,
+                len,
+            )
+            .syscall_result()
+            .map(|_| ())
+            .map_err(|error| Allocation(error.into()))
+        }
+    };
+    if let Some(node) = numa_node {
+        let (mask, maxnode) = numa_node_mask(node).map_err(Setup)?;
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("hugetlb-allocate".into())
+                .spawn_scoped(scope, || {
+                    // SAFETY: the live nodemask covers maxnode bits. This changes
+                    // only this isolated thread's policy, which ends with the thread.
+                    let result = unsafe {
+                        libc::syscall(
+                            libc::SYS_set_mempolicy,
+                            libc::MPOL_BIND,
+                            mask.as_ptr(),
+                            maxnode,
+                        )
+                    };
+                    if result == -1 {
+                        return Err(Setup(Error::last_os_error()));
+                    }
+                    allocate()
+                })
+                .map_err(Setup)?
+                .join()
+                .map_err(|_| Setup(Error::other("hugetlb allocation worker panicked")))?
+        })
+    } else {
+        allocate()
+    }
+}
+
+/// Allocates shared memory backed by explicit large pages.
 #[cfg(not(target_os = "linux"))]
-pub fn alloc_shared_memory_hugetlb(
+pub fn alloc_shared_memory_large_pages(
     _size: usize,
     _name: &str,
     _hugepage_size: Option<usize>,
@@ -583,18 +741,40 @@ pub fn alloc_shared_memory_hugetlb(
 ) -> io::Result<Mappable> {
     Err(Error::new(
         io::ErrorKind::Unsupported,
-        "hugetlb shared memory is only supported on Linux",
+        "large-page shared memory is only supported on Linux and Windows",
     ))
 }
 
 /// Calls `mbind(MPOL_BIND)` on an already-mapped virtual address range,
 /// binding it to a specific host NUMA node.
 ///
-/// # Safety
-///
-/// `addr` must point to a valid mapped region of at least `len` bytes.
+/// `addr..addr + len` should be a mapped range owned by the caller. This only
+/// changes the NUMA policy for future page faults (no pages are moved), so it
+/// cannot affect memory safety; an unmapped range fails with `EFAULT`.
 #[cfg(target_os = "linux")]
-unsafe fn mbind_range(addr: *mut c_void, len: usize, numa_node: u32) -> io::Result<()> {
+fn mbind_range(addr: *mut c_void, len: usize, numa_node: u32) -> io::Result<()> {
+    let (nodemask, maxnode) = numa_node_mask(numa_node)?;
+    // SAFETY: the live nodemask covers maxnode bits. With no flags, mbind
+    // only changes policy for future page faults and does not move pages.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_mbind,
+            addr,
+            len,
+            libc::MPOL_BIND,
+            nodemask.as_ptr(),
+            maxnode,
+            0,
+        )
+    };
+    if result == -1 {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn numa_node_mask(numa_node: u32) -> io::Result<(Vec<libc::c_ulong>, usize)> {
     // Cap the node ID to prevent accidental large allocations for the
     // nodemask bitmask below.
     if numa_node > 0xffff {
@@ -618,23 +798,5 @@ unsafe fn mbind_range(addr: *mut c_void, len: usize, numa_node: u32) -> io::Resu
     let mut nodemask = vec![0 as libc::c_ulong; num_words];
     nodemask[numa_node as usize / word_bits] = 1 << (numa_node as usize % word_bits);
 
-    // Use flags = 0: just set the NUMA policy for future page faults.
-    // The memory was just mapped, so there are no resident pages to move.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_mbind,
-            addr,
-            len,
-            libc::MPOL_BIND,
-            nodemask.as_ptr(),
-            maxnode,
-            0,
-        )
-    };
-
-    if result == -1 {
-        return Err(Error::last_os_error());
-    }
-
-    Ok(())
+    Ok((nodemask, maxnode))
 }

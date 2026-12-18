@@ -4,36 +4,59 @@
 //! Architecture-independent runtime support.
 
 #[cfg(minimal_rt)]
-#[expect(clippy::missing_safety_doc)]
 mod instead_of_builtins {
+    use core::mem::MaybeUninit;
+
+    /// Copies `n` bytes backward, ending just below `dest` and `src`.
+    ///
     /// Implementation cribbed from compiler_builtins.
+    ///
+    /// # Safety
+    ///
+    /// `src - n..src` must be valid for reads and `dest - n..dest` must be
+    /// valid for writes. The ranges may overlap.
     #[inline(always)]
-    unsafe fn copy_backward_bytes(mut dest: *mut u8, mut src: *const u8, n: usize) {
+    unsafe fn copy_backward_bytes(dest: *mut u8, src: *const u8, n: usize) {
+        let mut dest = dest.cast::<MaybeUninit<u8>>();
+        let mut src = src.cast::<MaybeUninit<u8>>();
         // SAFETY: The caller guarantees that the pointers and length are correct.
+        // Copying as `MaybeUninit<u8>` preserves uninitialized bytes.
         unsafe {
             let dest_start = dest.sub(n);
             while dest_start < dest {
                 dest = dest.sub(1);
                 src = src.sub(1);
-                *dest = *src;
+                dest.write(src.read());
             }
         }
     }
 
     /// Hand rolled implementation of memcpy.
+    ///
+    /// # Safety
+    ///
+    /// `src..src + len` must be valid for reads, `dest..dest + len` must be
+    /// valid for writes, and the ranges must not overlap.
     // SAFETY: The minimal_rt_build crate ensures that when this code is compiled
     // there is no libc for this to conflict with.
     #[unsafe(no_mangle)]
     unsafe extern "C" fn memcpy(dest: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+        let dest = dest.cast::<MaybeUninit<u8>>();
+        let src = src.cast::<MaybeUninit<u8>>();
         for i in 0..len {
             // SAFETY: the caller guarantees the pointer and length are correct.
-            unsafe { core::ptr::write(dest.add(i), core::ptr::read(src.add(i))) };
+            // Copying as `MaybeUninit<u8>` preserves uninitialized bytes.
+            unsafe { dest.add(i).write(src.add(i).read()) };
         }
 
-        dest
+        dest.cast()
     }
 
     /// Hand rolled implementation of memset.
+    ///
+    /// # Safety
+    ///
+    /// `ptr..ptr + len` must be valid for writes.
     // SAFETY: The minimal_rt_build crate ensures that when this code is compiled
     // there is no libc for this to conflict with.
     #[unsafe(no_mangle)]
@@ -47,6 +70,11 @@ mod instead_of_builtins {
     }
 
     /// Implementation cribbed from compiler_builtins.
+    ///
+    /// # Safety
+    ///
+    /// `src..src + n` must be valid for reads and `dest..dest + n` must be
+    /// valid for writes. The ranges may overlap.
     // SAFETY: The minimal_rt_build crate ensures that when this code is compiled
     // there is no libc for this to conflict with.
     #[unsafe(no_mangle)]
@@ -59,7 +87,9 @@ mod instead_of_builtins {
                 memcpy(dest, src, n);
             }
         } else {
-            // SAFETY: dest and src must be copied backward due to src and dest.
+            // SAFETY: dest is ahead of src and the ranges overlap, so copy
+            // backward from the ends of the ranges, which the caller guarantees
+            // are valid.
             unsafe {
                 let dest = dest.add(n);
                 let src = src.add(n);
@@ -72,6 +102,10 @@ mod instead_of_builtins {
     /// This implementation is cribbed from compiler_builtins. It would be nice to
     /// use those implementation for all the above functions, but those require
     /// nightly as these are not yet stabilized.
+    ///
+    /// # Safety
+    ///
+    /// `s1..s1 + n` and `s2..s2 + n` must be valid for reads and initialized.
     // SAFETY: The minimal_rt_build crate ensures that when this code is compiled
     // there is no libc for this to conflict with.
     #[unsafe(no_mangle)]

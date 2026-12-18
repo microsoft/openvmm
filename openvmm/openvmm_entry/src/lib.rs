@@ -36,6 +36,7 @@ use cli_args::EndpointConfigCli;
 use cli_args::IgvmPersonalityCli;
 use cli_args::NicConfigCli;
 use cli_args::ProvisionCondition;
+use cli_args::RestoreKindCli;
 use cli_args::SerialConfigCli;
 use cli_args::TpmVersionCli;
 use cli_args::UefiConsoleModeCli;
@@ -279,7 +280,6 @@ fn build_switch_list(all_switches: &[cli_args::GenericPcieSwitchCli]) -> Vec<Pci
                     name: format!("{}-downstream-{}", switch_cli.name, i),
                     devfn: None,
                     hotplug: switch_cli.hotplug,
-                    acpi_hotplug: false,
                     acs_capabilities_supported: switch_cli.acs_capabilities_supported,
                     cxl: false,
                     pasid: switch_cli.pasid,
@@ -1051,7 +1051,6 @@ async fn vm_config_from_command_line(
                 name: port_cli.name.clone(),
                 devfn: port_cli.devfn,
                 hotplug: port_cli.hotplug,
-                acpi_hotplug: false,
                 acs_capabilities_supported: port_cli.acs_capabilities_supported,
                 cxl: port_cli.cxl,
                 pasid: port_cli.pasid,
@@ -1983,6 +1982,7 @@ async fn vm_config_from_command_line(
                 mount_options: args.options.clone(),
                 windows_options: None,
             },
+            num_request_queues: args.num_queues,
         }
         .into_resource();
         if let Some(pcie_port) = &args.pcie_port {
@@ -2001,6 +2001,7 @@ async fn vm_config_from_command_line(
             fs: virtio_resources::fs::VirtioFsBackend::SectionFs {
                 root_path: args.path.clone(),
             },
+            num_request_queues: None,
         }
         .into_resource();
         if let Some(pcie_port) = &args.pcie_port {
@@ -2067,6 +2068,15 @@ async fn vm_config_from_command_line(
         let resource: Resource<VirtioDeviceHandle> =
             virtio_resources::rtc::VirtioRtcHandle.into_resource();
         add_virtio_device(rtc.bus.clone(), resource, &mut pcie_devices);
+    }
+
+    for memory in &opt.virtio_mem {
+        let resource = virtio_resources::mem::VirtioMemHandle {
+            memory: openvmm_defs::config::NumaRamControlHandle { vnode: memory.node }
+                .into_resource(),
+        }
+        .into_resource();
+        add_virtio_device(memory.bus.clone(), resource, &mut pcie_devices);
     }
 
     if let Some(backend) = virtio_console_backend {
@@ -2202,6 +2212,7 @@ async fn vm_config_from_command_line(
                                         .expect("NUMA memory size was validated")
                                         .0,
                                     prefetch_memory: n.memory.prefetch,
+                                    max_mem_size: n.memory.max.map(|size| size.0),
                                     private_memory: n.memory.shared == Some(false),
                                     transparent_hugepages: n
                                         .memory
@@ -2233,6 +2244,7 @@ async fn vm_config_from_command_line(
                     nodes: vec![NumaNode {
                         mem: Some(MemoryConfig {
                             mem_size: opt.memory_size(),
+                            max_mem_size: opt.memory.max.map(|size| size.0),
                             prefetch_memory: opt.prefetch_memory(),
                             private_memory: opt.private_memory(),
                             transparent_hugepages: opt.transparent_hugepages(),
@@ -3071,9 +3083,16 @@ async fn run_control_inner(
     let vm_worker = {
         let vm_host = mesh.make_host("vm", opt.log_file.clone()).await?;
 
-        let (shared_memory, saved_state) = if let Some(snapshot_dir) = &opt.restore_snapshot {
-            let (fd, state_msg) = prepare_snapshot_restore(snapshot_dir, &opt)?;
-            (Some(fd), Some(state_msg))
+        let (shared_memory, restore) = if let Some(restore) = &opt.restore {
+            let (fd, saved_state) = prepare_snapshot_restore(&restore.path, &opt)?;
+            let kind = match restore.kind {
+                RestoreKindCli::SameVm => openvmm_defs::worker::RestoreKind::SameVm,
+                RestoreKindCli::Clone => openvmm_defs::worker::RestoreKind::Clone,
+            };
+            (
+                Some(fd),
+                Some(openvmm_defs::worker::RestoreParameters { saved_state, kind }),
+            )
         } else {
             let shared_memory = opt
                 .memory_backing_file()
@@ -3090,7 +3109,7 @@ async fn run_control_inner(
         let params = VmWorkerParameters {
             hypervisor,
             cfg: vm_config,
-            saved_state,
+            restore,
             guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
@@ -3101,7 +3120,7 @@ async fn run_control_inner(
             .context("failed to launch vm worker")?
     };
 
-    if opt.restore_snapshot.is_some() {
+    if opt.restore.is_some() {
         tracing::info!("restoring VM from snapshot");
     }
 
@@ -3312,7 +3331,7 @@ mod tests {
     use vm_resource::ResourceId;
 
     /// The same boot flags give the same ACPI power button with and without
-    /// `--restore-snapshot`.
+    /// `--restore`.
     #[test]
     fn restore_builds_the_acpi_power_button_of_its_boot_command_line() {
         DefaultPool::run_with(async |driver| {
@@ -3326,7 +3345,10 @@ mod tests {
             let initrd = file("initrd");
             let uefi = format!("--uefi=firmware={}", file("firmware"));
             // The config build does not read the snapshot directory.
-            let snapshot = temp_dir.path().join("snapshot");
+            let restore_options = format!(
+                "path={},kind=same-vm",
+                temp_dir.path().join("snapshot").display()
+            );
             let linux = ["--kernel", kernel.as_str(), "--initrd", initrd.as_str()];
 
             for (boot, has_button) in [
@@ -3338,7 +3360,7 @@ mod tests {
                     let mut args = vec!["openvmm", "--single-process"];
                     args.extend(&boot);
                     if restore {
-                        args.extend(["--restore-snapshot", snapshot.to_str().unwrap()]);
+                        args.extend(["--restore", restore_options.as_str()]);
                     }
                     let opt = Options::try_parse_from(&args).unwrap();
                     let mesh = VmmMesh::new(&driver, true).unwrap();
@@ -3921,6 +3943,59 @@ mod tests {
                     .err()
                     .unwrap();
                 assert_eq!(err.to_string(), expected_error);
+            }
+            mesh.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn maps_explicit_virtio_mem_to_the_selected_bus() {
+        DefaultPool::run_with(async |driver| {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let kernel_path = temp_dir.path().join("kernel");
+            File::create(&kernel_path).unwrap();
+            let initrd_path = temp_dir.path().join("initrd");
+            File::create(&initrd_path).unwrap();
+            let mesh = VmmMesh::new(&driver, true).unwrap();
+            for bus in [None, Some("pcie:mem0"), Some("mmio")] {
+                let mut args = vec![
+                    "openvmm",
+                    "--kernel",
+                    kernel_path.to_str().unwrap(),
+                    "--initrd",
+                    initrd_path.to_str().unwrap(),
+                    "--memory",
+                    "size=1G,max=2G",
+                    "--single-process",
+                ];
+                let memory = bus.map(|bus| format!("node=0,bus={bus}"));
+                if let Some(memory) = &memory {
+                    args.extend(["--virtio-mem", memory]);
+                }
+                let opt = Options::try_parse_from(args).unwrap();
+                let (config, _resources) = vm_config_from_command_line(driver.clone(), &mesh, &opt)
+                    .await
+                    .unwrap();
+                match bus {
+                    Some("pcie:mem0") => {
+                        assert!(config.virtio_devices.is_empty());
+                        assert_eq!(config.pcie_devices.len(), 1);
+                        assert_eq!(config.pcie_devices[0].port_name, "mem0");
+                        assert_eq!(config.pcie_devices[0].resource.id(), "virtio");
+                    }
+                    Some("mmio") => {
+                        assert!(config.pcie_devices.is_empty());
+                        assert_eq!(config.virtio_devices.len(), 1);
+                        assert_eq!(config.virtio_devices[0].0, VirtioBus::Mmio);
+                        assert_eq!(config.virtio_devices[0].1.id(), "virtio-mem");
+                    }
+                    None => {
+                        assert!(config.pcie_devices.is_empty());
+                        assert!(config.virtio_devices.is_empty());
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(config.vpci_devices.is_empty());
             }
             mesh.shutdown().await;
         });

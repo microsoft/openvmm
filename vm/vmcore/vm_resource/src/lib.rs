@@ -9,9 +9,20 @@
 //! all the different possible resource types (e.g. via an `enum`). VMMs can
 //! link in different resource resolvers to support different resource types
 //! depending on compile-time configuration.
-
-// UNSAFETY: Uses transmute to allow for type erasure.
-#![expect(unsafe_code)]
+//!
+//! For VM devices, the control process normally constructs the resource
+//! descriptions and sends them in the VM configuration. These descriptions
+//! should use identifiers the control process knows. For example, a resource
+//! for memory assigned to a guest NUMA node names the node, not the guest
+//! address that the worker will assign later.
+//!
+//! The worker registers resolvers with any runtime state they need, then
+//! resolves the supplied resources. Use resolver state for VM-wide services
+//! or resolved topology, and [`CanResolveTo::Input`] for context supplied at
+//! each resolution call. A resource kind describes the common output, while
+//! concrete payloads belong with the provider's configuration definitions.
+//! Device payloads refer to dependencies by their resource kind so that a
+//! different provider can be substituted without changing the device.
 
 pub mod kind;
 
@@ -389,6 +400,11 @@ macro_rules! register_static_resolvers {
 
 #[doc(hidden)]
 pub mod private {
+    // UNSAFETY: Uses transmute to convert `&R` to a reference to a
+    // `repr(transparent)` wrapper in a const fn, to allow for type erasure, and
+    // declares linkme distributed slices, which use `link_section`.
+    #![expect(unsafe_code)]
+
     use super::AsyncResolveResource;
     use super::DynResolveResource;
     use super::ResolveResource;
@@ -434,7 +450,11 @@ pub mod private {
             T: 'static + ResourceId<K> + MeshPayload + Send,
             R: ResolveResource<K, T, Output = O>,
         {
-            // SAFETY: TypedResolver<T, R> contains a &'static R and is transparent.
+            // SAFETY: `TypedResolver<T, R>` is `repr(transparent)` over `R` (its
+            // only other field is a zero-sized `PhantomData`), so it has the
+            // same layout and validity as `R`, and a shared reference to an
+            // `R` is a valid shared reference to a `TypedResolver<T, R>` with
+            // the same lifetime.
             let resolver = unsafe {
                 std::mem::transmute::<&'static R, &'static TypedResolver<T, R>>(resolver)
             };
@@ -446,7 +466,11 @@ pub mod private {
             T: 'static + ResourceId<K> + MeshPayload + Send,
             R: AsyncResolveResource<K, T, Output = O>,
         {
-            // SAFETY: TypedAsyncResolver<T, R> contains a &'static R and is transparent.
+            // SAFETY: `TypedAsyncResolver<T, R>` is `repr(transparent)` over `R` (its
+            // only other field is a zero-sized `PhantomData`), so it has the
+            // same layout and validity as `R`, and a shared reference to an
+            // `R` is a valid shared reference to a `TypedAsyncResolver<T, R>` with
+            // the same lifetime.
             let resolver = unsafe {
                 std::mem::transmute::<&'static R, &'static TypedAsyncResolver<T, R>>(resolver)
             };
@@ -631,6 +655,10 @@ impl ResourceResolver {
 
 #[cfg(test)]
 mod tests {
+    // UNSAFETY: `register_static_resolvers!` expands to a linkme distributed slice
+    // element, which uses `link_section`.
+    #![expect(unsafe_code)]
+
     use super::ResolveResource;
     use super::Resource;
     use super::ResourceId;

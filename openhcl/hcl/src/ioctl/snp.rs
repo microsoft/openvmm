@@ -80,9 +80,14 @@ impl MshvVtl {
         terminate_on_failure: bool,
     ) -> Result<(), SnpPageError> {
         tracing::debug!(%range, validate, terminate_on_failure, "pvalidate");
-        // SAFETY: TODO SNP FUTURE: we are passing parameters as the kernel requires.
-        // For defense in depth it could be useful to prevent usermode from changing
-        // visibility of a VTL2 kernel page in the kernel.
+        // SAFETY: the ioctl only reads its argument, which is valid for the
+        // duration of the call. Per this function's documentation, the range
+        // is not mapped in the kernel as RAM, so it is not memory used by this
+        // process.
+        //
+        // TODO SNP FUTURE: For defense in depth it could be useful to prevent
+        // usermode from changing visibility of a VTL2 kernel page in the
+        // kernel.
         let ret = unsafe {
             hcl_pvalidate_pages(
                 self.file.as_raw_fd(),
@@ -115,8 +120,14 @@ impl MshvVtl {
         value: SevRmpAdjust,
         terminate_on_failure: bool,
     ) -> Result<(), SnpPageError> {
-        // SAFETY: TODO SNP FUTURE: For defense in depth it could be useful to prevent
-        // usermode from changing permissions of a VTL2 kernel page in the kernel.
+        // SAFETY: the ioctl only reads its argument, which is valid for the
+        // duration of the call. Per this function's documentation, the range
+        // is not mapped in the kernel as RAM, so it is not memory used by this
+        // process.
+        //
+        // TODO SNP FUTURE: For defense in depth it could be useful to prevent
+        // usermode from changing permissions of a VTL2 kernel page in the
+        // kernel.
         let ret = unsafe {
             hcl_rmpadjust_pages(
                 self.file.as_raw_fd(),
@@ -166,7 +177,10 @@ impl MshvVtl {
             pages_processed: &mut pages_processed,
         };
 
-        // SAFETY: the input query is the correct type for this ioctl
+        // SAFETY: the input query is the correct type for this ioctl. The
+        // kernel writes `page_count` elements to `flags` and `page_size`, and
+        // a single value to `pages_processed`, all of which are mutable locals
+        // that outlive the call. Querying the RMP does not modify memory.
         unsafe {
             hcl_rmpquery_pages(self.file.as_raw_fd(), &query)
                 .map_err(SnpError::Os)
@@ -191,8 +205,11 @@ impl<'a> super::private::BackingPrivate<'a> for Snp<'a> {
             return Err(NoRunner::MismatchedIsolation);
         };
 
-        // SAFETY: The mapping is held for the appropriate lifetime, and the
-        // APIC page is never accessed as any other type, or by any other location.
+        // SAFETY: The page-aligned, page-sized DMA allocation is owned by `vp`
+        // and so stays mapped for 'a. `SevAvicPage` fits in a page and is
+        // valid for any bit pattern. The APIC page is never accessed as any
+        // other type, or by any other location, and all mutation goes through
+        // the `UnsafeCell`.
         let vtl1_apic_page = unsafe { &*vtl1_apic_page.base().cast() };
 
         Ok(Self {
