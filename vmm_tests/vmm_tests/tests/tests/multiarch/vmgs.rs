@@ -8,9 +8,11 @@ use petri::PetriVmmBackend;
 use petri::ResolvedArtifact;
 use petri::run_host_cmd;
 use petri_artifacts_common::tags::IsVmgsTool;
+#[cfg(windows)]
+use petri_artifacts_vmm_test::artifacts::openhcl_igvm::LATEST_CVM_X64 as CVM_IGVM;
 use petri_artifacts_vmm_test::artifacts::test_vmgs::VMGS_WITH_BOOT_ENTRY;
 #[cfg(windows)]
-use petri_artifacts_vmm_test::artifacts::vmfw_dll::LATEST_CVM_X64;
+use petri_artifacts_vmm_test::artifacts::vmfw_dll::LATEST_CVM_X64 as CVM_FIRMWARE_DLL;
 use petri_artifacts_vmm_test::artifacts::vmgstool::VMGSTOOL_DEV_NATIVE;
 use petri_artifacts_vmm_test::artifacts::vmgstool::VMGSTOOL_NATIVE;
 use std::path::Path;
@@ -152,49 +154,34 @@ async fn vmgstool_create<T: PetriVmmBackend>(
     Ok(())
 }
 
-/// Verifies `copy-igvmfile` by booting OpenHCL from the resulting VMGS.
+/// Verify that Hyper-V loads the expected OpenHCL IGVM from VMGS.
 #[cfg(windows)]
 #[vmm_test(
-    hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped))[VMGSTOOL_NATIVE, LATEST_CVM_X64],
+    hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped))[
+        VMGSTOOL_NATIVE, CVM_FIRMWARE_DLL, CVM_IGVM
+    ],
 )]
 async fn vmgstool_copy_igvmfile<T: PetriVmmBackend>(
     config: PetriVmBuilder<T>,
-    (vmgstool, vmfw_dll): (
+    (vmgstool, firmware_dll, igvm): (
         ResolvedArtifact<impl IsVmgsTool>,
-        ResolvedArtifact<LATEST_CVM_X64>,
+        ResolvedArtifact<CVM_FIRMWARE_DLL>,
+        ResolvedArtifact<CVM_IGVM>,
     ),
-) -> Result<(), anyhow::Error> {
-    const VMGS_HEADROOM: u64 = 64 * 1024 * 1024;
-
-    // The DLL bounds the IGVM size; reserve space for metadata and other guest state.
-    let firmware_dll_size = fs_err::metadata(vmfw_dll.get())?.len();
-    let vmgs_capacity = firmware_dll_size
-        .checked_add(VMGS_HEADROOM)
-        .and_then(|size| size.checked_next_multiple_of(1024 * 1024))
-        .ok_or_else(|| anyhow::anyhow!("firmware DLL is too large to size the VMGS"))?;
-    tracing::info!(firmware_dll_size, vmgs_capacity, "sizing VMGS for firmware");
-
+) -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let vmgs_path = temp_dir.path().join("test.vmgs");
-    let vmgstool_path = vmgstool.get();
-
-    let mut cmd = Command::new(vmgstool_path);
-    cmd.arg("create")
-        .arg("--filepath")
-        .arg(&vmgs_path)
-        .arg("--file-size")
-        .arg(vmgs_capacity.to_string());
-    run_host_cmd(cmd).await?;
-
-    let mut cmd = Command::new(vmgstool_path);
-    cmd.arg("copy-igvmfile")
-        .arg("--filepath")
-        .arg(&vmgs_path)
-        .arg("--data-path")
-        .arg(vmfw_dll.get())
-        .arg("--resource-code")
-        .arg("SNP");
-    run_host_cmd(cmd).await?;
+    {
+        let igvm = fs_err::read(igvm.get())?;
+        create_vmgs_with_igvm(
+            vmgstool.get(),
+            &vmgs_path,
+            firmware_dll.get(),
+            "OPENHCL",
+            &igvm,
+        )
+        .await?;
+    }
 
     let (mut vm, agent) = config
         .with_openhcl_from_vmgs()
@@ -207,7 +194,44 @@ async fn vmgstool_copy_igvmfile<T: PetriVmmBackend>(
     vm.test_inspect_openhcl().await?;
     agent.power_off().await?;
     vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
 
+#[cfg(windows)]
+async fn create_vmgs_with_igvm(
+    vmgstool: &Path,
+    vmgs_path: &Path,
+    firmware_dll: &Path,
+    resource_code: &str,
+    igvm: &[u8],
+) -> anyhow::Result<()> {
+    const MIB: u64 = 1024 * 1024;
+    const GUEST_STATE_HEADROOM: u64 = 64 * MIB;
+    let capacity = (igvm.len() as u64).next_multiple_of(MIB) + GUEST_STATE_HEADROOM;
+
+    let mut cmd = Command::new(vmgstool);
+    cmd.arg("create")
+        .arg("--filepath")
+        .arg(vmgs_path)
+        .arg("--file-size")
+        .arg(capacity.to_string());
+    run_host_cmd(cmd).await?;
+
+    let mut cmd = Command::new(vmgstool);
+    cmd.arg("copy-igvmfile")
+        .arg("--filepath")
+        .arg(vmgs_path)
+        .arg("--data-path")
+        .arg(firmware_dll)
+        .args(["--resource-code", resource_code]);
+    run_host_cmd(cmd).await?;
+
+    let vhd = disk_vhd1::Vhd1Disk::open_fixed(std::fs::File::open(vmgs_path)?, true)?;
+    let mut vmgs = vmgs::Vmgs::open(disk_backend::Disk::new(vhd)?, None).await?;
+    anyhow::ensure!(
+        vmgs.read_file(vmgs::FileId::GUEST_FIRMWARE).await? == igvm,
+        "VMGS GUEST_FIRMWARE does not match the CVM IGVM"
+    );
     Ok(())
 }
 
