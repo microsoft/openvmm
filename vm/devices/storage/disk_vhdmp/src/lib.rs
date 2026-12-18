@@ -135,6 +135,9 @@ mod virtdisk {
     // size of the disk (e.g. a fixed VHD).
     pub const CREATE_VIRTUAL_DISK_FLAG_FULL_PHYSICAL_ALLOCATION: u32 = 0x1;
 
+    // Use the format's default block size when creating a virtual disk.
+    pub const CREATE_VIRTUAL_DISK_PARAMETERS_DEFAULT_BLOCK_SIZE: u32 = 0;
+
     // Take ownership of the source disk during create from source disk, to
     // insure the source disk does not change during the create operation.  The
     // source disk must also already be offline or read-only (or both).
@@ -398,6 +401,27 @@ mod virtdisk {
     }
 }
 
+/// Virtual disk container format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VhdFormat {
+    /// Legacy VHD (version 1) format.
+    Vhd,
+    /// VHDX (version 2) format.
+    Vhdx,
+}
+
+impl VhdFormat {
+    fn storage_type(self) -> virtdisk::VIRTUAL_STORAGE_TYPE {
+        virtdisk::VIRTUAL_STORAGE_TYPE {
+            DeviceId: match self {
+                Self::Vhd => virtdisk::VIRTUAL_STORAGE_TYPE_DEVICE_VHD,
+                Self::Vhdx => virtdisk::VIRTUAL_STORAGE_TYPE_DEVICE_VHDX,
+            },
+            VendorId: virtdisk::VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT.into(),
+        }
+    }
+}
+
 #[derive(Debug, MeshPayload)]
 /// Handle for an open VHD file.
 pub struct Vhd(fs::File);
@@ -497,6 +521,89 @@ impl OpenOptions {
 }
 
 impl Vhd {
+    /// Creates a new fixed (fully physically allocated) virtual disk at `path`
+    /// with the given virtual size in bytes.
+    pub fn create_fixed(path: &Path, size_bytes: u64, format: VhdFormat) -> std::io::Result<Self> {
+        let path16 = wide_path(path)?;
+        let mut storage_type = format.storage_type();
+
+        // Use a unique ID for each open to avoid virtual disk sharing
+        // within VHDMP. In the future, consider taking this as a parameter
+        // to support failover.
+        let resiliency_guid = Guid::new_random();
+        let mut parameters = virtdisk::CREATE_VIRTUAL_DISK_PARAMETERS {
+            Version: 2,
+            u: virtdisk::CREATE_VIRTUAL_DISK_PARAMETERS_u {
+                Version2: virtdisk::CREATE_VIRTUAL_DISK_PARAMETERS_2 {
+                    UniqueId: Guid::new_random().into(),
+                    MaximumSize: size_bytes,
+                    BlockSizeInBytes: virtdisk::CREATE_VIRTUAL_DISK_PARAMETERS_DEFAULT_BLOCK_SIZE,
+                    SectorSizeInBytes: 512,
+                    OpenFlags: 0,
+                    ResiliencyGuid: resiliency_guid.into(),
+                    PhysicalSectorSizeInBytes: 0,
+                    ParentPath: std::ptr::null(),
+                    SourcePath: std::ptr::null(),
+                    ParentVirtualStorageType: virtdisk::VIRTUAL_STORAGE_TYPE::default(),
+                    SourceVirtualStorageType: virtdisk::VIRTUAL_STORAGE_TYPE::default(),
+                },
+            },
+        };
+        let mut handle = std::ptr::null_mut();
+
+        // SAFETY: All structs are correctly initialized, the path has a null
+        // terminator, and we validate the result immediately.
+        unsafe {
+            chk_win32(virtdisk::CreateVirtualDisk(
+                &mut storage_type,
+                path16.as_ptr(),
+                0,
+                None,
+                virtdisk::CREATE_VIRTUAL_DISK_FLAG_FULL_PHYSICAL_ALLOCATION,
+                0,
+                Some(&mut parameters),
+                None,
+                &mut handle,
+            ))?;
+            Ok(Self(fs::File::from_raw_handle(handle)))
+        }
+    }
+
+    /// Opens the virtual disk at `path` for metadata queries only (without
+    /// attaching) and returns its virtual size in bytes.
+    pub fn query_virtual_size(path: &Path, format: VhdFormat) -> std::io::Result<u64> {
+        let mut storage_type = format.storage_type();
+        let resiliency_guid = Guid::new_random();
+        let mut parameters = virtdisk::OPEN_VIRTUAL_DISK_PARAMETERS {
+            Version: 2,
+            u: virtdisk::OPEN_VIRTUAL_DISK_PARAMETERS_u {
+                Version2: virtdisk::OPEN_VIRTUAL_DISK_PARAMETERS_2 {
+                    GetInfoOnly: 1,
+                    ReadOnly: 1,
+                    ResiliencyGuid: resiliency_guid.into(),
+                },
+            },
+        };
+        let path16 = wide_path(path)?;
+        let mut handle = std::ptr::null_mut();
+
+        // SAFETY: All structs are correctly initialized, the path has a null
+        // terminator, and we validate the result immediately.
+        let vhd = unsafe {
+            chk_win32(virtdisk::OpenVirtualDisk(
+                &mut storage_type,
+                path16.as_ptr(),
+                0,
+                0,
+                Some(&mut parameters),
+                &mut handle,
+            ))?;
+            Self(fs::File::from_raw_handle(handle))
+        };
+
+        Ok(vhd.get_size()?.VirtualSize)
+    }
+
     /// Create a new dynamic VHD
     pub fn create_dynamic(path: &Path, max_size_mb: u64, vhdx: bool) -> std::io::Result<Self> {
         let path16 = wide_path(path)?;
@@ -964,6 +1071,7 @@ impl DiskIo for VhdmpDisk {
 #[cfg(test)]
 mod tests {
     use super::Vhd;
+    use super::VhdFormat;
     use super::VhdmpDisk;
     use disk_backend::DiskError;
     use disk_backend::DiskIo;
@@ -1104,6 +1212,21 @@ mod tests {
 
         let vhd = VhdmpDisk::options().open_raw(path.as_ref()).unwrap();
         Vhd::try_from(vhd.0).unwrap();
+    }
+
+    #[test]
+    fn create_fixed_and_query_virtual_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 4 * 1024 * 1024;
+        for (name, format, other) in [
+            ("fixed.vhdx", VhdFormat::Vhdx, VhdFormat::Vhd),
+            ("fixed.vhd", VhdFormat::Vhd, VhdFormat::Vhdx),
+        ] {
+            let path = dir.path().join(name);
+            drop(Vhd::create_fixed(&path, size, format).unwrap());
+            assert_eq!(Vhd::query_virtual_size(&path, format).unwrap(), size);
+            assert!(Vhd::query_virtual_size(&path, other).is_err());
+        }
     }
 
     #[test]

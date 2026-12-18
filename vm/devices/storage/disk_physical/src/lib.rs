@@ -20,6 +20,17 @@ use inspect::Inspect;
 use scsi_buffers::RequestBuffers;
 use std::fs::File;
 
+/// Classification of a Windows file handle for physical disk detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleKind {
+    /// A whole physical disk, such as `\\.\PhysicalDriveN`.
+    WholeDisk,
+    /// A partition or volume on a disk, such as `\\.\C:`.
+    PartitionOrVolume,
+    /// Not a disk device (for example, a regular file or directory).
+    Other,
+}
+
 /// A disk backed by a Windows physical disk.
 #[derive(Debug, Inspect)]
 pub struct PhysicalDisk {
@@ -28,6 +39,14 @@ pub struct PhysicalDisk {
 }
 
 impl PhysicalDisk {
+    /// Classifies `file` as a whole physical disk, a partition or volume, or
+    /// another handle kind.
+    ///
+    /// Fails if `file` was opened for overlapped I/O.
+    pub fn classify(file: &File) -> std::io::Result<HandleKind> {
+        geometry::classify_handle(file)
+    }
+
     /// Fails unless `file` is a whole physical disk, such as
     /// `\\.\PhysicalDriveN`. Partitions and volumes, such as `\\.\C:`, are
     /// rejected.
@@ -128,6 +147,7 @@ impl DiskIo for PhysicalDisk {
 
 #[cfg(test)]
 mod tests {
+    use super::HandleKind;
     use super::PhysicalDisk;
 
     const DISK_SIZE: u64 = 1024 * 1024;
@@ -170,6 +190,7 @@ mod tests {
             .open(dir.path())
             .unwrap();
         for handle in [file, directory] {
+            assert_eq!(PhysicalDisk::classify(&handle).unwrap(), HandleKind::Other);
             let err = PhysicalDisk::ensure_physical_disk(&handle).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
             let err = PhysicalDisk::open(handle, false).unwrap_err();

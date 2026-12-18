@@ -8,6 +8,7 @@
 // properly sized input and output buffers.
 #![expect(unsafe_code)]
 
+use crate::HandleKind;
 use std::fs;
 use std::io;
 use std::mem::size_of;
@@ -67,13 +68,13 @@ fn ioctl<I, O: Default>(file: &fs::File, code: u32, input: Option<&I>) -> io::Re
     Ok(output)
 }
 
-/// Fails unless `file` is a whole physical disk.
+/// Classifies `file` as a whole physical disk, a partition/volume, or another
+/// handle kind.
 ///
 /// The disk is identified by a query that succeeds only for disk devices.
 /// Queries that do not apply to a handle fail with errors that vary by handle
-/// type, so any failure means the handle is not a physical disk. Partitions and
-/// volumes, such as `\\.\C:`, are rejected.
-pub(crate) fn ensure_whole_disk(file: &fs::File) -> io::Result<()> {
+/// type, so any failure means the handle is not a physical disk.
+pub(crate) fn classify_handle(file: &fs::File) -> io::Result<HandleKind> {
     pal::windows::fs::ensure_synchronous(file)?;
     if let Ok(number) =
         ioctl::<(), STORAGE_DEVICE_NUMBER>(file, IOCTL_STORAGE_GET_DEVICE_NUMBER, None)
@@ -81,19 +82,31 @@ pub(crate) fn ensure_whole_disk(file: &fs::File) -> io::Result<()> {
         if number.DeviceType == FILE_DEVICE_DISK {
             // Partitions and volumes report the disk's device type with a
             // nonzero partition number.
-            if number.PartitionNumber == 0 {
-                return Ok(());
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "handle is a partition or volume, not a whole physical disk",
-            ));
+            return Ok(if number.PartitionNumber == 0 {
+                HandleKind::WholeDisk
+            } else {
+                HandleKind::PartitionOrVolume
+            });
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "handle is not a whole physical disk",
-    ))
+    Ok(HandleKind::Other)
+}
+
+/// Fails unless `file` is a whole physical disk.
+///
+/// Partitions and volumes, such as `\\.\C:`, are rejected.
+pub(crate) fn ensure_whole_disk(file: &fs::File) -> io::Result<()> {
+    match classify_handle(file)? {
+        HandleKind::WholeDisk => Ok(()),
+        HandleKind::PartitionOrVolume => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "handle is a partition or volume, not a whole physical disk",
+        )),
+        HandleKind::Other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "handle is not a whole physical disk",
+        )),
+    }
 }
 
 /// Queries the size and sector sizes of a physical disk.
