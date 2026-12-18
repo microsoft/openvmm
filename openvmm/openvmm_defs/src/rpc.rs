@@ -45,11 +45,7 @@ pub enum VmRpc {
     /// Tuple is (port_name, device_resource).
     AddPcieDevice(FailableRpc<(String, Resource<PciDeviceHandleKind>), ()>),
     /// Hot-remove a PCIe device from a named port at runtime.
-    RemovePcieDevice(FailableRpc<String, ()>),
-    /// Request orderly ACPI ejection and wait for host cleanup.
-    ///
-    /// The guest eject command is ignored until the host requests eject.
-    EjectPcieDevice(FailableRpc<(String, std::time::Duration), ()>),
+    RemovePcieDevice(FailableRpc<(String, PcieRemovalMode), ()>),
     /// Hot-add a VPCI device to VTL0 at runtime with the supplied instance ID.
     AddVpciDevice(FailableRpc<(Guid, Resource<PciDeviceHandleKind>), ()>),
     /// Hot-remove a dynamically added VPCI device by instance ID.
@@ -61,11 +57,6 @@ pub enum VmRpc {
     /// handle to write to (typically a temporary file that gets renamed
     /// into place on success).
     DumpState(FailableRpc<File, ()>),
-    /// Force removal from an ACPI PCIe port after orderly eject times out.
-    ///
-    /// Only endpoints that opt in can be removed this way. The guest may
-    /// retain stale device state. The slot can be reused after host cleanup.
-    ForceRemovePcieDevice(FailableRpc<String, ()>),
 }
 
 #[derive(Debug, MeshPayload)]
@@ -75,6 +66,16 @@ pub struct NodeMemoryState {
     pub maximum_bytes: u64,
     pub requested_bytes: u64,
     pub plugged_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, MeshPayload)]
+pub enum PcieRemovalMode {
+    /// Preserve the original native-only removal behavior.
+    Legacy,
+    /// Wait for ACPI guest acknowledgment and host cleanup.
+    Orderly,
+    /// Remove without guest acknowledgment and wait for host cleanup.
+    Surprise,
 }
 
 #[derive(Debug, MeshPayload, thiserror::Error)]
