@@ -230,13 +230,15 @@ impl KvmPartitionInner {
             let kvm_page_type = crate::arch::snp::snp_launch_page_type(page.import_type)?;
 
             // Each import may cover a coalesced range, so this lock is taken
-            // once per import rather than once per 4-KiB page. Keep it scoped
-            // around the lookup because shared-range handling also takes it.
-            let private_range = {
-                let memory = self.memory.lock();
-                private_memory_range_from_slots(page.range, &memory.ranges)
-                    .map_err(map_snp_private_range_error)?
-            };
+            // once per import rather than once per 4-KiB page. Hold it through
+            // the copy and launch-update ioctl below so a concurrent
+            // `unmap_range` cannot remove the slot (allowing its caller to free
+            // the backing mapping) while its HVA is in use. Shared-range
+            // handling also takes this lock, so it must stay scoped to this
+            // iteration.
+            let memory = self.memory.lock();
+            let private_range = private_memory_range_from_slots(page.range, &memory.ranges)
+                .map_err(map_snp_private_range_error)?;
             if page.import_type == InitialPageImportType::Cpuid {
                 tracing::debug!(
                     gpa = page.range.start(),
@@ -253,9 +255,10 @@ impl KvmPartitionInner {
                 // SAFETY: `private_range.hva` is the start of `page.range`
                 // within a registered slot's userspace mapping, which the
                 // `map_range` caller keeps allocated while it is mapped, and
-                // the slot contains the whole range. The guest is not running
-                // yet, and as guest memory, it is not covered by Rust
-                // references (`map_range` callers must tolerate writes).
+                // the slot contains the whole range. Holding `memory` keeps
+                // the slot from being unmapped during the copy. The guest is
+                // not running yet, and as guest memory, it is not covered by
+                // Rust references (`map_range` callers must tolerate writes).
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         cpuid_page.as_ptr(),
@@ -277,6 +280,8 @@ impl KvmPartitionInner {
             // slot's userspace mapping, which the `map_range` caller keeps
             // allocated while it is mapped and which may be modified at any
             // time (as guest memory), so KVM may write back a CPUID page.
+            // Holding `memory` keeps the slot from being unmapped until the
+            // ioctl returns.
             unsafe {
                 self.kvm.sev_snp_launch_update(
                     sev.as_fd(),
@@ -837,7 +842,9 @@ mod tests {
     }
 
     fn vmsa_mut(page: &mut virt::SnpVmsaPage) -> &mut x86defs::snp::SevVmsa {
-        x86defs::snp::SevVmsa::mut_from_prefix(&mut page.data).unwrap().0
+        x86defs::snp::SevVmsa::mut_from_prefix(&mut page.data)
+            .unwrap()
+            .0
     }
 
     fn vp_context(vp_index: u32, page: Box<virt::SnpVmsaPage>) -> virt::SnpVpContext {
