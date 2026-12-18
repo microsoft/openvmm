@@ -437,7 +437,12 @@ impl virt::Hypervisor for Kvm {
             }
         };
         vm.enable_split_irqchip(virt::irqcon::IRQ_LINES as u32)?;
-        vm.enable_x2apic_api()?;
+        if vm.enable_x2apic_api()? == kvm::SuppressEoiBroadcast::Advertised {
+            tracing::warn!(
+                "KVM advertises Suppress EOI Broadcast but forwards every EOI; \
+                 level-triggered interrupts may storm in guests that use it"
+            );
+        }
         vm.enable_unknown_msr_exits()?;
 
         if let Some(sev) = &sev {
