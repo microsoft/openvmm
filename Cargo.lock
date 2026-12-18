@@ -8784,7 +8784,9 @@ name = "tdisp_lstoraccel"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "crypto",
  "disklayer_ram",
+ "getrandom 0.4.2",
  "mesh_protobuf",
  "nvme_spec",
  "pal_async",
@@ -8795,6 +8797,7 @@ dependencies = [
  "vmgs",
  "vmgs_broker",
  "zerocopy",
+ "zeroize",
 ]
 
 [[package]]
