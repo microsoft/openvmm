@@ -9,6 +9,8 @@
 //! to convert Linux paths before passing them to a volume. The volume root is a host path.
 
 #![cfg(any(windows, target_os = "linux"))]
+// UNSAFETY: Calling platform filesystem APIs and managing their buffers and handles.
+#![expect(unsafe_code)]
 #![expect(clippy::field_reassign_with_default)] // protocol code benefits from imperative field assignment
 
 mod path;
@@ -1238,8 +1240,6 @@ impl SetTime {
 }
 
 #[cfg(test)]
-// UNSAFETY: Calls to libc to check and manipulate permissions.
-#[cfg_attr(all(test, unix), expect(unsafe_code))]
 mod tests {
     use super::*;
     use std::collections::HashMap;
@@ -2704,7 +2704,7 @@ mod tests {
 
     #[cfg(unix)]
     fn is_lx_root() -> bool {
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: getuid takes no arguments and cannot fail.
         unsafe { libc::getuid() == 0 }
     }
 
@@ -2755,7 +2755,8 @@ mod tests {
 
         #[cfg(unix)]
         fn clear_umask() {
-            // SAFETY: Calling C API as documented, with no special requirements.
+            // SAFETY: umask takes no pointers. It is process-wide, but every
+            // test sets the same value.
             unsafe { libc::umask(0) };
         }
 

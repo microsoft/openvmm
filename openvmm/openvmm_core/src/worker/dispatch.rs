@@ -81,6 +81,7 @@ use openvmm_defs::config::HypervisorConfig;
 use openvmm_defs::config::LoadMode;
 use openvmm_defs::config::NumaTopology;
 use openvmm_defs::config::PcieDeviceConfig;
+use openvmm_defs::config::PcieHotplugMode;
 use openvmm_defs::config::PcieIommuConfig;
 use openvmm_defs::config::PcieRootComplexConfig;
 use openvmm_defs::config::PcieSwitchConfig;
@@ -2435,13 +2436,17 @@ impl InitializedVm {
                         || matches!(&cfg.load_mode, LoadMode::Uefi { .. }),
                 });
 
-                if rc.ports.iter().any(|port| port.acpi_hotplug) {
+                if rc
+                    .ports
+                    .iter()
+                    .any(|port| matches!(port.hotplug, Some(PcieHotplugMode::Acpi)))
+                {
                     anyhow::ensure!(
                         rc.cxl.is_none()
                             && !rc
                                 .ports
                                 .iter()
-                                .any(|port| port.cxl || (port.hotplug && !port.acpi_hotplug)),
+                                .any(|port| matches!(port.hotplug, Some(PcieHotplugMode::Native))),
                         "ACPI PCIe hotplug requires a non-CXL host bridge without native hotplug on other ports"
                     );
                     anyhow::ensure!(
@@ -2451,7 +2456,11 @@ impl InitializedVm {
                         "ACPI PCIe hotplug does not support switches on its host bridge"
                     );
                 }
-                for port in rc.ports.iter().filter(|port| port.acpi_hotplug) {
+                for port in rc
+                    .ports
+                    .iter()
+                    .filter(|port| matches!(port.hotplug, Some(PcieHotplugMode::Acpi)))
+                {
                     let port = &port.name;
                     let (line, gsi) = acpi_pcie_interrupts
                         .next()

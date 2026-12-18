@@ -11,7 +11,6 @@
 #[cfg(not(test))]
 crypto::ensure_single_backend!();
 
-use core::slice;
 use disk_backend::Disk;
 use disk_vhd1::Vhd1Disk;
 use futures::executor::block_on;
@@ -51,9 +50,11 @@ pub enum VmgsError {
 ///
 /// # Safety
 ///
-/// `file_path` must point to a valid null-terminated utf-8 string.
-/// `encryption_key` must be null-terminated and nonnull if using encryption
-/// `in_buf` must be the size of `in_len` bytes and match the value returned from query_size_vmgs
+/// `file_path` must be null or point to a null-terminated string.
+/// If `use_encryption` is true, `encryption_key` must be null or point to a
+/// null-terminated string.
+/// `in_buf` must be null or valid for writes of `in_len` bytes.
+/// None of these may be modified by another thread during the call.
 // SAFETY: In this library this function name is unique.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read_vmgs(
@@ -64,7 +65,8 @@ pub unsafe extern "C" fn read_vmgs(
     in_buf: *mut u8,
     in_len: u64,
 ) -> VmgsError {
-    // SAFETY: all passed pointers are checked to be null-terminated and nonnull before access
+    // SAFETY: `file_path` is checked to be non-null, and the caller guarantees
+    // it points to a null-terminated string that is not modified during the call.
     let file_path = unsafe {
         if file_path.is_null() {
             return VmgsError::NullParam;
@@ -75,16 +77,13 @@ pub unsafe extern "C" fn read_vmgs(
         }
     };
 
-    // SAFETY: `in_buf` is a pointer to a u8 array of size `in_len`
-    let buf = unsafe {
-        if in_buf.is_null() {
-            return VmgsError::NullParam;
-        }
-        slice::from_raw_parts_mut(in_buf, in_len as usize)
-    };
+    if in_buf.is_null() {
+        return VmgsError::NullParam;
+    }
 
     let key = match use_encryption {
-        // SAFETY: `encryption_key` must be null-terminated and nonnull if using encryption
+        // SAFETY: `encryption_key` is checked to be non-null, and the caller
+        // guarantees it is null-terminated if using encryption.
         true => unsafe {
             if encryption_key.is_null() {
                 return VmgsError::NullParam;
@@ -106,11 +105,15 @@ pub unsafe extern "C" fn read_vmgs(
         Err(value) => return value,
     };
 
-    if data.len() != in_len as usize {
+    if data.len() as u64 != in_len {
         return VmgsError::InvalidBufSize;
     }
 
-    buf.copy_from_slice(&data);
+    // SAFETY: `in_buf` is non-null and the caller guarantees it is valid for
+    // writes of `in_len` bytes, which equals `data.len()`; it cannot overlap
+    // the newly allocated `data`. Copying through the raw pointer avoids
+    // creating a reference to possibly uninitialized caller memory.
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), in_buf, data.len()) };
 
     VmgsError::Ok
 }
@@ -160,8 +163,11 @@ async fn do_read(
 ///
 /// # Safety
 ///
-/// `file_path` and `data_path` must point to valid null-terminated utf-8 strings.
-/// `encryption_key` must be null-terminated and nonnull if using encryption
+/// `file_path` and `data_path` must each be null or point to a
+/// null-terminated string.
+/// If `use_encryption` is true, `encryption_key` must be null or point to a
+/// null-terminated string.
+/// None of these may be modified by another thread during the call.
 // SAFETY: In this library this function name is unique.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn write_vmgs(
@@ -171,7 +177,9 @@ pub unsafe extern "C" fn write_vmgs(
     encryption_key: *const c_char,
     use_encryption: bool,
 ) -> VmgsError {
-    // SAFETY: all passed pointers are checked to be null-terminated and nonnull before access
+    // SAFETY: Both pointers are checked to be non-null, and the caller
+    // guarantees they point to null-terminated strings that are not modified
+    // during the call.
     let (file_path, data_path) = unsafe {
         if file_path.is_null() || data_path.is_null() {
             return VmgsError::NullParam;
@@ -253,7 +261,10 @@ async fn do_write(
 ///
 /// # Safety
 ///
-/// `path` must point to a valid null-terminated utf-8 string.
+/// `path` must be null or point to a null-terminated string.
+/// If `use_encryption` is true, `encryption_key` must be null or point to a
+/// null-terminated string.
+/// None of these may be modified by another thread during the call.
 // SAFETY: In this library this function name is unique.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn create_vmgs(
@@ -263,7 +274,8 @@ pub unsafe extern "C" fn create_vmgs(
     encryption_key: *const c_char,
     use_encryption: bool,
 ) -> VmgsError {
-    // SAFETY: all passed pointers are checked to be null-terminated and nonnull before access
+    // SAFETY: `path` is checked to be non-null, and the caller guarantees it
+    // points to a null-terminated string that is not modified during the call.
     let path = unsafe {
         if path.is_null() {
             return VmgsError::NullParam;
@@ -274,7 +286,8 @@ pub unsafe extern "C" fn create_vmgs(
         }
     };
     let key = match use_encryption {
-        // SAFETY: `encryption_key` must be null-terminated and nonnull if using encryption
+        // SAFETY: `encryption_key` is checked to be non-null, and the caller
+        // guarantees it is null-terminated if using encryption.
         true => unsafe {
             if encryption_key.is_null() {
                 return VmgsError::NullParam;
@@ -351,8 +364,9 @@ async fn do_create(
 ///
 /// # Safety
 ///
-/// `path` pointer must point to a valid, null-terminated utf-8 string.
-/// `out_size` pointer must be nonnull
+/// `path` must be null or point to a null-terminated string that is not
+/// modified by another thread during the call.
+/// `out_size` must be null or valid and aligned for a `u64` write.
 // SAFETY: In this library this function name is unique.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn query_size_vmgs(
@@ -360,7 +374,8 @@ pub unsafe extern "C" fn query_size_vmgs(
     file_id: FileId,
     out_size: *mut u64,
 ) -> VmgsError {
-    // SAFETY: all passed pointers are checked to be null-terminated and nonnull before access
+    // SAFETY: `path` is checked to be non-null, and the caller guarantees it
+    // points to a null-terminated string that is not modified during the call.
     let path = unsafe {
         if path.is_null() || out_size.is_null() {
             return VmgsError::NullParam;
@@ -376,7 +391,8 @@ pub unsafe extern "C" fn query_size_vmgs(
         Err(value) => return value,
     };
 
-    // SAFETY: `out_size` is not null
+    // SAFETY: `out_size` is non-null, and the caller guarantees it is valid and
+    // aligned for a `u64` write.
     unsafe { *out_size = size }
     VmgsError::Ok
 }
@@ -391,4 +407,168 @@ async fn do_query_size(file_path: &str, file_id: FileId) -> Result<u64, VmgsErro
         .map_err(|_| VmgsError::FileInfoNotAllocated)?;
 
     Ok(info.valid_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::ptr::null;
+    use std::ptr::null_mut;
+
+    fn c_path(path: &Path) -> CString {
+        CString::new(path.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn ffi_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let vmgs_path = c_path(&dir.path().join("test.vmgs"));
+        let data_path = dir.path().join("data");
+        let data = b"abcdefghijk";
+        std::fs::write(&data_path, data).unwrap();
+        let data_path = c_path(&data_path);
+        let file_id = FileId::TPM_NVRAM;
+        let mut size = 0;
+
+        // SAFETY: All pointers are null or valid NUL-terminated strings and
+        // correctly sized buffers that outlive the calls.
+        unsafe {
+            assert!(matches!(
+                create_vmgs(vmgs_path.as_ptr(), 0, false, null(), false),
+                VmgsError::Ok
+            ));
+            // Creating again without `force_create` fails.
+            assert!(matches!(
+                create_vmgs(vmgs_path.as_ptr(), 0, false, null(), false),
+                VmgsError::FileExists
+            ));
+            assert!(matches!(
+                write_vmgs(
+                    vmgs_path.as_ptr(),
+                    data_path.as_ptr(),
+                    file_id,
+                    null(),
+                    false
+                ),
+                VmgsError::Ok
+            ));
+
+            assert!(matches!(
+                query_size_vmgs(vmgs_path.as_ptr(), file_id, &mut size),
+                VmgsError::Ok
+            ));
+            assert_eq!(size, data.len() as u64);
+
+            // A buffer that is one byte too large is rejected and untouched.
+            let mut buf = vec![0xffu8; data.len() + 1];
+            assert!(matches!(
+                read_vmgs(
+                    vmgs_path.as_ptr(),
+                    file_id,
+                    null(),
+                    false,
+                    buf.as_mut_ptr(),
+                    buf.len() as u64
+                ),
+                VmgsError::InvalidBufSize
+            ));
+            assert!(buf.iter().all(|&b| b == 0xff));
+        }
+
+        // Reading into uninitialized memory of the exact size succeeds.
+        let mut buf = Vec::<u8>::with_capacity(size as usize);
+        // SAFETY: The path is a valid NUL-terminated string, and `buf` has
+        // capacity for `size` bytes.
+        let r = unsafe {
+            read_vmgs(
+                vmgs_path.as_ptr(),
+                file_id,
+                null(),
+                false,
+                buf.as_mut_ptr(),
+                size,
+            )
+        };
+        assert!(matches!(r, VmgsError::Ok));
+        // SAFETY: `read_vmgs` initialized exactly `size` bytes on success.
+        unsafe { buf.set_len(size as usize) };
+        assert_eq!(buf, data);
+    }
+
+    #[test]
+    fn ffi_rejects_bad_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let vmgs_path = c_path(&dir.path().join("test.vmgs"));
+        let invalid_utf8 = CString::new(vec![0xff, 0xfe]).unwrap();
+        let short_key = CString::new("too short").unwrap();
+        let mut buf = [0u8; 4];
+        let mut size = 0;
+
+        // SAFETY: All pointers are null or valid NUL-terminated strings and
+        // correctly sized buffers that outlive the calls.
+        unsafe {
+            assert!(matches!(
+                create_vmgs(null(), 0, false, null(), false),
+                VmgsError::NullParam
+            ));
+            assert!(matches!(
+                create_vmgs(invalid_utf8.as_ptr(), 0, false, null(), false),
+                VmgsError::InvalidString
+            ));
+            assert!(matches!(
+                create_vmgs(vmgs_path.as_ptr(), 0, false, null(), true),
+                VmgsError::NullParam
+            ));
+            assert!(matches!(
+                create_vmgs(vmgs_path.as_ptr(), 0, false, null(), false),
+                VmgsError::Ok
+            ));
+
+            assert!(matches!(
+                read_vmgs(
+                    vmgs_path.as_ptr(),
+                    FileId::TPM_NVRAM,
+                    null(),
+                    false,
+                    null_mut(),
+                    0
+                ),
+                VmgsError::NullParam
+            ));
+            assert!(matches!(
+                read_vmgs(
+                    vmgs_path.as_ptr(),
+                    FileId::TPM_NVRAM,
+                    short_key.as_ptr(),
+                    true,
+                    buf.as_mut_ptr(),
+                    buf.len() as u64
+                ),
+                VmgsError::InvalidString
+            ));
+            assert!(matches!(
+                write_vmgs(
+                    vmgs_path.as_ptr(),
+                    invalid_utf8.as_ptr(),
+                    FileId::TPM_NVRAM,
+                    null(),
+                    false
+                ),
+                VmgsError::InvalidString
+            ));
+            assert!(matches!(
+                write_vmgs(vmgs_path.as_ptr(), null(), FileId::TPM_NVRAM, null(), false),
+                VmgsError::NullParam
+            ));
+            assert!(matches!(
+                query_size_vmgs(vmgs_path.as_ptr(), FileId::TPM_NVRAM, null_mut()),
+                VmgsError::NullParam
+            ));
+            assert!(matches!(
+                query_size_vmgs(vmgs_path.as_ptr(), FileId::TPM_NVRAM, &mut size),
+                VmgsError::FileInfoNotAllocated
+            ));
+        }
+    }
 }
