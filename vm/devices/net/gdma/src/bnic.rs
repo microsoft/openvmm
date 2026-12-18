@@ -542,7 +542,9 @@ impl TxRxTask {
                         return Poll::Ready(Event::Rqe(wqe_offset, wqe));
                     }
                 }
-                if let Poll::Ready(wqe) = self.queues.poll_sq(self.sq_id, cx) {
+                if self.tx_segment_buffer.is_empty()
+                    && let Poll::Ready(wqe) = self.queues.poll_sq(self.sq_id, cx)
+                {
                     return Poll::Ready(Event::Sqe(wqe));
                 }
                 if self.epqueue.poll_ready(cx, &mut self.pool).is_ready() {
@@ -641,7 +643,7 @@ impl TxRxTask {
         }
 
         let tx_segments = &mut self.tx_segment_buffer;
-        tx_segments.clear();
+        assert!(tx_segments.is_empty());
         tx_segments.push(TxSegment {
             ty: TxSegmentType::Head(meta),
             gpa: sge0.address,
@@ -654,8 +656,20 @@ impl TxRxTask {
                 len: sge.size,
             });
         }
-        let (sync, count) = self.epqueue.tx_avail(&mut self.pool, tx_segments)?;
-        if sync || count == 0 {
+        self.submit_pending_send()
+    }
+
+    fn submit_pending_send(&mut self) -> anyhow::Result<()> {
+        let segments = &mut self.tx_segment_buffer;
+        let (sync, count) = self.epqueue.tx_avail(&mut self.pool, segments)?;
+        if count == 0 {
+            // The backend owns none of this WQE. Keep it ahead of later SQEs
+            // and retry it when the backend reports readiness.
+            return Ok(());
+        }
+        anyhow::ensure!(count == segments.len(), "backend split a single TX packet");
+        segments.clear();
+        if sync {
             tracing::trace!("tx sync complete");
             self.post_tx_completion();
         }
@@ -733,7 +747,9 @@ impl TxRxTask {
             tracing::trace!("tx async complete");
             self.post_tx_completion();
         }
-
+        if !self.tx_segment_buffer.is_empty() {
+            self.submit_pending_send()?;
+        }
         Ok(())
     }
 }
@@ -769,6 +785,8 @@ impl AsyncRun<TxRxTask> for TxRxState {
 
 #[cfg(test)]
 mod tests {
+    mod backpressure;
+
     use super::*;
     use crate::test_helpers as helper;
     use async_trait::async_trait;
@@ -793,7 +811,7 @@ mod tests {
     struct BackendState {
         ready_budget: usize,
         ready_processed: usize,
-        tx_accepted: usize,
+        tx_accepted: Vec<u64>,
         tx_done: bool,
         rx: Option<RxId>,
     }
@@ -857,9 +875,12 @@ mod tests {
             segments: &[TxSegment],
         ) -> anyhow::Result<(bool, usize)> {
             let mut state = self.state.lock();
-            state.tx_accepted += 1;
+            if state.tx_done {
+                return Ok((false, 0));
+            }
+            state.tx_accepted.push(segments[0].gpa);
             if !self.synchronous_tx {
-                assert!(!std::mem::replace(&mut state.tx_done, true));
+                state.tx_done = true;
             }
             drop(state);
             self.tx_hook.fire();
@@ -1027,7 +1048,7 @@ mod tests {
             let signal = tx_hook.arm(&control);
             assert!(control.lock().start());
             helper::stopped(&mut pool, &control, signal);
-            assert_eq!(state.lock().tx_accepted, 1);
+            assert_eq!(state.lock().tx_accepted, [0x5000]);
             assert_eq!(state.lock().ready_processed, 0);
             assert_eq!(
                 completion(&queues, 0).params.owner_count(),
@@ -1037,7 +1058,7 @@ mod tests {
             let signal = ready_hook.arm(&control);
             assert!(control.lock().start());
             helper::stopped(&mut pool, &control, signal);
-            assert_eq!(state.lock().tx_accepted, 1);
+            assert_eq!(state.lock().tx_accepted, [0x5000]);
             let cqe = completion(&queues, 0);
             assert_eq!(cqe.params.owner_count(), 1);
             assert!(cqe.params.is_send_wq());
