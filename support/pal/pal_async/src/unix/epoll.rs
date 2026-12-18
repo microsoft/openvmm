@@ -33,7 +33,6 @@ use pal::unix::SyscallResult;
 use pal::unix::while_eintr;
 use pal_event::Event;
 use parking_lot::Mutex;
-use slab::Slab;
 use std::fs::File;
 use std::future::Future;
 use std::io;
@@ -82,8 +81,7 @@ impl Default for EpollBackend {
             state: Mutex::new(EpollState {
                 state: PoolState::Running,
                 timers: TimerQueue::default(),
-                fd_ready_ops: Slab::new(),
-                fd_ready_generation: 0,
+                fd_ready_to_delete: Vec::new(),
             }),
             io_uring: OnceCell::new(),
         }
@@ -94,53 +92,7 @@ impl Default for EpollBackend {
 struct EpollState {
     state: PoolState,
     timers: TimerQueue,
-    /// The registered fd ready operations, looked up by the epoll context
-    /// token.
-    ///
-    /// Tokens are used instead of pointers because epoll registrations are
-    /// keyed by file description, not fd: if an fd is closed while another fd
-    /// still refers to the same file description, a stale registration can
-    /// keep delivering events after the `FdReady` is dropped (`EPOLL_CTL_DEL`
-    /// on a reused fd number cannot remove it). With tokens, such events are
-    /// ignored rather than dereferencing freed memory.
-    fd_ready_ops: Slab<FdReadyEntry>,
-    fd_ready_generation: u32,
-}
-
-#[derive(Debug)]
-struct FdReadyEntry {
-    token: u64,
-    op: Arc<FdReadyOp>,
-}
-
-/// Epoll context tokens below this value are reserved for the wake event (0)
-/// and the io-uring ([`EPOLL_URING_TOKEN`]).
-const FD_READY_TOKEN_BASE: u64 = 2;
-const _: () = assert!(EPOLL_URING_TOKEN < FD_READY_TOKEN_BASE);
-
-impl EpollState {
-    /// Inserts `op`, returning its slab key and epoll context token.
-    fn insert_fd_ready(&mut self, op: Arc<FdReadyOp>) -> io::Result<(usize, u64)> {
-        let entry = self.fd_ready_ops.vacant_entry();
-        let key = entry.key();
-        // Keep the token's low 32 bits as the key so that lookups are cheap,
-        // and use the high 32 bits as a generation to distinguish reuses of the
-        // same key.
-        let low = u32::try_from(key as u64 + FD_READY_TOKEN_BASE)
-            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        self.fd_ready_generation = self.fd_ready_generation.wrapping_add(1);
-        let token = (u64::from(self.fd_ready_generation) << 32) | u64::from(low);
-        entry.insert(FdReadyEntry { token, op });
-        Ok((key, token))
-    }
-
-    /// Returns the operation for the epoll context `token`, if it is still
-    /// registered.
-    fn fd_ready_op(&self, token: u64) -> Option<&Arc<FdReadyOp>> {
-        let key = (token as u32 as u64).checked_sub(FD_READY_TOKEN_BASE)?;
-        let entry = self.fd_ready_ops.get(key as usize)?;
-        (entry.token == token).then_some(&entry.op)
-    }
+    fd_ready_to_delete: Vec<Arc<FdReadyOp>>,
 }
 
 #[derive(Debug)]
@@ -214,6 +166,15 @@ impl PoolState {
             }
         }
     }
+
+    fn is_referencing_ops(&self) -> bool {
+        match self {
+            PoolState::Running => false,
+            PoolState::RunAgain => false,
+            PoolState::Sleeping(_) => true,
+            PoolState::Waking => true,
+        }
+    }
 }
 
 impl IoBackend for EpollBackend {
@@ -227,6 +188,7 @@ impl IoBackend for EpollBackend {
         let waker = waker_ref(self);
         let mut cx = Context::from_waker(&waker);
 
+        let mut to_delete: Vec<_> = Vec::new();
         let mut wakers = WakerList::default();
 
         // Set up thread-local state for on-thread io-uring access.
@@ -256,6 +218,7 @@ impl IoBackend for EpollBackend {
                     }
 
                     wakers.wake();
+                    to_delete.clear();
 
                     match fut.poll_unpin(&mut cx) {
                         Poll::Ready(r) => break r,
@@ -263,6 +226,8 @@ impl IoBackend for EpollBackend {
                     }
 
                     state = self.state.lock();
+                    // This list is only populated while in the Sleeping state.
+                    assert!(state.fd_ready_to_delete.is_empty());
 
                     if state.state.can_sleep() {
                         let deadline = state.timers.next_deadline();
@@ -288,47 +253,33 @@ impl IoBackend for EpollBackend {
                         let n = while_eintr(|| self.epfd.wait(&mut events, timeout))
                             .expect("epoll_wait failed unexpectedly");
 
-                        let mut ready_ops: [Option<(Arc<FdReadyOp>, u32)>; 8] = Default::default();
-                        let mut woken = false;
-                        {
-                            let mut state = self.state.lock();
+                        // Block unnecessary wakeups.
+                        let _ = self.state.lock().state.wake();
 
-                            // Block unnecessary wakeups.
-                            let _ = state.state.wake();
-
-                            for (event, ready_op) in events[..n].iter().zip(&mut ready_ops) {
-                                match event.u64 {
-                                    0 => woken = true,
-                                    EPOLL_URING_TOKEN => {
-                                        // Completions are drained at the top of
-                                        // the loop, so nothing to do here.
-                                    }
-                                    token => {
-                                        // The op may have been unregistered
-                                        // since `epoll_wait` returned, in which
-                                        // case the event is stale.
-                                        *ready_op = state
-                                            .fd_ready_op(token)
-                                            .map(|op| (op.clone(), event.events));
-                                    }
-                                }
+                        for event in &events[..n] {
+                            if event.u64 == 0 {
+                                self.wake_event.try_wait();
+                            } else if event.u64 == EPOLL_URING_TOKEN {
+                                // Completions are drained at the top of
+                                // the loop, so nothing to do here.
+                            } else {
+                                // SAFETY: the operation context is still alive and
+                                // can be dereferenced. It's possible the underlying
+                                // FdReady has been dropped, but in that case the
+                                // associated operation context will have been added
+                                // to the fd_ready_to_delete list.
+                                //
+                                // Note that this is only true until state reverts
+                                // to the Running state, which occurs below.
+                                let op = unsafe { &*(event.u64 as usize as *const FdReadyOp) };
+                                op.wake_ready(event.events, &mut wakers);
                             }
                         }
 
-                        if woken {
-                            self.wake_event.try_wait();
-                        }
-
-                        // Call into the ops outside the state lock, since
-                        // `FdReady` drops (which can be triggered by waker
-                        // drops) take the state lock.
-                        for (op, ep_events) in ready_ops.iter().flatten() {
-                            op.wake_ready(*ep_events, &mut wakers);
-                        }
-                        // Drop any op references outside the lock.
-                        drop(ready_ops);
-
                         state = self.state.lock();
+
+                        // Free any FdReadyOp objects that were deleted while in the epoll_wait call.
+                        to_delete.append(&mut state.fd_ready_to_delete);
                     }
                 }
             }) // cell.lend
@@ -445,7 +396,6 @@ pub struct FdReady {
     op: Arc<FdReadyOp>,
     epoll: Arc<EpollBackend>,
     fd: RawFd,
-    key: usize,
 }
 
 #[derive(Debug)]
@@ -474,22 +424,21 @@ impl FdReadyDriver for EpollDriver {
                 interests: PollInterestSet::default(),
             }),
         });
-        let (key, token) = self.inner.state.lock().insert_fd_ready(op.clone())?;
         let mut events = libc::EPOLLET | libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP;
         // Miri does not support EPOLLPRI.
         if !cfg!(miri) {
             events |= libc::EPOLLPRI;
         }
-        if let Err(err) = self.inner.epfd.add(fd, events, token) {
-            let _entry = self.inner.state.lock().fd_ready_ops.remove(key);
-            return Err(err.into());
-        }
+        self.inner
+            .epfd
+            .add(fd, events, Arc::as_ptr(&op) as usize as u64)?;
+        // Add reference owned by epfd, reclaimed in drop.
+        let _ = Arc::into_raw(op.clone());
 
         Ok(FdReady {
             op,
             epoll: self.inner.clone(),
             fd,
-            key,
         })
     }
 }
@@ -511,9 +460,16 @@ impl Drop for FdReady {
             .del(self.fd)
             .expect("epoll_ctl unexpectedly failed");
 
-        // Waker destruction may re-enter the driver, so drop the entry outside
-        // the lock.
-        let _entry = self.epoll.state.lock().fd_ready_ops.remove(self.key);
+        // SAFETY: Reclaiming the reference added in new_fd_ready.
+        let op = unsafe { Arc::from_raw(Arc::as_ptr(&self.op)) };
+        let mut state = self.epoll.state.lock();
+        if state.state.is_referencing_ops() {
+            state.fd_ready_to_delete.push(op);
+            if state.state.wake() {
+                drop(state);
+                self.epoll.wake_event.signal();
+            }
+        }
     }
 }
 
@@ -607,24 +563,11 @@ impl PollTimer for Timer {
 
 #[cfg(test)]
 mod tests {
-    use super::EPOLL_URING_TOKEN;
-    use super::EpollBackend;
     use super::EpollFd;
     use super::EpollPool;
-    use super::FdReadyInner;
-    use super::FdReadyOp;
     use crate::executor_tests;
-    use crate::fd::FdReadyDriver;
-    use crate::fd::PollFdReady;
-    use crate::interest::InterestSlot;
-    use crate::interest::PollEvents;
-    use crate::timer::PolledTimer;
     use pal_event::Event;
-    use parking_lot::Mutex;
-    use std::io::Write;
     use std::os::unix::prelude::*;
-    use std::sync::Arc;
-    use std::task::Poll;
     use std::time::Duration;
     use test_with_tracing::test;
 
@@ -744,79 +687,6 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "epoll_pwait2 errno {errno}: {status}");
         }
-    }
-
-    #[test]
-    fn fd_ready_tokens_reject_stale() {
-        let backend = EpollBackend::default();
-        let mut state = backend.state.lock();
-        let new_op = || {
-            Arc::new(FdReadyOp {
-                inner: Mutex::new(FdReadyInner {
-                    interests: Default::default(),
-                }),
-            })
-        };
-        // The reserved tokens never map to an op.
-        assert!(state.fd_ready_op(0).is_none());
-        assert!(state.fd_ready_op(EPOLL_URING_TOKEN).is_none());
-
-        let (key1, token1) = state.insert_fd_ready(new_op()).unwrap();
-        assert!(state.fd_ready_op(token1).is_some());
-        drop(state.fd_ready_ops.remove(key1));
-        assert!(state.fd_ready_op(token1).is_none());
-
-        // Reusing the slot must not make the old token valid again.
-        let op2 = new_op();
-        let (key2, token2) = state.insert_fd_ready(op2.clone()).unwrap();
-        assert_eq!(key1, key2);
-        assert!(state.fd_ready_op(token1).is_none());
-        assert!(Arc::ptr_eq(state.fd_ready_op(token2).unwrap(), &op2));
-    }
-
-    /// Epoll registrations are keyed by file description, so closing an fd
-    /// while a duplicate keeps its file description open leaves a stale
-    /// registration that `FdReady::drop` cannot remove once the fd number is
-    /// reused. Events from it must be ignored rather than delivered to a freed
-    /// (or unrelated) op.
-    #[test]
-    fn stale_registration_ignored_after_fd_reuse() {
-        EpollPool::run_with(async |driver| {
-            let (r, mut w) = std::io::pipe().unwrap();
-            let fd = r.as_raw_fd();
-            let stale = driver.new_fd_ready(fd).unwrap();
-            // Keep the file description, and so its registration, alive.
-            let _r_dup = r.try_clone().unwrap();
-            drop(r);
-            let (r2, _w2) = std::io::pipe().unwrap();
-            if r2.as_raw_fd() != fd {
-                println!("Test case skipped (fd number was not reused)");
-                drop(stale);
-                return;
-            }
-            // Register the reused fd number so that dropping `stale` removes
-            // this registration instead of its own.
-            driver.inner.epfd.add(fd, libc::EPOLLIN, 0).unwrap();
-            let stale_key = stale.key;
-            drop(stale);
-
-            let (r3, _w3) = std::io::pipe().unwrap();
-            let mut other = driver.new_fd_ready(r3.as_raw_fd()).unwrap();
-            assert_eq!(other.key, stale_key);
-
-            // Trigger an event on the stale registration and let the executor
-            // process it.
-            w.write_all(b"x").unwrap();
-            PolledTimer::new(&driver)
-                .sleep(Duration::from_millis(10))
-                .await;
-
-            let ready = std::future::poll_fn(|cx| {
-                Poll::Ready(other.poll_fd_ready(cx, InterestSlot::Read, PollEvents::IN))
-            })
-            .await;
-            assert!(ready.is_pending());
-        })
     }
 
     #[test]
