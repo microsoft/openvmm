@@ -248,13 +248,21 @@ impl KvmPartitionInner {
                     .snp_config
                     .as_ref()
                     .map_or((1, 0), |config| (config.bsp.vmsa.xcr0, config.bsp.vmsa.xss));
-                write_snp_cpuid_page(
-                    private_range.hva,
-                    page.range.len(),
-                    &self.bsp_cpuid,
-                    xcr0,
-                    xss,
-                )?;
+                let mut cpuid_page = vec![0; page.range.len() as usize];
+                write_snp_cpuid_page(&mut cpuid_page, &self.bsp_cpuid, xcr0, xss)?;
+                // SAFETY: `private_range.hva` is the start of `page.range`
+                // within a registered slot's userspace mapping, which the
+                // `map_range` caller keeps allocated while it is mapped, and
+                // the slot contains the whole range. The guest is not running
+                // yet, and as guest memory, it is not covered by Rust
+                // references (`map_range` callers must tolerate writes).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cpuid_page.as_ptr(),
+                        private_range.hva,
+                        cpuid_page.len(),
+                    )
+                };
             }
             let gpa = page.range.start();
             tracing::trace!(
@@ -265,13 +273,19 @@ impl KvmPartitionInner {
                 tag = page.tag,
                 "KVM_SEV_SNP_LAUNCH_UPDATE"
             );
-            self.kvm.sev_snp_launch_update(
-                sev.as_fd(),
-                gpa / hvdef::HV_PAGE_SIZE,
-                private_range.hva as u64,
-                page.range.len(),
-                kvm_page_type,
-            )?;
+            // SAFETY: the source range is `page.range` within a registered
+            // slot's userspace mapping, which the `map_range` caller keeps
+            // allocated while it is mapped and which may be modified at any
+            // time (as guest memory), so KVM may write back a CPUID page.
+            unsafe {
+                self.kvm.sev_snp_launch_update(
+                    sev.as_fd(),
+                    gpa / hvdef::HV_PAGE_SIZE,
+                    private_range.hva as u64,
+                    page.range.len(),
+                    kvm_page_type,
+                )
+            }?;
         }
         self.prepare_snp_vmsa_register_state()?;
         tracing::debug!("KVM_SEV_SNP_LAUNCH_FINISH");
@@ -700,13 +714,12 @@ const SNP_CPUID_FN_SIZE: usize = 48;
 /// omitted so the fixed 64-entry firmware limit is applied to the serialized
 /// table rather than the unsanitized KVM table.
 fn write_snp_cpuid_page(
-    page: *mut u8,
-    page_len: u64,
+    page: &mut [u8],
     cpuid: &[kvm::kvm_cpuid_entry2],
     initial_xcr0: u64,
     initial_xss: u64,
 ) -> Result<(), SnpError> {
-    if page_len < (SNP_CPUID_TABLE_HEADER_SIZE + SNP_CPUID_COUNT_MAX * SNP_CPUID_FN_SIZE) as u64 {
+    if page.len() < SNP_CPUID_TABLE_HEADER_SIZE + SNP_CPUID_COUNT_MAX * SNP_CPUID_FN_SIZE {
         return Err(SnpError::InvalidLaunchRange);
     }
 
@@ -722,7 +735,6 @@ fn write_snp_cpuid_page(
         return Err(SnpError::TooManyCpuidEntries(cpuid.len()));
     }
 
-    let page = unsafe { std::slice::from_raw_parts_mut(page, page_len as usize) };
     page.fill(0);
     page[..4].copy_from_slice(&(cpuid.len() as u32).to_le_bytes());
 
@@ -1061,7 +1073,7 @@ mod tests {
             },
         ];
 
-        write_snp_cpuid_page(page.as_mut_ptr(), page.len() as u64, &cpuid, 1, 0).unwrap();
+        write_snp_cpuid_page(&mut page, &cpuid, 1, 0).unwrap();
 
         assert_eq!(u32::from_le_bytes(page[0..4].try_into().unwrap()), 2);
         assert_eq!(u32::from_le_bytes(page[16..20].try_into().unwrap()), 1);
@@ -1102,7 +1114,7 @@ mod tests {
             },
         ];
 
-        write_snp_cpuid_page(page.as_mut_ptr(), page.len() as u64, &cpuid, 1, 0).unwrap();
+        write_snp_cpuid_page(&mut page, &cpuid, 1, 0).unwrap();
 
         assert_eq!(u32::from_le_bytes(page[0..4].try_into().unwrap()), 1);
         assert_eq!(
@@ -1126,7 +1138,7 @@ mod tests {
             ..Default::default()
         });
 
-        write_snp_cpuid_page(page.as_mut_ptr(), page.len() as u64, &cpuid, 1, 0).unwrap();
+        write_snp_cpuid_page(&mut page, &cpuid, 1, 0).unwrap();
         assert_eq!(
             u32::from_le_bytes(page[0..4].try_into().unwrap()),
             SNP_CPUID_COUNT_MAX as u32
@@ -1134,7 +1146,7 @@ mod tests {
 
         cpuid.last_mut().unwrap().eax = 1;
         assert!(matches!(
-            write_snp_cpuid_page(page.as_mut_ptr(), page.len() as u64, &cpuid, 1, 0),
+            write_snp_cpuid_page(&mut page, &cpuid, 1, 0),
             Err(SnpError::TooManyCpuidEntries(count)) if count == SNP_CPUID_COUNT_MAX + 1
         ));
     }

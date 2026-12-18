@@ -7,7 +7,6 @@
 #![expect(missing_docs)]
 // UNSAFETY: Calling KVM APIs and manually managing memory.
 #![expect(unsafe_code)]
-#![expect(clippy::undocumented_unsafe_blocks)]
 
 mod arch;
 mod gsi;
