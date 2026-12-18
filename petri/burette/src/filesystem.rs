@@ -4,11 +4,11 @@
 //! Filesystem workloads shared by the standalone Linux payload and Burette.
 //! Preparation, validation and scratch I/O are outside measured intervals.
 
+use crate::process_tree::ProcessTree;
+use crate::process_tree::with_timeout;
 use anyhow::Context as _;
 use pal_async::DefaultDriver;
 use pal_async::timer::PolledTimer;
-#[cfg(windows)]
-use pal_async::wait::PolledWait;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -213,201 +213,6 @@ pub fn hash_file(path: &Path) -> anyhow::Result<String> {
     Ok(hex)
 }
 
-#[cfg(unix)]
-type OutputHandle = std::os::fd::OwnedFd;
-#[cfg(windows)]
-type OutputHandle = std::os::windows::io::OwnedHandle;
-
-/// Runs `future`, giving up after `timeout`.
-async fn with_timeout<F: Future>(
-    timer: &mut PolledTimer,
-    timeout: Duration,
-    future: F,
-) -> Option<F::Output> {
-    match futures::future::select(std::pin::pin!(future), std::pin::pin!(timer.sleep(timeout)))
-        .await
-    {
-        futures::future::Either::Left((output, _)) => Some(output),
-        futures::future::Either::Right(_) => None,
-    }
-}
-
-/// A command and every process it starts: a process group on Linux, or a job
-/// on Windows.
-///
-/// Call [`ProcessTree::stop`] before using files the command may have open.
-/// Dropping the tree kills it without waiting.
-struct ProcessTree {
-    #[cfg(target_os = "linux")]
-    leader: pal_async::process::PolledChild<std::process::Child>,
-    #[cfg(target_os = "linux")]
-    stopped: bool,
-    #[cfg(windows)]
-    leader: pal_async::windows::PolledProcess,
-    #[cfg(windows)]
-    job: pal::windows::job::Job,
-    #[cfg(not(any(target_os = "linux", windows)))]
-    never: std::convert::Infallible,
-}
-
-impl ProcessTree {
-    #[cfg(target_os = "linux")]
-    fn spawn(
-        driver: &DefaultDriver,
-        command: &mut Command,
-        stdout: OutputHandle,
-        stderr: OutputHandle,
-    ) -> anyhow::Result<Self> {
-        use std::os::unix::process::CommandExt;
-        let child = command
-            .stdin(std::process::Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr)
-            .process_group(0)
-            .spawn()?;
-        let pid = child.id();
-        match pal_async::process::PolledChild::<std::process::Child>::new(driver, child) {
-            Ok(leader) => Ok(Self {
-                leader,
-                stopped: false,
-            }),
-            Err(error) => {
-                kill_group(pid)?;
-                Err(error.into())
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    fn spawn(
-        driver: &DefaultDriver,
-        command: &mut Command,
-        stdout: OutputHandle,
-        stderr: OutputHandle,
-    ) -> anyhow::Result<Self> {
-        use pal::windows::process::Builder;
-        use pal::windows::process::Stdio;
-        use std::os::windows::io::AsHandle;
-
-        let job = pal::windows::job::Job::new()?;
-        job.set_terminate_on_close()?;
-        let program = which::which(command.get_program())
-            .with_context(|| format!("failed to find {}", command.get_program().display()))?;
-        let mut builder = Builder::from_args(&program, command.get_args());
-        // Create the process in the job so that its descendants are too.
-        builder
-            .stdin(Stdio::Null)
-            .stdout(Stdio::Handle(stdout.as_handle()))
-            .stderr(Stdio::Handle(stderr.as_handle()))
-            .job(job.as_handle());
-        if let Some(directory) = command.get_current_dir() {
-            builder.current_directory(directory);
-        }
-        for (key, value) in command.get_envs() {
-            match value {
-                Some(value) => builder.env(key, value),
-                None => builder.env_remove(key),
-            };
-        }
-        let process = builder.spawn()?;
-        Ok(Self {
-            leader: pal_async::windows::PolledProcess::new(driver, process)?,
-            job,
-        })
-    }
-
-    #[cfg(not(any(target_os = "linux", windows)))]
-    fn spawn(
-        _driver: &DefaultDriver,
-        _command: &mut Command,
-        _stdout: OutputHandle,
-        _stderr: OutputHandle,
-    ) -> anyhow::Result<Self> {
-        anyhow::bail!("filesystem workloads support Linux and Windows hosts only")
-    }
-
-    /// Waits for the command's own process to exit.
-    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        #[cfg(target_os = "linux")]
-        {
-            self.leader.wait().await
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::ExitStatusExt;
-            Ok(std::process::ExitStatus::from_raw(
-                self.leader.wait().await?,
-            ))
-        }
-        #[cfg(not(any(target_os = "linux", windows)))]
-        match self.never {}
-    }
-
-    /// Kills any processes left in the tree and reaps the command.
-    #[cfg(target_os = "linux")]
-    async fn stop(&mut self, _driver: &DefaultDriver) -> std::io::Result<()> {
-        // Group members keep the group ID allocated even after the leader is
-        // reaped, so this cannot signal an unrelated group.
-        kill_group(self.leader.get().id())?;
-        self.leader.wait().await?;
-        self.stopped = true;
-        Ok(())
-    }
-
-    /// Terminates the job and waits for its processes to release their handles.
-    #[cfg(windows)]
-    async fn stop(&mut self, driver: &DefaultDriver) -> std::io::Result<()> {
-        let mut job_wait = PolledWait::new(driver, &self.job)?;
-        self.job.terminate(1)?;
-        let mut timer = PolledTimer::new(driver);
-        with_timeout(&mut timer, Duration::from_secs(5), job_wait.wait())
-            .await
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "benchmark process tree did not terminate",
-                )
-            })??;
-        Ok(())
-    }
-
-    #[cfg(not(any(target_os = "linux", windows)))]
-    async fn stop(&mut self, _driver: &DefaultDriver) -> std::io::Result<()> {
-        match self.never {}
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for ProcessTree {
-    fn drop(&mut self) {
-        if self.stopped {
-            return;
-        }
-        if let Err(error) = kill_group(self.leader.get().id()) {
-            eprintln!("filesystem benchmark process group cleanup failed: {error}");
-        }
-        // The leader was just killed, so this does not block for long.
-        if let Err(error) = self.leader.get_mut().wait() {
-            eprintln!("filesystem benchmark child cleanup failed: {error}");
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn kill_group(pid: u32) -> std::io::Result<()> {
-    // UNSAFETY: Sending SIGKILL to a command's process group.
-    #[expect(unsafe_code)]
-    // SAFETY: Sending a signal has no memory-safety requirements.
-    let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-    if result != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error);
-        }
-    }
-    Ok(())
-}
-
 async fn execute(
     driver: &DefaultDriver,
     command: &mut Command,
@@ -434,13 +239,15 @@ async fn execute_with_codes(
     let mut tree = ProcessTree::spawn(driver, command, stdout_file.into(), stderr_file.into())
         .with_context(|| format!("spawn {command:?}"))?;
     let mut timer = PolledTimer::new(driver);
-    let status = with_timeout(&mut timer, timeout, tree.wait()).await;
+    let completion = with_timeout(&mut timer, timeout, tree.wait()).await;
     let elapsed = start.elapsed();
-    tree.stop(driver)
+    let status = tree
+        .stop(driver)
         .await
         .context("failed to clean up benchmark command tree")?;
-    let status =
-        status.with_context(|| format!("command {command:?} timed out after {timeout:?}"))??;
+    completion
+        .with_context(|| format!("command {command:?} timed out after {timeout:?}"))?
+        .context("failed to wait for benchmark command")?;
     anyhow::ensure!(
         status.success() || status.code().is_some_and(|code| accepted.contains(&code)),
         "command {command:?} exited {status}: {}",
@@ -1160,6 +967,31 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clean_exit_still_terminates_descendants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("descendant-finished");
+        let mut command = Command::new("sh");
+        command
+            .current_dir(tmp.path())
+            .args(["-c", "sleep 0.3; touch descendant-finished & exit 7"]);
+        DefaultPool::run_with(async |driver| {
+            execute_with_codes(
+                &driver,
+                &mut command,
+                Duration::from_secs(2),
+                &tmp.path().join("out"),
+                &tmp.path().join("err"),
+                &[7],
+            )
+            .await
+            .unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!marker.exists(), "descendant outlived process-tree cleanup");
+    }
+
     #[cfg(windows)]
     mod windows_job {
         use super::*;
@@ -1300,13 +1132,13 @@ mod tests {
                 let locked = tmp.path().join("locked");
                 let mut tree = spawn_tree(&driver, tmp.path(), &locked, true).await;
                 let mut timer = PolledTimer::new(&driver);
-                let status = with_timeout(&mut timer, Duration::from_secs(5), tree.wait())
+                with_timeout(&mut timer, Duration::from_secs(5), tree.wait())
                     .await
                     .expect("parent did not exit")
                     .unwrap();
-                assert!(status.success());
                 // This is the cleanup `execute` performs after a command exits.
-                tree.stop(&driver).await.unwrap();
+                let status = tree.stop(&driver).await.unwrap();
+                assert!(status.success());
                 fs_err::File::open(&locked).expect("job did not release the descendant's file");
                 tmp.close().unwrap();
             });

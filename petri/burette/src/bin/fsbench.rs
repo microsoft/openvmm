@@ -7,6 +7,10 @@
 #[cfg(target_os = "linux")]
 mod filesystem;
 
+#[path = "../process_tree.rs"]
+#[cfg(target_os = "linux")]
+mod process_tree;
+
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     use anyhow::Context as _;

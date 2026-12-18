@@ -41,6 +41,7 @@
 mod filesystem;
 mod harness;
 mod iperf_helper;
+mod process_tree;
 mod report;
 mod tests;
 

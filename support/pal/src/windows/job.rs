@@ -59,9 +59,12 @@ impl Job {
 
     /// Terminates every process in the job with `exit_code`.
     ///
-    /// This does not wait for the processes to exit.
-    /// Wait on the job handle to wait for termination to complete.
-    pub fn terminate(&self, exit_code: u32) -> io::Result<()> {
+    /// Returns a waitable token that remains valid while this job is borrowed.
+    /// Waiting on the token completes after the processes terminated by this
+    /// request have exited. The job is not signaled merely because all
+    /// processes exit normally. Its event is sticky, so an earlier termination
+    /// request may leave it signaled.
+    pub fn terminate(&self, exit_code: u32) -> io::Result<JobTermination<'_>> {
         // SAFETY: `TerminateJobObject` is safe to call with a valid handle.
         let r = unsafe {
             windows_sys::Win32::System::JobObjects::TerminateJobObject(
@@ -72,7 +75,21 @@ impl Job {
         if r == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        Ok(JobTermination(self))
+    }
+}
+
+/// A waitable job event returned after requesting termination.
+///
+/// This can only be obtained from [`Job::terminate`], making the condition
+/// required for the job's termination event explicit. The event may already
+/// be signaled if an earlier termination request completed.
+#[must_use = "wait on this token to observe job termination completion"]
+pub struct JobTermination<'a>(&'a Job);
+
+impl AsHandle for JobTermination<'_> {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
     }
 }
 
@@ -105,8 +122,8 @@ mod tests {
     #[test]
     fn terminate_signals_job_after_process_exit() {
         let child = empty_process().unwrap();
-        let job_handle = child.job.as_handle().as_raw_handle();
-        child.job.terminate(42).unwrap();
+        let termination = child.job.terminate(42).unwrap();
+        let job_handle = termination.as_handle().as_raw_handle();
         // SAFETY: `job_handle` is valid and remains owned by `child.job`.
         let wait_result = unsafe {
             windows_sys::Win32::System::Threading::WaitForSingleObject(job_handle, 5_000)
@@ -130,7 +147,8 @@ mod tests {
             windows_sys::Win32::Foundation::WAIT_TIMEOUT
         );
 
-        job.terminate(42).unwrap();
+        let termination = job.terminate(42).unwrap();
+        let job_handle = termination.as_handle().as_raw_handle();
         // SAFETY: `job_handle` is valid and remains owned by `job`.
         let wait_result = unsafe {
             windows_sys::Win32::System::Threading::WaitForSingleObject(job_handle, 5_000)
