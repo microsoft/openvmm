@@ -25,9 +25,7 @@ pub trait WriteObserver: Send + Sync {
     /// Supply the fixed bitmap for this backing's observer address range.
     /// Aliases or replacement backings can return a shared bitmap, but all
     /// views sharing its bits must notify the same invalidation domain.
-    fn write_bitmap(&self, range: Range<u64>) -> Result<WriteBitmap, WriteNotifierError> {
-        WriteBitmap::new(range)
-    }
+    fn write_bitmap(&self, range: Range<u64>) -> Result<WriteBitmap, WriteNotifierError>;
 
     /// Invalidate all observations on every page touched by `range`.
     ///

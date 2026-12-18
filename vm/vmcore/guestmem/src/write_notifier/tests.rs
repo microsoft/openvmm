@@ -13,6 +13,10 @@ use test_with_tracing::test;
 struct Observer(Mutex<Vec<Range<u64>>>);
 
 impl WriteObserver for Observer {
+    fn write_bitmap(&self, range: Range<u64>) -> Result<WriteBitmap, WriteNotifierError> {
+        WriteBitmap::new(range)
+    }
+
     fn notify_write(&self, range: Range<u64>) {
         self.0.lock().push(range);
     }

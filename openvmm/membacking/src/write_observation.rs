@@ -135,6 +135,13 @@ mod tests {
     struct Observer(parking_lot::Mutex<Vec<Range<u64>>>);
 
     impl guestmem::WriteObserver for Observer {
+        fn write_bitmap(
+            &self,
+            range: Range<u64>,
+        ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
+            guestmem::WriteBitmap::new(range)
+        }
+
         fn notify_write(&self, range: Range<u64>) {
             self.0.lock().push(range);
         }

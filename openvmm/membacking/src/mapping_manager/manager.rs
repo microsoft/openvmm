@@ -1255,6 +1255,13 @@ mod tests {
         async fn test_observed_mapper_client_stays_local_after_serialization(spawn: impl Spawn) {
             struct Observer;
             impl guestmem::WriteObserver for Observer {
+                fn write_bitmap(
+                    &self,
+                    range: std::ops::Range<u64>,
+                ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
+                    guestmem::WriteBitmap::new(range)
+                }
+
                 fn notify_write(&self, _: std::ops::Range<u64>) {}
             }
 
@@ -1310,6 +1317,13 @@ mod tests {
             #[derive(Default)]
             struct Observer(parking_lot::Mutex<Vec<std::ops::Range<u64>>>);
             impl guestmem::WriteObserver for Observer {
+                fn write_bitmap(
+                    &self,
+                    range: std::ops::Range<u64>,
+                ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
+                    guestmem::WriteBitmap::new(range)
+                }
+
                 fn notify_write(&self, range: std::ops::Range<u64>) {
                     self.0.lock().push(range);
                 }
@@ -1376,6 +1390,13 @@ mod tests {
             #[derive(Default)]
             struct Observer(parking_lot::Mutex<Vec<std::ops::Range<u64>>>);
             impl guestmem::WriteObserver for Observer {
+                fn write_bitmap(
+                    &self,
+                    range: std::ops::Range<u64>,
+                ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
+                    guestmem::WriteBitmap::new(range)
+                }
+
                 fn notify_write(&self, range: std::ops::Range<u64>) {
                     self.0.lock().push(range);
                 }

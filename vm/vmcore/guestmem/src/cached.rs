@@ -592,6 +592,13 @@ mod tests {
             writes: parking_lot::Mutex<Vec<(std::ops::Range<u64>, Vec<u8>)>>,
         }
         impl crate::WriteObserver for Observer {
+            fn write_bitmap(
+                &self,
+                range: std::ops::Range<u64>,
+            ) -> Result<crate::WriteBitmap, crate::WriteNotifierError> {
+                crate::WriteBitmap::new(range)
+            }
+
             fn notify_write(&self, range: std::ops::Range<u64>) {
                 let mut bytes = vec![0; (range.end - range.start) as usize];
                 self.memory.read_at(range.start, &mut bytes).unwrap();

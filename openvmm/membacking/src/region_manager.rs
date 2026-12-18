@@ -1472,6 +1472,13 @@ mod tests {
     async fn test_observed_memory_rejects_dma_targets(spawn: impl Spawn) {
         struct Observer;
         impl guestmem::WriteObserver for Observer {
+            fn write_bitmap(
+                &self,
+                range: Range<u64>,
+            ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
+                guestmem::WriteBitmap::new(range)
+            }
+
             fn notify_write(&self, _: Range<u64>) {}
         }
         let (mapping_manager, _primary) = MappingManager::new(

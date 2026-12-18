@@ -455,6 +455,13 @@ mod tests {
             events: parking_lot::Mutex<Vec<(std::ops::Range<u64>, u64)>>,
         }
         impl guestmem::WriteObserver for Observer {
+            fn write_bitmap(
+                &self,
+                range: std::ops::Range<u64>,
+            ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
+                guestmem::WriteBitmap::new(range)
+            }
+
             fn notify_write(&self, range: std::ops::Range<u64>) {
                 if let Some(mapper) = self
                     .mapper
