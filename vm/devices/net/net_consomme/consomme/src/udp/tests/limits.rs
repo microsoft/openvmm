@@ -20,18 +20,17 @@ fn create_consomme_with_flow_limits(timeout: Duration, flow_limits: FlowLimits) 
 fn insert_socketless_flows(consomme: &mut Consomme, count: usize) {
     for port in (10000..).take(count) {
         consomme.udp.connections.insert(
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), port)),
-            UdpConnection {
-                socket: None,
-                host_port: 0,
-                guest_mac: EthernetAddress([0, 0, 0, 0, 0, 1]),
-                stats: Default::default(),
-                recycle: false,
-                last_activity: Instant::now(),
-                gso_size: None,
-            },
+            guest_addr(port),
+            UdpConnection::new(None, EthernetAddress([0, 0, 0, 0, 0, 1])),
         );
     }
+}
+
+fn guest_addr(port: u16) -> GuestAddr {
+    GuestAddr(SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(10, 0, 0, 2),
+        port,
+    )))
 }
 
 #[pal_async::async_test]
@@ -48,19 +47,11 @@ async fn test_udp_connection_limit_rejects_and_recovers(driver: DefaultDriver) {
     let mut access = consomme.access(&mut client);
 
     for port in [10001, 10002] {
-        access
-            .get_or_insert(
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), port)),
-                None,
-            )
-            .unwrap();
+        access.get_or_insert(guest_addr(port), None).unwrap();
     }
     assert_eq!(access.udp_connection_count(), 2);
 
-    let rejected = access.get_or_insert(
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 10003)),
-        None,
-    );
+    let rejected = access.get_or_insert(guest_addr(10003), None);
     assert!(matches!(rejected, Err(DropReason::UdpConnectionLimit)));
     assert_eq!(
         access.udp_connection_count(),
@@ -68,26 +59,21 @@ async fn test_udp_connection_limit_rejects_and_recovers(driver: DefaultDriver) {
         "a rejected flow must not create a host UDP socket"
     );
 
-    for connection in access.inner.udp.connections.values_mut() {
-        connection.last_activity = Instant::now() - Duration::from_millis(2);
+    for conn in access.inner.udp.connections.values_mut() {
+        conn.last_activity = Instant::now() - Duration::from_millis(2);
     }
     let mut cx = Context::from_waker(std::task::Waker::noop());
     access.poll_udp(&mut cx);
     assert_eq!(access.udp_connection_count(), 0);
 
-    access
-        .get_or_insert(
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 10003)),
-            None,
-        )
-        .unwrap();
+    access.get_or_insert(guest_addr(10003), None).unwrap();
     assert_eq!(access.udp_connection_count(), 1);
 }
 
 #[pal_async::async_test]
 async fn test_udp_unbounded_flow_limit_admits_beyond_default(driver: DefaultDriver) {
     let driver = Arc::new(driver);
-    let new_flow = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 20000));
+    let new_flow = guest_addr(20000);
 
     let mut unbounded =
         create_consomme_with_flow_limits(Duration::from_secs(30), FlowLimits::UNBOUNDED);
