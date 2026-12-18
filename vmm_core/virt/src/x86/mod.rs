@@ -337,21 +337,27 @@ impl XsaveCapabilities {
         })
     }
 
+    /// Returns the length of the standard-format XSAVE area that holds the
+    /// components in `xfem`, which saturates at `u32::MAX`.
     pub fn standard_len_for(&self, xfem: u64) -> u32 {
         let mut len = XSAVE_VARIABLE_OFFSET as u32;
         for (_, feature) in self.variable_features(xfem) {
-            len = len.max(feature.offset + feature.len);
+            len = len.max(feature.offset.saturating_add(feature.len));
         }
         len
     }
 
+    /// Returns the length of the compact-format XSAVE area that holds the
+    /// components in `xfem`, which saturates at `u32::MAX`.
     pub fn compact_len_for(&self, xfem: u64) -> u32 {
         let mut len = XSAVE_VARIABLE_OFFSET as u32;
         for (_, feature) in self.variable_features(xfem) {
             if feature.align {
-                len = (len + 63) & !63;
+                // Rounding up must not wrap a saturated length back below
+                // `u32::MAX`.
+                len = len.checked_next_multiple_of(64).unwrap_or(u32::MAX);
             }
-            len += feature.len;
+            len = len.saturating_add(feature.len);
         }
         len
     }
@@ -570,6 +576,8 @@ pub fn max_physical_address_size_from_cpuid(mut cpuid: impl FnMut(u32, u32) -> [
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod xsave;
+
     use super::*;
     use std::collections::HashMap;
     use test_with_tracing::test;
