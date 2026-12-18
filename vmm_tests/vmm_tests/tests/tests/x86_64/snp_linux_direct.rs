@@ -9,6 +9,9 @@ use petri::ProcessorTopology;
 use petri::openvmm::OpenVmmPetriBackend;
 use petri::pipette::cmd;
 use vmm_test_macros::vmm_test_with;
+use x86defs::snp::SNP_REPORT_DATA_SIZE;
+use x86defs::snp::SnpReport;
+use zerocopy::FromBytes;
 
 #[vmm_test_with(openvmm, configs(linux_direct_x64[snp]))]
 async fn boot_1vp(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
@@ -18,6 +21,36 @@ async fn boot_1vp(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result
 #[vmm_test_with(openvmm, configs(linux_direct_x64[snp]))]
 async fn boot_2vp(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
     boot_with_vps(config, 2).await
+}
+
+#[vmm_test_with(openvmm, configs(linux_direct_x64[snp]))]
+async fn extended_guest_report(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
+    let (vm, agent) = config
+        .with_memory(MemoryConfig {
+            startup_bytes: 2 * petri::SIZE_1_GB,
+            ..Default::default()
+        })
+        .run()
+        .await?;
+
+    let shell = agent.unix_shell();
+    cmd!(shell, "mount -t configfs none /sys/kernel/config")
+        .run()
+        .await?;
+    let path = "/sys/kernel/config/tsm/report/petri";
+    cmd!(shell, "mkdir {path}").run().await?;
+
+    // Linux uses an extended guest request even when only the report is read.
+    let report_data = [0xa5; SNP_REPORT_DATA_SIZE];
+    agent
+        .write_file(format!("{path}/inblob"), report_data.as_slice())
+        .await?;
+    let bytes = agent.read_file(format!("{path}/outblob")).await?;
+    let report = SnpReport::read_from_bytes(&bytes)
+        .map_err(|_| anyhow::anyhow!("unexpected SNP report size: {}", bytes.len()))?;
+    assert_eq!(report.report_data, report_data);
+
+    vm.teardown().await
 }
 
 async fn boot_with_vps(

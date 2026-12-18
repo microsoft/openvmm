@@ -2,13 +2,18 @@
 // Licensed under the MIT License.
 
 use anyhow::Context;
-use openvmm_defs::config::{NumaNode, VpAssignment};
-use pal_async::{DefaultDriver, timer::PolledTimer};
+use openvmm_defs::config::NumaNode;
+use openvmm_defs::config::VpAssignment;
+use pal_async::DefaultDriver;
+use pal_async::timer::PolledTimer;
+use petri::MemoryConfig;
+use petri::PetriVm;
+use petri::PetriVmBuilder;
 use petri::openvmm::OpenVmmPetriBackend;
 use petri::pipette::cmd;
-use petri::{MemoryConfig, PetriVm, PetriVmBuilder};
 use petri_artifacts_common::tags::MachineArch;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 use vm_resource::IntoResource;
 use vmm_test_macros::vmm_test_with;
 
@@ -97,7 +102,7 @@ async fn virtio_mem_grow_shrink_reset(
     _: (),
     driver: DefaultDriver,
 ) -> anyhow::Result<()> {
-    run_test(config, driver, false).await
+    run_test(config, driver, AllocationMode::Shared).await
 }
 
 #[vmm_test_with(openvmm, configs(linux_direct_x64, linux_direct_aarch64))]
@@ -106,7 +111,21 @@ async fn virtio_mem_private(
     _: (),
     driver: DefaultDriver,
 ) -> anyhow::Result<()> {
-    run_test(config, driver, true).await
+    run_test(config, driver, AllocationMode::Private).await
+}
+
+#[cfg(target_os = "linux")]
+#[vmm_test_with(openvmm, configs(linux_direct_x64))]
+async fn virtio_mem_hugetlb(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    let required_pages = 2 * TARGET / petri::openvmm::HUGETLB_2MB_PAGE_SIZE;
+    if !petri::openvmm::ensure_2mb_hugetlb_pages(required_pages)? {
+        return Ok(());
+    }
+    run_test(config, driver, AllocationMode::Hugetlb).await
 }
 
 #[cfg(target_os = "linux")]
@@ -248,11 +267,27 @@ async fn virtio_mem_multinode(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    windows,
+    expect(dead_code, reason = "Windows tests use private backing")
+)]
+enum AllocationMode {
+    Shared,
+    Private,
+    Hugetlb,
+}
+
 async fn run_test(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
     driver: DefaultDriver,
-    private: bool,
+    mode: AllocationMode,
 ) -> anyhow::Result<()> {
+    let (node, startup) = if matches!(mode, AllocationMode::Hugetlb) {
+        (1, 0)
+    } else {
+        (0, 1024 * MB)
+    };
     let (mut vm, agent) = config
         .with_memory(MemoryConfig {
             startup_bytes: 1024 * MB,
@@ -265,10 +300,28 @@ async fn run_test(
                 .with_pcie_root_topology(1, 1, 1)
                 .with_custom_config(move |config| {
                     let boot = config.numa.nodes[0].mem.as_mut().unwrap();
-                    boot.max_mem_size = Some(boot.mem_size + 1024 * MB);
-                    boot.private_memory = private;
-                    boot.transparent_hugepages = private;
-                    attach_memory(config, 0, "s0rc0rp0");
+                    if matches!(mode, AllocationMode::Hugetlb) {
+                        use openvmm_defs::config::NumaNode;
+                        use openvmm_defs::config::VpAssignment;
+
+                        let growth = openvmm_defs::config::MemoryConfig {
+                            mem_size: 0,
+                            max_mem_size: Some(1024 * MB),
+                            private_memory: false,
+                            hugepages: true,
+                            hugepage_size: Some(2 * MB),
+                            ..*boot
+                        };
+                        config.numa.nodes.push(NumaNode {
+                            mem: Some(growth),
+                            vps: VpAssignment::Empty,
+                        });
+                    } else {
+                        boot.max_mem_size = Some(boot.mem_size + 1024 * MB);
+                        boot.private_memory = matches!(mode, AllocationMode::Private);
+                        boot.transparent_hugepages = matches!(mode, AllocationMode::Private);
+                    }
+                    attach_memory(config, node, "s0rc0rp0");
                 })
         })
         .run()
@@ -288,17 +341,17 @@ async fn run_test(
     );
     let baseline = total_memory(&cmd!(shell, "cat /proc/meminfo").read().await?)?;
     for (node, size) in [
-        (0, 1024 * MB - 1),
-        (0, 2048 * MB + 2 * MB),
-        (0, 1024 * MB + 1),
-        (1, TARGET),
+        (node, startup.saturating_sub(1).max(1)),
+        (node, startup + 1024 * MB + 2 * MB),
+        (node, startup + 1),
+        (node ^ 1, TARGET),
     ] {
         anyhow::ensure!(
             vm.backend().resize_ram(node, size).await.is_err(),
             "invalid target accepted"
         );
     }
-    resize(&mut vm, 0, 1024 * MB, TARGET, &driver).await?;
+    resize(&mut vm, node, startup, TARGET, &driver).await?;
     let dump = tempfile::NamedTempFile::new()?;
     let error = vm
         .backend()
@@ -341,7 +394,7 @@ async fn run_test(
         .read()
         .await?;
     for size in [2 * TARGET, TARGET, 0, TARGET, 0] {
-        resize(&mut vm, 0, 1024 * MB, size, &driver).await?;
+        resize(&mut vm, node, startup, size, &driver).await?;
         let actual = cmd!(shell, "sha256sum /mnt/virtio-mem/sentinel")
             .read()
             .await?;
@@ -376,7 +429,7 @@ async fn run_test(
     agent
         .write_file("/sys/bus/virtio/drivers/virtio_mem/bind", device.as_bytes())
         .await?;
-    resize(&mut vm, 0, 1024 * MB, TARGET, &driver).await?;
+    resize(&mut vm, node, startup, TARGET, &driver).await?;
     let actual = cmd!(shell, "sha256sum /mnt/virtio-mem/sentinel")
         .read()
         .await?;
@@ -400,7 +453,7 @@ async fn run_test(
         );
         vm.backend().resume().await?;
         let agent = vm.backend().wait_for_agent(false).await?;
-        resize(&mut vm, 0, 1024 * MB, TARGET, &driver).await?;
+        resize(&mut vm, node, startup, TARGET, &driver).await?;
         agent
     } else {
         agent

@@ -66,6 +66,9 @@
 //! implementation of a combined partition for VTL0 and VTL2 (and VTL1), which
 //! will require handling this very differently.
 
+// UNSAFETY: Mapping guest and device memory and implementing raw memory access traits.
+#![expect(unsafe_code)]
+
 mod mapping_manager;
 mod memory_manager;
 mod partition_mapper;

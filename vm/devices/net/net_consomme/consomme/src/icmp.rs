@@ -1,9 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// UNSAFETY: needed to cast the socket buffer to `MaybeUninit`.
-#![expect(unsafe_code)]
-
 use super::Access;
 use super::Client;
 use super::ConsommeState;
@@ -32,13 +29,11 @@ use smoltcp::wire::Ipv4Packet;
 use smoltcp::wire::Ipv4Repr;
 use socket2::Domain;
 use socket2::Protocol;
-use socket2::SockAddr;
 use socket2::Socket;
 use socket2::Type;
 use std::collections::HashMap;
 use std::collections::hash_map;
 use std::io::ErrorKind;
-use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
@@ -121,9 +116,9 @@ impl IcmpConnection {
                 cx,
                 InterestSlot::Read,
                 PollEvents::IN,
-                |socket| Self::recv_from(socket.get(), &mut eth.payload_mut()[..]),
+                |socket| Self::recv(socket.get(), &mut eth.payload_mut()[..]),
             ) {
-                Poll::Ready(Ok((n, _))) => {
+                Poll::Ready(Ok(n)) => {
                     if n < IPV4_HEADER_LEN + ICMPV4_HEADER_LEN {
                         tracelimit::warn_ratelimited!(
                             guest_ip = %dst_addr.ip(),
@@ -158,18 +153,11 @@ impl IcmpConnection {
         }
     }
 
-    fn recv_from(socket: &Socket, buffer: &mut [u8]) -> std::io::Result<(usize, SockAddr)> {
-        // SAFETY: The underlying socket `recv` implementation promises
-        //   not to write uninitialized bytes into the buffer.
-        //   We use ptr::slice_from_raw_parts_mut to create a proper MaybeUninit slice.
-        let buf = unsafe {
-            std::slice::from_raw_parts_mut(
-                buffer.as_mut_ptr().cast::<MaybeUninit<u8>>(),
-                buffer.len(),
-            )
-        };
-        let (read_count, addr) = socket.recv_from(buf)?;
-        Ok((read_count, addr))
+    fn recv(mut socket: &Socket, buffer: &mut [u8]) -> std::io::Result<usize> {
+        // The sender's address is not needed, so use socket2's safe `Read`
+        // impl (a `recv` with no flags) rather than `recv_from`, which requires
+        // a `MaybeUninit` buffer.
+        std::io::Read::read(&mut socket, buffer)
     }
 
     fn send_to(&mut self, dest: Ipv4Addr, buffer: &[u8], hop_limit: u8) -> std::io::Result<()> {

@@ -4,15 +4,20 @@
 #![cfg(target_os = "linux")]
 
 use super::*;
-use membacking::{GuestMemoryBuilder, GuestMemoryManager, RamBackingRequest};
+use membacking::GuestMemoryBuilder;
+use membacking::GuestMemoryManager;
+use membacking::RamBackingRequest;
 use memory_range::MemoryRange;
-use pal_async::{DefaultDriver, async_test};
+use pal_async::DefaultDriver;
+use pal_async::async_test;
 use pal_event::Event;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use virtio::queue::QueueParams;
 use virtio::spec::queue::DescriptorFlags;
 use virtio::test_helpers::*;
-use vmcore::{interrupt::Interrupt, vm_task::SingleDriverBackend};
+use vmcore::interrupt::Interrupt;
+use vmcore::vm_task::SingleDriverBackend;
 
 const BLOCK: u64 = 2 * 1024 * 1024;
 const BASE: u64 = 0x1000_0000;

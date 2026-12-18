@@ -6,6 +6,10 @@
 //! [`GuestMemoryTask`] services requests in the parent process, while
 //! [`GuestMemoryRemoteBuilder`] constructs the worker's guest-memory access.
 
+// UNSAFETY: Implementing GuestMemoryAccess, whose fallbacks copy through raw
+// pointers.
+#![expect(unsafe_code)]
+
 use futures::StreamExt;
 use guestmem::GuestMemory;
 use guestmem::GuestMemoryAccess;

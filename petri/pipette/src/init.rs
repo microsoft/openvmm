@@ -14,9 +14,6 @@
 //! PID 1 never runs pipette logic, so there's no race between
 //! `waitpid(-1)` and `waitpid(specific_pid)`.
 
-// UNSAFETY: Required for libc calls (fork, mount, reboot, waitpid).
-#![expect(unsafe_code)]
-
 use std::ffi::CString;
 use std::io;
 use std::sync::atomic::AtomicBool;
@@ -41,7 +38,12 @@ pub fn was_forked_from_pid1() -> bool {
 /// child (which should continue to run the pipette agent). Never returns
 /// in the parent (PID 1 stays in a reap loop until the child exits,
 /// then calls `reboot(2)` to power off).
-pub fn init_as_pid1() -> anyhow::Result<()> {
+///
+/// # Safety
+///
+/// The process must be single-threaded, since the forked child continues
+/// running arbitrary (not async-signal-safe) code.
+pub unsafe fn init_as_pid1() -> anyhow::Result<()> {
     eprintln!("Pipette running as PID 1, performing init duties");
 
     // Mount essential filesystems
@@ -50,8 +52,8 @@ pub fn init_as_pid1() -> anyhow::Result<()> {
     mount_or_warn("sysfs", "/sys", "sysfs");
 
     // Fork: child runs pipette, parent stays as PID 1 reaper.
-    // SAFETY: fork() is safe to call here. We have not spawned any
-    // threads yet, so the forked child has a consistent address space.
+    // SAFETY: The caller guarantees that the process is single-threaded, so
+    // the child can safely continue running arbitrary code.
     let pid = unsafe { libc::fork() };
     match pid {
         -1 => {

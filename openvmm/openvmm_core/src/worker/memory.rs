@@ -14,7 +14,8 @@ use membacking::Mappable;
 use membacking::RamBackingRequest;
 use memory_range::MemoryRange;
 use mesh::MeshPayload;
-use mesh::rpc::{FailableRpc, RpcSend};
+use mesh::rpc::FailableRpc;
+use mesh::rpc::RpcSend;
 use openvmm_defs::config::HypervisorConfig;
 use openvmm_defs::config::LinuxDirectBootMode;
 use openvmm_defs::config::LoadMode;
@@ -23,13 +24,15 @@ use openvmm_defs::config::NumaRamControlHandle;
 use openvmm_defs::config::NumaTopology;
 use openvmm_defs::rpc::NodeMemoryState;
 use openvmm_defs::worker::GuestRamSource;
-use pal_async::task::{Spawn, Task};
+use pal_async::task::Spawn;
+use pal_async::task::Task;
 use vm_resource::AsyncResolveResource;
 use vm_resource::ResourceResolver;
 use vm_resource::kind::RamControlHandleKind;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::memory::MemoryRangeWithNode;
-use vmcore::ram_control::{RamTargetRequest, ResolvedRamControl};
+use vmcore::ram_control::RamTargetRequest;
+use vmcore::ram_control::ResolvedRamControl;
 
 const RAM_PLUG_GRANULE_2M: u64 = 2 * 1024 * 1024;
 const LINUX_HOTPLUG_ALIGNMENT_128M: u64 = 128 * 1024 * 1024;
@@ -587,12 +590,15 @@ impl AsyncResolveResource<RamControlHandleKind, NumaRamControlHandle> for NumaRa
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use membacking::{GuestMemoryBuilder, RamBackingRequest};
+    use membacking::GuestMemoryBuilder;
+    use membacking::RamBackingRequest;
     use memory_range::MemoryRange;
-    use openvmm_defs::config::{NumaNode, VpAssignment};
+    use openvmm_defs::config::NumaNode;
+    use openvmm_defs::config::VpAssignment;
     use pal_async::async_test;
     use std::os::unix::fs::FileExt;
-    use vm_resource::{IntoResource, ResourceResolver};
+    use vm_resource::IntoResource;
+    use vm_resource::ResourceResolver;
     use vmcore::ram_control::RamControlInput;
 
     fn topology(memories: Vec<MemoryConfig>) -> NumaTopology {

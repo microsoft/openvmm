@@ -33,7 +33,11 @@ pub(crate) struct PublicKeyInfo {
 }
 
 impl PublicKeyInfo {
-    pub(crate) fn new(algorithm: PCSTR, parameters: Vec<u8>, public_key: Vec<u8>) -> Self {
+    /// # Safety
+    ///
+    /// `algorithm` must point to a NUL-terminated OID string that is valid for
+    /// reads for the program's lifetime (for example, an `szOID_*` constant).
+    pub(crate) unsafe fn new(algorithm: PCSTR, parameters: Vec<u8>, public_key: Vec<u8>) -> Self {
         Self {
             algorithm,
             parameters,
@@ -62,6 +66,8 @@ impl PublicKeyInfo {
 
 /// Owns a CryptoAPI-decoded structure and the allocation its pointers reference.
 pub(crate) struct Decoded<T> {
+    /// Invariant: a `LocalAlloc` allocation made by `CryptDecodeObjectEx`,
+    /// `len` bytes long, owned by this value.
     ptr: NonNull<c_void>,
     len: u32,
     pub(crate) value: T,
@@ -82,14 +88,26 @@ impl<T> Decoded<T> {
     }
 
     /// Returns the allocation as a byte slice.
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        // SAFETY: ptr is non-null and points to `len` bytes owned by self.
+    ///
+    /// # Safety
+    ///
+    /// Every byte in the allocation, including any padding or unused space,
+    /// must be initialized.
+    pub(crate) unsafe fn as_bytes(&self) -> &[u8] {
+        // SAFETY: ptr is non-null and points to `len` bytes owned by self,
+        // all initialized per the caller's contract.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<u8>(), self.len as usize) }
     }
 }
 
 /// Decode a CryptoAPI-defined object, retaining its allocated backing buffer.
-pub(crate) fn decode_object<T: Copy>(
+///
+/// # Safety
+///
+/// `T` must be the structure type that `CryptDecodeObjectEx` produces for
+/// `struct_type` (or a `#[repr(C)]` prefix of it) whose fields are valid for
+/// any bit pattern (integers and raw pointers).
+pub(crate) unsafe fn decode_object<T: Copy>(
     struct_type: PCSTR,
     encoded: &[u8],
 ) -> Result<Decoded<T>, crate::BackendError> {
@@ -129,8 +147,11 @@ pub(crate) fn decode_object<T: Copy>(
             "CryptDecodeObjectEx returned a buffer smaller than the decoded structure",
         ));
     }
-    // SAFETY: CryptoAPI wrote a T-sized header; copying it leaves any
-    // referenced data in the allocation retained by Decoded.
+    // SAFETY: the allocation is at least `size_of::<T>()` bytes and begins
+    // with the decoded `T` (per the caller's contract), whose fields are
+    // valid for any bit pattern; `read_unaligned` imposes no alignment
+    // requirement. Any data the copy points to stays alive in the
+    // allocation, which is owned by the returned `Decoded`.
     let value = unsafe { std::ptr::read_unaligned(ptr.as_ptr().cast::<T>()) };
     Ok(Decoded {
         ptr,
@@ -140,7 +161,17 @@ pub(crate) fn decode_object<T: Copy>(
     })
 }
 
-pub(crate) fn encode_object<T: ?Sized>(
+/// Encode a CryptoAPI-defined object as DER.
+///
+/// # Safety
+///
+/// `value` must be a valid instance of the structure that
+/// `CryptEncodeObjectEx` expects for `struct_type`, and every pointer and
+/// length it contains (transitively) must describe memory that is valid for
+/// reads for the duration of the call. For variable-length blob inputs (for
+/// example `CNG_RSA_PUBLIC_KEY_BLOB`), the sizes in the blob header must not
+/// exceed the bytes that follow it in `value`.
+pub(crate) unsafe fn encode_object<T: ?Sized>(
     struct_type: PCSTR,
     value: &T,
 ) -> Result<Vec<u8>, windows_result::Error> {
@@ -151,7 +182,9 @@ pub(crate) fn encode_object<T: ?Sized>(
     } else {
         0
     });
-    // SAFETY: first call queries size.
+    // SAFETY: `value` is valid for `struct_type` per the caller's contract.
+    // With no output buffer, the call only writes the required size to
+    // `size`.
     unsafe {
         windows::Win32::Security::Cryptography::CryptEncodeObjectEx(
             X509_ASN_ENCODING,
@@ -164,7 +197,10 @@ pub(crate) fn encode_object<T: ?Sized>(
         )
     }?;
     let mut out = vec![0u8; size as usize];
-    // SAFETY: out sized per query.
+    // SAFETY: `value` is valid for `struct_type` per the caller's contract,
+    // and `out` is writable for `size` bytes, the length queried above and
+    // passed in `size`. The API writes at most `size` bytes and updates
+    // `size` to the length actually written.
     unsafe {
         windows::Win32::Security::Cryptography::CryptEncodeObjectEx(
             X509_ASN_ENCODING,
@@ -180,10 +216,56 @@ pub(crate) fn encode_object<T: ?Sized>(
     Ok(out)
 }
 
+/// Views a CryptoAPI `(pbData, cbData)` blob as a byte slice. Returns `None`
+/// if the blob is malformed (a non-zero `cbData` with a null `pbData`). An
+/// empty blob returns `Some(&[])`, whatever its pointer.
+///
+/// # Safety
+///
+/// If `blob.cbData` is non-zero and `blob.pbData` is non-null, `pbData` must
+/// point to `cbData` initialized bytes that remain valid and unmodified for
+/// the lifetime of the borrow of `blob` (for example, because they live in
+/// the same CryptoAPI allocation as `blob`).
+pub(crate) unsafe fn blob_as_slice(blob: &CRYPT_INTEGER_BLOB) -> Option<&[u8]> {
+    if blob.cbData == 0 {
+        return Some(&[]);
+    }
+    if blob.pbData.is_null() {
+        return None;
+    }
+    // SAFETY: pbData is non-null and describes cbData bytes owned by the
+    // containing CryptoAPI allocation, per the caller's contract.
+    Some(unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize) })
+}
+
+/// Returns whether the OID string `oid` equals `expected`. A null `oid` never
+/// matches.
+///
+/// # Safety
+///
+/// `oid` must be null or point to a NUL-terminated string valid for reads, and
+/// `expected` must point to a NUL-terminated string valid for reads (for
+/// example, an `szOID_*` constant).
+pub(crate) unsafe fn oid_eq(oid: PSTR, expected: PCSTR) -> bool {
+    if oid.is_null() {
+        return false;
+    }
+    // SAFETY: both are non-null NUL-terminated strings, per the caller's
+    // contract.
+    unsafe { oid.as_bytes() == expected.as_bytes() }
+}
+
+/// An owned CNG algorithm provider handle, closed on drop.
+///
+/// Invariant: `.0` is an open algorithm provider handle (from
+/// `BCryptOpenAlgorithmProvider`) owned by this value.
 pub struct AlgHandle(pub BCRYPT_ALG_HANDLE);
-// SAFETY: the handle can be sent across threads.
+// SAFETY: CNG algorithm provider handles are not tied to the thread that
+// opened them.
 unsafe impl Send for AlgHandle {}
-// SAFETY: the handle can be shared across threads.
+// SAFETY: CNG algorithm provider handles may be used concurrently by multiple
+// threads to create keys. This crate only changes their properties
+// (`BCryptSetProperty`) during initialization, before they are shared.
 unsafe impl Sync for AlgHandle {}
 
 impl Drop for AlgHandle {
@@ -195,10 +277,18 @@ impl Drop for AlgHandle {
     }
 }
 
+/// An owned CNG key handle, destroyed on drop.
+///
+/// Invariant: `.0` is a valid key handle (from a BCrypt key creation or import
+/// function) owned by this value.
 pub struct KeyHandle(pub BCRYPT_KEY_HANDLE);
-// SAFETY: the handle can be sent across threads.
+// SAFETY: CNG key handles are not tied to the thread that created them.
 unsafe impl Send for KeyHandle {}
-// SAFETY: the handle can be shared across threads.
+// SAFETY: the operations this crate performs through a shared `KeyHandle`
+// (encrypt/decrypt with caller-provided IV, padding and authentication info;
+// sign/verify; export; property queries) keep all per-call state in
+// caller-provided buffers and do not modify the key object. Key properties are
+// only set while the handle is still uniquely owned, during construction.
 unsafe impl Sync for KeyHandle {}
 
 impl Drop for KeyHandle {

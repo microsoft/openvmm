@@ -84,8 +84,6 @@ impl PerfRecorder {
 
     /// Stop the current recording.
     #[cfg(target_os = "linux")]
-    // UNSAFETY: Sending SIGINT to the perf child process via libc::kill.
-    #[expect(unsafe_code)]
     pub fn stop(&mut self) -> anyhow::Result<()> {
         if let Some((child, data_path)) = self.child.take() {
             // SAFETY: Sending SIGINT to a child process we own.

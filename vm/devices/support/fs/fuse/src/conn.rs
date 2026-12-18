@@ -45,7 +45,8 @@ impl Connection {
         let options = util::create_cstr(options)?;
         let target = util::create_cstr(mount_point.as_ref().as_os_str().as_bytes())?;
 
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: The source, target, filesystem type, and options are NUL-terminated strings
+        // that outlive the call. The fuse filesystem interprets the data argument as a string.
         unsafe {
             check_lx_errno(libc::mount(
                 util::create_cstr("none")?.as_ptr(),
@@ -61,7 +62,7 @@ impl Connection {
 
     // Unmount a file system.
     pub fn unmount(mount_point: impl AsRef<Path>, flags: i32) -> lx::Result<()> {
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: The target is a NUL-terminated string that outlives the call.
         unsafe {
             check_lx_errno(libc::umount2(
                 util::create_cstr(mount_point.as_ref().as_os_str().as_bytes())?.as_ptr(),

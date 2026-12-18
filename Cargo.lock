@@ -853,6 +853,7 @@ name = "closeable_mutex"
 version = "0.0.0"
 dependencies = [
  "parking_lot",
+ "static_assertions",
 ]
 
 [[package]]
@@ -4551,6 +4552,7 @@ name = "linux_net_bindings"
 version = "0.0.0"
 dependencies = [
  "nix 0.30.1",
+ "zerocopy",
 ]
 
 [[package]]
@@ -4695,6 +4697,7 @@ dependencies = [
  "anyhow",
  "widestring",
  "windows-sys 0.61.0",
+ "zerocopy",
 ]
 
 [[package]]
@@ -5044,6 +5047,9 @@ version = "0.0.0"
 [[package]]
 name = "minimal_rt_reloc"
 version = "0.0.0"
+dependencies = [
+ "open_enum",
+]
 
 [[package]]
 name = "minircu"
@@ -6099,7 +6105,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "crypto",
  "embed-resource",
@@ -6132,7 +6138,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm_build_info"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "test_with_tracing",
 ]
@@ -7843,7 +7849,6 @@ version = "0.0.0"
 dependencies = [
  "event-listener",
  "guestmem",
- "safeatomic",
  "smallvec",
  "sparse_mmap",
  "test_with_tracing",
@@ -9624,6 +9629,7 @@ name = "underhill_core"
 version = "0.0.0"
 dependencies = [
  "aarch64defs",
+ "acpi",
  "acpi_spec",
  "anyhow",
  "async-trait",
@@ -10089,6 +10095,7 @@ dependencies = [
  "memory_range",
  "nix 0.30.1",
  "pal_async",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -11341,6 +11348,7 @@ dependencies = [
  "disk_backend",
  "disk_vhd1",
  "futures",
+ "tempfile",
  "vmgs",
  "vmgs_format",
 ]
@@ -11516,6 +11524,7 @@ dependencies = [
 name = "vmm_tests"
 version = "0.0.0"
 dependencies = [
+ "acpi_spec",
  "anyhow",
  "build_rs_guest_arch",
  "der",
@@ -12766,6 +12775,7 @@ dependencies = [
  "serde_json",
  "syn 3.0.4",
  "tempfile",
+ "test_with_tracing",
  "toml_edit",
  "walkdir",
  "which 8.0.0",
