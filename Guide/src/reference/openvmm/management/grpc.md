@@ -43,7 +43,19 @@ before their implementation is connected end to end.
 * RemovePcieDevice
 * AddVpciDevice
 * RemoveVpciDevice
+* AddProcessors
+* RemoveProcessors
+* GetProcessorState
 * Quit
+
+## CPU hotplug
+
+Set `ProcessorConfig.maximum_processor_count` when creating a supported VM
+to enable `AddProcessors` and `RemoveProcessors`, selecting explicit VP indices.
+Use `GetProcessorState` to track pending ejections and errors; these operations
+do not report the guest scheduler's online state.
+See [CPU Hotplug](cpu_hotplug.md) for configuration, guest coordination, and
+completion semantics. Both gRPC and ttrpc use the same operations.
 
 ## Snapshots (SaveVM and RestoreVM)
 

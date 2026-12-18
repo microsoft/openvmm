@@ -82,6 +82,13 @@ service VM {
     // an unknown or previously removed instance ID returns an error.
     rpc RemoveVpciDevice(RemoveVpciDeviceRequest) returns (google.protobuf.Empty);
 
+    // Adds specific possible CPU identities. Success does not imply guest onlining.
+    rpc AddProcessors(ChangeProcessorsRequest) returns (ProcessorState);
+    // Requests removal of specific CPUs. Acceptance is not ejection completion.
+    rpc RemoveProcessors(ChangeProcessorsRequest) returns (ProcessorState);
+    // Reports VMM presence and pending ejections, not guest scheduler state.
+    rpc GetProcessorState(google.protobuf.Empty) returns (ProcessorState);
+
     // Quit will shutdown the process hosting the ttrpc server.
     rpc Quit(google.protobuf.Empty) returns (google.protobuf.Empty);
 }
@@ -260,6 +267,32 @@ message ProcessorConfig {
         ProcessorX86Config x86 = 4;
         ProcessorAarch64Config aarch64 = 5;
     }
+    // Opt in to runtime VP allocation for x86 KVM/MSHV Linux guests.
+    // Requires direct boot; UEFI and VMBus are not yet supported.
+    // This declares possible identities; it does not allocate maximum VPs/threads.
+    // Omission preserves static CPU behavior. Reset returns to processor_count.
+    optional uint32 maximum_processor_count = 6;
+}
+
+message ChangeProcessorsRequest {
+    // Nonempty list of distinct VP indices; these are not host CPU or APIC IDs.
+    repeated uint32 processor_indices = 1;
+}
+
+message ProcessorError {
+    uint32 processor_index = 1;
+    string message = 2;
+}
+
+message ProcessorState {
+    uint32 maximum_processor_count = 1;
+    repeated uint32 requested_processors = 2;
+    repeated uint32 present_processors = 3;
+    // Includes guest-cooperation, host-stop, and guest completion waits.
+    repeated uint32 pending_removal = 4;
+    // A new accepted request for a CPU clears that CPU's refusal before detach.
+    // Failures after detach require reset. Never force-remove on timeout.
+    repeated ProcessorError errors = 5;
 }
 
 // Reflects the overrides of the `X86TopologyConfig`.

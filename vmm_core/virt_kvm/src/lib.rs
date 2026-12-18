@@ -113,6 +113,12 @@ pub enum KvmError {
     #[error("restoring saved nested state is not supported; only reset is implemented")]
     NestedStateRestoreUnsupported,
     #[cfg(guest_arch = "x86_64")]
+    #[error("CPU hotplug is not supported for this partition configuration")]
+    CpuHotplugNotSupported,
+    #[cfg(guest_arch = "x86_64")]
+    #[error("KVM CPU hotplug with Hyper-V enlightenments requires native direct synthetic timers")]
+    CpuHotplugDirectTimersNotSupported,
+    #[cfg(guest_arch = "x86_64")]
     #[error("unsupported CPU vendor")]
     UnsupportedCpuVendor,
     #[cfg(guest_arch = "x86_64")]
@@ -149,6 +155,8 @@ struct KvmPartitionInner {
     #[inspect(iter_by_index)]
     ram_ranges: Vec<MemoryRange>,
     hv1_enabled: bool,
+    #[cfg(guest_arch = "x86_64")]
+    cpu_hotplug: bool,
     gm: GuestMemory,
     #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
@@ -225,6 +233,10 @@ pub struct KvmProcessorBinder {
     partition: Arc<KvmPartitionInner>,
     vpindex: VpIndex,
     vmtime: VmTimeAccess,
+    #[cfg(guest_arch = "x86_64")]
+    initialized: bool,
+    #[cfg(guest_arch = "x86_64")]
+    synic_enabled: bool,
 }
 
 impl KvmPartitionInner {

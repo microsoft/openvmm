@@ -373,14 +373,6 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
         };
         self.kvm().set_mp_state(state)?;
 
-        let mut event_flags = 0;
-        if nmi_pending {
-            event_flags |= kvm::KVM_VCPUEVENT_VALID_NMI_PENDING;
-        }
-        if interrupt_shadow {
-            event_flags |= kvm::KVM_VCPUEVENT_VALID_SHADOW;
-        }
-
         let mut events = kvm::kvm_vcpu_events {
             exception: kvm::kvm_vcpu_events__bindgen_ty_1 {
                 injected: 0,
@@ -402,7 +394,8 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
                 pad: 0,
             },
             sipi_vector: 0,
-            flags: event_flags,
+            // KVM ignores false values unless their fields are marked valid.
+            flags: kvm::KVM_VCPUEVENT_VALID_NMI_PENDING | kvm::KVM_VCPUEVENT_VALID_SHADOW,
             exception_has_payload: 0,
             exception_payload: 0,
             ..Default::default()
@@ -731,13 +724,30 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
         if !value.data.is_empty() {
             return Err(KvmError::NestedStateRestoreUnsupported);
         }
-        // Empty is NestedState::at_reset's sentinel. There is no saved payload
-        // to restore; synthesize the vendor's architectural reset state.
-        self.kvm()
-            .reset_nested_state(self.vp.partition.caps.vendor.is_intel_compatible())?;
+        let vmx = self.vp.partition.caps.vendor.is_intel_compatible();
+        let kvm = self.kvm();
+        // Empty is NestedState::at_reset's sentinel, not a saved payload.
+        kvm.reset_nested_state(vmx)?;
+        if self.vp.partition.cpu_hotplug && self.vp.partition.caps.vendor.is_amd_compatible() {
+            kvm.set_msrs(&[(MSR_VM_HSAVE_PA, 0)])?;
+            let svm = self.vp.partition.cpuid.result(
+                x86defs::cpuid::CpuidFunction::ExtendedSvmVersionAndFeatures.0,
+                0,
+                &[0; 4],
+            );
+            // Older kernels do not implement userspace TSC_RATIO access.
+            // A guest without this feature cannot have changed the ratio.
+            if x86defs::cpuid::ExtendedSvmVersionAndFeaturesEdx::from(svm[3]).tsc_rate_msr() {
+                kvm.set_msrs(&[(MSR_AMD64_TSC_RATIO, SVM_TSC_RATIO_DEFAULT)])?;
+            }
+        }
         Ok(())
     }
 }
+
+const MSR_AMD64_TSC_RATIO: u32 = 0xc000_0104;
+const MSR_VM_HSAVE_PA: u32 = 0xc001_0117;
+const SVM_TSC_RATIO_DEFAULT: u64 = 1 << 32;
 
 #[cfg(test)]
 mod tests {

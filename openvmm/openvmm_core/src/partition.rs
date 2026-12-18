@@ -53,7 +53,6 @@ use vmcore::save_restore::SaveRestore;
 use vmcore::vpci_msi::MapVpciInterrupt;
 use vmcore::vpci_msi::VpciInterruptMapper;
 use vmm_core::partition_unit::RequestYield;
-use vmm_core::partition_unit::RunCancelled;
 use vmm_core::partition_unit::VmPartition;
 use vmm_core::partition_unit::VpRunner;
 
@@ -442,20 +441,25 @@ impl<T: virt::BindProcessor + Send> BindHvliteVp for T {
 
 #[async_trait(?Send)]
 pub trait HvliteVp {
-    async fn run(
+    async fn run_cancellable(
         &mut self,
-        runner: VpRunner,
+        runner: &mut VpRunner,
         chipset: &vmm_core::vmotherboard_adapter::AdaptedChipset,
     );
 }
 
 #[async_trait(?Send)]
 impl<T: Processor> HvliteVp for T {
-    async fn run(
+    async fn run_cancellable(
         &mut self,
-        mut runner: VpRunner,
+        runner: &mut VpRunner,
         chipset: &vmm_core::vmotherboard_adapter::AdaptedChipset,
     ) {
-        while let Err(RunCancelled { .. }) = runner.run(&mut WrappedVp(self), chipset).await {}
+        loop {
+            match runner.run(&mut WrappedVp(self), chipset).await {
+                Err(cancel) if !cancel.is_user_cancelled() => {}
+                _ => break,
+            }
+        }
     }
 }

@@ -155,6 +155,10 @@ impl virt::Hypervisor for Kvm {
         true
     }
 
+    fn supports_cpu_hotplug(&self) -> bool {
+        true
+    }
+
     fn new_partition<'a>(
         &mut self,
         config: ProtoPartitionConfig<'a>,
@@ -298,6 +302,12 @@ impl virt::Hypervisor for Kvm {
             // nested virtualization features leaf (0x4000000A), but only
             // expose it when nested virtualization is enabled.
             let kvm_hv_cpuid = self.kvm.supported_hv_cpuid()?;
+            // Prefer native direct timers for hotplug guests instead of the
+            // legacy VMBus clock-event handoff during CPU online/offline.
+            let direct_timers = kvm_hv_cpuid.iter().any(|leaf| {
+                leaf.function == HV_CPUID_FUNCTION_MS_HV_FEATURES
+                    && HvFeatures::from(u128::from(leaf.edx) << 96).direct_synthetic_timers()
+            });
             let nested_leaf = if nested_virt {
                 kvm_hv_cpuid
                     .iter()
@@ -332,7 +342,8 @@ impl virt::Hypervisor for Kvm {
                     split_u128(u128::from(
                         HvFeatures::new()
                             .with_privileges(privileges)
-                            .with_frequency_regs_available(true),
+                            .with_frequency_regs_available(true)
+                            .with_direct_synthetic_timers(direct_timers),
                     )),
                 ),
                 CpuidLeaf::new(
@@ -485,13 +496,24 @@ impl ProtoPartition for KvmProtoPartition<'_> {
         mut self,
         config: PartitionConfig<'_>,
     ) -> Result<(Self::Partition, Vec<Self::ProcessorBinder>), Self::Error> {
+        if config.cpu_hotplug && self.sev.is_some() {
+            return Err(KvmError::CpuHotplugNotSupported);
+        }
+        if config.cpu_hotplug && self.config.hv_config.is_some() {
+            let features = self
+                .cpuid
+                .result(hvdef::HV_CPUID_FUNCTION_MS_HV_FEATURES, 0, &[0; 4]);
+            if !hvdef::HvFeatures::from(u128::from(features[3]) << 96).direct_synthetic_timers() {
+                return Err(KvmError::CpuHotplugDirectTimersNotSupported);
+            }
+        }
         if let Some(config) = &self.snp_config
             && config.bsp.gpa != crate::snp::KVM_SNP_VMSA_GPA
         {
             return Err(SnpError::InvalidVmsaGpa(config.bsp.gpa).into());
         }
 
-        // Build topology leaves using the base cpuid before consuming it.
+        // Build topology leaves using self.cpuid before consuming it.
         let mut topology_leaves = Vec::new();
         virt::x86::topology::topology_cpuid(
             self.config.processor_topology,
@@ -507,6 +529,17 @@ impl ProtoPartition for KvmProtoPartition<'_> {
         let psfd_fixup = strip_psfd_leaf(&self.cpuid);
 
         let mut cpuid = self.cpuid.into_leaves();
+        if !config.cpu_hotplug {
+            // Preserve the existing feature contract for static VMs.
+            let direct_timer_mask =
+                (u128::from(hvdef::HvFeatures::new().with_direct_synthetic_timers(true)) >> 96)
+                    as u32;
+            for leaf in &mut cpuid {
+                if leaf.function == hvdef::HV_CPUID_FUNCTION_MS_HV_FEATURES {
+                    leaf.result[3] &= !direct_timer_mask;
+                }
+            }
+        }
         cpuid.extend(config.cpuid);
         cpuid.extend(topology_leaves);
         cpuid.extend(psfd_fixup);
@@ -517,16 +550,14 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             self.vm.set_bsp(bsp_apic_id)?;
         }
 
-        // Create all VCPUs now so that they are assigned dense, sequential
-        // vcpu_idx values (KVM assigns vcpu_idx in creation order).  KVM's
-        // Hyper-V enlightenment code has a fast O(1) VP-index-to-vcpu lookup
-        // that only works when vp_index == vcpu_idx; if the indices diverge
-        // (e.g. because VCPUs were created in arbitrary order from bind()),
-        // every synic interrupt delivery and VP-set operation falls back to
-        // an O(n) linear scan.  Per-VP initialization (CPUID, MSRs, synic)
-        // is deferred to bind().
+        // Logical identities are stable even when native creation order differs.
+        // Bind installs the Hyper-V VP index before the guest can run.
         for vp_info in self.config.processor_topology.vps_arch() {
-            self.vm.add_vp(vp_info.apic_id)?;
+            if !config.cpu_hotplug || vp_info.base.is_bsp() {
+                self.vm.add_vp(vp_info.apic_id)?;
+            } else {
+                self.vm.reserve_vp(vp_info.apic_id);
+            }
         }
 
         let mut caps = virt::PartitionCapabilities::from_cpuid(
@@ -595,6 +626,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             memory_backing_mode,
             ram_ranges,
             hv1_enabled: self.config.hv_config.is_some(),
+            cpu_hotplug: config.cpu_hotplug,
             gm: config.guest_memory.clone(),
             bsp_cpuid: kvm_cpuid_entries(
                 &cpuid,
@@ -633,6 +665,8 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             .processor_topology
             .vps()
             .map(|vp| KvmProcessorBinder {
+                initialized: false,
+                synic_enabled: false,
                 partition: partition.inner.clone(),
                 vpindex: vp.vp_index,
                 vmtime: self
@@ -910,11 +944,15 @@ impl virt::BindProcessor for KvmProcessorBinder {
     fn bind(&mut self) -> Result<Self::Processor<'_>, Self::Error> {
         let inner = &self.partition.vps[self.vpindex.index() as usize];
         let vp_info = inner.vp_info;
+        self.partition.kvm.ensure_vp(vp_info.apic_id)?;
         let kvm = self.partition.kvm.vp(vp_info.apic_id);
 
         // Enable synic and set initial MSRs.
         if self.partition.hv1_enabled {
-            kvm.enable_synic()?;
+            if !self.synic_enabled {
+                kvm.enable_synic()?;
+                self.synic_enabled = true;
+            }
 
             // Set the VP index. Also, KVM incorrectly initializes
             // SCONTROL to 0. Set it to 1 on each processor.
@@ -925,6 +963,14 @@ impl virt::BindProcessor for KvmProcessorBinder {
                 ),
                 (hvdef::HV_X64_MSR_SCONTROL, 1),
             ])?;
+            if self.partition.cpu_hotplug {
+                // On-demand VPs can be absent or have a temporary index when
+                // routes are installed. Static VPs already have dense indices.
+                self.partition
+                    .gsi_routing
+                    .lock()
+                    .update_routes(&self.partition.kvm);
+            }
         }
 
         // Unlike the Microsoft hypervisor, KVM allows this MSR to be
@@ -970,70 +1016,78 @@ impl virt::BindProcessor for KvmProcessorBinder {
             }
         }
 
-        // Set per-VP CPUID entries, fixing up APIC ID fields.
-        //
-        // TODO: centralize this code, probably in the topology crate,
-        // for use by other hypervisors.
-        let reserved_vps_per_socket = self.partition.reserved_vps_per_socket;
-        let cpuid_entries = self
-            .partition
-            .cpuid
-            .leaves()
-            .iter()
-            .map(|leaf| {
-                let mut entry = kvm::kvm_cpuid_entry2 {
-                    function: leaf.function,
-                    index: leaf.index.unwrap_or(0),
-                    flags: if leaf.index.is_some() {
-                        KVM_CPUID_FLAG_SIGNIFCANT_INDEX
-                    } else {
-                        0
-                    },
-                    eax: leaf.result[0],
-                    ebx: leaf.result[1],
-                    ecx: leaf.result[2],
-                    edx: leaf.result[3],
-                    padding: [0; 3],
-                };
-                match CpuidFunction(leaf.function) {
-                    CpuidFunction::VersionAndFeatures => {
-                        entry.ebx &= 0x00ffffff;
-                        entry.ebx |= vp_info.apic_id << 24;
+        // CPUID is immutable for a retained VP. Do not reinstall it after the
+        // guest has run: older KVM versions reject guest-updated CPUID bits.
+        if !self.initialized {
+            // Set per-VP CPUID entries, fixing up APIC ID fields.
+            //
+            // TODO: centralize this code, probably in the topology crate,
+            // for use by other hypervisors.
+            let reserved_vps_per_socket = self.partition.reserved_vps_per_socket;
+            let cpuid_entries = self
+                .partition
+                .cpuid
+                .leaves()
+                .iter()
+                .map(|leaf| {
+                    let mut entry = kvm::kvm_cpuid_entry2 {
+                        function: leaf.function,
+                        index: leaf.index.unwrap_or(0),
+                        flags: if leaf.index.is_some() {
+                            KVM_CPUID_FLAG_SIGNIFCANT_INDEX
+                        } else {
+                            0
+                        },
+                        eax: leaf.result[0],
+                        ebx: leaf.result[1],
+                        ecx: leaf.result[2],
+                        edx: leaf.result[3],
+                        padding: [0; 3],
+                    };
+                    match CpuidFunction(leaf.function) {
+                        CpuidFunction::VersionAndFeatures => {
+                            entry.ebx &= 0x00ffffff;
+                            entry.ebx |= vp_info.apic_id << 24;
+                        }
+                        CpuidFunction::ExtendedTopologyEnumeration => {
+                            entry.edx = vp_info.apic_id;
+                        }
+                        CpuidFunction::V2ExtendedTopologyEnumeration => {
+                            entry.edx = vp_info.apic_id;
+                        }
+                        CpuidFunction::ProcessorTopologyDefinition => {
+                            let eax =
+                                x86defs::cpuid::ProcessorTopologyDefinitionEax::from(entry.eax);
+                            entry.eax = eax.with_extended_apic_id(vp_info.apic_id).into();
+                            let ebx =
+                                x86defs::cpuid::ProcessorTopologyDefinitionEbx::from(entry.ebx);
+                            entry.ebx = ebx
+                                .with_compute_unit_id(
+                                    (vp_info.apic_id % reserved_vps_per_socket
+                                        / (ebx.threads_per_compute_unit() as u32 + 1))
+                                        as u8,
+                                )
+                                .into();
+                            let ecx =
+                                x86defs::cpuid::ProcessorTopologyDefinitionEcx::from(entry.ecx);
+                            entry.ecx = ecx
+                                .with_node_id((vp_info.apic_id / reserved_vps_per_socket) as u8)
+                                .into();
+                        }
+                        _ => (),
                     }
-                    CpuidFunction::ExtendedTopologyEnumeration => {
-                        entry.edx = vp_info.apic_id;
-                    }
-                    CpuidFunction::V2ExtendedTopologyEnumeration => {
-                        entry.edx = vp_info.apic_id;
-                    }
-                    CpuidFunction::ProcessorTopologyDefinition => {
-                        let eax = x86defs::cpuid::ProcessorTopologyDefinitionEax::from(entry.eax);
-                        entry.eax = eax.with_extended_apic_id(vp_info.apic_id).into();
-                        let ebx = x86defs::cpuid::ProcessorTopologyDefinitionEbx::from(entry.ebx);
-                        entry.ebx = ebx
-                            .with_compute_unit_id(
-                                (vp_info.apic_id % reserved_vps_per_socket
-                                    / (ebx.threads_per_compute_unit() as u32 + 1))
-                                    as u8,
-                            )
-                            .into();
-                        let ecx = x86defs::cpuid::ProcessorTopologyDefinitionEcx::from(entry.ecx);
-                        entry.ecx = ecx
-                            .with_node_id((vp_info.apic_id / reserved_vps_per_socket) as u8)
-                            .into();
-                    }
-                    _ => (),
-                }
-                entry
-            })
-            .collect::<Vec<_>>();
+                    entry
+                })
+                .collect::<Vec<_>>();
 
-        kvm.set_cpuid(&cpuid_entries)?;
+            kvm.set_cpuid(&cpuid_entries)?;
+
+        }
 
         let mut vp = KvmProcessor {
             partition: &self.partition,
             inner,
-            runner: kvm.runner(),
+            runner: kvm.runner()?,
             kvm,
             vpindex: self.vpindex,
             guest_debug_db: [0; 4],
@@ -1045,6 +1099,17 @@ impl virt::BindProcessor for KvmProcessorBinder {
             vmtime: &mut self.vmtime,
             interrupt_window_stale: true,
         };
+
+        // Leave VMX/SVM operation before resetting CR0/CR4/EFER.
+        if self.partition.caps.nested_virt {
+            vp.kvm
+                .reset_nested_state(self.partition.caps.vendor.is_intel_compatible())?;
+        }
+        if self.initialized {
+            // Reading the MP state consumes INIT/SIPI sent while the AP was
+            // absent; KVM's register and APIC setters leave them pending.
+            vp.kvm.get_mp_state()?;
+        }
 
         // 1. Reset the APIC state to clear the directed EOI bit, which is
         //    set by KVM by default but our IO-APIC does not support.
@@ -1061,7 +1126,16 @@ impl virt::BindProcessor for KvmProcessorBinder {
             &vp_info,
         ))?;
 
-        if cfg!(debug_assertions) {
+        if self.initialized {
+            // Clear stale AP startup, timer and SynIC state before re-admission.
+            // KVM interprets a userspace TSC write of zero as synchronization
+            // with the partition's TSC offset, not a new independent zero epoch.
+            vp.access_state(Vtl::Vtl0)
+                .reset_all(&vp_info)
+                .map_err(Box::new)?;
+        }
+
+        if cfg!(debug_assertions) && !self.initialized {
             vp.access_state(Vtl::Vtl0).check_reset_all(&vp_info);
         }
 
@@ -1080,6 +1154,7 @@ impl virt::BindProcessor for KvmProcessorBinder {
             vp.kvm.set_mp_state(kvm::KVM_MP_STATE_HALTED)?;
         }
 
+        self.initialized = true;
         Ok(vp)
     }
 }
@@ -1925,8 +2000,15 @@ impl<'p> Processor for KvmProcessor<'p> {
     fn flush_async_requests(&mut self) {}
 
     fn reset(&mut self) -> Result<(), impl std::error::Error + Send + Sync + 'static> {
+        if self.partition.caps.nested_virt {
+            self.kvm
+                .reset_nested_state(self.partition.caps.vendor.is_intel_compatible())?;
+        }
         let vp_info = self.inner.vp_info;
-        self.access_state(Vtl::Vtl0).reset_all(&vp_info)
+        self.access_state(Vtl::Vtl0)
+            .reset_all(&vp_info)
+            .map_err(Box::new)?;
+        Ok::<(), KvmError>(())
     }
 
     fn access_state(&mut self, vtl: Vtl) -> Self::StateAccess<'_> {

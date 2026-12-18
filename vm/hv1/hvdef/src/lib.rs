@@ -2921,6 +2921,8 @@ registers! {
         SevDoorbellGpa = 0x00090042,
         SevAvicGpa = 0x00090043,
 
+        NestedGuestState = 0x00090050,
+
         CrInterceptControl = 0x000E0000,
         CrInterceptCr0Mask = 0x000E0001,
         CrInterceptCr4Mask = 0x000E0002,

@@ -110,6 +110,21 @@ enum InteractiveCommand {
     #[clap(visible_alias = "r")]
     Resume,
 
+    /// Add CPU identities (requires --max-processors).
+    AddProcessors {
+        #[clap(required = true, num_args = 1..)]
+        indices: Vec<u32>,
+    },
+
+    /// Request guest-coordinated removal of CPU identities.
+    RemoveProcessors {
+        #[clap(required = true, num_args = 1..)]
+        indices: Vec<u32>,
+    },
+
+    /// Show CPU presence and outstanding guest ejections, not guest online state.
+    ProcessorState,
+
     /// Save a snapshot to a directory (requires --memory-backing-file).
     #[clap(visible_alias = "snap")]
     SaveSnapshot {
@@ -913,6 +928,24 @@ pub(crate) async fn run_repl(
                     VmRpc::Reset,
                     StateChange::Reset,
                 );
+            }
+            InteractiveCommand::AddProcessors { indices } => {
+                match vm_rpc.call_failable(VmRpc::AddProcessors, indices).await {
+                    Ok(state) => println!("{state:#?}"),
+                    Err(error) => eprintln!("error: CPU addition failed: {error:#}"),
+                }
+            }
+            InteractiveCommand::RemoveProcessors { indices } => {
+                match vm_rpc.call_failable(VmRpc::RemoveProcessors, indices).await {
+                    Ok(state) => println!("{state:#?}"),
+                    Err(error) => eprintln!("error: CPU removal failed: {error:#}"),
+                }
+            }
+            InteractiveCommand::ProcessorState => {
+                match vm_rpc.call_failable(VmRpc::GetProcessorState, ()).await {
+                    Ok(state) => println!("{state:#?}"),
+                    Err(error) => eprintln!("error: CPU state query failed: {error:#}"),
+                }
             }
             InteractiveCommand::SaveSnapshot { dir } => {
                 match vm_controller

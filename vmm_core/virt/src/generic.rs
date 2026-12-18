@@ -117,6 +117,13 @@ pub trait Hypervisor: 'static {
         false
     }
 
+    /// Whether fixed-capacity, non-isolated x86 CPU admission is supported.
+    ///
+    /// This does not promise destruction of backend processor resources.
+    fn supports_cpu_hotplug(&self) -> bool {
+        false
+    }
+
     /// Returns a new prototype partition from the given configuration.
     fn new_partition<'a>(
         &'a mut self,
@@ -362,6 +369,9 @@ pub struct ProtoPartitionConfig<'a> {
 
 /// Partition creation configuration.
 pub struct PartitionConfig<'a> {
+    /// Allocate processors on admission rather than for every possible identity.
+    /// The caller quiesces the partition before binding additional processors.
+    pub cpu_hotplug: bool,
     /// The guest memory layout.
     pub mem_layout: &'a MemoryLayout,
     /// Guest memory access.

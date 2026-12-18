@@ -51,6 +51,7 @@ use virt::VpIndex;
 use virt::io::CpuIo;
 use virt::irqcon::ApicInterrupt;
 use virt::state::StateElement as _;
+use virt::vp::AccessVpState as _;
 use virt::x86::apic_software_device::ApicSoftwareDevice;
 use virt::x86::apic_software_device::ApicSoftwareDevices;
 use virt_support_x86emu::emulate::EmuTranslateError;
@@ -102,6 +103,10 @@ impl virt::Hypervisor for LinuxMshv {
 
     fn platform_info(&self) -> virt::PlatformInfo {
         virt::PlatformInfo {}
+    }
+
+    fn supports_cpu_hotplug(&self) -> bool {
+        crate::is_partition_scrub_available()
     }
 
     fn new_partition<'a>(
@@ -492,6 +497,15 @@ impl ProtoPartition for MshvProtoPartition<'_> {
         self,
         config: PartitionConfig<'_>,
     ) -> Result<(Self::Partition, Vec<Self::ProcessorBinder>), Self::Error> {
+        if config.cpu_hotplug && !crate::is_partition_scrub_available() {
+            return Err(ErrorInner::CpuHotplugRequiresScrub.into());
+        }
+        if config.cpu_hotplug && !matches!(self.isolation, MshvProtoPartitionIsolation::None) {
+            return Err(ErrorInner::InvalidConfiguration(
+                "CPU hotplug requires a non-isolated partition",
+            )
+            .into());
+        }
         validate_guest_memory_locking(self.supports_guest_memory_locking(), config.guest_memory)?;
         let snp_config = match &self.isolation {
             MshvProtoPartitionIsolation::None => None,
@@ -513,6 +527,20 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             }
         }
         let mut cpuid = config.cpuid.to_vec();
+        if config.cpu_hotplug {
+            // Root-scheduler flush hypercalls can wait for retained offline VPs
+            // whose host threads have been removed. Linux must use architectural
+            // shootdowns to its online CPU mask instead of these recommendations.
+            let remote_flush_hint = hvdef::HvEnlightenmentInformation::new()
+                .with_use_hypercall_for_remote_flush_and_local_flush_entire(true);
+            cpuid.push(
+                virt::CpuidLeaf::new(
+                    hvdef::HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION,
+                    [0; 4],
+                )
+                .masked([u128::from(remote_flush_hint) as u32, 0, 0, 0]),
+            );
+        }
         if matches!(&self.isolation, MshvProtoPartitionIsolation::Snp { .. }) {
             let expose_hypervisor = self.config.hv_config.is_some();
             cpuid.extend(snp_cpuid_overrides(expose_hypervisor));
@@ -632,6 +660,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             )),
         };
         let inner = Arc::new(MshvPartitionInner {
+            cpu_hotplug: config.cpu_hotplug,
             vmfd: self.vmfd,
             bsp_vcpufd: self.bsp,
             memory: Default::default(),
@@ -906,7 +935,7 @@ impl virt::BindProcessor for MshvProcessorBinder {
             },
         };
 
-        let this = MshvProcessor {
+        let mut this = MshvProcessor {
             partition: &self.partition,
             inner,
             vpindex: self.vpindex,
@@ -914,7 +943,49 @@ impl virt::BindProcessor for MshvProcessorBinder {
             deliverability_notifications: HvDeliverabilityNotificationsRegister::new(),
         };
 
-        if this.partition.isolation.snp().is_none() {
+        if this.partition.cpu_hotplug && !self.vpindex.is_bsp() {
+            // Eject/re-add does not scrub the partition. Initialize the retained
+            // AP before copying the BSP's counter while partition time is frozen.
+            assert!(*this.partition.time_frozen.lock());
+            if this.partition.caps.nested_virt {
+                let mut nested = [HvRegisterAssoc::from((
+                    HvX64RegisterName::NestedGuestState,
+                    0u64,
+                ))];
+                vcpufd
+                    .get_hvdef_regs(&mut nested)
+                    .map_err(ErrorInner::Register)?;
+                let state = nested[0].value.as_u64();
+                if state != 0 {
+                    return Err(ErrorInner::NestedProcessorActive(state).into());
+                }
+            }
+            this.reset_apic()?;
+            if this.partition.caps.nested_virt {
+                // The guest must leave VMX/SVM during cooperative offlining.
+                // Re-admission uses INIT; whole-VM reset still uses scrub.
+                virt::x86::vp::x86_init(&mut &mut this, &inner.vp_info)?;
+                // INIT keeps pending NMI and interrupt shadow; a re-added
+                // processor must start without them.
+                let activity =
+                    virt::x86::vp::Activity::at_reset(&this.partition.caps, &inner.vp_info);
+                (&mut this).set_activity(&activity)?;
+            } else {
+                (&mut this)
+                    .reset_all(&inner.vp_info)
+                    .map_err(|error| ErrorInner::ResetState(Box::new(error)))?;
+            }
+            let mut tsc = [HvRegisterAssoc::from((HvX64RegisterName::Tsc, 0u64))];
+            this.partition
+                .bsp_vcpufd
+                .get_hvdef_regs(&mut tsc)
+                .map_err(ErrorInner::Register)?;
+            this.runner
+                .vcpufd
+                .set_hvdef_regs(&tsc)
+                .map_err(ErrorInner::Register)?;
+            this.reset_local_state();
+        } else if this.partition.isolation.snp().is_none() {
             this.finish_reset()?;
         }
 

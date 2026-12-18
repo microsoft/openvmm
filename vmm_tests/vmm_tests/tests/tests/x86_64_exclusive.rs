@@ -56,6 +56,7 @@ async fn legacy_xapic(config: PetriVmBuilder<OpenVmmPetriBackend>) -> Result<(),
             b.with_custom_config(|c| {
                 c.processor_topology = ProcessorTopologyConfig {
                     proc_count: 2,
+                    max_proc_count: None,
                     vps_per_socket: Some(1),
                     enable_smt: None,
                     arch: Some(ArchTopologyConfig::X86(X86TopologyConfig {

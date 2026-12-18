@@ -66,6 +66,12 @@ pub enum VmRpc {
     /// Only endpoints that opt in can be removed this way. The guest may
     /// retain stale device state. The slot can be reused after host cleanup.
     ForceRemovePcieDevice(FailableRpc<String, ()>),
+    /// Admit the specified processor identities.
+    AddProcessors(FailableRpc<Vec<u32>, ProcessorState>),
+    /// Request removal of the specified processors; guest ejection may remain pending.
+    RemoveProcessors(FailableRpc<Vec<u32>, ProcessorState>),
+    /// Query guest presence and pending host/guest removal completion.
+    GetProcessorState(FailableRpc<(), ProcessorState>),
 }
 
 #[derive(Debug, MeshPayload)]
@@ -89,4 +95,14 @@ impl From<anyhow::Error> for PulseSaveRestoreError {
     fn from(err: anyhow::Error) -> Self {
         Self::Other(RemoteError::new(err))
     }
+}
+
+/// VMM CPU presence and outstanding ejections, independent of guest online state.
+#[derive(Debug, MeshPayload)]
+pub struct ProcessorState {
+    pub maximum: u32,
+    pub requested: Vec<u32>,
+    pub present: Vec<u32>,
+    pub pending_removal: Vec<u32>,
+    pub errors: Vec<(u32, String)>,
 }

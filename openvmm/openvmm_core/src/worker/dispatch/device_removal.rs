@@ -60,7 +60,11 @@ impl DeviceRemovalState {
 pub(super) fn can_run_during_device_removal(rpc: &VmRpc) -> bool {
     matches!(
         rpc,
-        VmRpc::ReadMemory(_) | VmRpc::WriteMemory(_) | VmRpc::Nmi(_) | VmRpc::ConnectHvsock(_)
+        VmRpc::ReadMemory(_)
+            | VmRpc::WriteMemory(_)
+            | VmRpc::Nmi(_)
+            | VmRpc::ConnectHvsock(_)
+            | VmRpc::GetProcessorState(_)
     )
 }
 
@@ -99,6 +103,9 @@ mod tests {
         assert!(removal.wait().now_or_never().is_none());
         assert!(can_run_during_device_removal(&VmRpc::ReadMemory(
             mesh::rpc::Rpc::detached((0, 4))
+        )));
+        assert!(can_run_during_device_removal(&VmRpc::GetProcessorState(
+            mesh::rpc::Rpc::detached(())
         )));
         assert!(!can_run_during_device_removal(&VmRpc::Reset(
             mesh::rpc::Rpc::detached(())

@@ -91,6 +91,7 @@ vmcore.workspace = true
 x86defs.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+kvm.workspace = true
 virt_kvm.workspace = true
 virt_mshv.workspace = true
 

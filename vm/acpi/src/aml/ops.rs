@@ -18,6 +18,33 @@ pub trait OperationObject {
     }
 }
 
+/// An AML While operation.
+pub struct WhileOp {
+    pub predicate: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+impl OperationObject for WhileOp {
+    fn append_to_vec(&self, bytes: &mut Vec<u8>) {
+        bytes.push(0xa2);
+        bytes.extend(encode_package_len(self.predicate.len() + self.body.len()));
+        bytes.extend(&self.predicate);
+        bytes.extend(&self.body);
+    }
+}
+
+/// Yields execution of an AML method for a number of milliseconds.
+pub struct SleepOp {
+    pub milliseconds: u64,
+}
+
+impl OperationObject for SleepOp {
+    fn append_to_vec(&self, bytes: &mut Vec<u8>) {
+        bytes.extend([0x5b, 0x22]);
+        bytes.extend(super::helpers::encode_integer(self.milliseconds));
+    }
+}
+
 /// A bitwise AND AML operation.
 pub struct AndOp {
     pub operand1: Vec<u8>,

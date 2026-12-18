@@ -2262,6 +2262,7 @@ async fn vm_config_from_command_line(
         },
         processor_topology: ProcessorTopologyConfig {
             proc_count: opt.processors,
+            max_proc_count: opt.max_processors,
             vps_per_socket: opt.vps_per_socket,
             enable_smt: match opt.smt {
                 cli_args::SmtConfigCli::Auto => None,

@@ -105,6 +105,7 @@ use pal_async::DefaultPool;
 use pal_async::local::block_with_io;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
+use parking_lot::Mutex;
 use pci_core::PciInterruptPin;
 use pcie::root::GenericPcieRootComplex;
 use pcie::switch::GenericPcieSwitch;
@@ -117,7 +118,6 @@ use state_unit::StateUnits;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::sync::Arc;
-use std::thread;
 use std::thread::JoinHandle;
 use tpm_resources::TpmVersion;
 use virt::ProtoPartition;
@@ -165,10 +165,13 @@ use vmm_core::input_distributor::InputDistributor;
 use vmm_core::partition_unit::Halt;
 use vmm_core::partition_unit::PartitionUnit;
 use vmm_core::partition_unit::PartitionUnitParams;
+use vmm_core::partition_unit::RunnerCanceller;
+use vmm_core::partition_unit::VpRunner;
 use vmm_core::partition_unit::block_on_vp;
 use vmm_core::vmbus_unit::ChannelUnit;
 use vmm_core::vmbus_unit::VmbusServerHandle;
 use vmm_core::vmbus_unit::offer_vmbus_device_handle_unit;
+use vmm_core::vmotherboard_adapter::AdaptedChipset;
 use vmm_core_defs::HaltReason;
 use vmotherboard::BaseChipsetBuilder;
 use vmotherboard::BaseChipsetBuilderOutput;
@@ -485,6 +488,7 @@ impl ExtractTopologyConfig for ProcessorTopology<X86Topology> {
     fn to_config(&self) -> ProcessorTopologyConfig {
         ProcessorTopologyConfig {
             proc_count: self.vp_count(),
+            max_proc_count: None,
             vps_per_socket: Some(self.reserved_vps_per_socket()),
             enable_smt: Some(self.smt_enabled()),
             arch: Some(ArchTopologyConfig::X86(X86TopologyConfig {
@@ -516,6 +520,9 @@ fn build_x86_topology(config: &ProcessorTopologyConfig) -> anyhow::Result<X86Top
         _ => anyhow::bail!("invalid architecture config"),
     };
     let mut builder = TopologyBuilder::from_host_topology()?;
+    if config.max_proc_count.is_some() {
+        builder.smt_enabled(false);
+    }
     builder.apic_id_offset(arch.apic_id_offset);
     if let Some(smt) = config.enable_smt {
         builder.smt_enabled(smt);
@@ -534,7 +541,7 @@ fn build_x86_topology(config: &ProcessorTopologyConfig) -> anyhow::Result<X86Top
     };
     builder.x2apic(x2apic);
     Ok(X86TopologyResult {
-        processor_topology: builder.build(config.proc_count)?,
+        processor_topology: builder.build(config.max_proc_count.unwrap_or(config.proc_count))?,
     })
 }
 
@@ -542,6 +549,7 @@ impl ExtractTopologyConfig for ProcessorTopology<Aarch64Topology> {
     fn to_config(&self) -> ProcessorTopologyConfig {
         ProcessorTopologyConfig {
             proc_count: self.vp_count(),
+            max_proc_count: None,
             vps_per_socket: Some(self.reserved_vps_per_socket()),
             enable_smt: Some(self.smt_enabled()),
             arch: Some(ArchTopologyConfig::Aarch64(Aarch64TopologyConfig {
@@ -881,6 +889,142 @@ mod tests {
     }
 }
 
+struct RunningVpThread {
+    cancel: RunnerCanceller,
+    done: mesh::OneshotReceiver<()>,
+    join: JoinHandle<(Box<dyn BindHvliteVp>, VpRunner)>,
+}
+
+struct VpThread {
+    // The binder is Send, not Sync; VpThread requires a Sync owner.
+    binder: Mutex<Option<Box<dyn BindHvliteVp>>>,
+    running: Option<RunningVpThread>,
+    partition: Arc<dyn HvlitePartition>,
+    chipset: AdaptedChipset,
+    index: VpIndex,
+}
+
+impl VpThread {
+    fn new(
+        binder: Box<dyn BindHvliteVp>,
+        partition: Arc<dyn HvlitePartition>,
+        chipset: AdaptedChipset,
+        index: VpIndex,
+    ) -> Self {
+        Self {
+            binder: Mutex::new(Some(binder)),
+            running: None,
+            partition,
+            chipset,
+            index,
+        }
+    }
+
+    async fn join(&mut self, idle: &mut Option<VpRunner>) -> anyhow::Result<()> {
+        let running = self
+            .running
+            .take()
+            .context("processor thread is not running")?;
+        // Even a panic drops the sender; always join to release the host thread.
+        let _ = running.done.await;
+        let (binder, runner) = running
+            .join
+            .join()
+            .map_err(|_| anyhow::anyhow!("processor thread panicked"))?;
+        *self.binder.get_mut() = Some(binder);
+        *idle = Some(runner);
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl vmm_core::partition_unit::VpThread for VpThread {
+    async fn start(&mut self, idle: &mut Option<VpRunner>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.running.is_none(), "processor thread already running");
+        let binder = self
+            .binder
+            .get_mut()
+            .take()
+            .context("processor binder was lost")?;
+        let runner = idle.take().expect("idle processor runner");
+        let cancel = runner.canceller();
+        // std::thread::spawn consumes its closure even on failure. Preserve the
+        // binder and runner so a failed spawn cannot destroy the control channel.
+        let transfer = Arc::new(Mutex::new(Some((binder, runner))));
+        let child_transfer = transfer.clone();
+        let partition = self.partition.clone();
+        let chipset = self.chipset.clone();
+        let index = self.index;
+        let (ready, ready_recv) = mesh::oneshot();
+        let (done, done_recv) = mesh::oneshot();
+        let join = std::thread::Builder::new()
+            .name(format!("vp-{}", index.index()))
+            .spawn(move || {
+                let (mut binder, mut runner) = child_transfer.lock().take().unwrap();
+                {
+                    match binder.bind() {
+                        Ok(mut vp) => {
+                            block_on_vp(partition, index, async {
+                                ready.send(Ok(()));
+                                vp.run_cancellable(&mut runner, &chipset).await;
+                            });
+                        }
+                        Err(error) => {
+                            ready.send(Err(error));
+                        }
+                    }
+                }
+                done.send(());
+                (binder, runner)
+            });
+        let join = match join {
+            Ok(join) => join,
+            Err(error) => {
+                let (binder, runner) = transfer.lock().take().unwrap();
+                *self.binder.get_mut() = Some(binder);
+                *idle = Some(runner);
+                return Err(error.into());
+            }
+        };
+        self.running = Some(RunningVpThread {
+            cancel,
+            done: done_recv,
+            join,
+        });
+        match ready_recv
+            .await
+            .context("processor thread exited during binding")
+            .and_then(|result| result)
+            .with_context(|| format!("failed to bind vp {}", self.index.index()))
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.join(idle).await?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn stop(&mut self, idle: &mut Option<VpRunner>) -> anyhow::Result<()> {
+        self.running
+            .as_mut()
+            .context("processor thread is not running")?
+            .cancel
+            .cancel();
+        self.join(idle).await
+    }
+}
+
+impl Drop for VpThread {
+    fn drop(&mut self) {
+        // Normal lifecycle always awaits stop/join. If construction aborts,
+        // cancellation still lets the thread release its partition references.
+        if let Some(running) = &mut self.running {
+            running.cancel.cancel();
+        }
+    }
+}
+
 /// A VM that has been loaded and can be run.
 ///
 /// Most new state should be added to [`LoadedVmInner`].
@@ -901,6 +1045,8 @@ struct LoadedVmInner {
     driver_source: VmTaskDriverSource,
     resolver: ResourceResolver,
     partition_unit: PartitionUnit,
+    cpu_hotplug: Option<chipset::cpu_hotplug::CpuHotplugControl>,
+    cpu_eject_recv: mesh::Receiver<(u32, u64)>,
     partition: Arc<dyn HvlitePartition>,
     chipset_devices: ChipsetDevices,
     _vmtime: SpawnedUnit<VmTimeKeeper>,
@@ -1135,6 +1281,45 @@ impl InitializedVm {
         H: virt::Hypervisor<Partition = P>,
         P: 'static + HvlitePartition,
     {
+        if let Some(maximum) = cfg.processor_topology.max_proc_count {
+            anyhow::ensure!(
+                cfg.processor_topology.proc_count > 0
+                    && cfg.processor_topology.proc_count <= maximum
+                    && maximum <= chipset::cpu_hotplug::MAX_CPUS,
+                "CPU hotplug requires 1 <= boot <= maximum <= {}",
+                chipset::cpu_hotplug::MAX_CPUS
+            );
+            anyhow::ensure!(
+                cfg!(guest_arch = "x86_64") && hypervisor.supports_cpu_hotplug(),
+                "CPU hotplug is not supported by this hypervisor, host, or architecture"
+            );
+            anyhow::ensure!(
+                matches!(&cfg.load_mode, LoadMode::Linux { .. })
+                    && cfg.hypervisor.with_isolation.is_none()
+                    && cfg.hypervisor.with_vtl2.is_none(),
+                "CPU hotplug requires non-isolated Linux direct boot without VTL2; UEFI is not yet supported"
+            );
+            anyhow::ensure!(
+                cfg.vmbus.is_none(),
+                "CPU hotplug is not yet supported with VMBus"
+            );
+            anyhow::ensure!(
+                cfg.numa.nodes.len() == 1 && cfg.processor_topology.enable_smt != Some(true),
+                "CPU hotplug currently requires one NUMA node and SMT disabled"
+            );
+            anyhow::ensure!(
+                cfg.chipset_capabilities.with_ioapic,
+                "CPU hotplug requires an IOAPIC"
+            );
+            anyhow::ensure!(
+                cfg.chipset_capabilities.acpi_power_button_gsi != Some(chipset::cpu_hotplug::IRQ),
+                "CPU hotplug and the ACPI power button cannot share an interrupt"
+            );
+            anyhow::ensure!(
+                cfg.debugger_rpc.is_none(),
+                "CPU hotplug does not support the guest debugger"
+            );
+        }
         let acpi_hotplug_port_count =
             pcie_topology::acpi_hotplug_port_count(&cfg.pcie_root_complexes, &cfg.pcie_switches)?;
         let ram_plan =
@@ -1238,7 +1423,7 @@ impl InitializedVm {
         // Validate NUMA topology and resolve VP-to-vnode assignments.
         let vp_to_vnode = super::numa::resolve_numa_vp_assignment(
             &cfg.numa,
-            cfg.processor_topology.proc_count,
+            processor_topology.vp_count(),
             processor_topology.vps_per_socket(),
         )
         .context("invalid NUMA topology")?;
@@ -1280,7 +1465,6 @@ impl InitializedVm {
                 device_assignment_msi_iova_range,
             })
             .context("failed to create the prototype partition")?;
-
         let physical_address_size = proto.max_physical_address_size();
 
         // Whether the partition delivers guest memory-access faults to the VMM
@@ -1520,6 +1704,7 @@ impl InitializedVm {
 
         let (partition, vps) = proto
             .build(virt::PartitionConfig {
+                cpu_hotplug: cfg.processor_topology.max_proc_count.is_some(),
                 mem_layout: &mem_layout,
                 guest_memory: &gm,
                 cpuid: &cpuid,
@@ -2240,10 +2425,13 @@ impl InitializedVm {
                     cfg.chipset_capabilities.with_ioapic,
                     "ACPI PCIe hotplug requires an IOAPIC on x86"
                 );
-                acpi_pcie::ioapic_gsis(cfg.chipset_capabilities.acpi_power_button_gsi)
-                    .take(acpi_hotplug_port_count)
-                    .map(|gsi| (gsi, gsi))
-                    .collect::<Vec<_>>()
+                acpi_pcie::ioapic_gsis(
+                    cfg.chipset_capabilities.acpi_power_button_gsi,
+                    cfg.processor_topology.max_proc_count.is_some(),
+                )
+                .take(acpi_hotplug_port_count)
+                .map(|gsi| (gsi, gsi))
+                .collect::<Vec<_>>()
             };
             #[cfg(guest_arch = "aarch64")]
             let interrupts = acpi_pcie_hotplug_intids
@@ -3213,12 +3401,28 @@ impl InitializedVm {
             }
         }
 
+        let (cpu_eject_send, cpu_eject_recv) = mesh::channel();
+        let mut cpu_hotplug = None;
+        if let Some(maximum) = cfg.processor_topology.max_proc_count {
+            chipset_builder
+                .arc_mutex_device("cpu-hotplug")
+                .try_add(|services| {
+                    let (device, control) = chipset::cpu_hotplug::CpuHotplug::new(
+                        cfg.processor_topology.proc_count,
+                        maximum,
+                        services.new_line(IRQ_LINE_SET, "cpu-hotplug", chipset::cpu_hotplug::IRQ),
+                        cpu_eject_send,
+                    )?;
+                    cpu_hotplug = Some(control);
+                    Ok::<_, chipset::cpu_hotplug::CpuHotplugError>(device)
+                })?;
+        }
         if let Some(resize) = &ram_resize {
             resize.validate_controllers().await?;
         }
         let (chipset, devices) = chipset_builder.build()?;
         let (fatal_error_send, _fatal_error_recv) = mesh::channel();
-        let chipset = vmm_core::vmotherboard_adapter::AdaptedChipset::new(
+        let chipset = AdaptedChipset::new(
             chipset,
             // TODO: Support this being a cmd line option
             vmm_core::vmotherboard_adapter::FatalErrorPolicy::DebugBreak(fatal_error_send),
@@ -3248,38 +3452,30 @@ impl InitializedVm {
             },
         )
         .context("failed to create partition unit")?;
-
-        // Start the VP backing threads.
-        try_join_all(vps.into_iter().zip(vp_runners).enumerate().map(
-            |(vp_index, (mut vp, runner))| {
-                let partition = partition.clone();
-                let chipset = chipset.clone();
-                let (send, recv) = mesh::oneshot();
-                thread::Builder::new()
-                    .name(format!("vp-{}", vp_index))
-                    .spawn(move || match vp.bind() {
-                        Ok(mut vp) => {
-                            send.send(Ok(()));
-                            block_on_vp(
-                                partition,
-                                VpIndex::new(vp_index as u32),
-                                vp.run(runner, &chipset),
-                            )
-                        }
-                        Err(err) => {
-                            send.send(Err(err));
-                        }
-                    })
-                    .unwrap();
-
-                async move {
-                    recv.await
-                        .unwrap()
-                        .with_context(|| format!("failed to bind vp {vp_index}"))
-                }
-            },
-        ))
-        .await?;
+        let threads = vps
+            .into_iter()
+            .zip(vp_runners)
+            .enumerate()
+            .map(|(index, (binder, runner))| {
+                (
+                    runner,
+                    Box::new(VpThread::new(
+                        binder,
+                        partition.clone(),
+                        chipset.clone(),
+                        VpIndex::new(index as u32),
+                    )) as Box<dyn vmm_core::partition_unit::VpThread>,
+                )
+            })
+            .collect();
+        partition_unit
+            .install_vp_threads(threads, cfg.processor_topology.proc_count)
+            .await?;
+        if let Some(control) = &cpu_hotplug {
+            partition_unit
+                .configure_cpu_hotplug(control.boot_count(), control.epoch())
+                .await?;
+        }
 
         let dt_uarts = dt_uarts(&cfg.chipset_capabilities);
         let mut this = LoadedVm {
@@ -3289,6 +3485,8 @@ impl InitializedVm {
                 driver_source,
                 resolver,
                 partition_unit,
+                cpu_hotplug,
+                cpu_eject_recv,
                 partition,
                 chipset_devices: devices,
                 _vmtime: vmtime,
@@ -3466,6 +3664,21 @@ impl LoadedVmInner {
             },
         };
 
+        #[cfg(guest_arch = "x86_64")]
+        let hotplug =
+            self.cpu_hotplug
+                .as_ref()
+                .map(|control| acpi::cpu_hotplug::CpuHotplugConfig {
+                    boot_count: control.boot_count(),
+                    apic_ids: self
+                        .processor_topology
+                        .vps_arch()
+                        .map(|vp| vp.apic_id)
+                        .collect(),
+                    mmio_base: chipset::cpu_hotplug::MMIO_BASE as u32,
+                    gsi: chipset::cpu_hotplug::IRQ,
+                });
+
         if vtl2_only {
             assert!(matches!(self.load_mode, LoadMode::Igvm { .. }));
         }
@@ -3533,8 +3746,9 @@ impl LoadedVmInner {
                     self.partition.caps(),
                     &self.processor_topology.vp_arch(VpIndex::BSP),
                     |gpa| {
-                        let tables = acpi_builder.build_acpi_tables_with_pcie_hotplug(
+                        let tables = acpi_builder.build_acpi_tables_with_hotplug(
                             gpa,
+                            hotplug.as_ref(),
                             &pcie_hotplug_slots,
                             |dsdt| {
                                 add_devices_to_dsdt_x64(
@@ -3882,6 +4096,8 @@ impl LoadedVm {
             VmRpc(Result<VmRpc, mesh::RecvError>),
             Halt(Result<HaltReason, mesh::RecvError>),
             DeviceRemoved,
+            CpuEject((u32, u64)),
+            CpuStopped,
             AcpiPcieEjected(acpi_pcie::EjectCompletion),
         }
 
@@ -3906,6 +4122,7 @@ impl LoadedVm {
         let mut worker_rpc = worker_rpc_recv;
         let mut device_removal = DeviceRemovalState::default();
         let mut deferred = VecDeque::new();
+        let mut cpu_stops = unicycle::FuturesUnordered::new();
 
         loop {
             let queued = if !device_removal.is_pending() {
@@ -3921,6 +4138,26 @@ impl LoadedVm {
                 let c = self.inner.halt_recv.recv().map(Event::Halt);
                 let d = device_removal.wait().map(|()| Event::DeviceRemoved);
                 let e = async {
+                    if self.inner.cpu_hotplug.is_some() {
+                        self.inner
+                            .cpu_eject_recv
+                            .recv()
+                            .await
+                            .expect("CPU controller remains alive while the VM runs")
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+                .map(Event::CpuEject);
+                let f = async {
+                    if cpu_stops.is_empty() {
+                        std::future::pending::<()>().await;
+                    } else {
+                        cpu_stops.next().await;
+                    }
+                    Event::CpuStopped
+                };
+                let g = async {
                     if let Some(ejected) = &mut self.inner.acpi_pcie_ejected {
                         match ejected.recv().await {
                             Ok(response) => return Event::AcpiPcieEjected(response),
@@ -3930,7 +4167,7 @@ impl LoadedVm {
                     }
                     std::future::pending().await
                 };
-                (a, b, c, d, e).race().await
+                (a, b, c, d, e, f, g).race().await
             };
 
             let wait_for_removal = match &event {
@@ -3945,6 +4182,18 @@ impl LoadedVm {
             }
 
             match event {
+                Event::CpuEject((index, epoch)) => {
+                    if let Some(control) = &self.inner.cpu_hotplug
+                        && control.needs_stop(index, epoch)
+                    {
+                        let stop = self.inner.partition_unit.set_vp_admitted(VpIndex::new(index), false, epoch);
+                        let control = control.clone();
+                        cpu_stops.push(async move {
+                            control.complete_stop(index, epoch, stop.await.map_err(|error| format!("{error:#}")));
+                        });
+                    }
+                }
+                Event::CpuStopped => {}
                 Event::DeviceRemoved => {}
                 Event::AcpiPcieEjected((index, response)) => {
                     let port = &self.inner.acpi_pcie_hotplug[index as usize].port;
@@ -3974,6 +4223,7 @@ impl LoadedVm {
                         let mut stopped = false;
                         // First run the non-destructive operations.
                         let r = async {
+                            anyhow::ensure!(self.inner.cpu_hotplug.is_none(), "servicing CPU hotplug VMs is not supported");
                             let shared_memory = self.inner.memory_manager.shared_memory_backing();
                             if shared_memory.is_none() {
                                 anyhow::bail!(
@@ -4017,6 +4267,20 @@ impl LoadedVm {
                 },
                 Event::VmRpc(Err(_)) => break,
                 Event::VmRpc(Ok(message)) => match message {
+                    VmRpc::AddProcessors(rpc) => {
+                        rpc.handle_failable(async |indices| self.add_processors(indices).await).await;
+                    }
+                    VmRpc::RemoveProcessors(rpc) => {
+                        rpc.handle_failable_sync(|indices| {
+                            self.inner.cpu_hotplug.as_ref()
+                                .context("CPU hotplug is not configured")?
+                                .request_remove(&indices)?;
+                            self.processor_state()
+                        });
+                    }
+                    VmRpc::GetProcessorState(rpc) => {
+                        rpc.handle_failable_sync(|()| self.processor_state());
+                    }
                     VmRpc::Reset(rpc) => {
                         rpc.handle_failable(async |()| self.reset(true).await).await
                     }
@@ -4129,6 +4393,11 @@ impl LoadedVm {
                         rpc.handle(async |()| {
                             if !self.inner.partition.supports_reset() {
                                 return Err(PulseSaveRestoreError::ResetNotSupported);
+                            }
+                            if self.inner.cpu_hotplug.is_some() {
+                                return Err(anyhow::anyhow!(
+                                    "save/restore is not supported for VMs configured for CPU hotplug"
+                                ).into());
                             }
                             self.ensure_acpi_pcie_slots_idle_for_save()?;
                             let paused = self.pause().await;
@@ -4577,6 +4846,67 @@ impl LoadedVm {
         }
     }
 
+    fn processor_state(&self) -> anyhow::Result<openvmm_defs::rpc::ProcessorState> {
+        let control = self
+            .inner
+            .cpu_hotplug
+            .as_ref()
+            .context("CPU hotplug is not configured")?;
+        let state = control.state();
+        Ok(openvmm_defs::rpc::ProcessorState {
+            maximum: state.maximum,
+            requested: state.desired,
+            present: state.present,
+            pending_removal: state.pending,
+            errors: state.errors,
+        })
+    }
+
+    async fn add_processors(
+        &mut self,
+        indices: Vec<u32>,
+    ) -> anyhow::Result<openvmm_defs::rpc::ProcessorState> {
+        let control = self
+            .inner
+            .cpu_hotplug
+            .as_ref()
+            .context("CPU hotplug is not configured")?
+            .clone();
+        let additions = control.prepare_add(&indices)?;
+        let epoch = control.epoch();
+        // Freeze the VM's clocks while initializing AP state, including TSC.
+        // Restore the caller's running state even if admission is rolled back.
+        let resume = !additions.is_empty() && self.pause().await;
+        let result = async {
+            let mut admitted = Vec::new();
+            for index in additions {
+                if let Err(error) = self
+                    .inner
+                    .partition_unit
+                    .set_vp_admitted(VpIndex::new(index), true, epoch)
+                    .await
+                {
+                    for rollback in admitted {
+                        self.inner
+                            .partition_unit
+                            .set_vp_admitted(VpIndex::new(rollback), false, epoch)
+                            .await
+                            .context("failed to roll back CPU admission")?;
+                    }
+                    return Err(error.context("failed to admit CPU"));
+                }
+                admitted.push(index);
+            }
+            control.publish_add(&indices);
+            self.processor_state()
+        }
+        .await;
+        if resume {
+            self.resume().await;
+        }
+        result
+    }
+
     fn ensure_acpi_pcie_slots_idle_for_save(&self) -> anyhow::Result<()> {
         for hotplug in &self.inner.acpi_pcie_hotplug {
             anyhow::ensure!(
@@ -4596,14 +4926,21 @@ impl LoadedVm {
     ///
     /// TODO: virtio & vmbus unsupported.
     async fn save(&mut self) -> anyhow::Result<SavedState> {
+        anyhow::ensure!(
+            self.inner.cpu_hotplug.is_none(),
+            "save/restore is not supported for VMs configured for CPU hotplug"
+        );
         self.ensure_acpi_pcie_slots_idle_for_save()?;
-        Ok(SavedState {
-            units: self.state_units.save().await?,
-        })
+        let units = self.state_units.save().await?;
+        Ok(SavedState { units })
     }
 
     /// Restore state on the VM.
     async fn restore(&mut self, state: SavedState) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.inner.cpu_hotplug.is_none(),
+            "save/restore is not supported for VMs configured for CPU hotplug"
+        );
         self.state_units.restore(state.units).await?;
         Ok(())
     }
@@ -4695,6 +5032,15 @@ impl LoadedVm {
             self.inner.mem_layout.hotplug_ram(),
         )
         .await?;
+        if let Some(control) = &self.inner.cpu_hotplug {
+            // Reinstall admission after any old queued stop and take the
+            // controller's generation, including on a successful retry after
+            // an earlier reset failed partway through.
+            self.inner
+                .partition_unit
+                .configure_cpu_hotplug(control.boot_count(), control.epoch())
+                .await?;
+        }
         // TODO: _vmnic
         // TODO: gdb?
 

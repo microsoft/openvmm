@@ -12,6 +12,8 @@ cfg_select! {
         any(target_os = "linux", windows)
     ) => {
         mod fixture;
+        #[cfg(target_os = "linux")]
+        mod hotplug;
         mod native;
         mod time;
     }

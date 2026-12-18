@@ -33,10 +33,14 @@ pub(super) type EjectResponse = FailableRpc<(), ()>;
 pub(super) type EjectCompletion = (u32, Option<EjectResponse>);
 
 #[cfg(guest_arch = "x86_64")]
-pub(super) fn ioapic_gsis(power_button_gsi: Option<u32>) -> impl Iterator<Item = u32> {
+pub(super) fn ioapic_gsis(
+    power_button_gsi: Option<u32>,
+    cpu_hotplug: bool,
+) -> impl Iterator<Item = u32> {
     // Leave ISA interrupts and the PCI and virtio MMIO lines 16 and 17 alone.
-    (18..u32::from(chipset_resources::ioapic::IOAPIC_NUM_ENTRIES))
-        .filter(move |&gsi| Some(gsi) != power_button_gsi)
+    (18..u32::from(chipset_resources::ioapic::IOAPIC_NUM_ENTRIES)).filter(move |&gsi| {
+        Some(gsi) != power_button_gsi && (!cpu_hotplug || gsi != chipset::cpu_hotplug::IRQ)
+    })
 }
 
 pub(super) fn validate_endpoint(resource_id: &str) -> anyhow::Result<()> {
@@ -329,14 +333,22 @@ mod tests {
 
     #[cfg(guest_arch = "x86_64")]
     #[test]
-    fn ioapic_gsi_avoids_the_power_button() {
+    fn ioapic_gsi_avoids_other_acpi_devices() {
         assert_eq!(
-            ioapic_gsis(None).collect::<Vec<_>>(),
+            ioapic_gsis(None, false).collect::<Vec<_>>(),
             [18, 19, 20, 21, 22, 23]
         );
         assert_eq!(
-            ioapic_gsis(Some(20)).collect::<Vec<_>>(),
+            ioapic_gsis(Some(20), false).collect::<Vec<_>>(),
             [18, 19, 21, 22, 23]
+        );
+        assert_eq!(
+            ioapic_gsis(None, true).collect::<Vec<_>>(),
+            [19, 20, 21, 22, 23]
+        );
+        assert_eq!(
+            ioapic_gsis(Some(19), true).collect::<Vec<_>>(),
+            [20, 21, 22, 23]
         );
     }
 

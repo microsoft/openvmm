@@ -937,6 +937,12 @@ enum HandleAction {
     Quit,
 }
 
+enum ProcessorRequest {
+    Add(Vec<u32>),
+    Remove(Vec<u32>),
+    Query,
+}
+
 impl VmService {
     async fn handle(&mut self, ctx: mesh::CancelContext, request: vmservice::Vm) -> HandleAction {
         tracing::debug!(?request, "request");
@@ -1044,6 +1050,18 @@ impl VmService {
             }
             vmservice::Vm::RemoveVpciDevice(request, response) => {
                 let r = self.remove_vpci_device(request);
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::AddProcessors(request, response) => {
+                let r = self.processor_rpc(ProcessorRequest::Add(request.processor_indices));
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::RemoveProcessors(request, response) => {
+                let r = self.processor_rpc(ProcessorRequest::Remove(request.processor_indices));
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::GetProcessorState((), response) => {
+                let r = self.processor_rpc(ProcessorRequest::Query);
                 self.start_rpc(response, r);
             }
             vmservice::Vm::ResizeRam(request, response) => {
@@ -1492,6 +1510,10 @@ impl VmService {
             chipset: chipset.chipset,
             processor_topology: ProcessorTopologyConfig {
                 proc_count: config_proc_count,
+                max_proc_count: req_config
+                    .processor_config
+                    .as_ref()
+                    .and_then(|c| c.maximum_processor_count),
                 vps_per_socket: None,
                 enable_smt: None,
                 arch,
@@ -2105,6 +2127,46 @@ impl VmService {
             }
         }
         None
+    }
+
+    fn processor_rpc(
+        &self,
+        request: ProcessorRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<vmservice::ProcessorState>> + use<>>
+    {
+        if !matches!(request, ProcessorRequest::Query) {
+            anyhow::ensure!(
+                matches!(self.lifecycle, VmLifecycle::Running | VmLifecycle::Paused),
+                "CPU hotplug requires a running or paused VM"
+            );
+        }
+        let vm = self.vm.as_ref().context("VM not created yet")?;
+        let rpc = vm.worker_rpc.clone();
+        Ok(async move {
+            let state = match request {
+                ProcessorRequest::Add(indices) => {
+                    rpc.call_failable(VmRpc::AddProcessors, indices).await?
+                }
+                ProcessorRequest::Remove(indices) => {
+                    rpc.call_failable(VmRpc::RemoveProcessors, indices).await?
+                }
+                ProcessorRequest::Query => rpc.call_failable(VmRpc::GetProcessorState, ()).await?,
+            };
+            Ok(vmservice::ProcessorState {
+                maximum_processor_count: state.maximum,
+                requested_processors: state.requested,
+                present_processors: state.present,
+                pending_removal: state.pending_removal,
+                errors: state
+                    .errors
+                    .into_iter()
+                    .map(|(processor_index, message)| vmservice::ProcessorError {
+                        processor_index,
+                        message,
+                    })
+                    .collect(),
+            })
+        })
     }
 
     fn resize_ram(
