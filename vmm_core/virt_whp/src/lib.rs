@@ -1299,9 +1299,9 @@ impl WhpPartitionInner {
                     tsc_hz: vtl0.whp.tsc_frequency().for_op("get tsc frequency")?,
                     apic_hz: match &vtl0.lapic {
                         LocalApicKind::Emulated(lapic) => lapic.frequency(),
-                        LocalApicKind::Offloaded =>
-                            vtl0.whp.apic_frequency().for_op("get apic frequency")?,
-
+                        LocalApicKind::Offloaded => {
+                            vtl0.whp.apic_frequency().for_op("get apic frequency")?
+                        }
                     },
                 });
                 caps.can_freeze_time = true;
