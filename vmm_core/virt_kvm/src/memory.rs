@@ -48,7 +48,13 @@ pub(crate) struct KvmMemoryRange {
     private_attributes_set: bool,
 }
 
+// SAFETY: `host_addr` is the address of process memory that the
+// `PartitionMemoryMap::map_range` caller keeps allocated while the slot is
+// registered; it is not tied to any thread. This type does not dereference it,
+// and code that accesses memory through it relies only on that guarantee,
+// which holds regardless of thread.
 unsafe impl Sync for KvmMemoryRange {}
+// SAFETY: see above.
 unsafe impl Send for KvmMemoryRange {}
 
 #[derive(Debug, Default, Inspect)]
@@ -160,7 +166,9 @@ impl KvmPartitionInner {
     /// # Safety
     ///
     /// `data..data+size` must be and remain an allocated VA range until the
-    /// partition is destroyed or the region is unmapped.
+    /// partition is destroyed or the region is unmapped, and the caller must
+    /// tolerate the guest (and KVM) reading and writing it at any time while
+    /// it is mapped.
     unsafe fn map_region(
         &self,
         data: *mut u8,
@@ -204,8 +212,7 @@ impl KvmPartitionInner {
                 )?;
             }
             if existing_range.guest_memfd_offset.is_some() {
-                // SAFETY: clearing a slot removes the memory reference.
-                unsafe { self.clear_slot(slot_to_use, true)? };
+                self.clear_slot(slot_to_use, true)?;
                 state.ranges[slot_to_use] = None;
             }
         }
@@ -251,8 +258,7 @@ impl KvmPartitionInner {
                         size as u64,
                         kvm::KVM_MEMORY_ATTRIBUTE_PRIVATE as u64,
                     ) {
-                        // SAFETY: clearing a slot removes the memory reference.
-                        unsafe { self.clear_slot(slot_to_use, true)? };
+                        self.clear_slot(slot_to_use, true)?;
                         state.ranges[slot_to_use] = None;
                         return Err(err.into());
                     }
@@ -297,12 +303,12 @@ impl KvmPartitionInner {
         }
     }
 
-    /// # Safety
-    ///
-    /// The caller must ensure that clearing the target slot is valid.
-    unsafe fn clear_slot(&self, slot: usize, guest_memfd_backed: bool) -> Result<(), kvm::Error> {
+    /// Deletes a KVM memory slot, after which KVM no longer references its
+    /// memory.
+    fn clear_slot(&self, slot: usize, guest_memfd_backed: bool) -> Result<(), kvm::Error> {
         if guest_memfd_backed {
-            // SAFETY: the caller ensures clearing this slot is valid.
+            // SAFETY: a zero-sized region with no guestmemfd deletes the slot
+            // and gives KVM no memory to reference.
             unsafe {
                 self.kvm.set_user_memory_region2(
                     slot as u32,
@@ -314,7 +320,8 @@ impl KvmPartitionInner {
                 )
             }
         } else {
-            // SAFETY: the caller ensures clearing this slot is valid.
+            // SAFETY: a zero-sized region deletes the slot and gives KVM no
+            // memory to reference.
             unsafe {
                 self.kvm
                     .set_user_memory_region(slot as u32, std::ptr::null_mut(), 0, 0, false)
@@ -335,7 +342,9 @@ impl KvmPartitionInner {
         };
         self.kvm
             .set_memory_attributes(range.start(), range.len(), 0)?;
-        self.discard_stale_private_memory_backing(&segments, false, "SNP")
+        // SAFETY: shared conversions only discard guestmemfd backing, not
+        // process memory.
+        unsafe { self.discard_stale_private_memory_backing(&segments, false, "SNP") }
     }
 
     /// Applies a guest-requested SNP shared/private state change.
@@ -404,7 +413,11 @@ impl KvmPartitionInner {
             "KVM_HC_MAP_GPA_RANGE set memory attributes"
         );
         self.kvm.set_memory_attributes(gpa, size, attributes)?;
-        self.discard_stale_private_memory_backing(&segments, private, "SNP")?;
+        // SAFETY: the segments were computed from the registered slots, and
+        // the memory lock is still held, so the slots (and the process memory
+        // that their `map_range` callers keep allocated) cannot be unmapped
+        // concurrently.
+        unsafe { self.discard_stale_private_memory_backing(&segments, private, "SNP") }?;
         Ok(())
     }
 
@@ -416,7 +429,14 @@ impl KvmPartitionInner {
     /// shared mapping with `MADV_DONTNEED`. For a private-to-shared conversion,
     /// punch a hole in guestmemfd so private data cannot become visible after a
     /// later conversion back to private.
-    fn discard_stale_private_memory_backing(
+    ///
+    /// # Safety
+    ///
+    /// If `private`, the host range of each segment must be within the
+    /// userspace mapping of a currently registered slot that remains
+    /// registered for the duration of the call, since its contents are
+    /// discarded.
+    unsafe fn discard_stale_private_memory_backing(
         &self,
         segments: &[KvmMemoryRangeSegment],
         private: bool,
@@ -431,6 +451,11 @@ impl KvmPartitionInner {
                     isolation_name,
                     "discarding shared backing after private conversion"
                 );
+                // SAFETY: per the caller, this range lies within guest memory
+                // that a `map_range` caller keeps allocated while the slot is
+                // registered, and whose contents the guest may change at any
+                // time, so discarding it (which reads back as zeroes or the
+                // backing file's contents) does not invalidate Rust state.
                 let ret = unsafe {
                     libc::madvise(
                         segment.host_addr.cast(),
@@ -456,6 +481,9 @@ impl KvmPartitionInner {
                     isolation_name,
                     "discarding private backing after shared conversion"
                 );
+                // SAFETY: `backing.file` is the partition's live guestmemfd;
+                // punching a hole only affects private guest memory, not this
+                // process's memory.
                 let ret = unsafe {
                     libc::fallocate(
                         backing.file.as_raw_fd(),
@@ -642,9 +670,7 @@ impl virt::PartitionMemoryMap for KvmPartitionInner {
                         0,
                     )?;
                 }
-                // SAFETY: clearing a slot should always be safe since it removes
-                // and does not add memory references.
-                unsafe { self.clear_slot(slot, guest_memfd_backed)? };
+                self.clear_slot(slot, guest_memfd_backed)?;
                 *entry = None;
             } else {
                 assert!(

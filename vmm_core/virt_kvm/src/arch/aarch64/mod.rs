@@ -626,7 +626,7 @@ impl KvmProtoPartition<'_> {
 
         // Initialize the GICv3 device.
         //
-        // SAFETY: passing the right type for the attribute.
+        // SAFETY: KVM_DEV_ARM_VGIC_CTRL_INIT does not access the attribute data.
         unsafe {
             gicv3
                 .set_device_attr::<()>(
@@ -684,7 +684,7 @@ impl KvmProtoPartition<'_> {
 
         // Initialize the GICv2 device.
         //
-        // SAFETY: passing the right type for the attribute.
+        // SAFETY: KVM_DEV_ARM_VGIC_CTRL_INIT does not access the attribute data.
         unsafe {
             gicv2
                 .set_device_attr::<()>(
@@ -723,7 +723,7 @@ impl KvmProtoPartition<'_> {
 
         // Initialize the ITS device.
         //
-        // SAFETY: passing the right type for the attribute.
+        // SAFETY: KVM_DEV_ARM_VGIC_CTRL_INIT does not access the attribute data.
         unsafe {
             its.set_device_attr::<()>(
                 KVM_DEV_ARM_VGIC_GRP_CTRL,
