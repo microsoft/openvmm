@@ -34,6 +34,7 @@ use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
+use vmcore::device_state::ChangeDeviceState;
 use vmcore::line_interrupt::LineInterrupt;
 use vmcore::line_interrupt::test_helpers::TestLineInterruptTarget;
 
@@ -64,6 +65,7 @@ impl ConfigInterrupt {
             0x1000,
         )
         .unwrap();
+        mmio.start();
         mmio.mmio_write(Reg::DRIVER_FEATURES_SEL.0.into(), &1u32.to_le_bytes())
             .unwrap();
         mmio.mmio_write(Reg::DRIVER_FEATURES.0.into(), &1u32.to_le_bytes())
@@ -85,6 +87,12 @@ impl ConfigInterrupt {
             irq,
             generation: u32::from_le_bytes(generation),
         }
+    }
+
+    /// Pause and resume the same transport without reconfiguring its queues.
+    pub async fn pause_resume(&mut self) {
+        self.mmio.stop().await;
+        self.mmio.start();
     }
 
     /// Verify and acknowledge a config interrupt, then read device config.
