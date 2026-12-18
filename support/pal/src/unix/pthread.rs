@@ -29,7 +29,16 @@ impl Pthread {
     /// the kernel has since reused the thread ID, the signal is delivered to
     /// whichever thread in the current process now has that ID; threads in
     /// other processes are never signalled.
+    ///
+    /// Like `pthread_kill`, this rejects signals reserved for internal use by
+    /// libc with `EINVAL`.
     pub fn signal(&self, signal: i32) -> io::Result<()> {
+        // Raw tgkill would deliver libc-reserved signals (e.g. glibc's
+        // SIGCANCEL and SIGSETXID), invoking libc's internal handlers without
+        // the state they require.
+        if (32..libc::SIGRTMIN()).contains(&signal) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
         // SAFETY: tgkill takes the process ID, thread ID and signal number by
         // value and does not access memory. Invalid arguments fail with an
         // error.
@@ -67,6 +76,11 @@ mod tests {
         // Signal 0 only performs error checking.
         thread.signal(0).unwrap();
         let error = thread.signal(-1).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        // libc-reserved signals are rejected rather than delivered.
+        let reserved = libc::SIGRTMIN() - 1;
+        assert!(reserved >= 32, "libc reserves no realtime signals");
+        let error = thread.signal(reserved).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
     }
 
