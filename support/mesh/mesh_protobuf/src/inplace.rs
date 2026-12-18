@@ -28,7 +28,9 @@ impl<'a, T> InplaceOption<'a, T> {
     /// # Safety
     ///
     /// The caller must guarantee that the value referenced by `val` is
-    /// initialized.
+    /// initialized. The returned option takes ownership of the value: it will
+    /// be dropped when the option is cleared or dropped (unless it is taken or
+    /// forgotten first), so the caller must not otherwise use or drop it.
     pub unsafe fn new_init_unchecked(val: &'a mut MaybeUninit<T>) -> Self {
         Self { val, init: true }
     }
@@ -220,18 +222,11 @@ impl<T> Drop for InplaceOption<'_, T> {
 macro_rules! inplace {
     ($v:ident) => {
         let opt = $v;
-        let mut $v;
-        let mut $v = match opt {
-            Some(v) => {
-                $v = core::mem::MaybeUninit::new(v);
-                // SAFETY: We just initialized the value.
-                unsafe { $crate::inplace::InplaceOption::new_init_unchecked(&mut $v) }
-            }
-            None => {
-                $v = core::mem::MaybeUninit::uninit();
-                $crate::inplace::InplaceOption::uninit(&mut $v)
-            }
-        };
+        let mut $v = core::mem::MaybeUninit::uninit();
+        let mut $v = $crate::inplace::InplaceOption::uninit(&mut $v);
+        if let Some(v) = opt {
+            $v.set(v);
+        }
     };
 }
 
@@ -239,9 +234,10 @@ macro_rules! inplace {
 #[macro_export]
 macro_rules! inplace_some {
     ($v:ident) => {
-        let mut $v = core::mem::MaybeUninit::new($v);
-        // SAFETY: We just initialized the value.
-        let mut $v = unsafe { $crate::inplace::InplaceOption::new_init_unchecked(&mut $v) };
+        let v = $v;
+        let mut $v = core::mem::MaybeUninit::uninit();
+        let mut $v = $crate::inplace::InplaceOption::uninit(&mut $v);
+        $v.set(v);
     };
 }
 
