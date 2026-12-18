@@ -62,12 +62,12 @@ const DEFAULT_SEG_MAX: u32 = virtio::DEFAULT_QUEUE_SIZE as u32 - 2;
 
 /// The virtio-blk device.
 pub struct VirtioBlkDevice {
-    disk: Disk,
+    disk: disk_backend::DiskOwner,
     workers: Vec<QueueWorker>,
     read_only: bool,
     supports_discard: bool,
     config: Arc<Mutex<VirtioBlkConfig>>,
-    resize: TaskControl<ResizeWatcher, ()>,
+    resize: TaskControl<ResizeWatcher, Disk>,
 }
 
 impl InspectMut for VirtioBlkDevice {
@@ -266,20 +266,19 @@ impl AsyncRun<BlkQueueState> for BlkWorker {
 }
 
 struct ResizeWatcher {
-    disk: Disk,
     config: Arc<Mutex<VirtioBlkConfig>>,
     control: virtio::VirtioDeviceControl,
 }
 
-impl AsyncRun<()> for ResizeWatcher {
+impl AsyncRun<Disk> for ResizeWatcher {
     async fn run(
         &mut self,
         stop: &mut StopTask<'_>,
-        _: &mut (),
+        disk: &mut Disk,
     ) -> Result<(), task_control::Cancelled> {
-        let mut sector_count = self.disk.sector_count();
+        let mut sector_count = disk.sector_count();
         loop {
-            if let Some(capacity) = capacity_in_512_sectors(sector_count, self.disk.sector_size()) {
+            if let Some(capacity) = capacity_in_512_sectors(sector_count, disk.sector_size()) {
                 let previous = std::mem::replace(&mut self.config.lock().capacity, capacity);
                 if previous != capacity {
                     self.control.notify_config();
@@ -287,9 +286,7 @@ impl AsyncRun<()> for ResizeWatcher {
             } else {
                 tracelimit::warn_ratelimited!("virtio-blk capacity exceeds u64");
             }
-            sector_count = stop
-                .until_stopped(self.disk.wait_resize(sector_count))
-                .await?;
+            sector_count = stop.until_stopped(disk.wait_resize(sector_count)).await?;
         }
     }
 }
@@ -410,11 +407,10 @@ impl VirtioBlkDevice {
 
         let config = Arc::new(Mutex::new(config));
         let mut resize = TaskControl::new(ResizeWatcher {
-            disk: disk.clone(),
             config: config.clone(),
             control,
         });
-        resize.insert(driver_source.simple(), "virtio-blk-resize", ());
+        resize.insert(driver_source.simple(), "virtio-blk-resize", disk.clone());
         let supports_discard = disk.unmap_behavior() != disk_backend::UnmapBehavior::Ignored;
 
         let workers = (0..options.queue_count)
@@ -435,7 +431,7 @@ impl VirtioBlkDevice {
             .collect();
 
         Ok(Self {
-            disk,
+            disk: disk_backend::DiskOwner::new(disk),
             workers,
             read_only,
             supports_discard,
@@ -461,6 +457,21 @@ fn parse_serial(serial: String) -> anyhow::Result<[u8; VIRTIO_BLK_ID_BYTES]> {
 }
 
 impl VirtioDevice for VirtioBlkDevice {
+    async fn teardown(&mut self) -> anyhow::Result<()> {
+        self.stop_device().await;
+        for index in 0..self.workers.len() {
+            self.stop_queue(index as u16).await;
+        }
+        for worker in self.workers.drain(..) {
+            drop(worker.worker.into_inner());
+        }
+        drop(self.resize.remove());
+        self.disk
+            .close()
+            .await
+            .context("failed to close virtio-blk disk")
+    }
+
     fn traits(&self) -> DeviceTraits {
         let num_queues = self.config.lock().num_queues;
         // FUTURE: investigate adding VIRTIO_BLK_F_WRITE_ZEROES support

@@ -4477,6 +4477,14 @@ impl LoadedVm {
         device_removal.drain().await;
         self.pause().await;
         self.teardown_chipset_devices().await;
+        for device in std::mem::take(&mut self.inner.vmbus_devices) {
+            if let Err(error) = device.remove().await.teardown().await {
+                tracing::error!(
+                    error = error.as_ref() as &dyn std::error::Error,
+                    "failed to finalize VMBus device"
+                );
+            }
+        }
         self.inner.partition_unit.teardown().await;
         if let Some(vmbus) = self.inner.vmbus_server {
             vmbus.remove().await.shutdown().await;

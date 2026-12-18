@@ -1715,6 +1715,7 @@ dependencies = [
  "scsi_buffers",
  "thiserror 2.0.16",
  "tracelimit",
+ "tracing",
  "vm_resource",
  "vmcore",
 ]
@@ -3948,6 +3949,7 @@ checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
 name = "ide"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "bitfield-struct 0.11.0",
  "chipset_device",
  "disk_backend",
@@ -5507,6 +5509,7 @@ dependencies = [
  "chipset_device",
  "device_emulators",
  "disk_backend",
+ "disk_hook",
  "disk_prwrap",
  "disklayer_ram",
  "futures",
@@ -7854,6 +7857,7 @@ dependencies = [
 name = "scsi_core"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "inspect",
  "mesh",
  "scsi_buffers",
@@ -8591,6 +8595,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "criterion",
+ "disk_hook",
  "disklayer_ram",
  "event-listener",
  "futures",
@@ -10546,6 +10551,7 @@ dependencies = [
  "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
+ "tracing",
  "virtio_resources",
  "virtio_spec",
  "vm_resource",
@@ -10563,7 +10569,9 @@ dependencies = [
  "chipset_device",
  "disk_backend",
  "disk_hook",
+ "disk_layered",
  "disklayer_ram",
+ "disklayer_vhdx",
  "futures",
  "guestmem",
  "inspect",
@@ -10575,9 +10583,11 @@ dependencies = [
  "pci_core",
  "scsi_buffers",
  "task_control",
+ "tempfile",
  "test_with_tracing",
  "tracelimit",
  "unicycle",
+ "vhdx",
  "virtio",
  "virtio_resources",
  "vm_resource",

@@ -160,6 +160,14 @@ pub enum MediumErrorDetails {
 /// to do so. Note that this says nothing about how large the disk is, so it is
 /// not a substitute for the range check above.
 pub trait DiskIo: 'static + Send + Sync + Inspect {
+    /// Finalizes the backend after all I/O has drained.
+    ///
+    /// This is terminal, not a flush, pause, or reset. No further I/O may be
+    /// issued after calling this method, including after an error.
+    fn close(&mut self) -> impl Future<Output = Result<(), DiskError>> + Send {
+        ready(Ok(()))
+    }
+
     /// Returns the disk type name as a string.
     ///
     /// This is used for diagnostic purposes.
@@ -290,7 +298,58 @@ pub trait DiskIo: 'static + Send + Sync + Inspect {
 #[inspect(extra = "Self::inspect_extra")]
 pub struct Disk(#[inspect(flatten)] Arc<DiskInner>);
 
+/// The non-cloneable lifecycle owner of a disk attachment.
+///
+/// Workers use [`Self::io_handle`] for I/O. Stop those workers, finish accepted
+/// requests, and release their handles before calling [`Self::close`].
+#[derive(Debug, Inspect)]
+#[inspect(transparent)]
+pub struct DiskOwner(Disk);
+
+impl DiskOwner {
+    /// Takes responsibility for finalizing a disk.
+    pub fn new(disk: Disk) -> Self {
+        Self(disk)
+    }
+
+    /// Returns a shared I/O handle, without transferring lifecycle ownership.
+    pub fn io_handle(&self) -> Disk {
+        self.0.clone()
+    }
+
+    /// Finalizes the disk. Must not be used for pause, reset, or save/restore.
+    pub async fn close(&mut self) -> Result<(), DiskError> {
+        self.0.close().await
+    }
+}
+
+impl std::ops::Deref for DiskOwner {
+    type Target = Disk;
+
+    fn deref(&self) -> &Disk {
+        &self.0
+    }
+}
+
+#[derive(Debug, Error)]
+#[error("cannot close disk with {references} outstanding I/O handles")]
+struct DiskStillInUse {
+    references: usize,
+}
+
 impl Disk {
+    /// Finalizes a disk owned by a wrapper after all shared I/O handles have
+    /// been released. Frontends should retain a [`DiskOwner`] for this purpose.
+    ///
+    /// No further I/O may be issued after this call. If other handles remain,
+    /// returns an error without closing the backend.
+    pub async fn close(&mut self) -> Result<(), DiskError> {
+        let references = Arc::strong_count(&self.0) - 1;
+        let inner = Arc::get_mut(&mut self.0)
+            .ok_or_else(|| DiskError::Io(std::io::Error::other(DiskStillInUse { references })))?;
+        inner.disk.close().await
+    }
+
     fn inspect_extra(&self, resp: &mut inspect::Response<'_>) {
         resp.field("disk_type", self.0.disk.disk_type())
             .field("sector_count", self.0.disk.sector_count())
@@ -571,6 +630,8 @@ const ASYNC_DISK_STACK_SIZE: usize = 1256;
 type IoFuture<'a> = StackFuture<'a, Result<(), DiskError>, { ASYNC_DISK_STACK_SIZE }>;
 
 trait DynDisk: Send + Sync + Inspect {
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), DiskError>> + Send + '_>>;
+
     fn disk_type(&self) -> &str;
     fn sector_count(&self) -> u64;
 
@@ -597,6 +658,10 @@ trait DynDisk: Send + Sync + Inspect {
 }
 
 impl<T: DiskIo> DynDisk for T {
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), DiskError>> + Send + '_>> {
+        Box::pin(DiskIo::close(self))
+    }
+
     fn disk_type(&self) -> &str {
         self.disk_type()
     }

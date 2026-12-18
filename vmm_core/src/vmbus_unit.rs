@@ -109,6 +109,13 @@ impl StateUnit for &'_ VmbusServerUnit {
 #[inspect(transparent)]
 pub struct ChannelUnit<T: ?Sized>(ChannelHandle<T>);
 
+impl<T: 'static + VmbusDevice + ?Sized> ChannelUnit<T> {
+    /// Revokes and finalizes a device that will not be reoffered.
+    pub async fn teardown(self) -> anyhow::Result<()> {
+        self.0.teardown().await
+    }
+}
+
 /// Offers a channel, creates a unit for it, and adds it to `state_units`.
 pub async fn offer_channel_unit<T: 'static + VmbusDevice>(
     driver: &impl Spawn,

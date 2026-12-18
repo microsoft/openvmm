@@ -21,7 +21,7 @@ use zerocopy::IntoBytes;
 /// An NVMe namespace built on top of a [`Disk`].
 #[derive(Inspect)]
 pub struct Namespace {
-    disk: Disk,
+    disk: disk_backend::DiskOwner,
     nsid: u32,
     mem: GuestMemory,
     block_shift: u32,
@@ -34,9 +34,13 @@ impl Namespace {
             block_shift: disk.sector_size().trailing_zeros(),
             pr: disk.pr().is_some(),
             mem,
-            disk,
+            disk: disk_backend::DiskOwner::new(disk),
             nsid,
         }
+    }
+
+    pub async fn close(&mut self) -> Result<(), disk_backend::DiskError> {
+        self.disk.close().await
     }
 
     pub fn identify(&self, buf: &mut [u8]) {
