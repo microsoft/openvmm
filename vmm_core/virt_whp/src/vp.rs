@@ -1749,6 +1749,7 @@ mod aarch64 {
     use hvdef::Vtl;
     use virt::VpHaltReason;
     use virt::io::CpuIo;
+    use zerocopy::FromZeros;
 
     fn message_ref<T: hvdef::MessagePayload>(v: &whp::abi::WHV_RUN_VP_EXIT_CONTEXT_u) -> &T {
         T::ref_from_prefix(&v.message).unwrap().0
