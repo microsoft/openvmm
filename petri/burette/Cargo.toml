@@ -14,6 +14,7 @@ petri_artifacts_core.workspace = true
 petri_artifacts_vmm_test.workspace = true
 petri_artifact_resolver_openvmm_known_paths.workspace = true
 disk_backend_resources.workspace = true
+fsbench.workspace = true
 guid.workspace = true
 openvmm_defs.workspace = true
 openvmm_helpers.workspace = true
@@ -30,7 +31,6 @@ mesh.workspace = true
 mesh_process.workspace = true
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
-sha2.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 which.workspace = true
@@ -42,7 +42,6 @@ net_tap.workspace = true
 netvsp_resources.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-pal.workspace = true
 windows = { workspace = true, features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Diagnostics_ToolHelp",

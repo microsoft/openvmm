@@ -4,6 +4,8 @@
 //! Filesystem workloads shared by the standalone Linux payload and Burette.
 //! Preparation, validation and scratch I/O are outside measured intervals.
 
+mod process_tree;
+
 use crate::process_tree::ProcessTree;
 use crate::process_tree::with_timeout;
 use anyhow::Context as _;
@@ -21,18 +23,26 @@ use std::process::Command;
 use std::time::Duration;
 use std::time::Instant;
 
+/// A workload selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum Case {
+    /// Every workload.
     All,
+    /// A single cold search.
     SearchFirst,
+    /// A cold search followed by a repeated search.
     Search,
+    /// Cold and repeated `git status`.
     Status,
+    /// `git worktree add`.
     Worktree,
+    /// Small-file create, stat, read and delete.
     Small,
 }
 
 impl Case {
+    /// Returns the metric names this case reports.
     pub fn metrics(self) -> &'static [&'static str] {
         match self {
             Self::All => &[
@@ -54,6 +64,7 @@ impl Case {
         }
     }
 
+    /// Returns whether this case needs the `kind` repository fixture.
     pub fn needs(self, kind: &str) -> bool {
         self == Self::All
             || matches!(
@@ -65,16 +76,24 @@ impl Case {
     }
 }
 
+/// Workload parameters and expected results.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
+    /// Full commit hash of the repository fixture.
     pub fixture_commit: Option<String>,
+    /// Relative subtree to search.
     #[serde(default = "default_path")]
     pub search_path: String,
+    /// Search pattern.
     pub search_pattern: Option<String>,
+    /// Expected number of search output lines.
     pub search_lines: Option<u64>,
+    /// Expected SHA256 of the normalized, sorted search output.
     pub search_digest: Option<String>,
+    /// Search thread count, or the tool default.
     pub search_threads: Option<u32>,
+    /// Number of files in the small-file workload.
     #[serde(default = "default_count")]
     pub small_files: u32,
 }
@@ -87,6 +106,7 @@ fn default_count() -> u32 {
 }
 
 impl Profile {
+    /// Reads and validates a profile for `case`.
     pub fn read(path: &Path, case: Case) -> anyhow::Result<Self> {
         let mut profile: Self = serde_json::from_slice(&fs_err::read(path)?)
             .context("invalid filesystem workload profile")?;
@@ -97,6 +117,7 @@ impl Profile {
         Ok(profile)
     }
 
+    /// Checks that the profile supplies what `case` requires.
     pub fn validate(&self, case: Case) -> anyhow::Result<()> {
         anyhow::ensure!(self.small_files > 0, "small_files must be positive");
         anyhow::ensure!(
@@ -138,26 +159,40 @@ impl Profile {
     }
 }
 
+/// One timed workload phase.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Phase {
+    /// Metric name.
     pub name: String,
+    /// Elapsed time in nanoseconds.
     pub elapsed_ns: u64,
 }
 
+/// A payload run report.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RunReport {
+    /// Report format version.
     pub schema_version: u32,
+    /// `running`, `passed` or `failed`.
     pub status: String,
+    /// Failure description.
     pub error: Option<String>,
+    /// Workload selection.
     pub case: Case,
+    /// Workload parameters.
     pub profile: Profile,
+    /// Tool versions and system information.
     pub environment: BTreeMap<String, String>,
+    /// SHA256 of each input file, by path.
     pub input_sha256: BTreeMap<String, String>,
+    /// Timed phases in execution order.
     pub phases: Vec<Phase>,
+    /// Phase durations in milliseconds, by metric name.
     pub metrics_ms: BTreeMap<String, f64>,
 }
 
 impl RunReport {
+    /// Checks that the report describes a complete, successful `case` run.
     pub fn validate(&self, case: Case) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.schema_version == 1
@@ -194,6 +229,7 @@ impl RunReport {
     }
 }
 
+/// Returns the lowercase SHA256 hex digest of a file.
 pub fn hash_file(path: &Path) -> anyhow::Result<String> {
     let mut file = fs_err::File::open(path)?;
     let mut digest = Sha256::new();
@@ -261,6 +297,7 @@ async fn execute_with_codes(
     Ok(elapsed)
 }
 
+/// Clones the fixture mirror into `root` for each repository workload in `case`.
 pub async fn prepare(
     driver: &DefaultDriver,
     root: &Path,
@@ -390,6 +427,7 @@ fn configure(command: &mut Command, scratch: &Path) {
         .env("XDG_CONFIG_HOME", scratch);
 }
 
+/// Workload execution inside the environment under test.
 #[cfg(target_os = "linux")]
 pub mod payload {
     use super::*;
@@ -403,7 +441,7 @@ pub mod payload {
             .with_context(|| format!("missing benchmark tool {name}"))
     }
 
-    #[cfg(target_os = "linux")]
+    /// Runs `case` against `root` and writes a report to `output`.
     pub async fn run(
         driver: &DefaultDriver,
         root: &Path,
@@ -892,7 +930,7 @@ mod tests {
             command
                 .args([
                     "--exact",
-                    "filesystem::tests::windows_job::process_tree_helper",
+                    "tests::windows_job::process_tree_helper",
                     "--nocapture",
                 ])
                 .env(ROLE, role)

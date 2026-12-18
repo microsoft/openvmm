@@ -3,13 +3,13 @@
 
 //! Petri adapter for the standalone fsbench payload.
 
-use crate::filesystem::Case;
-use crate::filesystem::Profile;
-use crate::filesystem::RunReport;
-use crate::filesystem::hash_file;
-use crate::filesystem::prepare;
 use crate::report::MetricResult;
 use anyhow::Context as _;
+use fsbench::Case;
+use fsbench::Profile;
+use fsbench::RunReport;
+use fsbench::hash_file;
+use fsbench::prepare;
 use petri::pipette::cmd;
 use std::collections::BTreeMap;
 use std::path::Path;

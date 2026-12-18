@@ -3,14 +3,6 @@
 
 //! Runs the same filesystem workloads as Burette against an existing Linux mount.
 
-#[path = "../filesystem.rs"]
-#[cfg(target_os = "linux")]
-mod filesystem;
-
-#[path = "../process_tree.rs"]
-#[cfg(target_os = "linux")]
-mod process_tree;
-
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     use anyhow::Context as _;
@@ -30,7 +22,7 @@ fn main() -> anyhow::Result<()> {
         #[arg(long)]
         profile: PathBuf,
         #[arg(long, value_enum)]
-        case: filesystem::Case,
+        case: fsbench::Case,
         /// Local Git mirror for repository workloads; not downloaded automatically.
         #[arg(long)]
         fixture: Option<PathBuf>,
@@ -44,8 +36,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     let args = Args::parse();
-    let profile_hash = filesystem::hash_file(&args.profile)?;
-    let profile = filesystem::Profile::read(&args.profile, args.case)?;
+    let profile_hash = fsbench::hash_file(&args.profile)?;
+    let profile = fsbench::Profile::read(&args.profile, args.case)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "resolve symlinks before checking scratch exclusion"
@@ -68,7 +60,7 @@ fn main() -> anyhow::Result<()> {
     );
     let artifacts = args.output.with_extension("artifacts");
     let _reservation = reserve_output(&args.output, &artifacts)?;
-    let mut initial_report = filesystem::RunReport {
+    let mut initial_report = fsbench::RunReport {
         schema_version: 1,
         status: "running".into(),
         error: None,
@@ -110,8 +102,8 @@ fn main() -> anyhow::Result<()> {
     let sample_root = sample.as_ref().map_or(root.as_path(), |s| s.path());
     let timeout = Duration::from_secs(args.timeout_secs);
     let result = pal_async::DefaultPool::run_with(async |driver| {
-        if !args.prepared && args.case != filesystem::Case::Small {
-            filesystem::prepare(
+        if !args.prepared && args.case != fsbench::Case::Small {
+            fsbench::prepare(
                 &driver,
                 sample_root,
                 args.fixture
@@ -123,7 +115,7 @@ fn main() -> anyhow::Result<()> {
             )
             .await?;
         }
-        filesystem::payload::run(
+        fsbench::payload::run(
             &driver,
             sample_root,
             scratch.path(),
@@ -134,13 +126,13 @@ fn main() -> anyhow::Result<()> {
         )
         .await?;
         anyhow::ensure!(
-            filesystem::hash_file(&args.profile)? == profile_hash,
+            fsbench::hash_file(&args.profile)? == profile_hash,
             "profile changed during execution"
         );
         Ok(())
     });
     let mut report = if fs_err::metadata(&args.output)?.len() != 0 {
-        serde_json::from_slice::<filesystem::RunReport>(&fs_err::read(&args.output)?)?
+        serde_json::from_slice::<fsbench::RunReport>(&fs_err::read(&args.output)?)?
     } else {
         initial_report
     };
@@ -193,7 +185,7 @@ fn reserve_output(
 
 #[cfg(target_os = "linux")]
 fn finish(
-    report: &mut filesystem::RunReport,
+    report: &mut fsbench::RunReport,
     output: &std::path::Path,
     mut result: anyhow::Result<()>,
     copy_artifacts: impl FnOnce() -> anyhow::Result<()>,
@@ -272,7 +264,7 @@ mod tests {
     fn finalization_failures_are_reported_and_do_not_skip_cleanup() {
         for fail_copy in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
-            let mut report: filesystem::RunReport = serde_json::from_value(serde_json::json!({
+            let mut report: fsbench::RunReport = serde_json::from_value(serde_json::json!({
                 "schema_version": 1, "status": "running", "error": null, "case": "small",
                 "profile": {"small_files": 3}, "environment": {}, "input_sha256": {},
                 "phases": [], "metrics_ms": {}
@@ -296,7 +288,7 @@ mod tests {
             );
             assert!(result.is_err());
             assert!(cleaned.get());
-            let saved: filesystem::RunReport =
+            let saved: fsbench::RunReport =
                 serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
             assert_eq!(saved.status, "failed");
             assert!(saved.error.unwrap().contains(if fail_copy {
