@@ -1591,6 +1591,7 @@ dependencies = [
  "pal",
  "pal_async",
  "pal_uring",
+ "parking_lot",
  "scsi_buffers",
  "storage_tests",
  "tempfile",
