@@ -74,7 +74,21 @@ mod tests {
     #[cfg_attr(miri, ignore = "miri does not support tgkill")]
     fn signal_to_exited_thread_fails() {
         let exited = std::thread::spawn(Pthread::current).join().unwrap();
-        let error = exited.signal(0).unwrap_err();
+        // The join can complete before the kernel finishes tearing down the
+        // thread, so it may remain signalable briefly.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let error = loop {
+            match exited.signal(0) {
+                Ok(()) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "exited thread is still signalable"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => break error,
+            }
+        };
         assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
     }
 }
