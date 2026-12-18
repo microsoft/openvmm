@@ -9,7 +9,7 @@ use arrayvec::ArrayVec;
 use bitfield_struct::bitfield;
 use pal::windows::UnicodeString;
 use pal::windows::UnicodeStringRef;
-use std::ffi;
+use std::mem::offset_of;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::io::OwnedHandle;
@@ -21,8 +21,9 @@ use windows::Wdk::System::Threading;
 use windows::Win32::Foundation;
 use windows::Win32::Storage::FileSystem as W32Fs;
 use windows::Win32::System::Kernel;
-use windows::Win32::System::Memory;
 use windows::Win32::System::Threading as W32Threading;
+use zerocopy::FromBytes;
+use zerocopy::IntoBytes;
 
 const DIR_ENUM_BUFFER_SIZE: usize = 4096;
 const BUFFER_EXTRA_SIZE: usize = 0x200;
@@ -107,11 +108,34 @@ enum DirectoryEnumeratorFileInformationClass {
     FileDirectoryInformation,
 }
 
-trait DirectoryInformation {
+/// A Windows directory information structure.
+///
+/// # Safety
+///
+/// Implementors must consist only of integers (or arrays of them), so that any
+/// initialized bytes are a valid value.
+unsafe trait DirectoryInformation {
     fn file_id(&self) -> i64;
-    fn file_name(&self) -> lx::Result<UnicodeStringRef<'_>>;
+    /// Returns the file name from `entry`, the bytes starting at this structure,
+    /// since the name extends beyond the end of the structure.
+    fn file_name<'a>(&self, entry: &'a [u8]) -> lx::Result<UnicodeStringRef<'a>>;
     fn file_attributes(&self) -> u32;
     fn reparse_tag(&self) -> u32;
+}
+
+/// Returns the file name of `length` bytes at `offset` in `entry`, failing if it
+/// extends beyond `entry`.
+fn file_name_from_entry(
+    entry: &[u8],
+    offset: usize,
+    length: u32,
+) -> lx::Result<UnicodeStringRef<'_>> {
+    let name_bytes = offset
+        .checked_add(length as usize & !1)
+        .and_then(|end| entry.get(offset..end))
+        .ok_or(lx::Error::EFAULT)?;
+    let name_slice = <[u16]>::ref_from_bytes(name_bytes).map_err(|_| lx::Error::EFAULT)?;
+    UnicodeStringRef::new(name_slice).ok_or(lx::Error::EINVAL)
 }
 
 // Implement DirectoryInformation for the structures which all have similar implementations.
@@ -122,21 +146,15 @@ impl_directory_information!(
     FileSystem::FILE_ID_BOTH_DIR_INFORMATION, FileAttributes, EaSize;
 );
 
-impl DirectoryInformation for FileSystem::FILE_ID_EXTD_DIR_INFORMATION {
+// SAFETY: The structure consists only of integers and arrays of them.
+unsafe impl DirectoryInformation for FileSystem::FILE_ID_EXTD_DIR_INFORMATION {
     // Take the first 8 bytes of the i64 as the file ID.
     fn file_id(&self) -> i64 {
         i64::from_ne_bytes(*self.FileId.Identifier.first_chunk::<8>().unwrap())
     }
 
-    fn file_name(&self) -> Result<UnicodeStringRef<'_>, lx::Error> {
-        // SAFETY: A properly constructed struct will contain the name in a buffer at the end.
-        let name_slice = unsafe {
-            std::slice::from_raw_parts(
-                self.FileName.as_ptr(),
-                self.FileNameLength as usize / size_of::<u16>(),
-            )
-        };
-        UnicodeStringRef::new(name_slice).ok_or(lx::Error::EINVAL)
+    fn file_name<'a>(&self, entry: &'a [u8]) -> Result<UnicodeStringRef<'a>, lx::Error> {
+        file_name_from_entry(entry, offset_of!(Self, FileName), self.FileNameLength)
     }
 
     fn file_attributes(&self) -> u32 {
@@ -148,20 +166,14 @@ impl DirectoryInformation for FileSystem::FILE_ID_EXTD_DIR_INFORMATION {
     }
 }
 
-impl DirectoryInformation for FileSystem::FILE_FULL_DIR_INFORMATION {
+// SAFETY: The structure consists only of integers and arrays of them.
+unsafe impl DirectoryInformation for FileSystem::FILE_FULL_DIR_INFORMATION {
     fn file_id(&self) -> i64 {
         0
     }
 
-    fn file_name(&self) -> Result<UnicodeStringRef<'_>, lx::Error> {
-        // SAFETY: A properly constructed struct will contain the name in a buffer at the end.
-        let name_slice = unsafe {
-            std::slice::from_raw_parts(
-                self.FileName.as_ptr(),
-                self.FileNameLength as usize / size_of::<u16>(),
-            )
-        };
-        UnicodeStringRef::new(name_slice).ok_or(lx::Error::EINVAL)
+    fn file_name<'a>(&self, entry: &'a [u8]) -> Result<UnicodeStringRef<'a>, lx::Error> {
+        file_name_from_entry(entry, offset_of!(Self, FileName), self.FileNameLength)
     }
 
     fn file_attributes(&self) -> u32 {
@@ -173,20 +185,14 @@ impl DirectoryInformation for FileSystem::FILE_FULL_DIR_INFORMATION {
     }
 }
 
-impl DirectoryInformation for FileSystem::FILE_DIRECTORY_INFORMATION {
+// SAFETY: The structure consists only of integers and arrays of them.
+unsafe impl DirectoryInformation for FileSystem::FILE_DIRECTORY_INFORMATION {
     fn file_id(&self) -> i64 {
         0
     }
 
-    fn file_name(&self) -> Result<UnicodeStringRef<'_>, lx::Error> {
-        // SAFETY: A properly constructed struct will contain the name in a buffer at the end.
-        let name_slice = unsafe {
-            std::slice::from_raw_parts(
-                self.FileName.as_ptr(),
-                self.FileNameLength as usize / size_of::<u16>(),
-            )
-        };
-        UnicodeStringRef::new(name_slice).ok_or(lx::Error::EINVAL)
+    fn file_name<'a>(&self, entry: &'a [u8]) -> Result<UnicodeStringRef<'a>, lx::Error> {
+        file_name_from_entry(entry, offset_of!(Self, FileName), self.FileNameLength)
     }
 
     fn file_attributes(&self) -> u32 {
@@ -195,6 +201,32 @@ impl DirectoryInformation for FileSystem::FILE_DIRECTORY_INFORMATION {
 
     fn reparse_tag(&self) -> u32 {
         0
+    }
+}
+
+/// Terminates the entry chain in a buffer filled with `STATUS_BUFFER_OVERFLOW`
+/// before the final, incomplete entry. Returns false if no complete entry
+/// remains.
+///
+/// N.B. NextEntryOffset is the first field of every directory information
+///      structure.
+fn drop_incomplete_entry(buffer: &mut [u8]) -> bool {
+    let mut offset = 0;
+    let mut prev_offset = None;
+    while let Some(next_offset) = util::read_u32(buffer, offset)
+        .ok()
+        .filter(|&next| next != 0)
+        .and_then(|next| offset.checked_add(next as usize))
+    {
+        prev_offset = Some(offset);
+        offset = next_offset;
+    }
+
+    if let Some(prev_offset) = prev_offset {
+        buffer[prev_offset..prev_offset + size_of::<u32>()].copy_from_slice(&0u32.to_ne_bytes());
+        true
+    } else {
+        false
     }
 }
 
@@ -346,9 +378,11 @@ impl DirEntryCursor {
 
 /// A DirectoryEnumerator that owns its buffer.
 pub struct DirectoryEnumerator {
-    buffer: *mut ffi::c_void,
-    buffer_next_entry: *mut ffi::c_void,
-    buffer_size: u32,
+    /// The buffer for NtQueryDirectoryFile, as `u64`s so that it is suitably
+    /// aligned for the directory information structures.
+    buffer: Vec<u64>,
+    /// The byte offset in `buffer` of the next entry, if any.
+    buffer_next_entry: Option<usize>,
     next_read_index: u32,
     file_information_class: DirectoryEnumeratorFileInformationClass,
     flags: DirectoryEnumeratorFlags,
@@ -362,26 +396,13 @@ pub struct FileDirectoryInformation {
     reparse_tag: u32,
 }
 
-unsafe impl Send for DirectoryEnumerator {}
-
-unsafe impl Sync for DirectoryEnumerator {}
-
 impl DirectoryEnumerator {
     /// Create a new DirectoryEnumerator that owns its buffer. The buffer will be
     /// freed on drop.
     pub fn new(asynchronous_mode: bool) -> lx::Result<Self> {
-        let buf = unsafe {
-            FileSystem::RtlAllocateHeap(
-                Memory::GetProcessHeap().map_err(|_| lx::Error::ENOMEM)?.0,
-                None,
-                DIR_ENUM_BUFFER_SIZE,
-            )
-        };
-        assert!(!buf.is_null(), "out of memory");
         Ok(Self {
-            buffer: buf,
-            buffer_next_entry: ptr::null_mut(),
-            buffer_size: DIR_ENUM_BUFFER_SIZE as _,
+            buffer: vec![0; DIR_ENUM_BUFFER_SIZE / size_of::<u64>()],
+            buffer_next_entry: None,
             flags: DirectoryEnumeratorFlags::new().with_asynchronous_mode(asynchronous_mode),
             next_read_index: 0,
             file_information_class:
@@ -471,7 +492,7 @@ impl DirectoryEnumerator {
             self.cursor.reset();
             // Also reset the Windows enumerator state.
             self.next_read_index = 0;
-            self.buffer_next_entry = ptr::null_mut();
+            self.buffer_next_entry = None;
             self.flags.set_end_reached(false);
         }
 
@@ -521,7 +542,7 @@ impl DirectoryEnumerator {
         restart_scan: bool,
     ) -> lx::Result<Option<FileDirectoryInformation>> {
         if restart_scan {
-            self.buffer_next_entry = ptr::null_mut();
+            self.buffer_next_entry = None;
             self.flags.set_end_reached(false);
         }
 
@@ -534,19 +555,19 @@ impl DirectoryEnumerator {
             return Ok(None);
         }
 
-        if self.buffer_next_entry.is_null() {
+        if self.buffer_next_entry.is_none() {
             let bytes_read = self.fill_buffer(handle, restart_scan)?;
 
             if bytes_read == 0 {
-                debug_assert!(self.buffer_next_entry.is_null());
+                debug_assert!(self.buffer_next_entry.is_none());
 
                 self.flags.set_end_reached(true);
                 return Ok(None);
             }
         }
 
-        debug_assert!(!self.buffer_next_entry.is_null());
-        let entry: &dyn DirectoryInformation = match self.file_information_class {
+        debug_assert!(self.buffer_next_entry.is_some());
+        let (entry, entry_bytes) = match self.file_information_class {
             DirectoryEnumeratorFileInformationClass::FileId64ExtdDirectoryInformation => {
                 self.get_next_entry::<FILE_ID_64_EXTD_DIR_INFORMATION>()?
             }
@@ -570,8 +591,8 @@ impl DirectoryEnumerator {
             }
         };
 
-        let file_name =
-            UnicodeString::new(entry.file_name()?.as_slice()).map_err(|_| lx::Error::EIO)?;
+        let file_name = UnicodeString::new(entry.file_name(entry_bytes)?.as_slice())
+            .map_err(|_| lx::Error::EIO)?;
 
         let file_info = FileDirectoryInformation {
             file_id: entry.file_id(),
@@ -585,12 +606,14 @@ impl DirectoryEnumerator {
 
     /// Fills the buffer of the enumerator. Returns the number of bytes read into the buffer.
     fn fill_buffer(&mut self, handle: &OwnedHandle, restart_scan: bool) -> lx::Result<u32> {
-        debug_assert!(self.buffer_next_entry.is_null());
+        debug_assert!(self.buffer_next_entry.is_none());
 
         let mut raw_event = Default::default();
         let _event;
-        // SAFETY: Calling Win32 API as documented.
         if self.flags.asynchronous_mode() {
+            // SAFETY: `raw_event` is a valid out pointer, and the optional
+            // object attributes are omitted. On success, `raw_event` is a new
+            // handle owned by us.
             unsafe {
                 let _ = util::check_status(FileSystem::NtCreateEvent(
                     &mut raw_event,
@@ -605,7 +628,12 @@ impl DirectoryEnumerator {
 
         let mut iosb = Default::default();
         loop {
-            // SAFETY: Calling Win32 API as documented.
+            let buffer = self.buffer.as_mut_bytes();
+            let buffer_len = buffer.len().try_into().map_err(|_| lx::Error::ENOMEM)?;
+            // SAFETY: The directory handle is owned by `handle` and the event,
+            // if any, by `_event`. `iosb` and `buffer` are valid for writes (of
+            // `buffer_len` bytes for `buffer`). If the query is pending, it is
+            // waited for below before either is accessed or released.
             let mut status = unsafe {
                 FileSystem::NtQueryDirectoryFile(
                     Foundation::HANDLE(handle.as_raw_handle()),
@@ -617,8 +645,8 @@ impl DirectoryEnumerator {
                     None,
                     None,
                     &mut iosb,
-                    self.buffer,
-                    self.buffer_size,
+                    buffer.as_mut_ptr().cast(),
+                    buffer_len,
                     self.current_file_information_class(),
                     false,
                     None,
@@ -627,14 +655,21 @@ impl DirectoryEnumerator {
             };
 
             if status == Foundation::STATUS_PENDING {
-                // SAFETY: Calling Win32 API as documented.
-                if unsafe { Threading::NtWaitForSingleObject(raw_event, false, ptr::null_mut()) }
-                    != Foundation::STATUS_SUCCESS
-                {
-                    return Err(lx::Error::EINVAL);
-                }
+                // SAFETY: A query can only be pending for an asynchronous
+                // handle, for which `raw_event` is a valid event handle owned
+                // by `_event`.
+                let wait_status =
+                    unsafe { Threading::NtWaitForSingleObject(raw_event, false, ptr::null_mut()) };
+                // The pending query still references `buffer` and `iosb`, so
+                // continuing (or returning) without waiting would be unsound.
+                assert_eq!(
+                    wait_status,
+                    Foundation::STATUS_SUCCESS,
+                    "failed to wait for a pending directory query"
+                );
 
-                // SAFETY: Accessing field of correctly constructed union.
+                // SAFETY: The query completed, so the kernel has written the
+                // `Status` member of the union.
                 status = unsafe { iosb.Anonymous.Status };
             }
 
@@ -642,28 +677,13 @@ impl DirectoryEnumerator {
             if status.0 < 0 {
                 match status {
                     Foundation::STATUS_BUFFER_OVERFLOW => {
-                        // If the buffer was too small, ignore the last, incomplete entry.
-                        // N.B. The buffer is treated as a FILE_DIRECTORY_INFORMATION
-                        //      even if it's actually a different structure. All
-                        //      the fields used are at the same offset in all structs.
-                        let mut offset = 0;
-                        let mut prev_offset = 0;
-
-                        // Loop through all of the complete entries.
-                        while let Ok(entry) =
-                            self.get_buffer::<FileSystem::FILE_DIRECTORY_INFORMATION>(offset)
-                        {
-                            prev_offset = offset;
-                            offset += entry.NextEntryOffset as usize;
-                            buffer_too_small = false;
-                        }
-
-                        // Set the final complete entry's next offset to 0.
-                        if let Ok(previous) =
-                            self.get_buffer::<FileSystem::FILE_DIRECTORY_INFORMATION>(prev_offset)
-                        {
-                            previous.NextEntryOffset = 0;
-                        }
+                        // If the buffer was too small, ignore the last,
+                        // incomplete entry. Only consider the bytes returned
+                        // by this query, as the rest of the buffer may hold
+                        // stale entries from a previous one.
+                        let buffer = self.buffer.as_mut_bytes();
+                        let returned = iosb.Information.min(buffer.len());
+                        buffer_too_small = !drop_incomplete_entry(&mut buffer[..returned]);
                     }
                     Foundation::STATUS_NO_MORE_FILES | Foundation::STATUS_NO_SUCH_FILE => {
                         //
@@ -715,75 +735,64 @@ impl DirectoryEnumerator {
             // the buffer can't hold at least one entry. On subsequent calls, it
             // returns success but the number of bytes read is zero.
             if !buffer_too_small && iosb.Information != 0 {
-                self.buffer_next_entry = self.buffer;
+                self.buffer_next_entry = Some(0);
                 break;
             }
 
-            // Try to grow the buffer. The size is guaranteed not to overflow as
-            // buffer_size is u32 and usize::MAX > u32::MAX.
-            self.free_buffer();
-            let buf = unsafe {
-                FileSystem::RtlAllocateHeap(
-                    Memory::GetProcessHeap().map_err(|_| lx::Error::ENOMEM)?.0,
-                    None,
-                    self.buffer_size as usize + BUFFER_EXTRA_SIZE,
-                )
-            };
-            assert!(!buf.is_null(), "out of memory");
-            self.buffer = buf;
+            // Grow the buffer.
+            let new_len = self.buffer.len() + BUFFER_EXTRA_SIZE / size_of::<u64>();
+            self.buffer = vec![0; new_len];
         }
         Ok(iosb.Information as _)
     }
 
-    fn get_buffer<T>(&mut self, offset: usize) -> lx::Result<&mut T>
+    /// Returns the next entry as a `T`, along with the bytes of the buffer
+    /// starting at the entry.
+    fn get_next_entry<T>(&self) -> lx::Result<(&dyn DirectoryInformation, &[u8])>
     where
-        T: DirectoryInformation,
+        T: DirectoryInformation + 'static,
     {
-        if self.buffer.is_null() || offset + size_of::<T>() > self.buffer_size as _ {
-            return Err(lx::Error::EFAULT);
-        }
-
-        // The buffer is guaranteed to be large enough for this operation.
-        let ptr = self.buffer.wrapping_byte_add(offset as _);
-
-        if ptr.align_offset(align_of::<T>()) != 0 {
-            return Err(lx::Error::EFAULT);
-        }
-
-        // SAFETY: The pointer is aligned and will read within the buffer bounds.
-        unsafe { Ok(&mut *(ptr.cast())) }
-    }
-
-    fn get_next_entry<T>(&mut self) -> lx::Result<&mut T>
-    where
-        T: DirectoryInformation,
-    {
-        if self.buffer_next_entry.is_null()
-            || self.buffer_next_entry.align_offset(align_of::<T>()) != 0
+        let offset = self.buffer_next_entry.ok_or(lx::Error::EFAULT)?;
+        let entry_bytes = self
+            .buffer
+            .as_bytes()
+            .get(offset..)
+            .ok_or(lx::Error::EFAULT)?;
+        if entry_bytes.len() < size_of::<T>()
+            || entry_bytes.as_ptr().align_offset(align_of::<T>()) != 0
         {
             return Err(lx::Error::EFAULT);
         }
 
-        // SAFETY: The pointer is aligned and will read within the buffer bounds.
-        unsafe { Ok(&mut *(self.buffer_next_entry.cast())) }
+        // SAFETY: The pointer is aligned for `T` and points to at least
+        // `size_of::<T>()` initialized bytes of the buffer, which stay borrowed
+        // for the lifetime of the result. Per the `DirectoryInformation`
+        // contract, any initialized bytes are a valid `T`.
+        let entry = unsafe { &*entry_bytes.as_ptr().cast::<T>() };
+        Ok((entry, entry_bytes))
     }
 
     /// Advances the enumerator to the next entry.
     fn next(&mut self) -> lx::Result<()> {
-        debug_assert!(!self.buffer.is_null() && !self.buffer_next_entry.is_null());
+        debug_assert!(self.buffer_next_entry.is_some());
 
         // If the end was previously reached, do nothing.
         if self.flags.end_reached() {
             return Ok(());
         }
 
-        let entry: FileSystem::FILE_FULL_DIR_INFORMATION = self.get_next_entry().cloned()?;
-        if entry.NextEntryOffset != 0 {
-            self.buffer_next_entry = self
-                .buffer_next_entry
-                .wrapping_byte_add(entry.NextEntryOffset as _);
+        let offset = self.buffer_next_entry.ok_or(lx::Error::EFAULT)?;
+        // N.B. NextEntryOffset is the first field of every directory
+        //      information structure.
+        let next_entry_offset = util::read_u32(self.buffer.as_bytes(), offset)?;
+        if next_entry_offset != 0 {
+            self.buffer_next_entry = Some(
+                offset
+                    .checked_add(next_entry_offset as usize)
+                    .ok_or(lx::Error::EFAULT)?,
+            );
         } else {
-            self.buffer_next_entry = ptr::null_mut();
+            self.buffer_next_entry = None;
         }
 
         Ok(())
@@ -814,20 +823,6 @@ impl DirectoryEnumerator {
                 FileSystem::FileDirectoryInformation
             }
         }
-    }
-
-    /// Free the buffer with RtlFreeHeap.
-    fn free_buffer(&self) {
-        // SAFETY: Calling Win32 API as documented.
-        unsafe {
-            FileSystem::RtlFreeHeap(Memory::GetProcessHeap().unwrap().0, None, Some(self.buffer))
-        };
-    }
-}
-
-impl Drop for DirectoryEnumerator {
-    fn drop(&mut self) {
-        self.free_buffer();
     }
 }
 
@@ -944,6 +939,83 @@ impl DirEntrySource for WindowsDirEntrySource<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Builds a FILE_DIRECTORY_INFORMATION entry with the given name.
+    fn directory_entry(next_entry_offset: u32, attributes: u32, name: &str) -> Vec<u8> {
+        type Info = FileSystem::FILE_DIRECTORY_INFORMATION;
+        let name = name
+            .encode_utf16()
+            .flat_map(u16::to_ne_bytes)
+            .collect::<Vec<_>>();
+        let mut entry = vec![0; offset_of!(Info, FileName) + name.len()];
+        entry[..4].copy_from_slice(&next_entry_offset.to_ne_bytes());
+        let attributes_offset = offset_of!(Info, FileAttributes);
+        entry[attributes_offset..attributes_offset + 4].copy_from_slice(&attributes.to_ne_bytes());
+        let length_offset = offset_of!(Info, FileNameLength);
+        entry[length_offset..length_offset + 4].copy_from_slice(&(name.len() as u32).to_ne_bytes());
+        entry[offset_of!(Info, FileName)..].copy_from_slice(&name);
+        entry
+    }
+
+    #[test]
+    fn next_entry_is_bounds_checked() {
+        type Info = FileSystem::FILE_DIRECTORY_INFORMATION;
+        let mut enumerator = DirectoryEnumerator::new(false).unwrap();
+        let entry = directory_entry(0, 0x10, "name");
+        enumerator.buffer.as_mut_bytes()[8..8 + entry.len()].copy_from_slice(&entry);
+
+        enumerator.buffer_next_entry = Some(8);
+        let (info, entry_bytes) = enumerator.get_next_entry::<Info>().unwrap();
+        assert_eq!(
+            info.file_name(entry_bytes).unwrap().as_slice(),
+            "name".encode_utf16().collect::<Vec<_>>()
+        );
+        assert_eq!(info.file_attributes(), 0x10);
+
+        // A name extending past the entry's bytes must be rejected.
+        assert_eq!(
+            info.file_name(&entry_bytes[..entry.len() - 1]).err(),
+            Some(lx::Error::EFAULT)
+        );
+
+        // So must entries that are misaligned or extend past the buffer.
+        let len = enumerator.buffer.as_bytes().len();
+        for offset in [4, len - 8, len + 8] {
+            enumerator.buffer_next_entry = Some(offset);
+            assert_eq!(
+                enumerator.get_next_entry::<Info>().err(),
+                Some(lx::Error::EFAULT)
+            );
+        }
+    }
+
+    #[test]
+    fn drop_incomplete_entry_terminates_chain() {
+        // Two complete entries followed by an incomplete one.
+        let mut buffer = directory_entry(0, 0, "a");
+        buffer.resize(64 + 8, 0);
+        let first_len = buffer.len() as u32;
+        buffer[..4].copy_from_slice(&first_len.to_ne_bytes());
+        let mut second = directory_entry(0, 0, "b");
+        second.resize(64 + 8, 0);
+        let second_len = second.len() as u32;
+        second[..4].copy_from_slice(&second_len.to_ne_bytes());
+        buffer.extend_from_slice(&second);
+        buffer.extend_from_slice(&directory_entry(0, 0, "incomplete")[..40]);
+
+        assert!(drop_incomplete_entry(&mut buffer));
+        assert_eq!(util::read_u32(&buffer, 0).unwrap(), first_len);
+        assert_eq!(util::read_u32(&buffer, first_len as usize).unwrap(), 0);
+
+        // A single incomplete entry leaves nothing.
+        let mut buffer = directory_entry(0, 0, "incomplete");
+        assert!(!drop_incomplete_entry(&mut buffer));
+
+        // An offset chain running off the end of the buffer terminates.
+        let mut buffer = directory_entry(0x1000, 0, "a");
+        assert!(drop_incomplete_entry(&mut buffer));
+        assert_eq!(util::read_u32(&buffer, 0).unwrap(), 0);
+    }
 
     /// Mock directory entry source for testing.
     struct MockDirSource {
