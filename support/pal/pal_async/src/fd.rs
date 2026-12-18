@@ -16,7 +16,27 @@ pub trait FdReadyDriver: Unpin {
     type FdReady: 'static + PollFdReady;
 
     /// Returns a new object for polling file descriptor readiness.
-    fn new_fd_ready(&self, fd: RawFd) -> io::Result<Self::FdReady>;
+    ///
+    /// Prefer a safe wrapper that owns the file descriptor, such as
+    /// [`PolledPipe`](crate::pipe::PolledPipe),
+    /// [`PolledSocket`](crate::socket::PolledSocket),
+    /// [`PolledWait`](crate::wait::PolledWait), or
+    /// [`PolledChild`](crate::process::PolledChild).
+    ///
+    /// # Safety
+    ///
+    /// `fd` must be an open file descriptor, and it must remain open and
+    /// refer to the same file until the returned object is dropped. In
+    /// particular, it must not be closed (or replaced, e.g. via `dup2`) before
+    /// the returned object is dropped.
+    ///
+    /// Backends may register `fd` with the kernel and later identify that
+    /// registration by fd number. Epoll, for example, tracks registrations by
+    /// the underlying file description, so if `fd` is closed while a
+    /// duplicate keeps the file description open, and the fd number is then
+    /// reused, dropping the returned object cannot remove the registration,
+    /// and the kernel can later deliver events that refer to freed memory.
+    unsafe fn new_fd_ready(&self, fd: RawFd) -> io::Result<Self::FdReady>;
 }
 
 /// A trait for polling file descriptor readiness.

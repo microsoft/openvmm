@@ -367,7 +367,7 @@ unsafe extern "system" fn tp_afd_io_complete(
 impl SocketReadyDriver for TpPool {
     type SocketReady = SocketReady;
 
-    fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady> {
+    unsafe fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady> {
         // Defer opening the afd file until it's needed since initializing it
         // has non-zero cost and winsock may not be available for this process.
         TpAfdHandle::system().init()?;

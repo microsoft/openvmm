@@ -40,19 +40,35 @@ pub trait SocketReadyDriver: Unpin {
     type SocketReady: 'static + PollSocketReady;
 
     /// Creates a new object for polling socket readiness.
+    ///
+    /// Prefer [`PolledSocket`], which owns the socket.
+    ///
+    /// # Safety
+    ///
+    /// `socket` must remain open and refer to the same socket until the
+    /// returned object is dropped.
     #[cfg(windows)]
-    fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady>;
+    unsafe fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady>;
     /// Creates a new object for polling socket readiness.
+    ///
+    /// Prefer [`PolledSocket`], which owns the socket.
+    ///
+    /// # Safety
+    ///
+    /// `socket` must remain open and refer to the same socket until the
+    /// returned object is dropped. See [`fd::FdReadyDriver::new_fd_ready`].
     #[cfg(unix)]
-    fn new_socket_ready(&self, socket: RawFd) -> io::Result<Self::SocketReady>;
+    unsafe fn new_socket_ready(&self, socket: RawFd) -> io::Result<Self::SocketReady>;
 }
 
 #[cfg(unix)]
 impl<T: fd::FdReadyDriver> SocketReadyDriver for T {
     type SocketReady = <Self as fd::FdReadyDriver>::FdReady;
 
-    fn new_socket_ready(&self, socket: RawFd) -> io::Result<Self::SocketReady> {
-        self.new_fd_ready(socket)
+    unsafe fn new_socket_ready(&self, socket: RawFd) -> io::Result<Self::SocketReady> {
+        // SAFETY: `new_fd_ready` has the same contract as this function, which
+        // the caller upholds.
+        unsafe { self.new_fd_ready(socket) }
     }
 }
 
@@ -117,10 +133,12 @@ impl<T: AsSockRef> PolledSocket<T> {
             windows => sock_ref.as_raw_socket(),
             unix => sock_ref.as_raw_fd(),
         };
-        Ok(Self {
-            poll: driver.new_dyn_socket_ready(fd)?,
-            socket,
-        })
+        // SAFETY: `self` owns `socket` and provides no way to replace or close
+        // it while `poll` is alive. `poll` is declared first so it is dropped
+        // before `socket`; `into_inner` moves the socket out to the caller, so
+        // `poll` is dropped while the socket is still open.
+        let poll = unsafe { driver.new_dyn_socket_ready(fd)? };
+        Ok(Self { poll, socket })
     }
 
     /// Extracts the inner socket.
@@ -170,13 +188,16 @@ impl<T: AsSockRef> PolledSocket<T> {
 
 impl<T> PolledSocket<T> {
     /// Gets a reference to the inner socket.
+    //
+    // There is intentionally no `get_mut`. With `&mut T`, safe code could
+    // replace the socket (e.g. with `std::mem::replace`), closing the fd that
+    // `poll` is registered on while the registration is still live. That
+    // violates the safety contract of `new_dyn_socket_ready` and can cause a
+    // use-after-free in the epoll backend if the fd number is reused. Do not
+    // add one; use `get()` (most socket operations work on `&T`) or
+    // `poll_io`.
     pub fn get(&self) -> &T {
         &self.socket
-    }
-
-    /// Gets a mutable reference to the inner socket.
-    pub fn get_mut(&mut self) -> &mut T {
-        &mut self.socket
     }
 
     /// Converts the inner socket type.

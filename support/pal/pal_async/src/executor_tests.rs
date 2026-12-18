@@ -141,7 +141,8 @@ pub async fn wait_tests(driver: impl Driver) {
     let event = Event::new();
     let mut poller = cfg_select! {
         windows => driver.new_dyn_wait(event.as_handle().as_raw_handle()),
-        unix => driver.new_dyn_wait(event.as_fd().as_raw_fd(), 8),
+        // SAFETY: `event` is declared before `poller`, so it outlives it.
+        unix => unsafe { driver.new_dyn_wait(event.as_fd().as_raw_fd(), 8) },
     }
     .unwrap();
     let mut op = poll_fn(|cx| poller.poll_wait(cx));
@@ -527,7 +528,7 @@ pub async fn process_tests(driver: impl Driver) {
             let mut polled = PalChild::new(&driver, child).unwrap();
             let status = polled.wait().await.unwrap();
             assert!(status.success());
-            let status2 = polled.get_mut().try_wait().unwrap();
+            let status2 = polled.try_wait().unwrap();
             assert!(status2.is_some());
             assert!(status2.unwrap().success());
         }

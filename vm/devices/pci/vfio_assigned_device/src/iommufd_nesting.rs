@@ -44,21 +44,17 @@
 //!   ones, which is why the SMMU never has to be told a StreamID changed.
 
 use anyhow::Context as _;
-use pal_async::driver::PollImpl;
 use pal_async::driver::SpawnDriver;
-use pal_async::fd::PollFdReady;
 use pal_async::interest::InterestSlot;
 use pal_async::interest::PollEvents;
+use pal_async::pipe::PolledPipe;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
 use parking_lot::Mutex;
-use std::fs::File;
 use std::io;
 use std::io::Read as _;
-use std::os::fd::AsRawFd as _;
 use std::sync::Arc;
 use std::sync::Weak;
-use std::task::Poll;
 use vfio_sys::iommufd::IommuVeventArmSmmuv3;
 use vfio_sys::iommufd::IommufdCtx;
 use vfio_sys::iommufd::IommufdVeventHeader;
@@ -455,12 +451,10 @@ impl Drop for OwnedIommufdObject {
 /// by streams that translate in hardware, and so are invisible to the emulator.
 ///
 /// Field order is load-bearing, because teardown has to run inwards: the
-/// readiness registration (which unregisters the fd, and so must precede the
-/// close), then the fd (which holds a kernel reference on the queue), then the
-/// queue object, and only then this reference to the vIOMMU it nests under.
+/// polled fd (which holds a kernel reference on the queue), then the queue
+/// object, and only then this reference to the vIOMMU it nests under.
 struct VEventQ {
-    fd_ready: PollImpl<dyn PollFdReady>,
-    file: File,
+    pipe: PolledPipe,
     _object: OwnedIommufdObject,
     _viommu: Arc<Viommu>,
 }
@@ -469,24 +463,19 @@ impl VEventQ {
     /// Waits for and reads the next batch of whole event records.
     async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         std::future::poll_fn(|cx| {
-            loop {
-                // Clear readiness *before* reading, so an event arriving after
-                // the read leaves the fd marked ready rather than having its
-                // wakeup clobbered by a later clear.
-                self.fd_ready.clear_fd_ready(InterestSlot::Read);
-                match (&self.file).read(buf) {
-                    // An empty queue reads as zero bytes rather than failing
-                    // with `EAGAIN`; the fd never reaches end of file.
-                    Ok(0) => {}
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    r => return Poll::Ready(r),
-                }
-                std::task::ready!(self.fd_ready.poll_fd_ready(
-                    cx,
-                    InterestSlot::Read,
-                    PollEvents::IN
-                ));
-            }
+            self.pipe
+                .poll_io(cx, InterestSlot::Read, PollEvents::IN, |pipe| {
+                    loop {
+                        match pipe.get().read(buf) {
+                            // An empty queue reads as zero bytes rather than
+                            // failing with `EAGAIN`; the fd never reaches end
+                            // of file.
+                            Ok(0) => break Err(io::ErrorKind::WouldBlock.into()),
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                            r => break r,
+                        }
+                    }
+                })
         })
         .await
     }
@@ -508,18 +497,13 @@ fn spawn_veventq(
         )
         .context("failed to allocate vEVENTQ for accel SMMU")?;
     let pending = PendingIommufdObject::new(ctx, queue_id, "vEVENTQ");
-    let fd_ready = match driver.new_dyn_fd_ready(file.as_raw_fd()) {
-        Ok(fd_ready) => fd_ready,
-        Err(err) => {
-            // Close the fd before `pending` destroys the queue: the fd holds a
-            // kernel reference that would make the destroy fail.
-            drop(file);
-            return Err(err).context("failed to register the vEVENTQ fd for polling");
-        }
-    };
+    // On failure, `PolledPipe::new` closes the fd before `pending` destroys the
+    // queue, as required: the fd holds a kernel reference that would make the
+    // destroy fail.
+    let pipe =
+        PolledPipe::new(driver, file).context("failed to register the vEVENTQ fd for polling")?;
     let queue = VEventQ {
-        fd_ready,
-        file,
+        pipe,
         _object: OwnedIommufdObject {
             ctx: ctx.clone(),
             id: pending.into_id(),

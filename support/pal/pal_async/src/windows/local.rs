@@ -431,7 +431,7 @@ impl PollWait for Wait {
 impl SocketReadyDriver for LocalDriver {
     type SocketReady = SocketReady;
 
-    fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady> {
+    unsafe fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady> {
         // Ensure the AFD file has been opened.
         AFD_FILE.get_or_try_init(afd::open_afd)?;
 

@@ -43,16 +43,37 @@ pub trait Driver: 'static + Send + Sync {
     fn new_dyn_timer(&self) -> PollImpl<dyn PollTimer>;
 
     /// Returns a new object for polling file descriptor readiness.
+    ///
+    /// # Safety
+    ///
+    /// `fd` must remain open and refer to the same file until the returned
+    /// object is dropped. See [`FdReadyDriver::new_fd_ready`].
     #[cfg(unix)]
-    fn new_dyn_fd_ready(&self, fd: RawFd) -> io::Result<PollImpl<dyn PollFdReady>>;
+    unsafe fn new_dyn_fd_ready(&self, fd: RawFd) -> io::Result<PollImpl<dyn PollFdReady>>;
 
     /// Creates a new object for polling socket readiness.
+    ///
+    /// # Safety
+    ///
+    /// `socket` must remain open and refer to the same socket until the
+    /// returned object is dropped.
     #[cfg(windows)]
-    fn new_dyn_socket_ready(&self, socket: RawSocket) -> io::Result<PollImpl<dyn PollSocketReady>>;
+    unsafe fn new_dyn_socket_ready(
+        &self,
+        socket: RawSocket,
+    ) -> io::Result<PollImpl<dyn PollSocketReady>>;
 
     /// Creates a new object for polling socket readiness.
+    ///
+    /// # Safety
+    ///
+    /// `socket` must remain open and refer to the same socket until the
+    /// returned object is dropped. See [`FdReadyDriver::new_fd_ready`].
     #[cfg(unix)]
-    fn new_dyn_socket_ready(&self, socket: RawFd) -> io::Result<PollImpl<dyn PollSocketReady>>;
+    unsafe fn new_dyn_socket_ready(
+        &self,
+        socket: RawFd,
+    ) -> io::Result<PollImpl<dyn PollSocketReady>>;
 
     /// Creates a new wait.
     #[cfg(windows)]
@@ -63,8 +84,17 @@ pub trait Driver: 'static + Send + Sync {
     /// Signals will be consumed using reads of `read_size` bytes, with 8-byte
     /// buffer alignment. `read_size` must be at most
     /// [`MAXIMUM_WAIT_READ_SIZE`](super::wait::MAXIMUM_WAIT_READ_SIZE) bytes.
+    ///
+    /// # Safety
+    ///
+    /// `fd` must remain open and refer to the same file until the returned
+    /// object is dropped. See [`FdReadyDriver::new_fd_ready`].
     #[cfg(unix)]
-    fn new_dyn_wait(&self, fd: RawFd, read_size: usize) -> io::Result<PollImpl<dyn PollWait>>;
+    unsafe fn new_dyn_wait(
+        &self,
+        fd: RawFd,
+        read_size: usize,
+    ) -> io::Result<PollImpl<dyn PollWait>>;
 
     /// Creates a new process wait from a process ID.
     #[cfg(target_os = "macos")]
@@ -158,16 +188,33 @@ where
         smallbox::smallbox!(self.new_timer())
     }
 
-    fn new_dyn_fd_ready(&self, fd: RawFd) -> io::Result<PollImpl<dyn PollFdReady>> {
-        Ok(smallbox::smallbox!(self.new_fd_ready(fd)?))
+    unsafe fn new_dyn_fd_ready(&self, fd: RawFd) -> io::Result<PollImpl<dyn PollFdReady>> {
+        // SAFETY: the inner method has the same contract as this one, which
+        // the caller upholds.
+        Ok(smallbox::smallbox!(unsafe { self.new_fd_ready(fd) }?))
     }
 
-    fn new_dyn_socket_ready(&self, socket: RawFd) -> io::Result<PollImpl<dyn PollSocketReady>> {
-        Ok(smallbox::smallbox!(self.new_socket_ready(socket)?))
+    unsafe fn new_dyn_socket_ready(
+        &self,
+        socket: RawFd,
+    ) -> io::Result<PollImpl<dyn PollSocketReady>> {
+        // SAFETY: the inner method has the same contract as this one, which
+        // the caller upholds.
+        Ok(smallbox::smallbox!(unsafe {
+            self.new_socket_ready(socket)
+        }?))
     }
 
-    fn new_dyn_wait(&self, fd: RawFd, read_size: usize) -> io::Result<PollImpl<dyn PollWait>> {
-        Ok(smallbox::smallbox!(self.new_wait(fd, read_size)?))
+    unsafe fn new_dyn_wait(
+        &self,
+        fd: RawFd,
+        read_size: usize,
+    ) -> io::Result<PollImpl<dyn PollWait>> {
+        // SAFETY: the inner method has the same contract as this one, which
+        // the caller upholds.
+        Ok(smallbox::smallbox!(unsafe {
+            self.new_wait(fd, read_size)
+        }?))
     }
 
     fn new_dyn_process_wait(&self, pid: i32) -> io::Result<PollImpl<dyn PollProcessWait>> {
@@ -191,16 +238,33 @@ where
         smallbox::smallbox!(self.new_timer())
     }
 
-    fn new_dyn_fd_ready(&self, fd: RawFd) -> io::Result<PollImpl<dyn PollFdReady>> {
-        Ok(smallbox::smallbox!(self.new_fd_ready(fd)?))
+    unsafe fn new_dyn_fd_ready(&self, fd: RawFd) -> io::Result<PollImpl<dyn PollFdReady>> {
+        // SAFETY: the inner method has the same contract as this one, which
+        // the caller upholds.
+        Ok(smallbox::smallbox!(unsafe { self.new_fd_ready(fd) }?))
     }
 
-    fn new_dyn_socket_ready(&self, socket: RawFd) -> io::Result<PollImpl<dyn PollSocketReady>> {
-        Ok(smallbox::smallbox!(self.new_socket_ready(socket)?))
+    unsafe fn new_dyn_socket_ready(
+        &self,
+        socket: RawFd,
+    ) -> io::Result<PollImpl<dyn PollSocketReady>> {
+        // SAFETY: the inner method has the same contract as this one, which
+        // the caller upholds.
+        Ok(smallbox::smallbox!(unsafe {
+            self.new_socket_ready(socket)
+        }?))
     }
 
-    fn new_dyn_wait(&self, fd: RawFd, read_size: usize) -> io::Result<PollImpl<dyn PollWait>> {
-        Ok(smallbox::smallbox!(self.new_wait(fd, read_size)?))
+    unsafe fn new_dyn_wait(
+        &self,
+        fd: RawFd,
+        read_size: usize,
+    ) -> io::Result<PollImpl<dyn PollWait>> {
+        // SAFETY: the inner method has the same contract as this one, which
+        // the caller upholds.
+        Ok(smallbox::smallbox!(unsafe {
+            self.new_wait(fd, read_size)
+        }?))
     }
 
     fn io_uring_probe(&self, opcode: u8) -> bool {
@@ -239,8 +303,15 @@ where
         smallbox::smallbox!(self.new_timer())
     }
 
-    fn new_dyn_socket_ready(&self, socket: RawSocket) -> io::Result<PollImpl<dyn PollSocketReady>> {
-        Ok(smallbox::smallbox!(self.new_socket_ready(socket)?))
+    unsafe fn new_dyn_socket_ready(
+        &self,
+        socket: RawSocket,
+    ) -> io::Result<PollImpl<dyn PollSocketReady>> {
+        // SAFETY: the inner method has the same contract as this one, which
+        // the caller upholds.
+        Ok(smallbox::smallbox!(unsafe {
+            self.new_socket_ready(socket)
+        }?))
     }
 
     fn new_dyn_wait(&self, handle: RawHandle) -> io::Result<PollImpl<dyn PollWait>> {
@@ -265,16 +336,29 @@ impl Driver for Box<dyn Driver> {
         self.as_ref().new_dyn_timer()
     }
 
-    fn new_dyn_fd_ready(&self, fd: RawFd) -> io::Result<PollImpl<dyn PollFdReady>> {
-        self.as_ref().new_dyn_fd_ready(fd)
+    unsafe fn new_dyn_fd_ready(&self, fd: RawFd) -> io::Result<PollImpl<dyn PollFdReady>> {
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.as_ref().new_dyn_fd_ready(fd) }
     }
 
-    fn new_dyn_socket_ready(&self, socket: RawFd) -> io::Result<PollImpl<dyn PollSocketReady>> {
-        self.as_ref().new_dyn_socket_ready(socket)
+    unsafe fn new_dyn_socket_ready(
+        &self,
+        socket: RawFd,
+    ) -> io::Result<PollImpl<dyn PollSocketReady>> {
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.as_ref().new_dyn_socket_ready(socket) }
     }
 
-    fn new_dyn_wait(&self, fd: RawFd, read_size: usize) -> io::Result<PollImpl<dyn PollWait>> {
-        self.as_ref().new_dyn_wait(fd, read_size)
+    unsafe fn new_dyn_wait(
+        &self,
+        fd: RawFd,
+        read_size: usize,
+    ) -> io::Result<PollImpl<dyn PollWait>> {
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.as_ref().new_dyn_wait(fd, read_size) }
     }
 
     #[cfg(target_os = "macos")]
@@ -304,8 +388,13 @@ impl Driver for Box<dyn Driver> {
         self.as_ref().new_dyn_timer()
     }
 
-    fn new_dyn_socket_ready(&self, socket: RawSocket) -> io::Result<PollImpl<dyn PollSocketReady>> {
-        self.as_ref().new_dyn_socket_ready(socket)
+    unsafe fn new_dyn_socket_ready(
+        &self,
+        socket: RawSocket,
+    ) -> io::Result<PollImpl<dyn PollSocketReady>> {
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.as_ref().new_dyn_socket_ready(socket) }
     }
 
     fn new_dyn_wait(&self, handle: RawHandle) -> io::Result<PollImpl<dyn PollWait>> {
@@ -328,16 +417,29 @@ impl Driver for Arc<dyn Driver> {
         self.as_ref().new_dyn_timer()
     }
 
-    fn new_dyn_fd_ready(&self, fd: RawFd) -> io::Result<PollImpl<dyn PollFdReady>> {
-        self.as_ref().new_dyn_fd_ready(fd)
+    unsafe fn new_dyn_fd_ready(&self, fd: RawFd) -> io::Result<PollImpl<dyn PollFdReady>> {
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.as_ref().new_dyn_fd_ready(fd) }
     }
 
-    fn new_dyn_socket_ready(&self, socket: RawFd) -> io::Result<PollImpl<dyn PollSocketReady>> {
-        self.as_ref().new_dyn_socket_ready(socket)
+    unsafe fn new_dyn_socket_ready(
+        &self,
+        socket: RawFd,
+    ) -> io::Result<PollImpl<dyn PollSocketReady>> {
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.as_ref().new_dyn_socket_ready(socket) }
     }
 
-    fn new_dyn_wait(&self, fd: RawFd, read_size: usize) -> io::Result<PollImpl<dyn PollWait>> {
-        self.as_ref().new_dyn_wait(fd, read_size)
+    unsafe fn new_dyn_wait(
+        &self,
+        fd: RawFd,
+        read_size: usize,
+    ) -> io::Result<PollImpl<dyn PollWait>> {
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.as_ref().new_dyn_wait(fd, read_size) }
     }
 
     #[cfg(target_os = "macos")]
@@ -367,8 +469,13 @@ impl Driver for Arc<dyn Driver> {
         self.as_ref().new_dyn_timer()
     }
 
-    fn new_dyn_socket_ready(&self, socket: RawSocket) -> io::Result<PollImpl<dyn PollSocketReady>> {
-        self.as_ref().new_dyn_socket_ready(socket)
+    unsafe fn new_dyn_socket_ready(
+        &self,
+        socket: RawSocket,
+    ) -> io::Result<PollImpl<dyn PollSocketReady>> {
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.as_ref().new_dyn_socket_ready(socket) }
     }
 
     fn new_dyn_wait(&self, handle: RawHandle) -> io::Result<PollImpl<dyn PollWait>> {

@@ -436,7 +436,7 @@ impl AfdHandle for IocpBackend {
 impl SocketReadyDriver for IocpDriver {
     type SocketReady = SocketReady;
 
-    fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady> {
+    unsafe fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady> {
         // Defer opening the afd file until it's needed since initializing it
         // has non-zero cost and winsock may not be available for this process.
         self.inner.afd_file.get_or_try_init(|| -> io::Result<_> {
@@ -467,8 +467,10 @@ impl SocketReadyDriver for IocpDriver {
 impl SocketReadyDriver for Arc<IocpDriver> {
     type SocketReady = SocketReady;
 
-    fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady> {
-        self.as_ref().new_socket_ready(socket)
+    unsafe fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady> {
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.as_ref().new_socket_ready(socket) }
     }
 }
 

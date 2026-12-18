@@ -249,36 +249,44 @@ impl Driver for VmTaskDriver {
     }
 
     #[cfg(unix)]
-    fn new_dyn_fd_ready(
+    unsafe fn new_dyn_fd_ready(
         &self,
         fd: std::os::fd::RawFd,
     ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::fd::PollFdReady>> {
-        self.inner.driver().new_dyn_fd_ready(fd)
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.inner.driver().new_dyn_fd_ready(fd) }
     }
 
     #[cfg(unix)]
-    fn new_dyn_socket_ready(
+    unsafe fn new_dyn_socket_ready(
         &self,
         socket: std::os::fd::RawFd,
     ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::socket::PollSocketReady>> {
-        self.inner.driver().new_dyn_socket_ready(socket)
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.inner.driver().new_dyn_socket_ready(socket) }
     }
 
     #[cfg(windows)]
-    fn new_dyn_socket_ready(
+    unsafe fn new_dyn_socket_ready(
         &self,
         socket: std::os::windows::io::RawSocket,
     ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::socket::PollSocketReady>> {
-        self.inner.driver().new_dyn_socket_ready(socket)
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.inner.driver().new_dyn_socket_ready(socket) }
     }
 
     #[cfg(unix)]
-    fn new_dyn_wait(
+    unsafe fn new_dyn_wait(
         &self,
         fd: std::os::fd::RawFd,
         read_size: usize,
     ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::wait::PollWait>> {
-        self.inner.driver().new_dyn_wait(fd, read_size)
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.inner.driver().new_dyn_wait(fd, read_size) }
     }
 
     #[cfg(windows)]
@@ -525,38 +533,46 @@ pub mod thread {
         }
 
         #[cfg(unix)]
-        fn new_dyn_fd_ready(
+        unsafe fn new_dyn_fd_ready(
             &self,
             fd: std::os::fd::RawFd,
         ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::fd::PollFdReady>> {
-            self.with_driver(|d| d.new_dyn_fd_ready(fd))
+            // SAFETY: forwarding to the same method with the same contract, which
+            // the caller upholds.
+            unsafe { self.with_driver(|d| d.new_dyn_fd_ready(fd)) }
         }
 
         #[cfg(unix)]
-        fn new_dyn_socket_ready(
+        unsafe fn new_dyn_socket_ready(
             &self,
             socket: std::os::fd::RawFd,
         ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::socket::PollSocketReady>>
         {
-            self.with_driver(|d| d.new_dyn_socket_ready(socket))
+            // SAFETY: forwarding to the same method with the same contract, which
+            // the caller upholds.
+            unsafe { self.with_driver(|d| d.new_dyn_socket_ready(socket)) }
         }
 
         #[cfg(windows)]
-        fn new_dyn_socket_ready(
+        unsafe fn new_dyn_socket_ready(
             &self,
             socket: std::os::windows::io::RawSocket,
         ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::socket::PollSocketReady>>
         {
-            self.with_driver(|d| d.new_dyn_socket_ready(socket))
+            // SAFETY: forwarding to the same method with the same contract, which
+            // the caller upholds.
+            unsafe { self.with_driver(|d| d.new_dyn_socket_ready(socket)) }
         }
 
         #[cfg(unix)]
-        fn new_dyn_wait(
+        unsafe fn new_dyn_wait(
             &self,
             fd: std::os::fd::RawFd,
             read_size: usize,
         ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::wait::PollWait>> {
-            self.with_driver(|d| d.new_dyn_wait(fd, read_size))
+            // SAFETY: forwarding to the same method with the same contract, which
+            // the caller upholds.
+            unsafe { self.with_driver(|d| d.new_dyn_wait(fd, read_size)) }
         }
 
         #[cfg(windows)]

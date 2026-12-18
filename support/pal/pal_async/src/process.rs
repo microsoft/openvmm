@@ -48,13 +48,17 @@ impl<C> PolledChild<C> {
     }
 
     /// Gets a reference to the inner child.
+    //
+    // There is intentionally no generic `get_mut`. For child types that own
+    // the fd registered with the driver (such as `pal::unix::process::Child`,
+    // which owns its pidfd), `&mut C` would let safe code replace the child,
+    // closing the registered fd while the registration is still live. That
+    // violates the safety contract of `new_dyn_fd_ready` and can cause a
+    // use-after-free in the epoll backend if the fd number is reused. Only
+    // add `get_mut` for child types whose registered fd is owned separately
+    // (see `PolledChild<std::process::Child>`).
     pub fn get(&self) -> &C {
         &self.child
-    }
-
-    /// Gets a mutable reference to the inner child.
-    pub fn get_mut(&mut self) -> &mut C {
-        &mut self.child
     }
 }
 
@@ -89,6 +93,16 @@ impl PolledChild<std::process::Child> {
         Self::new_inner(driver, child)
     }
 
+    /// Gets a mutable reference to the inner child.
+    //
+    // This is sound because the driver registration never uses an fd owned by
+    // `std::process::Child`: on Linux it uses a separately owned pidfd, and on
+    // macOS it waits on the pid. Do not add this for child types that own the
+    // registered fd.
+    pub fn get_mut(&mut self) -> &mut std::process::Child {
+        &mut self.child
+    }
+
     /// Polls for the child process to exit.
     pub fn poll_wait(
         &mut self,
@@ -115,6 +129,13 @@ impl PolledChild<pal::unix::process::Child> {
         child: pal::unix::process::Child,
     ) -> io::Result<Self> {
         Self::new_inner(driver, child)
+    }
+
+    /// Reaps the child process if it has exited. Otherwise returns `Ok(None)`.
+    ///
+    /// See [`pal::unix::process::Child::try_wait`].
+    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
     }
 
     /// Polls for the child process to exit.
@@ -236,7 +257,10 @@ mod linux {
                 return Ok(Self::exited(child));
             }
             let pidfd = pidfd_open(child.id() as i32)?;
-            let fd_ready = driver.new_dyn_fd_ready(pidfd.as_fd().as_raw_fd())?;
+            // SAFETY: `pidfd` is stored in `_owned_pidfd`, which is never
+            // exposed and is declared after `wait`, so it outlives the
+            // registration.
+            let fd_ready = unsafe { driver.new_dyn_fd_ready(pidfd.as_fd().as_raw_fd())? };
             Ok(Self {
                 wait: Some(FdProcessWait::new(fd_ready)),
                 _owned_pidfd: Some(pidfd),
@@ -250,7 +274,11 @@ mod linux {
             driver: &(impl ?Sized + Driver),
             child: pal::unix::process::Child,
         ) -> io::Result<Self> {
-            let fd_ready = driver.new_dyn_fd_ready(child.as_fd().as_raw_fd())?;
+            // SAFETY: the pidfd is owned by `child`, which is declared after
+            // `wait` and is never exposed mutably, so it outlives the
+            // registration. `into_inner` moves `child` out to the caller, so
+            // the registration is dropped while the pidfd is still open.
+            let fd_ready = unsafe { driver.new_dyn_fd_ready(child.as_fd().as_raw_fd())? };
             Ok(Self {
                 wait: Some(FdProcessWait::new(fd_ready)),
                 _owned_pidfd: None,
