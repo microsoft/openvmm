@@ -11,6 +11,7 @@ pub fn membarrier() {
     // Use the FlushProcessWriteBuffers function to ensure that all other threads in the process
     // have observed the writes made by this thread.
 
-    // SAFETY: no special requirements for the call.
+    // SAFETY: FlushProcessWriteBuffers takes no arguments, cannot fail, and
+    // has no memory safety requirements.
     unsafe { FlushProcessWriteBuffers() }
 }

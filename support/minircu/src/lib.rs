@@ -93,8 +93,7 @@
 //! expensive on these platforms, but it is still cheaper than a mutex or
 //! reader-writer lock.
 
-// UNSAFETY: needed to access TLS from a remote thread and to call platform APIs
-// for issuing process-wide memory barriers.
+// UNSAFETY: Accessing other threads' TLS data and calling platform memory barriers.
 #![expect(unsafe_code)]
 
 /// Provides the environment-specific `membarrier` and `access_fence`
@@ -124,6 +123,21 @@ use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
+// Safety requires native TLS: destructor-free storage must outlive every TLS
+// destructor, including the one that unregisters its address from the domain.
+// `target_thread_local` is unstable, so restrict this to known native-TLS targets.
+// Android and some Linux/Windows targets emulate TLS even with `const` initialization.
+#[cfg(not(all(
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl")),
+        all(windows, target_env = "msvc"),
+        target_os = "macos",
+    ),
+)))]
+compile_error!("minircu requires native TLS; verify TLS lifetimes before adding target support");
+
 /// Defines a new RCU domain, which can be synchronized with separately from
 /// other domains.
 ///
@@ -135,9 +149,11 @@ macro_rules! define_rcu_domain {
     ($(#[$a:meta])* $vis:vis $name:ident) => {
         $(#[$a])*
         $vis const fn $name() -> $crate::RcuDomain {
-            static DATA: $crate::RcuData = $crate::RcuData::new();
+            static DATA: $crate::RcuData = $crate::RcuData::new(&TLS, &REGISTRATION);
             thread_local! {
                 static TLS: $crate::ThreadData = const { $crate::ThreadData::new() };
+                static REGISTRATION: $crate::ThreadRegistration =
+                    const { $crate::ThreadRegistration::new() };
             }
             $crate::RcuDomain::new(&TLS, &DATA)
         }
@@ -169,13 +185,19 @@ pub struct RcuData {
     event: Event,
     /// The number of membarriers issued.
     membarriers: AtomicU64,
+    /// The domain's per-thread data.
+    tls: &'static LocalKey<ThreadData>,
+    /// The domain's per-thread registration, which unregisters the thread
+    /// when it exits.
+    registration: &'static LocalKey<ThreadRegistration>,
 }
 
 /// The entry in the thread list for a registered thread.
 #[derive(Debug)]
 struct ThreadEntry {
-    /// The pointer to the sequence number for this thread. The [`ThreadData`]
-    /// TLS destructor will remove this entry, so this is safe to dereference.
+    /// The pointer to the sequence number for this thread. The
+    /// [`ThreadRegistration`] TLS destructor will remove this entry, so this
+    /// is safe to dereference.
     seq_ptr: TlsRef<AtomicU64>,
     /// The last sequence number that a synchronizer can know this thread has
     /// observed, without issuing membarriers or looking at the thread's TLS
@@ -186,14 +208,29 @@ struct ThreadEntry {
 }
 
 /// A pointer representing a valid reference to a value.
+///
+/// The only instances point to the `current_seq` field of a registered
+/// thread's TLS [`ThreadData`] and live in the domain's `threads` list, so they
+/// can only be accessed with that list's lock held. The thread's TLS
+/// [`ThreadRegistration`] destructor removes the entry under the same lock
+/// while the thread exits.
+///
+/// `ThreadData` itself has no destructor, so it is never mutably borrowed
+/// (which would conflict with other threads' shared access). Native TLS keeps
+/// its storage valid until all TLS destructors have run; see [`ThreadData`].
 struct TlsRef<T>(*const T);
 
 impl<T> Deref for TlsRef<T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: This is known to point to valid TLS data for its lifetime, since the TLS
-        // drop implementation will remove this entry from the list.
+        // SAFETY: per the type invariant, the pointer was created from a
+        // shared reference to TLS data that is never mutably borrowed and
+        // that remains allocated until after this `TlsRef` is removed from
+        // the `threads` list (under its lock). This `TlsRef` is only
+        // reachable while that lock is held, so the pointee is live for
+        // the returned lifetime. The pointee is an atomic, so concurrent
+        // access by its owning thread is fine.
         unsafe { &*self.0 }
     }
 }
@@ -214,40 +251,40 @@ impl<T: std::fmt::Debug> std::fmt::Debug for TlsRef<T> {
 impl RcuData {
     /// Used by [`define_rcu_domain!`] to create a new RCU domain.
     #[doc(hidden)]
-    pub const fn new() -> Self {
+    pub const fn new(
+        tls: &'static LocalKey<ThreadData>,
+        registration: &'static LocalKey<ThreadRegistration>,
+    ) -> Self {
         RcuData {
             threads: Mutex::new(Vec::new()),
             seq: AtomicU64::new(SEQ_FIRST),
             event: Event::new(),
             membarriers: AtomicU64::new(0),
+            tls,
+            registration,
         }
     }
 }
 
 /// The per-thread TLS data.
+///
+/// This must not have a destructor: other threads read `current_seq`
+/// concurrently, which would conflict with the mutable borrow taken to drop
+/// it. [`ThreadRegistration`] unregisters the thread instead.
+///
+/// Its storage must also outlive `ThreadRegistration`, regardless of TLS
+/// destructor order. With native TLS, a `const`-initialized thread local
+/// without a destructor remains allocated until all TLS destructors finish.
+/// Emulated TLS can free even destructor-free values during TLS destruction,
+/// leaving dangling pointers in the domain's thread list. The target check
+/// above restricts this crate to platforms known to use native TLS.
 #[doc(hidden)]
 pub struct ThreadData {
     /// The current sequence number for the thread.
     current_seq: AtomicU64,
-    /// The RCU domain this thread is registered with.
-    data: Cell<Option<&'static RcuData>>,
 }
 
-impl Drop for ThreadData {
-    fn drop(&mut self) {
-        if let Some(data) = self.data.get() {
-            {
-                let mut threads = data.threads.lock();
-                let i = threads
-                    .iter()
-                    .position(|x| x.seq_ptr.0 == &self.current_seq)
-                    .unwrap();
-                threads.swap_remove(i);
-            }
-            data.event.notify(!0usize);
-        }
-    }
-}
+const _: () = assert!(!std::mem::needs_drop::<ThreadData>());
 
 impl ThreadData {
     /// Used by [`define_rcu_domain!`] to create a new RCU domain.
@@ -255,7 +292,41 @@ impl ThreadData {
     pub const fn new() -> Self {
         ThreadData {
             current_seq: AtomicU64::new(SEQ_NONE),
-            data: Cell::new(None),
+        }
+    }
+}
+
+/// The per-thread registration with an RCU domain, whose TLS destructor
+/// removes the thread from the domain's thread list.
+#[doc(hidden)]
+pub struct ThreadRegistration(Cell<Option<(&'static RcuData, *const AtomicU64)>>);
+
+impl ThreadRegistration {
+    /// Used by [`define_rcu_domain!`] to create a new RCU domain.
+    #[doc(hidden)]
+    pub const fn new() -> Self {
+        Self(Cell::new(None))
+    }
+}
+
+impl Drop for ThreadRegistration {
+    fn drop(&mut self) {
+        if let Some((data, seq_ptr)) = self.0.get() {
+            {
+                let mut threads = data.threads.lock();
+                // The entry is missing only if registering it panicked.
+                if let Some(i) = threads.iter().position(|x| x.seq_ptr.0 == seq_ptr) {
+                    threads.swap_remove(i);
+                }
+            }
+            // Force any later critical section on this thread (from another
+            // TLS destructor) to register again, which panics now that this
+            // registration is being destroyed, rather than running untracked.
+            // This happens after removal so synchronizers never observe it.
+            let _ = data
+                .tls
+                .try_with(|thread| thread.current_seq.store(SEQ_NONE, Relaxed));
+            data.event.notify(!0usize);
         }
     }
 }
@@ -532,9 +603,12 @@ impl ThreadData {
 
     #[cold]
     fn enter_slow(&self, data: &'static RcuData, seq: u64) -> u64 {
-        // The thread was quiesced or not registered. Register it now.
-        if seq == SEQ_NONE {
-            self.start(data, seq);
+        // The thread was quiesced or not registered. Register it now. (A busy
+        // bit without an epoch means a previous registration attempt
+        // panicked, so the thread is still not registered.)
+        let unregistered = seq & !SEQ_MASK_BUSY == SEQ_NONE;
+        if unregistered {
+            self.start(data);
         } else {
             debug_assert!(seq & (SEQ_MASK_QUIESCED | SEQ_MASK_BUSY) != 0, "{seq:#x}");
         }
@@ -547,7 +621,7 @@ impl ThreadData {
         self.current_seq.store(current | SEQ_MASK_BUSY, Relaxed);
         // Keep the old epoch as the exit cookie: a writer may have observed
         // the transitional busy state before we acquired its new epoch.
-        if seq == SEQ_NONE {
+        if unregistered {
             SEQ_MASK_QUIESCED
         } else {
             seq & !SEQ_MASK_QUIESCED
@@ -572,19 +646,24 @@ impl ThreadData {
     }
 
     #[cold]
-    fn start(&self, data: &'static RcuData, seq: u64) {
-        if seq == SEQ_NONE {
-            // Add the thread to the list of known threads in this domain.
-            assert!(self.data.get().is_none());
-            data.threads.lock().push(ThreadEntry {
-                seq_ptr: TlsRef(&self.current_seq),
-                observed_seq: SEQ_NONE,
-                thread: std::thread::current(),
-            });
-            // Remember the domain so that we can remove the thread from the list
-            // when it exits.
-            self.data.set(Some(data));
-        }
+    fn start(&self, data: &'static RcuData) {
+        // Remember the domain so that we can remove the thread from the list
+        // when it exits. Do this first: it panics if the thread is already
+        // being torn down, in which case the thread must not be added to the
+        // list.
+        assert!(data.tls.with(|thread| std::ptr::eq(thread, self)));
+        data.registration.with(|registration| {
+            assert!(registration.0.get().is_none());
+            registration
+                .0
+                .set(Some((data, &raw const self.current_seq)));
+        });
+        // Add the thread to the list of known threads in this domain.
+        data.threads.lock().push(ThreadEntry {
+            seq_ptr: TlsRef(&self.current_seq),
+            observed_seq: SEQ_NONE,
+            thread: std::thread::current(),
+        });
     }
 
     #[cold]
@@ -736,6 +815,126 @@ mod tests {
         finish_send.send(()).unwrap();
         reader.join().unwrap();
         assert!(ready, "reader exit did not notify the waiting synchronizer");
+    }
+
+    // Test: Register several reader threads, let most of them exit, then
+    //       synchronize while one registered reader is still alive.
+    // Expected: Each exiting thread removes its own registration (so the
+    //       synchronizer never inspects freed TLS), and the survivor's
+    //       registration is removed once it exits too.
+    #[test]
+    fn exited_threads_are_unregistered() {
+        define_rcu_domain!(test_rcu);
+
+        let exited: Vec<_> = (0..3)
+            .map(|_| std::thread::spawn(|| test_rcu().run(|| {})))
+            .collect();
+        let (entered_send, entered_recv) = std::sync::mpsc::channel();
+        let (release_send, release_recv) = std::sync::mpsc::channel::<()>();
+        let survivor = std::thread::spawn(move || {
+            test_rcu().run(|| {});
+            entered_send.send(()).unwrap();
+            release_recv.recv().unwrap();
+        });
+        for thread in exited {
+            thread.join().unwrap();
+        }
+        entered_recv.recv().unwrap();
+        assert_eq!(test_rcu().data.threads.lock().len(), 1);
+        test_rcu().synchronize_blocking();
+        assert_eq!(test_rcu().data.threads.lock().len(), 1);
+
+        release_send.send(()).unwrap();
+        survivor.join().unwrap();
+        assert!(test_rcu().data.threads.lock().is_empty());
+        test_rcu().synchronize_blocking();
+    }
+
+    #[test]
+    fn failed_registration_preserves_existing_cleanup() {
+        thread_local! {
+            static FIRST_TLS: super::ThreadData = const { super::ThreadData::new() };
+            static SECOND_TLS: super::ThreadData = const { super::ThreadData::new() };
+            static REGISTRATION: super::ThreadRegistration =
+                const { super::ThreadRegistration::new() };
+        }
+        static FIRST_DATA: super::RcuData = super::RcuData::new(&FIRST_TLS, &REGISTRATION);
+        static SECOND_DATA: super::RcuData = super::RcuData::new(&SECOND_TLS, &REGISTRATION);
+        let first = RcuDomain::new(&FIRST_TLS, &FIRST_DATA);
+        let second = RcuDomain::new(&SECOND_TLS, &SECOND_DATA);
+
+        std::thread::spawn(move || {
+            first.run(|| {});
+            for _ in 0..2 {
+                assert!(
+                    std::panic::catch_unwind(|| {
+                        RcuDomain::new(&SECOND_TLS, &SECOND_DATA).run(|| {})
+                    })
+                    .is_err()
+                );
+                first.run(|| {});
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(first.data.threads.lock().is_empty());
+        assert!(second.data.threads.lock().is_empty());
+        first.synchronize_blocking();
+        second.synchronize_blocking();
+    }
+
+    // Test: Enter a critical section from a TLS destructor that may run after
+    //       the thread's registration has been destroyed (TLS destructor order
+    //       is unspecified).
+    // Expected: Late critical sections either run while the thread is still
+    //       registered or consistently panic (never running untracked); either
+    //       way, no stale registration for the exited thread remains.
+    #[test]
+    fn critical_section_during_thread_teardown() {
+        define_rcu_domain!(test_rcu);
+
+        struct LateReader(std::sync::mpsc::Sender<[Option<bool>; 2]>);
+        impl Drop for LateReader {
+            fn drop(&mut self) {
+                let run = || {
+                    std::panic::catch_unwind(|| {
+                        test_rcu().run(|| {
+                            let seq_ptr =
+                                test_rcu().tls.with(|thread| &raw const thread.current_seq);
+                            test_rcu()
+                                .data
+                                .threads
+                                .lock()
+                                .iter()
+                                .any(|entry| entry.seq_ptr.0 == seq_ptr)
+                        })
+                    })
+                    .ok()
+                };
+                self.0.send([run(), run()]).unwrap();
+            }
+        }
+        thread_local! {
+            static LATE: std::cell::Cell<Option<LateReader>> = const { std::cell::Cell::new(None) };
+        }
+
+        for register_first in [false, true] {
+            let (send, recv) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if register_first {
+                    test_rcu().run(|| {});
+                }
+                LATE.set(Some(LateReader(send)));
+                test_rcu().run(|| {});
+            })
+            .join()
+            .unwrap();
+            let [first, second] = recv.recv().unwrap();
+            assert_eq!(first, second);
+            assert_ne!(first, Some(false), "critical section ran unregistered");
+            assert!(test_rcu().data.threads.lock().is_empty());
+            test_rcu().synchronize_blocking();
+        }
     }
 
     #[async_test]
