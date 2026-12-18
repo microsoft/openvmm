@@ -8,12 +8,19 @@ use crate::vmtime::Timestamp;
 use crate::vmtime::VmTime;
 use crate::vmtime::VmTimeAccess;
 use crate::vmtime::VmTimeKeeper;
+use crate::vmtime::WaiterState;
 use futures::FutureExt;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use pal_async::timer::Instant;
 use pal_async::timer::PolledTimer;
 use std::future::poll_fn;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Wake;
+use std::task::Waker;
 use std::time::Duration;
 use test_with_tracing::test;
 
@@ -201,4 +208,38 @@ async fn timeout_nearly_half_the_ring_ahead(driver: DefaultDriver) {
     access.set_timeout(timeout);
     check_unrepresentable_timeout(&driver, &mut access).await;
     keeper.stop().await;
+}
+
+#[async_test]
+async fn overdue_update_wakes_waiter_with_distant_deadline(driver: DefaultDriver) {
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let start = VmTime::from_100ns(0);
+    let mut state = TimerState::new(&driver, start);
+    let now = Instant::now();
+    state.start(Timestamp::new(start, now - Duration::from_micros(100)));
+
+    // At tick 1000, the distant deadline is still in the future but compares
+    // before tick 900, which has passed since the last wake at tick 0.
+    let distant = VmTime::from_100ns(1000 + i64::MAX as u64);
+    let overdue = VmTime::from_100ns(900);
+    let index = state.waiters.insert(WaiterState::new("test".into()));
+    let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+    let waker = Waker::from(flag.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(
+        state
+            .poll_timeout(&mut cx, index, now, Some(distant))
+            .is_pending()
+    );
+    assert!(!flag.0.load(Ordering::SeqCst));
+
+    state.update_timeout(index, overdue);
+    assert!(flag.0.load(Ordering::SeqCst));
 }

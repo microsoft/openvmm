@@ -301,12 +301,13 @@ impl TimerState {
 
     /// Updates the next timeout for an individual waiter.
     fn update_timeout(&mut self, index: usize, time: VmTime) {
+        let now = self.now(Instant::now()).vmtime;
         let state = &mut self.waiters[index];
         tracing::trace!(vmtime = ?time, user = state.name.as_ref(), "timeout update");
         state.next = Some(time);
-        if time.is_before(self.last) {
-            // The wake time is even before the last timer wake, so just wake
-            // the waiter and skip updating the timer.
+        // Check against now first: circular ordering can put a distant
+        // future deadline before a timeout that expired since the last wake.
+        if time.is_before(now) {
             if let Some(waker) = state.waker.take() {
                 waker.wake();
             }
