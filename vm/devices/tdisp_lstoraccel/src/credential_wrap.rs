@@ -31,6 +31,8 @@ use crypto::ecdsa::EcdsaPublicKey;
 use crypto::ecdsa::EcdsaPublicKeyComponents;
 use crypto::ecdsa::EcdsaSignature;
 use crypto::ecdsa::EcdsaSignatureComponents;
+// TODO: use secret types from the crypto crate that zeroize on drop, once it
+// has them, and drop the direct zeroize dependency.
 use zeroize::Zeroizing;
 
 const SHARED_SECRET_LEN: usize = P384_COORD_LEN;
