@@ -70,6 +70,8 @@ pub struct VirtioConsoleDevice {
     config: VirtioConsoleConfig,
     #[inspect(mut)]
     worker: TaskControl<ConsoleWorker, ConsoleWorkerState>,
+    #[inspect(iter_by_index)]
+    stopped_queues: [Option<VirtioQueue>; 2],
 }
 
 impl VirtioConsoleDevice {
@@ -79,6 +81,7 @@ impl VirtioConsoleDevice {
             driver: driver_source.simple(),
             config: VirtioConsoleConfig::default(),
             worker: TaskControl::new(ConsoleWorker { io }),
+            stopped_queues: [None, None],
         }
     }
 }
@@ -112,7 +115,7 @@ impl VirtioDevice for VirtioConsoleDevice {
         // Console config is read-only from the guest perspective.
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
@@ -131,39 +134,52 @@ impl VirtioDevice for VirtioConsoleDevice {
 
         assert!(idx < 2);
 
-        if self.worker.has_state() {
-            // Worker is already running with the other queue — inject this one.
-            // update_with cancels the current run iteration, applies the
-            // closure, then the worker restarts.
-            self.worker.update_with(move |_worker, state| {
-                if let Some(state) = state {
-                    if idx == 0 {
-                        state.receiveq = Some(queue);
-                    } else {
-                        state.transmitq = Some(queue);
-                    }
-                }
-            });
-        } else {
-            // First queue to start — create the worker state.
-            let (receiveq, transmitq) = if idx == 0 {
-                (Some(queue), None)
-            } else {
-                (None, Some(queue))
-            };
+        let running = self.worker.is_running();
+        self.worker.stop().await;
+        if !self.worker.has_state() {
             self.worker.insert(
                 &self.driver,
                 "virtio-console",
                 ConsoleWorkerState {
-                    receiveq,
-                    transmitq,
-                    mem: guest_memory,
+                    receiveq: None,
+                    transmitq: None,
+                    mem: guest_memory.clone(),
                     partial_transmit: 0,
                 },
             );
+        }
+        let state = self.worker.state_mut().unwrap();
+        assert!(
+            if idx == 0 {
+                state.receiveq.is_none()
+            } else {
+                state.transmitq.is_none()
+            },
+            "queue must be stopped before reconfiguration"
+        );
+        state.mem = guest_memory;
+        if idx == 1 {
+            state.partial_transmit = 0;
+        }
+        self.stopped_queues[usize::from(idx)] = Some(queue);
+        self.worker.rearm();
+        if running {
             self.worker.start();
         }
         Ok(())
+    }
+
+    async fn start_queue(&mut self, idx: u16) {
+        if let Some(queue) = self.stopped_queues[usize::from(idx)].take() {
+            self.worker.stop().await;
+            let state = self.worker.state_mut().expect("queue is configured");
+            if idx == 0 {
+                state.receiveq = Some(queue);
+            } else {
+                state.transmitq = Some(queue);
+            }
+            self.worker.start();
+        }
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
@@ -182,15 +198,24 @@ impl VirtioDevice for VirtioConsoleDevice {
             _ => unreachable!(),
         };
 
-        // If both queues have been taken, remove the worker state entirely.
-        // Otherwise, restart the worker so the remaining queue stays active.
-        if state.receiveq.is_none() && state.transmitq.is_none() {
-            self.worker.remove();
-        } else {
+        let other_active = state.receiveq.is_some() || state.transmitq.is_some();
+        if let Some(queue) = queue {
+            self.stopped_queues[usize::from(idx)] = Some(queue);
+        }
+        let progress = self.stopped_queues[usize::from(idx)]
+            .as_ref()
+            .map(VirtioQueue::queue_state);
+        if other_active {
             self.worker.start();
         }
+        progress
+    }
 
-        queue.map(|q| q.queue_state())
+    async fn reset(&mut self) {
+        if self.worker.has_state() {
+            self.worker.remove();
+        }
+        self.stopped_queues.fill_with(|| None);
     }
 }
 
