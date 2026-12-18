@@ -113,6 +113,31 @@ fn pidfd_open(pid: i32) -> io::Result<std::os::fd::OwnedFd> {
 }
 
 #[cfg(target_os = "linux")]
+fn parse_process_stat(stat: &[u8]) -> io::Result<(u8, u32)> {
+    let comm_end = stat
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .ok_or_else(|| io::Error::other("invalid /proc process stat name"))?;
+    let stat = std::str::from_utf8(&stat[comm_end + 1..])
+        .map_err(|error| io::Error::other(format!("invalid /proc process stat suffix: {error}")))?;
+    let mut fields = stat.split_ascii_whitespace();
+    let state = fields
+        .next()
+        .filter(|state| state.len() == 1)
+        .and_then(|state| state.as_bytes().first().copied())
+        .ok_or_else(|| io::Error::other("missing /proc process stat state"))?;
+    let _parent = fields
+        .next()
+        .ok_or_else(|| io::Error::other("missing /proc process stat parent"))?;
+    let process_group = fields
+        .next()
+        .ok_or_else(|| io::Error::other("missing /proc process stat process group"))?
+        .parse::<u32>()
+        .map_err(|error| io::Error::other(format!("invalid /proc process group: {error}")))?;
+    Ok((state, process_group))
+}
+
+#[cfg(target_os = "linux")]
 fn has_live_group_processes(group: u32, leader: u32) -> io::Result<bool> {
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
@@ -127,33 +152,30 @@ fn has_live_group_processes(group: u32, leader: u32) -> io::Result<bool> {
             continue;
         }
 
-        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+        let stat = match std::fs::read(entry.path().join("stat")) {
             Ok(stat) => stat,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let (_, stat) = stat
-            .rsplit_once(')')
-            .ok_or_else(|| io::Error::other(format!("invalid /proc/{pid}/stat process name")))?;
-        let mut fields = stat.split_whitespace();
-        let state = fields
-            .next()
-            .ok_or_else(|| io::Error::other(format!("missing /proc/{pid}/stat state")))?;
-        let _parent = fields
-            .next()
-            .ok_or_else(|| io::Error::other(format!("missing /proc/{pid}/stat parent")))?;
-        let process_group = fields
-            .next()
-            .ok_or_else(|| io::Error::other(format!("missing /proc/{pid}/stat process group")))?
-            .parse::<u32>()
-            .map_err(|error| {
-                io::Error::other(format!("invalid /proc/{pid}/stat process group: {error}"))
-            })?;
-        if process_group == group && !matches!(state, "Z" | "X" | "x") {
+        let (state, process_group) = parse_process_stat(&stat)?;
+        if process_group == group && !matches!(state, b'Z' | b'X' | b'x') {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_stat_parser_accepts_non_utf8_names() {
+        assert_eq!(
+            parse_process_stat(b"123 (non-utf8-\xff) name) S 1 77").unwrap(),
+            (b'S', 77)
+        );
+    }
 }
 
 impl ProcessTree {
