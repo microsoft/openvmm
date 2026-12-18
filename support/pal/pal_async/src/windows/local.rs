@@ -47,6 +47,7 @@ use windows_sys::Win32::System::Threading::INFINITE;
 use windows_sys::Win32::System::Threading::QueueUserAPC;
 use windows_sys::Win32::System::Threading::WaitForMultipleObjectsEx;
 use windows_sys::Win32::System::Threading::WaitForSingleObjectEx;
+use zerocopy::FromZeros;
 
 #[derive(Debug, Default)]
 pub(crate) struct State {
@@ -189,7 +190,7 @@ impl State {
         }
 
         let poll_info = &mut wait_state.poll_info;
-        poll_info.head = Default::default();
+        poll_info.head = FromZeros::new_zeroed();
         poll_info.clear_tail();
         poll_info.extend(self.sockets.iter().filter_map(|(_, entry)| {
             let events = entry.interests.events_to_poll();

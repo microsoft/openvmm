@@ -99,7 +99,8 @@ impl RevertToSelfGuard {
     /// This allows adjusting thread-local privileges without changing the
     /// process token.
     pub fn impersonate_self() -> std::io::Result<Self> {
-        // SAFETY: Calling Win32 API as documented.
+        // SAFETY: ImpersonateSelf takes an integer level and affects only the
+        // calling thread, whose token the guard reverts.
         if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -111,7 +112,9 @@ impl RevertToSelfGuard {
 
 impl Drop for RevertToSelfGuard {
     fn drop(&mut self) {
-        // SAFETY: Calling Win32 API as documented.
+        // SAFETY: RevertToSelf takes no arguments and affects only the calling
+        // thread, which is the impersonating thread because the guard is not
+        // Send.
         if unsafe { RevertToSelf() } == 0 {
             panic!(
                 "failed to revert thread impersonation: {}",
@@ -161,7 +164,10 @@ impl<T: ?Sized> Sid<T> {
 
     /// Constructs the string representation of a SID.
     pub fn to_string_sid(&self) -> String {
-        // SAFETY: calling Win32 APIs according to doc.
+        // SAFETY: `self` is a binary SID whose `sub_authority_count`
+        // subauthorities are all in bounds (an invariant of every `Sid`
+        // constructor), and `s16` is a valid output location. On success, `s16`
+        // is a NUL-terminated string allocated with LocalAlloc, owned here.
         unsafe {
             let mut s16 = null_mut();
             if ConvertSidToStringSidW(self.as_ptr(), &mut s16) == 0 {
@@ -218,54 +224,81 @@ impl Debug for LocalSid {
 
 impl LocalSid {
     pub fn from_capability_name(name: &str) -> std::io::Result<Self> {
-        // SAFETY: calling Win32 APIs according to doc.
-        unsafe {
-            let mut group_count = 0;
-            let mut count = 0;
-            let mut group_sid_array = null_mut();
-            let mut sid_array = null_mut();
-            if DeriveCapabilitySidsFromName(
-                U16CString::from_str(name).unwrap().as_ptr(),
+        let name = U16CString::from_str(name)
+            .map_err(|error| std::io::Error::new(ErrorKind::InvalidInput, error))?;
+        let mut group_count = 0;
+        let mut count = 0;
+        let mut group_sid_array = null_mut();
+        let mut sid_array = null_mut();
+        // SAFETY: `name` is a NUL-terminated string that lives for the call,
+        // and the four outputs are valid locations.
+        let r = unsafe {
+            DeriveCapabilitySidsFromName(
+                name.as_ptr(),
                 &mut group_sid_array,
                 &mut group_count,
                 &mut sid_array,
                 &mut count,
-            ) == 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-
-            // Free all the group SIDs (unused).
-            let group_sids = std::slice::from_raw_parts_mut(group_sid_array, group_count as usize);
-            for sid in group_sids {
-                LocalFree(*sid);
-            }
-            LocalFree(group_sid_array.cast());
-
-            // Take just the first SID (there should really never be more than one).
-            let sids = std::slice::from_raw_parts_mut(sid_array, count as usize);
-            let cap_sid = Self::from_raw_sid(sids[0]);
-            for sid in &sids[1..] {
-                LocalFree(*sid);
-            }
-            LocalFree(sid_array.cast());
-            Ok(cap_sid)
+            )
+        };
+        if r == 0 {
+            return Err(std::io::Error::last_os_error());
         }
+
+        // Free all the group SIDs (unused).
+        // SAFETY: on success, `group_sid_array` is a LocalAlloc'd array of
+        // `group_count` LocalAlloc'd SIDs that this function owns.
+        unsafe { free_local_sid_array(group_sid_array, group_count as usize, 0) };
+
+        // Take just the first SID (there should really never be more than one).
+        let cap_sid = (count > 0).then(|| {
+            // SAFETY: `sid_array` has `count` > 0 elements, and its first SID
+            // was LocalAlloc'd and is owned by this function; ownership moves
+            // to the returned `LocalSid`.
+            unsafe { Self::from_raw_sid(*sid_array) }
+        });
+        // SAFETY: as for the group SIDs. The first SID is skipped since it was
+        // moved into `cap_sid` above (if there was one).
+        unsafe { free_local_sid_array(sid_array, count as usize, 1) };
+        cap_sid.ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidData, "no capability SID was derived")
+        })
     }
 
     /// Takes ownership of a `PSID` pointer.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `sid` has been allocated with `LocalAlloc`
-    /// and is exclusively owned.
+    /// The caller must ensure that `sid` is a valid binary SID that has been
+    /// allocated with `LocalAlloc` and is exclusively owned.
     pub unsafe fn from_raw_sid(sid: PSID) -> Self {
-        unsafe {
-            let auth_count = (*(sid as *const Sid<[u32; 0]>)).sub_authority_count;
-            let slice = std::slice::from_raw_parts_mut(sid, auth_count.into());
-            std::mem::transmute(slice)
-        }
+        // SAFETY: the caller guarantees that `sid` points to a valid SID, whose
+        // second byte is its subauthority count.
+        let auth_count = unsafe { sid.cast::<u8>().add(1).read() };
+        // A fat pointer cast preserves the slice length as the length of the
+        // trailing `[u32]` subauthority array.
+        let sid =
+            std::ptr::slice_from_raw_parts_mut(sid.cast::<u32>(), auth_count.into()) as *mut Sid;
+        Self(NonNull::new(sid).expect("SID pointer must not be null"))
     }
+}
+
+/// Frees `array[skip..count]` and then `array`, all allocated with `LocalAlloc`.
+///
+/// # Safety
+///
+/// `array` must be a LocalAlloc'd array (or null if `count` is zero) of at
+/// least `count` LocalAlloc'd pointers, all owned by the caller. Neither
+/// `array` nor the freed elements may be used afterward.
+unsafe fn free_local_sid_array(array: *mut PSID, count: usize, skip: usize) {
+    for i in skip..count {
+        // SAFETY: `i < count`, so the element is in bounds and owned per the
+        // caller's contract.
+        unsafe { LocalFree(*array.add(i)) };
+    }
+    // SAFETY: the array is owned per the caller's contract; LocalFree ignores
+    // null.
+    unsafe { LocalFree(array.cast()) };
 }
 
 impl AsRef<Sid> for LocalSid {
@@ -278,16 +311,19 @@ impl Deref for LocalSid {
     type Target = Sid;
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: the pointer is guaranteed to be valid.
+        // SAFETY: per `from_raw_sid`, the pointer is a valid SID, whose length
+        // metadata matches its subauthority count, exclusively owned by `self`
+        // and not mutated or freed while `self` is borrowed.
         unsafe { &*self.0.as_ptr() }
     }
 }
 
 impl Drop for LocalSid {
     fn drop(&mut self) {
-        // SAFETY: the pointer is guaranteed to be valid.
+        // SAFETY: per `from_raw_sid`, the pointer was allocated with LocalAlloc
+        // and is exclusively owned by `self`, so it is freed exactly once.
         unsafe {
-            LocalFree(self.as_ptr());
+            LocalFree(self.0.as_ptr().cast());
         }
     }
 }
@@ -295,7 +331,6 @@ impl Drop for LocalSid {
 /// A Windows security descriptor allocated with `LocalAlloc`.
 ///
 /// Guaranteed to be in self-relative form.
-#[derive(Clone)]
 pub struct LocalSecurityDescriptor(NonNull<c_void>, usize);
 
 impl Debug for LocalSecurityDescriptor {
@@ -308,14 +343,13 @@ impl Deref for LocalSecurityDescriptor {
     type Target = SecurityDescriptor;
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: the pointer and length are guaranteed to be valid for the
-        // lifetime of self.
-        unsafe {
-            std::mem::transmute(std::slice::from_raw_parts(
-                self.0.as_ptr() as *const u8,
-                self.1,
-            ))
-        }
+        // SAFETY: the pointer and length describe an initialized, owned
+        // allocation that is not mutated or freed while `self` is borrowed,
+        // and holds a self-relative security descriptor.
+        let bytes = unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), self.1) };
+        // SAFETY: `SecurityDescriptor` is a repr(transparent) wrapper around
+        // `[u8]`, and `bytes` holds a self-relative security descriptor.
+        unsafe { &*(std::ptr::from_ref(bytes) as *const SecurityDescriptor) }
     }
 }
 
@@ -323,8 +357,10 @@ impl FromStr for LocalSecurityDescriptor {
     type Err = std::io::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // SAFETY: calling Win32 API according to doc and taking ownership of
-        // the allocated buffer.
+        // SAFETY: the string is NUL-terminated and lives for the call, and
+        // `ptr` and `len` are valid output locations. On success, `ptr` is a
+        // LocalAlloc'd self-relative security descriptor of `len` bytes, now
+        // owned by the returned value.
         unsafe {
             let mut ptr = null_mut();
             let mut len = 0;
@@ -346,7 +382,9 @@ impl FromStr for LocalSecurityDescriptor {
 
 impl Drop for LocalSecurityDescriptor {
     fn drop(&mut self) {
-        // SAFETY: the pointer is guaranteed to be valid and owned.
+        // SAFETY: the pointer was allocated with LocalAlloc and is exclusively
+        // owned by `self` (`clone` makes a new allocation), so it is freed
+        // exactly once.
         unsafe {
             LocalFree(self.0.as_ptr().cast());
         }
@@ -372,7 +410,10 @@ impl Debug for SecurityDescriptor {
 impl SecurityDescriptor {
     /// Converts the security descriptor to SDDL string format.
     pub fn to_sddl(&self) -> std::io::Result<String> {
-        // SAFETY: calling Win32 API according to doc.
+        // SAFETY: `self` holds a valid self-relative security descriptor (only
+        // `LocalSecurityDescriptor` creates references to this type), and
+        // `s16` is a valid output location. On success, `s16` is a
+        // NUL-terminated string allocated with LocalAlloc, owned here.
         unsafe {
             let mut s16 = null_mut();
             if ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -511,8 +552,11 @@ where
             .expect("too many capabilities"),
         Reserved: 0,
     };
-    // SAFETY: calling Win32 API according to doc and taking ownership of the
-    // handle.
+    // SAFETY: `caps` refers to `sid` and to `caps_and_attrs` (a
+    // repr(transparent) array of SID_AND_ATTRIBUTES of the given count, whose
+    // SIDs are borrowed), all of which live for the call. A null token selects
+    // the current process token, and `new_token` is a valid output location.
+    // On success, `new_token` is a new handle owned only by this process.
     unsafe {
         let mut new_token = null_mut();
         if CreateAppContainerToken(null_mut(), &mut caps, &mut new_token) == 0 {
@@ -585,15 +629,38 @@ impl MaximumSid {
         let length = self.byte_len();
         assert!(length <= 68);
         let mut bytes = [0; 68];
-        // SAFETY: `MaximumSid` is a 68-byte repr(C) value and `length` was
-        // derived from its validated subauthority count.
-        unsafe {
-            bytes[..length].copy_from_slice(std::slice::from_raw_parts(
-                std::ptr::from_ref(&self).cast::<u8>(),
-                length,
-            ));
+        bytes[0] = self.revision;
+        bytes[1] = self.sub_authority_count;
+        bytes[2..8].copy_from_slice(&self.identifier_authority);
+        for (chunk, sub_authority) in bytes[8..length]
+            .chunks_exact_mut(size_of::<u32>())
+            .zip(self.sub_authorities)
+        {
+            chunk.copy_from_slice(&sub_authority.to_ne_bytes());
         }
         (bytes, length as u8)
+    }
+
+    /// Parses a binary SID, returning `None` if `bytes` is not exactly the
+    /// length implied by its subauthority count or has too many
+    /// subauthorities.
+    fn from_binary(bytes: &[u8]) -> Option<Self> {
+        let (&[revision, sub_authority_count], rest) = bytes.split_first_chunk::<2>()?;
+        let (&identifier_authority, rest) = rest.split_first_chunk::<6>()?;
+        let count = usize::from(sub_authority_count);
+        if count > MAX_SUBAUTHORITY_COUNT || rest.len() != count * size_of::<u32>() {
+            return None;
+        }
+        let mut sub_authorities = [0; MAX_SUBAUTHORITY_COUNT];
+        for (sub_authority, chunk) in sub_authorities.iter_mut().zip(rest.as_chunks().0) {
+            *sub_authority = u32::from_ne_bytes(*chunk);
+        }
+        Some(Self {
+            revision,
+            sub_authority_count,
+            identifier_authority,
+            sub_authorities,
+        })
     }
 }
 
@@ -639,18 +706,20 @@ fn process_user_sid_from_handle(process: HANDLE) -> std::io::Result<MaximumSid> 
                 "process token contains an invalid user SID",
             ));
         }
-        let mut sid = MaximumSid::new([0; 6], [0; MAX_SUBAUTHORITY_COUNT]);
-        std::ptr::copy_nonoverlapping(
-            token_user.User.Sid.cast::<u8>(),
-            std::ptr::from_mut(&mut sid).cast::<u8>(),
-            length,
-        );
-        Ok(sid)
+        let sid = std::slice::from_raw_parts(token_user.User.Sid.cast::<u8>(), length);
+        MaximumSid::from_binary(sid).ok_or_else(|| {
+            std::io::Error::new(
+                ErrorKind::InvalidData,
+                "process token contains an invalid user SID",
+            )
+        })
     }
 }
 
 /// Returns the current process user SID.
 pub fn current_process_user_sid() -> std::io::Result<MaximumSid> {
+    // SAFETY: GetCurrentProcess has no preconditions and returns a pseudo
+    // handle that is always valid.
     process_user_sid_from_handle(unsafe { GetCurrentProcess() })
 }
 
@@ -767,6 +836,8 @@ mod tests {
         let path = U16CString::from_os_str(path.as_os_str())
             .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
         let mut required = 0;
+        // SAFETY: `path` is NUL-terminated, a null zero-length buffer only
+        // queries the required size, and `required` is writable.
         unsafe {
             GetFileSecurityW(
                 path.as_ptr(),
@@ -781,6 +852,8 @@ mod tests {
         }
 
         let mut descriptor = vec![0_u8; required as usize];
+        // SAFETY: `path` is NUL-terminated, `descriptor` is writable for
+        // `required` bytes, and `required` is writable.
         if unsafe {
             GetFileSecurityW(
                 path.as_ptr(),
@@ -795,6 +868,8 @@ mod tests {
         }
 
         let mut sddl = null_mut();
+        // SAFETY: `descriptor` holds the security descriptor returned above,
+        // and `sddl` is a valid output location.
         if unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
                 descriptor.as_ptr().cast_mut().cast(),
@@ -807,7 +882,10 @@ mod tests {
         {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: on success, `sddl` is a NUL-terminated string allocated
+        // with LocalAlloc.
         let sddl_string = unsafe { U16CStr::from_ptr_str(sddl).to_string_lossy() };
+        // SAFETY: `sddl` is owned here and not used afterward.
         unsafe {
             LocalFree(sddl.cast());
         }
@@ -893,6 +971,57 @@ mod tests {
         );
         assert_eq!(
             create_file_with_security(&path, &descriptor)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn maximum_sid_binary_round_trip() {
+        for count in [0, 1, MAX_SUBAUTHORITY_COUNT] {
+            let mut sub_authorities = [0; MAX_SUBAUTHORITY_COUNT];
+            for (i, sub_authority) in sub_authorities[..count].iter_mut().enumerate() {
+                *sub_authority = 0x1000_0001 * (i as u32 + 1);
+            }
+            let sid = MaximumSid::from(&Sid::new([0, 0, 0, 0, 0, 5], sub_authorities) as &Sid);
+            let sid = MaximumSid {
+                sub_authority_count: count as u8,
+                ..sid
+            };
+            let (bytes, length) = sid.to_fixed_bytes();
+            assert_eq!(usize::from(length), 8 + 4 * count);
+            assert_eq!(bytes[..8], [1, count as u8, 0, 0, 0, 0, 0, 5]);
+            assert!(bytes[usize::from(length)..].iter().all(|&b| b == 0));
+
+            let parsed = MaximumSid::from_binary(&bytes[..length.into()]).unwrap();
+            assert_eq!(parsed.to_fixed_bytes(), (bytes, length));
+            assert_eq!(parsed.to_string_sid(), sid.to_string_sid());
+        }
+
+        let (bytes, length) = current_process_user_sid().unwrap().to_fixed_bytes();
+        let length = usize::from(length);
+        assert!(MaximumSid::from_binary(&bytes[..length - 1]).is_none());
+        assert!(MaximumSid::from_binary(&bytes[..length + 1]).is_none());
+        assert!(MaximumSid::from_binary(&bytes[..7]).is_none());
+        let mut too_many = [0; 72];
+        too_many[0] = 1;
+        too_many[1] = 16;
+        assert!(MaximumSid::from_binary(&too_many).is_none());
+    }
+
+    #[test]
+    fn capability_sid_is_owned_and_formatted() {
+        let sid = LocalSid::from_capability_name("internetClient").unwrap();
+        // Well-known capability SIDs are S-1-15-3-<RID>.
+        assert_eq!(sid.to_string_sid(), "S-1-15-3-1");
+        assert_eq!(format!("{sid:?}"), "S-1-15-3-1");
+        let copy = MaximumSid::from(sid.as_ref());
+        drop(sid);
+        assert_eq!(copy.to_string_sid(), "S-1-15-3-1");
+
+        assert_eq!(
+            LocalSid::from_capability_name("bad\0name")
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidInput

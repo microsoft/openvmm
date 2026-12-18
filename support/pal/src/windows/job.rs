@@ -4,7 +4,6 @@
 //! Support for Windows job objects.
 
 use std::io;
-use std::mem::zeroed;
 use std::os::windows::io::AsHandle;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::BorrowedHandle;
@@ -32,17 +31,18 @@ impl Job {
     /// Sets the job to terminate all attached processes when the last handle to
     /// the job is closed.
     pub fn set_terminate_on_close(&self) -> io::Result<()> {
-        // SAFETY: It is safe to initialize this C structure using `zeroed`.
-        let mut info = unsafe {
-            windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-                BasicLimitInformation: windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_LIMIT_INFORMATION {
-                    LimitFlags: windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                    ..zeroed()
+        let mut info = windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            BasicLimitInformation:
+                windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                    LimitFlags:
+                        windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    ..Default::default()
                 },
-                ..zeroed()
-            }
+            ..Default::default()
         };
-        // SAFETY: `SetInformationJobObject` is safe to call with a valid handle.
+        // SAFETY: the job handle is owned by `self` and stays open for the
+        // call, and `info` is readable for the supplied size of this
+        // information class.
         let r = unsafe {
             windows_sys::Win32::System::JobObjects::SetInformationJobObject(
                 self.0.as_raw_handle(),

@@ -11,7 +11,6 @@ use super::dos_to_nt_path;
 use std::ffi::c_void;
 use std::fs;
 use std::io;
-use std::mem::zeroed;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr::null_mut;
@@ -38,9 +37,12 @@ pub fn query_stat_lx_by_name(path: &Path) -> io::Result<ntioapi::FILE_STAT_LX_IN
         SecurityQualityOfService: null_mut(),
     };
 
+    // SAFETY: `oa` is a complete OBJECT_ATTRIBUTES whose name (`pathu`) lives
+    // for the call, `iosb` is writable, and `info` is writable for the
+    // supplied size of this information class. The query is synchronous.
     unsafe {
-        let mut iosb = zeroed();
-        let mut info: ntioapi::FILE_STAT_LX_INFORMATION = zeroed();
+        let mut iosb = Default::default();
+        let mut info = ntioapi::FILE_STAT_LX_INFORMATION::default();
         let info_ptr = std::ptr::from_mut(&mut info).cast::<c_void>();
         chk_status(ntioapi::NtQueryInformationByName(
             &oa,
@@ -55,9 +57,12 @@ pub fn query_stat_lx_by_name(path: &Path) -> io::Result<ntioapi::FILE_STAT_LX_IN
 
 pub fn query_stat_lx(file: &fs::File) -> io::Result<ntioapi::FILE_STAT_LX_INFORMATION> {
     let handle = file.as_raw_handle();
+    // SAFETY: the handle is borrowed from `file` and stays open for the call,
+    // `iosb` is writable, and `info` is writable for the supplied size of this
+    // information class, whose query completes synchronously.
     unsafe {
-        let mut iosb = zeroed();
-        let mut info: ntioapi::FILE_STAT_LX_INFORMATION = zeroed();
+        let mut iosb = Default::default();
+        let mut info = ntioapi::FILE_STAT_LX_INFORMATION::default();
         let info_ptr = std::ptr::from_mut(&mut info).cast::<c_void>();
         chk_status(ntioapi::NtQueryInformationFile(
             handle.cast::<c_void>(),
@@ -75,8 +80,11 @@ fn find_first_file_data(path: &Path) -> io::Result<WIN32_FIND_DATAW> {
     let path = U16CString::from_os_str(path.as_os_str())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul character in string"))?;
 
+    // SAFETY: `path` is a NUL-terminated string that lives for the call, and
+    // `data` is a valid output location. `handle` is the find handle returned
+    // by FindFirstFileW, which nothing else owns or uses afterward.
     unsafe {
-        let mut data = zeroed();
+        let mut data = WIN32_FIND_DATAW::default();
         let handle = FindFirstFileW(path.as_ptr(), &mut data);
 
         if handle == INVALID_HANDLE_VALUE {

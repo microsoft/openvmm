@@ -19,6 +19,7 @@ use std::ptr::NonNull;
 use std::ptr::null_mut;
 use std::time::Duration;
 use winapi::shared::ntstatus::STATUS_TIMEOUT;
+use zerocopy::FromZeros;
 
 mod ntlpcapi {
     #![expect(non_snake_case)]
@@ -27,6 +28,7 @@ mod ntlpcapi {
     pub use ntapi::ntlpcapi::*;
     use winapi::shared::ntdef::HANDLE;
     use winapi::shared::ntdef::NTSTATUS;
+    use zerocopy::FromZeros;
 
     // These constants are not defined in ntapi.
     pub const LPC_CONNECTION_REPLY: u32 = 11;
@@ -56,6 +58,7 @@ mod ntlpcapi {
 
     // This is defined incorrectly in ntapi 0.3.6.
     #[repr(C)]
+    #[derive(FromZeros)]
     pub struct ALPC_HANDLE_ATTR {
         pub Flags: u32,
         pub u2: ALPC_HANDLE_ATTR_u2,
@@ -63,26 +66,22 @@ mod ntlpcapi {
         pub u4: ALPC_HANDLE_ATTR_u4,
     }
 
-    impl Default for ALPC_HANDLE_ATTR {
-        fn default() -> Self {
-            // SAFETY: ALPC_HANDLE_ATTR has no safety invariants
-            unsafe { std::mem::zeroed() }
-        }
-    }
-
     #[repr(C)]
+    #[derive(FromZeros)]
     pub union ALPC_HANDLE_ATTR_u2 {
         pub Handle: HANDLE,
         pub HandleAttrArray: *mut ALPC_HANDLE_ATTR32,
     }
 
     #[repr(C)]
+    #[derive(FromZeros)]
     pub union ALPC_HANDLE_ATTR_u3 {
         pub ObjectType: u32,
         pub HandleCount: u32,
     }
 
     #[repr(C)]
+    #[derive(FromZeros)]
     pub union ALPC_HANDLE_ATTR_u4 {
         pub DesiredAccess: u32,
         pub GrantedAccess: u32,
@@ -144,7 +143,11 @@ impl PortConfig {
         let mut port = null_mut();
         let mut port_attr = self.port_attributes();
 
-        // SAFETY: calling API and getting the handle result according to the NT API
+        // SAFETY: `port` is a valid output location, `obj_attr` is a complete
+        // OBJECT_ATTRIBUTES whose borrowed contents live for the call, and
+        // `port_attr` is a valid ALPC_PORT_ATTRIBUTES. The windows-sys and
+        // ntapi OBJECT_ATTRIBUTES definitions have the same layout. On
+        // success, the returned handle is owned only by this process.
         let port = unsafe {
             chk_status(NtAlpcCreatePort(
                 &mut port,
@@ -168,7 +171,13 @@ impl PortConfig {
             .expect("message too large");
         message.extend_tail_from_slice(data);
 
-        // SAFETY: calling API and getting the handle result according to the NT API
+        // SAFETY: `port` is a valid output location, `obj_attr` is a complete
+        // OBJECT_ATTRIBUTES whose borrowed contents live for the call, and
+        // `port_attr` is a valid ALPC_PORT_ATTRIBUTES. The message is null or
+        // points to a PORT_MESSAGE whose lengths describe the `data` copied
+        // after it, in an allocation that lives for the call; the pointer
+        // covers the whole allocation. The optional inputs are null. On
+        // success, the returned handle is owned only by this process.
         let port = unsafe {
             chk_status(NtAlpcConnectPortEx(
                 &mut port,
@@ -254,11 +263,13 @@ impl<const FLAGS: u32, const N: usize> Attributes<FLAGS, N> {
         };
         // SAFETY: AlpcInitializeMessageAttribute initializes the buffer header.
         // If the capacity of the array is too small, then this will panic.
+        // The pointer covers all of `this` (not just the header), which is
+        // writable for the supplied size.
         unsafe {
             let mut attributes_size = 0;
             chk_status(AlpcInitializeMessageAttribute(
                 FLAGS,
-                &mut this.header,
+                this.as_mut_ptr(),
                 size_of_val(&this),
                 &mut attributes_size,
             ))
@@ -271,15 +282,24 @@ impl<const FLAGS: u32, const N: usize> Attributes<FLAGS, N> {
         self.header.ValidAttributes = 0;
     }
 
-    // SAFETY: caller must ensure the attribute type `n` matches type `T`.
+    /// Returns attribute `n` if it is valid.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure the attribute type `n` matches type `T`, and
+    /// that attributes marked valid have been fully initialized (by the
+    /// kernel or by `set_attribute`).
     unsafe fn attribute<T>(&self, n: u32) -> Option<&T> {
         if (self.header.ValidAttributes & n) != 0 {
-            // SAFETY: AlpcGetMessageAttribute returns an internal reference into
-            // the attribute object. It relies on the data being properly
-            // initialized.
+            // SAFETY: AlpcGetMessageAttribute only computes the address of the
+            // attribute within the buffer, which `new` initialized for FLAGS.
+            // The pointer is derived from all of `self`, and the result is
+            // only read through a shared reference tied to `&self`. Per the
+            // caller's contract, the attribute is an initialized `T`, and
+            // `Attributes` is 8-byte aligned so the attribute is aligned.
             unsafe {
                 Some(
-                    AlpcGetMessageAttribute(std::ptr::from_ref(&self.header).cast_mut(), n)
+                    AlpcGetMessageAttribute(std::ptr::from_ref(self).cast_mut().cast(), n)
                         .cast::<T>()
                         .as_ref()
                         .unwrap(),
@@ -292,44 +312,56 @@ impl<const FLAGS: u32, const N: usize> Attributes<FLAGS, N> {
 
     /// # Safety
     ///
-    /// Caller must ensure the attribute type `n` matches type `T`.
+    /// Caller must ensure the attribute type `n` matches type `T`, and that
+    /// `n` is one of the FLAGS attributes.
     unsafe fn set_attribute<T>(&mut self, n: u32, val: T) {
-        // SAFETY: guaranteed by caller.
-        let ptr = unsafe { AlpcGetMessageAttribute(&mut self.header, n).cast::<T>() };
+        // SAFETY: AlpcGetMessageAttribute only computes the address of the
+        // attribute within the buffer, which `new` initialized for FLAGS.
+        let ptr = unsafe { AlpcGetMessageAttribute(self.as_mut_ptr(), n).cast::<T>() };
         let ptr = NonNull::new(ptr).unwrap().as_ptr();
 
-        // SAFETY: guaranteed by caller.
+        // SAFETY: the pointer is derived from the exclusively borrowed `self`
+        // and, per the caller's contract, points to space for a `T` within
+        // `data`, which is suitably aligned since `Attributes` is 8-byte
+        // aligned.
         unsafe { ptr.write(val) };
         self.header.ValidAttributes |= n;
     }
 
     fn context(&self) -> Option<&ALPC_CONTEXT_ATTR> {
-        // SAFETY: ALPC_MESSAGE_CONTEXT_ATTRIBUTE matches ALPC_CONTEXT_ATTR
+        // SAFETY: ALPC_MESSAGE_CONTEXT_ATTRIBUTE matches ALPC_CONTEXT_ATTR, and
+        // valid attributes were written by the kernel.
         unsafe { self.attribute(ALPC_MESSAGE_CONTEXT_ATTRIBUTE) }
     }
 
     fn handle(&self) -> Option<&ALPC_HANDLE_ATTR> {
-        // SAFETY: ALPC_MESSAGE_HANDLE_ATTRIBUTE matches ALPC_HANDLE_ATTR
+        // SAFETY: ALPC_MESSAGE_HANDLE_ATTRIBUTE matches ALPC_HANDLE_ATTR, and
+        // valid attributes were written by the kernel or `set_handle`.
         unsafe { self.attribute(ALPC_MESSAGE_HANDLE_ATTRIBUTE) }
     }
 
     fn set_handle(&mut self, val: ALPC_HANDLE_ATTR) {
-        // SAFETY: ALPC_MESSAGE_HANDLE_ATTRIBUTE matches ALPC_HANDLE_ATTR
+        // SAFETY: ALPC_MESSAGE_HANDLE_ATTRIBUTE matches ALPC_HANDLE_ATTR, and
+        // every instantiation that calls this includes it in FLAGS.
         unsafe { self.set_attribute(ALPC_MESSAGE_HANDLE_ATTRIBUTE, val) }
     }
 
     fn view(&self) -> Option<&ALPC_DATA_VIEW_ATTR> {
-        // SAFETY: ALPC_MESSAGE_VIEW_ATTRIBUTE matches ALPC_DATA_VIEW_ATTR
+        // SAFETY: ALPC_MESSAGE_VIEW_ATTRIBUTE matches ALPC_DATA_VIEW_ATTR, and
+        // valid attributes were written by the kernel or `set_view`.
         unsafe { self.attribute(ALPC_MESSAGE_VIEW_ATTRIBUTE) }
     }
 
     fn set_view(&mut self, val: ALPC_DATA_VIEW_ATTR) {
-        // SAFETY: ALPC_MESSAGE_VIEW_ATTRIBUTE matches ALPC_DATA_VIEW_ATTR
+        // SAFETY: ALPC_MESSAGE_VIEW_ATTRIBUTE matches ALPC_DATA_VIEW_ATTR, and
+        // every instantiation that calls this includes it in FLAGS.
         unsafe { self.set_attribute(ALPC_MESSAGE_VIEW_ATTRIBUTE, val) }
     }
 
+    /// Returns a pointer to the attribute buffer, derived from all of `self`
+    /// so that it covers both the header and the attribute data.
     fn as_mut_ptr(&mut self) -> *mut ALPC_MESSAGE_ATTRIBUTES {
-        &mut self.header
+        std::ptr::from_mut(self).cast()
     }
 }
 
@@ -423,7 +455,8 @@ impl RecvMessage<'_> {
 
     pub fn handles(&self, port: &Port, handles: &mut Vec<OwnedHandle>) -> io::Result<()> {
         if let Some(handle_attr) = self.message.attributes.handle() {
-            // SAFETY: all PORT_MESSAGE union fields are initialized
+            // SAFETY: the kernel initialized the valid handle attribute, and
+            // both `u3` fields are u32s.
             let handle_count = unsafe { handle_attr.u3.HandleCount };
 
             assert!(handle_count > 0);
@@ -527,7 +560,8 @@ impl SendMessage {
     ///
     /// The caller must ensure that `len` message bytes have been initialized.
     pub unsafe fn set_len(&mut self, len: usize) {
-        // SAFETY: guaranteed by caller.
+        // SAFETY: the caller guarantees that `len` message bytes have been
+        // initialized.
         unsafe {
             self.buf.set_tail_len(len);
         }
@@ -623,13 +657,13 @@ impl<'a> SendOperation<'a> {
             if self.handles.len() == 1 {
                 handle_attr = ALPC_HANDLE_ATTR {
                     Flags: ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS,
-                    ..Default::default()
+                    ..FromZeros::new_zeroed()
                 };
                 handle_attr.u2.Handle = self.handles[0].Handle as usize as *mut _;
             } else {
                 handle_attr = ALPC_HANDLE_ATTR {
                     Flags: ALPC_HANDLEFLG_INDIRECT,
-                    ..Default::default()
+                    ..FromZeros::new_zeroed()
                 };
                 handle_attr.u2.HandleAttrArray = self.handles.as_mut_ptr();
                 handle_attr.u3.HandleCount = self.handles.len().try_into().unwrap();
@@ -669,7 +703,13 @@ impl<'a> SendOperation<'a> {
                 });
         }
 
-        // SAFETY: calling NT API according to contract
+        // SAFETY: the port handle is open. The message points to a
+        // PORT_MESSAGE (PortMessageHeader is a repr(C) wrapper) whose lengths
+        // describe the initialized data that follows it, and the pointer
+        // covers the whole allocation. `attributes` is null or an initialized
+        // attribute buffer whose valid attributes reference `self.handles` and
+        // views that live for the call. Nothing is received (null receive
+        // buffers), so the call does not retain these pointers.
         unsafe {
             chk_status(NtAlpcSendWaitReceivePort(
                 self.port.0.as_raw_handle().cast::<c_void>(),
@@ -678,7 +718,7 @@ impl<'a> SendOperation<'a> {
                 } else {
                     0
                 },
-                &mut self.message.buf.head.0,
+                self.message.buf.as_mut_ptr().cast::<PORT_MESSAGE>(),
                 attributes
                     .as_mut()
                     .map(Attributes::as_mut_ptr)
@@ -719,7 +759,14 @@ impl Port {
         let accept = config.is_some();
         let mut port_attr = config.map(|c| c.port_attributes());
 
-        // SAFETY: calling NT API according to contract
+        // SAFETY: the connection port handle is open, `port` is a valid output
+        // location, and the port attributes are null or a valid
+        // ALPC_PORT_ATTRIBUTES. The message points to a PORT_MESSAGE whose
+        // lengths and IDs describe the reply data that follows it, and the
+        // pointer covers the whole allocation. The port context is an opaque
+        // value that is not dereferenced. None of these pointers are retained.
+        // An accepted connection returns a new communication port handle
+        // owned only by this process.
         unsafe {
             let mut port = null_mut();
             chk_status(NtAlpcAcceptConnectPort(
@@ -732,7 +779,7 @@ impl Port {
                     .map(std::ptr::from_mut)
                     .unwrap_or(null_mut()),
                 port_context as *mut c_void,
-                &mut message.buf.head.0,
+                message.buf.as_mut_ptr().cast::<PORT_MESSAGE>(),
                 null_mut(),
                 accept.into(),
             ))?;
@@ -786,14 +833,20 @@ impl Port {
             .map(|d| min(d.as_nanos() / 100, i64::MAX as u128) as i64)
             .unwrap_or(0);
 
-        // SAFETY: calling API according to contract
+        // SAFETY: the port handle is open. The receive buffer covers the
+        // whole allocation of `message_len` bytes (the header plus the tail
+        // capacity), which is exclusively borrowed and writable, and the
+        // kernel writes at most `message_len` bytes. The attribute buffer was
+        // initialized in `Attributes::new`, and the pointer covers all of it.
+        // The timeout is null or a readable i64. Nothing is sent, and the call
+        // completes (or times out) before returning.
         unsafe {
             if chk_status(NtAlpcSendWaitReceivePort(
                 self.0.as_raw_handle().cast::<c_void>(),
                 0,
                 null_mut(),
                 null_mut(),
-                &mut message.buf.head.0,
+                message.buf.as_mut_ptr().cast::<PORT_MESSAGE>(),
                 &mut message_len,
                 message.attributes.as_mut_ptr(),
                 if timeout.is_some() {
@@ -853,7 +906,9 @@ impl Port {
             CompletionKey: key as *mut c_void,
             CompletionPort: iocp.as_handle().as_raw_handle().cast::<c_void>(),
         };
-        // SAFETY: calling the API according to the contract.
+        // SAFETY: the port and completion port handles are open for the call,
+        // and `info` is readable for the supplied size. The completion key is
+        // an opaque value that is not dereferenced.
         unsafe {
             chk_status(NtAlpcSetInformation(
                 self.0.as_raw_handle().cast::<c_void>(),
@@ -883,7 +938,9 @@ impl<'a> PortSection<'a> {
     /// views.
     pub fn new_secure(port: &'a Port, len: usize) -> io::Result<Self> {
         let mut handle = null_mut();
-        // SAFETY: calling as documented internally, no safety requirements.
+        // SAFETY: the port handle is open, a null section handle requests a
+        // new pagefile-backed section, and `handle` and `actual_len` are valid
+        // output locations.
         unsafe {
             let mut actual_len = 0;
             chk_status(NtAlpcCreatePortSection(
@@ -906,12 +963,14 @@ impl<'a> PortSection<'a> {
     /// The caller has exclusive access to this view until it is sent to the
     /// other endpoint.
     pub fn alloc_view(&self, len: usize) -> io::Result<WritablePortSectionView<'a>> {
-        // SAFETY: calling as documented internally, no safety requirements.
+        // SAFETY: the port handle is open, `attr` names this port's live
+        // section, and `attr` is a valid in/out location. On success, the
+        // kernel maps a new view of `ViewSize` bytes at `ViewBase`.
         unsafe {
             let mut attr = ALPC_DATA_VIEW_ATTR {
                 SectionHandle: self.handle as *mut _,
                 ViewSize: len,
-                ..std::mem::zeroed()
+                ..Default::default()
             };
             chk_status(NtAlpcCreateSectionView(
                 self.port.0.as_raw_handle().cast(),

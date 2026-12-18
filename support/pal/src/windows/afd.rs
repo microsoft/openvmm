@@ -9,7 +9,6 @@ use super::SendSyncRawHandle;
 use super::UnicodeString;
 use super::chk_status;
 use std::fs::File;
-use std::mem::zeroed;
 use std::os::windows::prelude::*;
 use std::ptr::null_mut;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -18,9 +17,10 @@ use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::IO::OVERLAPPED;
+use zerocopy::FromZeros;
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone, Default, FromZeros)]
 pub struct PollInfo {
     pub timeout: i64,
     pub number_of_handles: u32,
@@ -28,7 +28,7 @@ pub struct PollInfo {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone, FromZeros)]
 pub struct PollHandleInfo {
     pub handle: SendSyncRawHandle,
     pub events: u32,
@@ -52,6 +52,9 @@ pub const POLL_ADDRESS_LIST_CHANGE: u32 = 1 << 12;
 const IOCTL_AFD_POLL: u32 = 0x00012024;
 
 pub fn open_afd() -> std::io::Result<File> {
+    // SAFETY: `oa` is a complete OBJECT_ATTRIBUTES whose name (`pathu`) lives
+    // for the call, and `handle` and `iosb` are valid output locations. The
+    // successful open returns a new handle owned only by this process.
     unsafe {
         let mut pathu: UnicodeString = "\\Device\\Afd\\hvlite".try_into().expect("string fits");
         let oa = OBJECT_ATTRIBUTES {
@@ -63,7 +66,7 @@ pub fn open_afd() -> std::io::Result<File> {
             SecurityQualityOfService: null_mut(),
         };
         let mut handle = null_mut();
-        let mut iosb = zeroed();
+        let mut iosb = Default::default();
         chk_status(NtOpenFile(&mut handle, SYNCHRONIZE, &oa, &mut iosb, 0, 0))?;
         Ok(File::from_raw_handle(handle.cast::<std::ffi::c_void>()))
     }
@@ -86,6 +89,10 @@ pub unsafe fn poll(
     overlapped: *mut OVERLAPPED,
 ) -> bool {
     let mut returned = 0;
+    // SAFETY: the caller guarantees that `handle` is valid, that `poll_info`
+    // is valid for reads and writes of `len` bytes, and that `poll_info` and
+    // `overlapped` live until the operation completes. `returned` is a valid
+    // output location.
     let ret = unsafe {
         DeviceIoControl(
             handle,

@@ -8,6 +8,8 @@
 //! As a convenience, it also exports some OS-specific functionality and some
 //! general library functionality.
 
+// UNSAFETY: Calling libc and Win32 APIs to manage OS primitives and memory.
+#![expect(unsafe_code)]
 #![expect(missing_docs)]
 
 pub mod process;

@@ -360,7 +360,10 @@ impl Child {
         }
 
         let mut status = 0;
-        // SAFETY: calling as documented.
+        // SAFETY: `status` is a valid, writable c_int for the call. `pid`
+        // names this process's unreaped child: `self.status` caches the
+        // result of the only successful reap, so a recycled PID is never
+        // waited on.
         let n = unsafe {
             while_eintr(|| libc::waitpid(self.pid, &mut status, options).syscall_result())?
         };
@@ -561,6 +564,41 @@ mod tests {
             ]
         }
         .map(|result| result.map_err(Into::into))
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_rejects_non_namespace_clone_flags() {
+        // These flags would make the child share or write memory or
+        // descriptors that the spawn path does not account for, or select a
+        // termination signal.
+        for flags in [
+            libc::CLONE_VM,
+            libc::CLONE_FILES,
+            libc::CLONE_SIGHAND,
+            libc::CLONE_THREAD,
+            libc::CLONE_SETTLS,
+            libc::CLONE_PARENT_SETTID,
+            libc::CLONE_CHILD_SETTID,
+            libc::CLONE_CHILD_CLEARTID,
+            libc::CLONE_PIDFD,
+            libc::SIGKILL,
+            libc::CLONE_NEWUSER | libc::CLONE_VM,
+        ] {
+            let mut cmd = Builder::new("/usr/bin/true");
+            cmd.configure_sandbox_launch(sandbox::SandboxProcessConfig {
+                linux: sandbox::LinuxPreparation {
+                    clone_flags: flags as u64,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+            let error = cmd
+                .spawn()
+                .expect_err("non-namespace clone flags spawned a child");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{flags:#x}");
+        }
     }
 
     #[test]
