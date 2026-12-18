@@ -119,8 +119,9 @@ doesn't refresh (such as secrets created before the snapshot) stays shared.
 UEFI guests get the device from the firmware, and Linux direct-boot guests
 that use ACPI get it from OpenVMM. It isn't provided for OpenHCL, PCAT,
 isolated (e.g. SNP), ARM64 `--device-tree`, or IGVM Linux guests. For direct
-boot, the snapshot must have been saved by an OpenVMM version that provides
-the device.
+boot, create the snapshot from a guest that booted with VM Generation ID
+enabled. Restoring and re-saving an older snapshot does not add the device to
+the running guest.
 
 ## Device configuration on restore
 

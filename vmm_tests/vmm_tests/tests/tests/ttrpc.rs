@@ -51,9 +51,13 @@ const PMEM_GUEST_OFFSET: usize = 4096;
 const GENID_SHELL_FUNCTIONS: &str = "genid() { dd if=/dev/mem bs=16 skip=61184 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n'; }; \
      gpe() { read n _ < /sys/firmware/acpi/interrupts/gpe00; echo $n; }";
 /// Checks that a clone got a new generation ID and one notification, then
-/// records them for the next restore.
-const GENID_CLONE_CHECK: &str = "test $(genid) != $GENID && test $(gpe) = $((GPE+1)) && \
-     GENID=$(genid) && GPE=$(gpe) && echo GENID-CLONE-$((40+8))";
+/// records them for the next restore. Linux counts the notification when it
+/// handles the interrupt, so poll briefly.
+const GENID_CLONE_CHECK: &str = "for attempt in 1 2 3 4 5 6 7 8 9 10; do \
+     new_id=$(genid); new_gpe=$(gpe); \
+     if test ${#new_id} = 32 && test $new_id != $GENID && test $new_gpe = $((GPE+1)); then \
+     GENID=$new_id; GPE=$new_gpe; echo GENID-CLONE-$((40+8)); break; \
+     fi; sleep 1; done";
 
 petri::test!(test_ttrpc_interface, |resolver| {
     let openvmm = resolver.require(artifacts::OPENVMM_NATIVE);

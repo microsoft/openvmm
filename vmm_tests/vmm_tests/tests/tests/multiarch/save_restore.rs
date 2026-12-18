@@ -106,13 +106,21 @@ async fn generation_id_restore(
 ) -> anyhow::Result<()> {
     const RESEED_MESSAGE: &str = "crng reseeded due to virtual machine fork";
 
+    async fn reseed_count(sh: &pipette_client::shell::UnixShell<'_>) -> anyhow::Result<usize> {
+        Ok(cmd!(sh, "dmesg")
+            .read()
+            .await?
+            .matches(RESEED_MESSAGE)
+            .count())
+    }
+
     let config = config.prepare_openvmm_relaunch()?;
     let backing =
         tempfile::NamedTempFile::new().context("failed to create guest memory backing file")?;
     let backing_path = backing.into_temp_path();
 
     let mut vm = config.launch(backing_path.to_path_buf()).await?;
-    let agent = vm.wait_for_agent(false).await?;
+    let mut agent = vm.wait_for_agent(false).await?;
     let sh = agent.unix_shell();
     let bound = cmd!(sh, "ls /sys/bus/platform/drivers/vmgenid")
         .read()
@@ -122,9 +130,11 @@ async fn generation_id_restore(
         bound.contains(':'),
         "the vmgenid driver is not bound to a device: {bound:?}"
     );
-    drop(agent);
 
     for kind in [RestoreKind::SameVm, RestoreKind::Clone] {
+        let before = reseed_count(&agent.unix_shell()).await?;
+        let expected = before + usize::from(kind == RestoreKind::Clone);
+        drop(agent);
         vm.pause().await?;
         let saved_state = vm.save_state().await?;
         vm.teardown().await?;
@@ -132,25 +142,27 @@ async fn generation_id_restore(
             .restore(backing_path.to_path_buf(), &saved_state, kind)
             .await?;
 
-        let agent = vm.wait_for_agent(false).await?;
+        agent = vm.wait_for_agent(false).await?;
         let sh = agent.unix_shell();
         // The guest handles the notification asynchronously.
         let mut timer = PolledTimer::new(&driver);
-        let mut reseeded = false;
+        let mut count = reseed_count(&sh).await?;
         for _ in 0..20 {
-            reseeded = cmd!(sh, "dmesg").read().await?.contains(RESEED_MESSAGE);
-            if reseeded || kind == RestoreKind::SameVm {
+            if count >= expected {
                 break;
             }
             timer.sleep(Duration::from_millis(500)).await;
+            count = reseed_count(&sh).await?;
         }
         anyhow::ensure!(
-            reseeded == (kind == RestoreKind::Clone),
-            "after a {kind:?} restore, expected reseeded == {}",
-            kind == RestoreKind::Clone
+            count == expected,
+            "after a {kind:?} restore, the guest reseeded {} times, expected {}",
+            count.saturating_sub(before),
+            expected - before
         );
     }
 
+    drop(agent);
     vm.teardown().await?;
     Ok(())
 }
