@@ -4,9 +4,10 @@
 //! Infrastructure for spawning tasks and issuing async IO related to VM
 //! activity.
 
-// UNSAFETY: Needed to implement the unsafe new_dyn_overlapped_file method on
-// Windows and to implement the unsafe io_uring_submit method on Linux.
-#![cfg_attr(any(windows, target_os = "linux"), expect(unsafe_code))]
+// UNSAFETY: Needed to implement the unsafe driver registration methods
+// (new_dyn_fd_ready, new_dyn_socket_ready, new_dyn_wait,
+// new_dyn_overlapped_file) and the unsafe io_uring_submit method on Linux.
+#![expect(unsafe_code)]
 
 use inspect::Inspect;
 use pal_async::driver::Driver;
