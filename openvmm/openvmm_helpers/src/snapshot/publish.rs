@@ -107,9 +107,59 @@ pub fn write_snapshot(
     saved_state_bytes: &[u8],
     memory_file_path: &Path,
 ) -> anyhow::Result<()> {
+    write_snapshot_with_memory(
+        dir,
+        manifest,
+        saved_state_bytes,
+        memory_file_path,
+        MemoryFileOrigin::LiveBacking,
+    )
+}
+
+/// Write a snapshot using an independent, complete materialized RAM file.
+///
+/// Unlike [`write_snapshot`], this path validates that the supplied file has
+/// the exact logical guest RAM length before publishing. The source is expected
+/// to be a new file owned by the Save operation, not a live VM backing file.
+pub fn write_materialized_snapshot(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    memory_file_path: &Path,
+) -> anyhow::Result<()> {
+    write_snapshot_with_memory(
+        dir,
+        manifest,
+        saved_state_bytes,
+        memory_file_path,
+        MemoryFileOrigin::Materialized,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum MemoryFileOrigin {
+    LiveBacking,
+    Materialized,
+}
+
+fn write_snapshot_with_memory(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    memory_file_path: &Path,
+    memory_origin: MemoryFileOrigin,
+) -> anyhow::Result<()> {
     super::format::validate_header(manifest)?;
     check_snapshot_destination(dir)?;
     let manifest_bytes = prepare_manifest(manifest, saved_state_bytes.len())?;
+    if matches!(memory_origin, MemoryFileOrigin::Materialized) {
+        let actual_len = fs_err::metadata(memory_file_path)?.len();
+        anyhow::ensure!(
+            actual_len == manifest.memory_size_bytes,
+            "materialized guest RAM length {actual_len:#x} does not match manifest length {:#x}",
+            manifest.memory_size_bytes
+        );
+    }
     if let Some(parent) = dir.parent() {
         fs_err::create_dir_all(parent)?;
     }

@@ -8,6 +8,7 @@ mod dump;
 mod ecam_config_access;
 mod intel_vtd_wiring;
 mod ioapic_iommu_wiring;
+mod materialize;
 mod pcie_topology;
 mod pcie_wiring;
 mod smmu_wiring;
@@ -4456,6 +4457,9 @@ impl LoadedVm {
                     VmRpc::DumpState(rpc) => {
                         rpc.handle_failable(async |file| self.dump_state(file).await)
                             .await
+                    }
+                    VmRpc::MaterializeMemory(rpc) => {
+                        rpc.handle_failable_sync(|file| self.materialize_memory(file))
                     }
                 },
                 Event::Halt(Err(_)) => break,

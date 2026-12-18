@@ -56,7 +56,7 @@ pub enum VmControllerRpc {
         Rpc<RemoveVtl0ScsiDiskByNvmeNsidParams, Result<Option<u32>, mesh::error::RemoteError>>,
     ),
     /// Save a VM snapshot to a directory. Returns the generated snapshot ID.
-    SaveSnapshot(Rpc<String, Result<Guid, mesh::error::RemoteError>>),
+    SaveSnapshot(Rpc<SaveSnapshotParams, Result<Guid, mesh::error::RemoteError>>),
     /// Dump VM state (VP registers + memory) to a `.vmrs` file.
     DumpState(Rpc<String, Result<(), mesh::error::RemoteError>>),
     /// Service (update) the VTL2 firmware.
@@ -85,6 +85,34 @@ pub struct RemoveVtl0ScsiDiskByNvmeNsidParams {
     pub controller_guid: Guid,
     pub nvme_controller_guid: Guid,
     pub nsid: u32,
+}
+
+#[derive(mesh::MeshPayload)]
+pub struct SaveSnapshotParams {
+    pub dir: String,
+    pub memory_mode: SaveSnapshotMemoryMode,
+}
+
+impl SaveSnapshotParams {
+    pub fn link(dir: String) -> Self {
+        Self {
+            dir,
+            memory_mode: SaveSnapshotMemoryMode::Link,
+        }
+    }
+
+    pub fn materialize(dir: String) -> Self {
+        Self {
+            dir,
+            memory_mode: SaveSnapshotMemoryMode::Materialize,
+        }
+    }
+}
+
+#[derive(Clone, Copy, mesh::MeshPayload)]
+pub enum SaveSnapshotMemoryMode {
+    Link,
+    Materialize,
 }
 
 #[derive(mesh::MeshPayload)]
@@ -123,10 +151,19 @@ pub struct VmController {
     pub(crate) igvm_path: Option<PathBuf>,
     pub(crate) memory_backing_file: Option<PathBuf>,
     pub(crate) memory: u64,
+    pub(crate) memory_node_count: usize,
     pub(crate) processors: u32,
     pub(crate) log_file: Option<PathBuf>,
     pub(crate) crash_dump_path: Option<PathBuf>,
     pub(crate) guest_power_actions: GuestPowerActions,
+}
+
+pub(crate) fn memory_node_count(numa: &openvmm_defs::config::NumaTopology) -> usize {
+    numa.nodes
+        .iter()
+        .filter_map(|node| node.mem.as_ref())
+        .filter(|memory| memory.mem_size != 0)
+        .count()
 }
 
 /// The action to take for each guest power event.
@@ -395,8 +432,8 @@ impl VmController {
                 req.complete(result.map_err(mesh::error::RemoteError::new));
             }
             VmControllerRpc::SaveSnapshot(req) => {
-                let (dir, req) = req.split();
-                let result = self.handle_save_snapshot(Path::new(&dir)).await;
+                let (params, req) = req.split();
+                let result = self.handle_save_snapshot(params).await;
                 req.complete(result.map_err(mesh::error::RemoteError::new));
             }
             VmControllerRpc::DumpState(req) => {
@@ -459,11 +496,13 @@ impl VmController {
         deferred.inspect(obj);
     }
 
-    async fn handle_save_snapshot(&self, dir: &Path) -> anyhow::Result<Guid> {
-        let memory_file_path = self
-            .memory_backing_file
-            .as_ref()
-            .context("save-snapshot requires --memory-backing-file")?;
+    async fn handle_save_snapshot(&self, params: SaveSnapshotParams) -> anyhow::Result<Guid> {
+        enum PreparedMemory<'a> {
+            Link(&'a Path),
+            Materialize(tempfile::NamedTempFile),
+        }
+
+        let dir = Path::new(&params.dir);
 
         // Reject an existing destination before touching the VM, so a rejected
         // save leaves the VM running. This check is best-effort: the
@@ -473,11 +512,49 @@ impl VmController {
         // with the VM paused.
         openvmm_helpers::snapshot::check_snapshot_destination(dir)?;
 
+        match params.memory_mode {
+            SaveSnapshotMemoryMode::Link => {
+                self.memory_backing_file
+                    .as_deref()
+                    .context("save-snapshot requires --memory-backing-file")?;
+            }
+            SaveSnapshotMemoryMode::Materialize => {
+                anyhow::ensure!(
+                    self.memory_node_count == 1,
+                    "MATERIALIZE SaveVM currently requires exactly one memory-bearing NUMA node"
+                );
+            }
+        }
+
         // Pause the VM.
         self.vm_rpc
             .call(VmRpc::Pause, ())
             .await
             .context("failed to pause VM")?;
+
+        let prepared_memory = match params.memory_mode {
+            SaveSnapshotMemoryMode::Link => PreparedMemory::Link(
+                self.memory_backing_file
+                    .as_deref()
+                    .context("save-snapshot requires --memory-backing-file")?,
+            ),
+            SaveSnapshotMemoryMode::Materialize => {
+                let parent = dir
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                fs_err::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed to create snapshot parent directory {}",
+                        parent.display()
+                    )
+                })?;
+                PreparedMemory::Materialize(
+                    tempfile::NamedTempFile::new_in(parent)
+                        .context("failed to create materialized memory file")?,
+                )
+            }
+        };
 
         // Get device state via existing VmRpc::Save.
         let saved_state_msg = self
@@ -489,13 +566,29 @@ impl VmController {
         // Serialize the ProtobufMessage to bytes for writing to disk.
         let saved_state_bytes = mesh::payload::encode(saved_state_msg);
 
-        // Open for write: Windows FlushFileBuffers requires write access.
-        let memory_file = fs_err::OpenOptions::new()
-            .write(true)
-            .open(memory_file_path)?;
-        memory_file
-            .sync_all()
-            .context("failed to fsync memory backing file")?;
+        match &prepared_memory {
+            PreparedMemory::Link(memory_file_path) => {
+                // Open for write: Windows FlushFileBuffers requires write access.
+                let memory_file = fs_err::OpenOptions::new()
+                    .write(true)
+                    .open(memory_file_path)?;
+                memory_file
+                    .sync_all()
+                    .context("failed to fsync memory backing file")?;
+            }
+            PreparedMemory::Materialize(materialized_memory) => {
+                self.vm_rpc
+                    .call_failable(
+                        VmRpc::MaterializeMemory,
+                        materialized_memory
+                            .as_file()
+                            .try_clone()
+                            .context("failed to clone materialized memory file")?,
+                    )
+                    .await
+                    .context("failed to materialize guest RAM")?;
+            }
+        }
 
         // Build manifest.
         let snapshot_id = Guid::new_random();
@@ -511,12 +604,24 @@ impl VmController {
         };
 
         // Write snapshot directory.
-        openvmm_helpers::snapshot::write_snapshot(
-            dir,
-            &manifest,
-            &saved_state_bytes,
-            memory_file_path,
-        )?;
+        match &prepared_memory {
+            PreparedMemory::Link(memory_file_path) => {
+                openvmm_helpers::snapshot::write_snapshot(
+                    dir,
+                    &manifest,
+                    &saved_state_bytes,
+                    memory_file_path,
+                )?;
+            }
+            PreparedMemory::Materialize(materialized_memory) => {
+                openvmm_helpers::snapshot::write_materialized_snapshot(
+                    dir,
+                    &manifest,
+                    &saved_state_bytes,
+                    materialized_memory.path(),
+                )?;
+            }
+        }
 
         // VM stays paused. Do NOT resume.
         Ok(snapshot_id)
