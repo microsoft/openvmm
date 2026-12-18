@@ -10,7 +10,6 @@ use flowey::node::prelude::*;
 use std::collections::BTreeMap;
 
 pub const UNUSED_DLL_VERSION: (u16, u16, u16, u16) = (0, 0, 0, 0);
-pub const SNP_RESOURCE_ID: u32 = 13515;
 
 #[derive(Serialize, Deserialize)]
 pub struct VmfirmwareigvmDllOutput {
@@ -24,8 +23,6 @@ flowey_request! {
     pub struct Request {
         pub arch: CommonArch,
         pub openhcl_igvm: ReadVar<OpenhclIgvmOutput>,
-        /// ID to store the IGVM under within the `VMFW` resource type.
-        pub resource_id: u32,
         /// (major, minor, patch, revision)
         pub dll_version: ReadVar<(u16, u16, u16, u16)>,
         pub internal_dll_name: String,
@@ -47,7 +44,6 @@ impl SimpleFlowNode for Node {
         let Request {
             arch,
             openhcl_igvm,
-            resource_id,
             internal_dll_name,
             dll_version,
             vmfirmwareigvm_dll,
@@ -104,7 +100,6 @@ impl SimpleFlowNode for Node {
                             .to_string()
                             .replace('\\', "/"),
                     );
-                    extra_env.insert("UH_RESOURCE_ID".into(), resource_id.to_string());
                     let (major, minor, patch, revision) = rt.read(dll_version);
                     extra_env.insert("UH_MAJOR".into(), major.to_string());
                     extra_env.insert("UH_MINOR".into(), minor.to_string());

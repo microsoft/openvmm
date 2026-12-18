@@ -88,7 +88,9 @@ pub fn run_in_incubator(config: IncubatorConfig) -> anyhow::Result<IncubatorOutp
             initrd: ResolvedArtifact::from_local_path(config.initrd.clone()),
         },
         IncubatorBoot::Mshv(boot) => Firmware::Uefi {
-            uefi_firmware: ResolvedArtifact::from_local_path(boot.firmware.clone()),
+            uefi_firmware: petri::UefiFirmware::File(ResolvedArtifact::from_local_path(
+                boot.firmware.clone(),
+            )),
             guest: petri::UefiGuest::Mshv(petri::mshv_boot::MshvBoot {
                 host_boot: ResolvedArtifact::from_local_path(boot.host_boot.clone()),
                 kernel: ResolvedArtifact::from_local_path(config.kernel.clone()),

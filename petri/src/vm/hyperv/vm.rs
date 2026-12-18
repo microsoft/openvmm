@@ -134,6 +134,14 @@ impl HyperVVM {
         &self.vmid
     }
 
+    pub(super) fn create_time(&self) -> &Timestamp {
+        &self.create_time
+    }
+
+    fn last_boot_time(&self) -> &Timestamp {
+        self.last_start_time.as_ref().unwrap_or(&self.create_time)
+    }
+
     /// Get Hyper-V logs and write them to the log file
     pub async fn flush_logs(&mut self) -> anyhow::Result<()> {
         let start_time = self.last_log_flushed.as_ref().unwrap_or(&self.create_time);
@@ -187,11 +195,7 @@ impl HyperVVM {
     }
 
     async fn boot_event(&self) -> anyhow::Result<Option<FirmwareEvent>> {
-        let events = powershell::hyperv_boot_events(
-            &self.vmid,
-            self.last_start_time.as_ref().unwrap_or(&self.create_time),
-        )
-        .await?;
+        let events = powershell::hyperv_boot_events(&self.vmid, self.last_boot_time()).await?;
 
         if events.len() > 1 {
             anyhow::bail!("Got more than one boot event");

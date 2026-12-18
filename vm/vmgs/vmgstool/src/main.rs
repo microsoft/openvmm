@@ -2202,11 +2202,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("test.vmgs");
 
-        // Create a test DLL with VMFW resource
         let expected_payload = b"TEST_IGVM_FIRMWARE_PAYLOAD_DATA";
         let dll_data = create_test_vmfw_dll(expected_payload, ResourceCode::Snp as u32);
-
-        // Write the test DLL to a temp file
         let dll_path = dir.path().join("test_vmfw.dll");
         fs_err::write(&dll_path, &dll_data).unwrap();
 
@@ -2217,19 +2214,15 @@ mod tests {
         let mut vmgs = test_vmgs_open(&path, OpenMode::ReadWriteIgnore, None)
             .await
             .unwrap();
-
         let buf = read_igvmfile(dll_path, ResourceCode::Snp).await.unwrap();
-
         assert_eq!(buf, expected_payload);
 
         vmgs_write(&mut vmgs, FileId::GUEST_FIRMWARE, &buf, false, false)
             .await
             .unwrap();
-
         let read_buf = vmgs_read(&mut vmgs, FileId::GUEST_FIRMWARE, false)
             .await
             .unwrap();
-
         assert_eq!(buf, read_buf);
     }
 }
