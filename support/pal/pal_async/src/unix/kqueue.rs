@@ -435,7 +435,8 @@ impl FdReadyDriver for KqueueDriver {
         let n = self
             .inner
             .kqfd
-            .run(&changes, &mut receipts, Some(&zero_timespec()))?;
+            .run(&changes, &mut receipts, Some(&zero_timespec()))
+            .expect("kevent64 unexpectedly failed while registering fd readiness");
         assert_eq!(n, changes.len(), "missing kevent64 receipt");
 
         let mut error = None;
