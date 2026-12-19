@@ -31,20 +31,18 @@ fn do_fuzz(input: &[u8]) {
     let mut recv = server.add_service();
 
     DefaultPool::run_with(async |driver| {
-        let control_listener = tempfile::Builder::new()
+        let (control_listener, control_path) = tempfile::Builder::new()
             .make(|path| UnixListener::bind(path))
-            .unwrap();
-        let mut control_sender = PolledSocket::new(
-            &driver,
-            UnixStream::connect(control_listener.path()).unwrap(),
-        )
-        .unwrap();
+            .unwrap()
+            .into_parts();
+        let mut control_sender =
+            PolledSocket::new(&driver, UnixStream::connect(&control_path).unwrap()).unwrap();
 
         control_sender.write_all(input).await.unwrap();
         fuzz_eprintln!("Wrote {:?} bytes", input.len());
         control_sender.close().await.unwrap();
 
-        let mut server = std::pin::pin!(server.run(&driver, control_listener.as_file(), cancel));
+        let mut server = std::pin::pin!(server.run(&driver, control_listener, cancel));
 
         loop {
             let mut data = Vec::new();

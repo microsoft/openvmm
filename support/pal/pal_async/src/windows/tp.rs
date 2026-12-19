@@ -184,7 +184,7 @@ impl Drop for Wait {
 impl WaitDriver for TpPool {
     type Wait = Wait;
 
-    fn new_wait(&self, handle: RawHandle) -> io::Result<Self::Wait> {
+    unsafe fn new_wait(&self, handle: RawHandle) -> io::Result<Self::Wait> {
         let inner = Arc::new(WaitInner {
             state: Mutex::new(WaitState::NotWaiting),
         });
@@ -237,9 +237,9 @@ impl PollWait for Wait {
                 let _ = Arc::into_raw(self.inner.clone());
                 *state = WaitState::Waiting(cx.waker().clone());
                 drop(state);
-                // SAFETY: the waited handle is not dereferenced by this
-                // process; the creator of the `Wait` is responsible for it
-                // referring to the intended object.
+                // SAFETY: the creator of the `Wait` guaranteed (via the
+                // `new_wait` contract) that the handle remains open and refers
+                // to the same object until the `Wait` is dropped.
                 unsafe {
                     self.tp_wait.set(self.handle.0);
                 }
@@ -367,7 +367,7 @@ unsafe extern "system" fn tp_afd_io_complete(
 impl SocketReadyDriver for TpPool {
     type SocketReady = SocketReady;
 
-    fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady> {
+    unsafe fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady> {
         // Defer opening the afd file until it's needed since initializing it
         // has non-zero cost and winsock may not be available for this process.
         TpAfdHandle::system().init()?;

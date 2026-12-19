@@ -456,10 +456,10 @@ impl gdbstub::conn::Connection for SocketConnection {
     type Error = std::io::Error;
 
     fn write(&mut self, byte: u8) -> Result<(), Self::Error> {
-        self.0.get_mut().write_all(&[byte])
+        self.0.get().write_all(&[byte])
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
-        self.0.get_mut().flush()
+        self.0.get().flush()
     }
 }

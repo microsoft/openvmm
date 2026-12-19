@@ -46,9 +46,9 @@ use net_packet_capture::PacketCaptureParams;
 use net_packet_capture::StartData;
 use pal::unix::process::Stdio;
 use pal_async::driver::Driver;
-use pal_async::interest::InterestSlot;
 use pal_async::interest::PollEvents;
 use pal_async::pipe::PolledPipe;
+use pal_async::process::PolledChild;
 use pal_async::socket::AsSockRef;
 use pal_async::socket::PollReady;
 use pal_async::socket::PollReadyExt;
@@ -59,7 +59,6 @@ use parking_lot::Mutex;
 use socket2::Socket;
 use std::collections::HashMap;
 use std::fs::File;
-use std::future::poll_fn;
 use std::io;
 use std::io::Read;
 use std::os::unix::fs::FileTypeExt;
@@ -359,7 +358,7 @@ impl DiagServiceHandler {
         let mut stderr_relay = None;
         let mut raw_stdout = None;
         let mut raw_stderr = None;
-        let mut child = {
+        let child = {
             let (stdin_pipe, stdout_pipe, stderr_pipe);
             let stdin_socket;
             let stdout_socket;
@@ -447,16 +446,13 @@ impl DiagServiceHandler {
 
         tracing::info!(pid, "spawned child");
 
-        let mut child_ready = driver
-            .new_dyn_fd_ready(child.as_fd().as_raw_fd())
+        let mut child = PolledChild::<pal::unix::process::Child>::new(driver, child)
             .expect("failed creating child poll");
 
         let status = driver.spawn("diag child wait", {
             let driver = driver.clone();
             async move {
-                poll_fn(|cx| child_ready.poll_fd_ready(cx, InterestSlot::Read, PollEvents::IN))
-                    .await;
-                let status = child.try_wait().unwrap().unwrap();
+                let status = child.wait().await.unwrap();
                 tracing::info!(pid, ?status, "child exited");
 
                 // The process is gone, so the stdin relay's job is done.

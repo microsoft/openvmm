@@ -18,6 +18,7 @@ pub mod local;
 pub mod pipe;
 pub mod process;
 pub mod socket;
+pub mod stable_io_handle;
 pub mod timer;
 pub mod wait;
 

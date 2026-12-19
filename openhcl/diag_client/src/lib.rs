@@ -109,7 +109,7 @@ pub mod hyperv {
             .await
             .map_err(ConnectError::connect)?;
 
-        Ok(socket.convert().into_inner())
+        Ok(socket.into_inner().into())
     }
 
     fn query_vm_com_port(port: ComPortAccessInfo<'_>) -> anyhow::Result<String> {
@@ -184,7 +184,8 @@ pub async fn connect_hybrid_vsock(
     port: u32,
 ) -> Result<PolledSocket<socket2::Socket>, ConnectError> {
     let socket = unix_socket::UnixStream::connect(path).map_err(ConnectError::connect)?;
-    let mut socket = PolledSocket::new(driver, socket).map_err(ConnectError::other)?;
+    let mut socket =
+        PolledSocket::new(driver, socket2::Socket::from(socket)).map_err(ConnectError::other)?;
     socket
         .write_all(format!("CONNECT {port}\n").as_bytes())
         .await
@@ -211,7 +212,7 @@ pub async fn connect_hybrid_vsock(
             .map_err(ConnectError::other)?;
         if b[0] == b'\n' {
             // Don't need to parse the host port number.
-            return Ok(socket.convert());
+            return Ok(socket);
         }
     }
     Err(ConnectError::other(anyhow::anyhow!(

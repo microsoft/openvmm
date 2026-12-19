@@ -16,11 +16,10 @@ use hvdef::HvStatus;
 use hvdef::hypercall::HvInputVtl;
 use hvdef::hypercall::HvRegisterAssoc;
 use hvdef::hypercall::TranslateVirtualAddressExOutputX64;
-use pal_async::driver::PollImpl;
 use pal_async::driver::SpawnDriver;
-use pal_async::fd::PollFdReady;
 use pal_async::interest::InterestSlot;
 use pal_async::interest::PollEvents;
+use pal_async::pipe::PolledPipe;
 use pal_async::task::Task;
 use parking_lot::Mutex;
 use sidecar_defs::CommandPage;
@@ -274,9 +273,17 @@ impl SidecarNode {
         // Start the driver on the first CPU in the node.
         let driver = driver(cpus.start);
 
-        let fd_ready = driver
-            .new_dyn_fd_ready(file.as_raw_fd())
-            .map_err(NewSidecarClientError::Driver)?;
+        // Poll a duplicate of the device fd, so that the polled fd is owned by
+        // the reader while `state.file` remains available for ioctls. Both
+        // refer to the same open file.
+        let pipe_file = file
+            .file()
+            .try_clone()
+            .map_err(|err| NewSidecarClientError::Io {
+                operation: "dup",
+                err,
+            })?;
+        let pipe = PolledPipe::new(&driver, pipe_file).map_err(NewSidecarClientError::Driver)?;
 
         let state = Arc::new(SidecarClientState {
             file: file.into(),
@@ -285,7 +292,7 @@ impl SidecarNode {
 
         let task = driver.spawn(
             "sidecar-wait",
-            sidecar_wait_loop(fd_ready, state.clone(), cpus.start),
+            sidecar_wait_loop(pipe, state.clone(), cpus.start),
         );
 
         tracing::debug!(
@@ -330,20 +337,17 @@ impl SidecarNode {
     }
 }
 
-async fn sidecar_wait_loop(
-    mut fd_ready: PollImpl<dyn PollFdReady>,
-    state: Arc<SidecarClientState>,
-    base_cpu: u32,
-) {
+async fn sidecar_wait_loop(mut pipe: PolledPipe, state: Arc<SidecarClientState>, base_cpu: u32) {
     loop {
-        poll_fn(|cx| fd_ready.poll_fd_ready(cx, InterestSlot::Read, PollEvents::IN)).await;
         let mut cpu = 0u32;
-        let n = match (&state.file).read(cpu.as_mut_bytes()) {
+        let n = match poll_fn(|cx| {
+            pipe.poll_io(cx, InterestSlot::Read, PollEvents::IN, |pipe| {
+                pipe.get().read(cpu.as_mut_bytes())
+            })
+        })
+        .await
+        {
             Ok(n) => n,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                fd_ready.clear_fd_ready(InterestSlot::Read);
-                continue;
-            }
             // This reader is the only source of VP completions, so exiting
             // would leave every running VP waiting forever. The driver does
             // not return other read errors, so treat one as fatal.
@@ -699,7 +703,7 @@ mod tests {
     use pal_async::DefaultDriver;
     use pal_async::DefaultPool;
     use pal_async::async_test;
-    use pal_async::driver::Driver;
+
     use pal_async::task::Spawn;
     use std::os::fd::FromRawFd;
     use test_with_tracing::test;
@@ -821,7 +825,7 @@ mod tests {
                 // SAFETY: `fd` is a newly created descriptor owned by nothing
                 // else.
                 let file = unsafe { File::from_raw_fd(fd) };
-                let fd_ready = driver.new_dyn_fd_ready(file.as_raw_fd()).unwrap();
+                let pipe = PolledPipe::new(&driver, file.try_clone().unwrap()).unwrap();
                 let state = Arc::new(SidecarClientState {
                     file,
                     vps: vec![Mutex::new(VpState::Running(None))],
@@ -829,7 +833,7 @@ mod tests {
                 // Keep the device open after the reader returns, as the
                 // owning node does.
                 let _node_state = state.clone();
-                sidecar_wait_loop(fd_ready, state, 0).await;
+                sidecar_wait_loop(pipe, state, 0).await;
             })
         });
 

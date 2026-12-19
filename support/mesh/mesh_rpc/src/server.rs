@@ -32,6 +32,7 @@ use pal_async::driver::Driver;
 use pal_async::socket::AsSockRef;
 use pal_async::socket::Listener;
 use pal_async::socket::PolledSocket;
+use pal_async::stable_io_handle::StableIoHandle;
 use std::collections::HashMap;
 use std::io::Read;
 use std::io::Write;
@@ -151,7 +152,7 @@ impl Server {
     pub async fn run_single(
         &mut self,
         driver: &(impl Driver + ?Sized),
-        conn: impl AsSockRef + Read + Write,
+        conn: impl AsSockRef + StableIoHandle + Read + Write,
     ) -> anyhow::Result<()> {
         self.serve_connection(PolledSocket::new(driver, conn)?)
             .await
