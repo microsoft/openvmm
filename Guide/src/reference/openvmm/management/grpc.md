@@ -41,9 +41,46 @@ before their implementation is connected end to end.
 * ModifyResource
 * AddPcieDevice
 * RemovePcieDevice
+* GetPcieRemovalStatus
 * AddVpciDevice
 * RemoveVpciDevice
 * Quit
+
+## ACPI PCIe hotplug
+
+Set `hotplug_mode` to `PCIE_HOTPLUG_MODE_ACPI` on an empty PCIe root port in
+`CreateVM`. The host bridge cannot also have switches, CXL
+ports, or native hotplug ports. Use `AddPcieDevice` to attach a device at
+runtime.
+
+On a running VM, call `RemovePcieDevice` with the port name, mode
+`PCIE_REMOVAL_MODE_ORDERLY`, and a client generated GUID in `request_id`.
+The reply means the service queued the request, not that the worker accepted
+it or that the device was removed. Poll `GetPcieRemovalStatus` with the
+same ID. Orderly removal waits for guest acknowledgment without a VMM
+timeout. `OUTCOME_REMOVED` means host cleanup finished. `OUTCOME_FAILED`
+includes the worker error.
+
+To proceed without guest cooperation, call `RemovePcieDevice` with
+`PCIE_REMOVAL_MODE_SURPRISE` and a new request ID. No prior orderly request
+is required. If surprise removal supersedes a pending orderly request, the
+orderly request reports `OUTCOME_FAILED` with an explanation. Only eligible
+ACPI endpoints support surprise removal, including `virtio-blk`, emulated
+NVMe, and emulated GDMA. Surprise removal can leave stale state in the guest
+and does not flush writes cached by the guest.
+
+If the connection drops, reconnect to the same VM service and poll with
+the original ID. If the start reply was lost, retry with the same ID and
+arguments. This does not start a second operation while the ID is retained.
+The service retains up to 1024 requests per VM and keeps terminal results
+for 10 minutes after it observes completion. Pending requests do not expire.
+Do not retry an old start after its ID may have expired. Request tracking
+does not survive VM teardown or service restart.
+
+An RPC deadline does not stop a queued removal.
+On a native hotplug port, omitting both the mode and request ID preserves
+the original behavior of waiting for removal in the same RPC. Native ports
+also support polled surprise removal, but not orderly removal.
 
 ## Snapshots (SaveVM and RestoreVM)
 

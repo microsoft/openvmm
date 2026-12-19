@@ -9,6 +9,7 @@ use mesh::rpc::RpcSend;
 use mesh_worker::WorkerHandle;
 use mesh_worker::WorkerHost;
 use openvmm_defs::config::Config;
+use openvmm_defs::rpc::PcieRemovalMode;
 use openvmm_defs::rpc::PulseSaveRestoreError;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
@@ -152,7 +153,10 @@ impl Worker {
 
     pub(crate) async fn remove_pcie_device(&self, port_name: String) -> anyhow::Result<()> {
         self.rpc
-            .call_failable(VmRpc::RemovePcieDevice, port_name)
+            .call_failable(
+                VmRpc::RemovePcieDevice,
+                (port_name, PcieRemovalMode::Legacy),
+            )
             .await?;
         Ok(())
     }
@@ -162,15 +166,23 @@ impl Worker {
         port_name: String,
         timeout: std::time::Duration,
     ) -> anyhow::Result<()> {
-        self.rpc
-            .call_failable(VmRpc::EjectPcieDevice, (port_name, timeout))
-            .await?;
+        let response = self.rpc.call_failable(
+            VmRpc::RemovePcieDevice,
+            (port_name, PcieRemovalMode::Orderly),
+        );
+        mesh::CancelContext::new()
+            .with_timeout(timeout)
+            .until_cancelled(response)
+            .await??;
         Ok(())
     }
 
     pub(crate) async fn force_remove_pcie_device(&self, port_name: String) -> anyhow::Result<()> {
         self.rpc
-            .call_failable(VmRpc::ForceRemovePcieDevice, port_name)
+            .call_failable(
+                VmRpc::RemovePcieDevice,
+                (port_name, PcieRemovalMode::Surprise),
+            )
             .await?;
         Ok(())
     }

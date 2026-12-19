@@ -273,7 +273,10 @@ pub struct HvfPartition {
 
 impl Drop for HvfPartitionInner {
     fn drop(&mut self) {
-        // SAFETY: no safety requirements.
+        // SAFETY: this runs once the last reference to the partition is
+        // dropped. Every vCPU is owned by an `HvfProcessor`, which borrows a
+        // binder holding a reference to this object, so all vCPUs (and their
+        // exit structures) have already been destroyed.
         if let Err(err) = unsafe { abi::hv_vm_destroy() }.chk() {
             tracing::error!(?err, "failed to destroy HVF VM");
         }
@@ -449,7 +452,13 @@ impl virt::PartitionMemoryMap for HvfPartitionInner {
                 return true;
             }
             assert!(range.contains(mapping));
-            // SAFETY: no safety requirements.
+            // SAFETY: the VM is live for as long as `self` is (it is only
+            // destroyed in `HvfPartitionInner::drop`), and `mapping` is
+            // exactly an IPA range previously established by `map_range`.
+            // Unmapping only removes the guest's stage-2 translation: it
+            // neither frees nor invalidates host memory, and afterwards HVF
+            // no longer references the backing pages. A concurrently running
+            // vCPU touching the range just takes a data abort exit.
             unsafe { abi::hv_vm_unmap(mapping.start(), mapping.len() as usize) }
                 .chk()
                 .expect("cannot fail");
@@ -741,8 +750,11 @@ impl Deref for ExitPtr {
     type Target = abi::HvVcpuExit;
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: the data pointed to is known to be valid and in fact
-        // exclusively owned by us at this point.
+        // SAFETY: the pointer was returned by `hv_vcpu_create` and remains
+        // valid until `hv_vcpu_destroy` in `HvfVcpu::drop`, which outlives
+        // this borrow. HVF only writes the structure during `hv_vcpu_run` on
+        // this thread (`HvfVcpu` is not `Send`), which is never called while
+        // a reference returned here is live.
         unsafe { &*self.0 }
     }
 }
@@ -826,7 +838,8 @@ impl HvfVcpu {
     }
 
     fn set_reg(&mut self, reg: abi::HvReg, value: u64) -> Result<(), HvfError> {
-        // SAFETY: no special rquirements
+        // SAFETY: `self.vcpu` is a live vCPU owned by this thread (`HvfVcpu`
+        // is not `Send`); the value is passed by value.
         unsafe {
             abi::hv_vcpu_set_reg(self.vcpu, reg, value).chk()?;
         }
@@ -834,7 +847,8 @@ impl HvfVcpu {
     }
 
     fn set_sys_reg(&mut self, reg: abi::HvSysReg, value: u64) -> Result<(), HvfError> {
-        // SAFETY: no special rquirements
+        // SAFETY: `self.vcpu` is a live vCPU owned by this thread (`HvfVcpu`
+        // is not `Send`); the value is passed by value.
         unsafe {
             abi::hv_vcpu_set_sys_reg(self.vcpu, reg, value).chk()?;
         }
@@ -912,16 +926,12 @@ impl HvfProcessor<'_> {
     /// uses the unshifted host counter.
     fn read_counter_sysreg(&self, reg: SystemReg) -> Result<Option<u64>, HvfError> {
         let value = match reg {
-            SystemReg::CNTPCT_EL0 => {
-                // SAFETY: no requirements.
-                unsafe { abi::mach_absolute_time() }
-            }
+            SystemReg::CNTPCT_EL0 => abi::mach_absolute_time(),
             SystemReg::CNTVCT_EL0 => {
                 let mut offset = 0;
                 // SAFETY: `offset` is a valid out parameter.
                 unsafe { abi::hv_vcpu_get_vtimer_offset(self.vcpu.vcpu, &mut offset) }.chk()?;
-                // SAFETY: no requirements.
-                unsafe { abi::mach_absolute_time() }.wrapping_sub(offset)
+                abi::mach_absolute_time().wrapping_sub(offset)
             }
             // HVF does not virtualize the PMU and the ID register policy hides
             // it, but the Windows arm64 boot manager reads the cycle counter
@@ -933,10 +943,7 @@ impl HvfProcessor<'_> {
             // TODO: this is a stopgap. Emulate the cycle counter properly:
             // honor PMCR_EL0.{E,C}, PMCNTENSET_EL0.C and PMCCFILTR_EL0, and
             // keep per-VP counter state so it survives save/restore.
-            SystemReg::PMCCNTR_EL0 => {
-                // SAFETY: no requirements.
-                unsafe { abi::mach_absolute_time() }.wrapping_mul(42)
-            }
+            SystemReg::PMCCNTR_EL0 => abi::mach_absolute_time().wrapping_mul(42),
             _ => return Ok(None),
         };
         Ok(Some(value))
@@ -994,8 +1001,7 @@ impl HvfProcessor<'_> {
         unsafe { abi::hv_vcpu_get_vtimer_offset(self.vcpu.vcpu, &mut offset) }
             .chk()
             .context("failed to read the virtual timer offset")?;
-        // SAFETY: no requirements.
-        let guest_now = unsafe { abi::mach_absolute_time() }.wrapping_sub(offset);
+        let guest_now = abi::mach_absolute_time().wrapping_sub(offset);
         let frequency = NonZeroU64::new(read_cntfrq()).context("CNTFRQ_EL0 reported zero")?;
 
         Ok(Some(
@@ -1190,7 +1196,8 @@ impl<'p> Processor for HvfProcessor<'p> {
                         (true, abi::HvInterruptType::IRQ),
                     ] {
                         let pending = self.partition.gicd.irq_pending(&self.gicr, group1);
-                        // SAFETY: no requirements.
+                        // SAFETY: `self.vcpu.vcpu` is a live vCPU owned by
+                        // this thread; the arguments are passed by value.
                         unsafe {
                             abi::hv_vcpu_set_pending_interrupt(
                                 self.vcpu.vcpu,
@@ -1237,7 +1244,8 @@ impl<'p> Processor for HvfProcessor<'p> {
                 .gicr
                 .is_pending_or_active(self.partition.virt_timer_ppi)
             {
-                // SAFETY: no requirements.
+                // SAFETY: `self.vcpu.vcpu` is a live vCPU owned by this thread;
+                // the arguments are passed by value.
                 unsafe {
                     abi::hv_vcpu_set_vtimer_mask(self.vcpu.vcpu, false)
                         .chk()

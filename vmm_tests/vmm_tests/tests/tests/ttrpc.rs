@@ -620,6 +620,185 @@ async fn test_ttrpc_no_vmbus(
     Ok(())
 }
 
+petri::test!(test_ttrpc_acpi_pcie_removal, |resolver| {
+    Some([
+        resolver.require(artifacts::OPENVMM_NATIVE).erase(),
+        resolver
+            .require(artifacts::loadable::LINUX_DIRECT_TEST_KERNEL_NATIVE)
+            .erase(),
+        resolver
+            .require(artifacts::loadable::LINUX_DIRECT_TEST_INITRD_NATIVE)
+            .erase(),
+    ])
+});
+
+async fn test_ttrpc_acpi_pcie_removal(
+    params: petri::PetriTestParams<'_>,
+    driver: DefaultDriver,
+    [openvmm, kernel, initrd]: [ResolvedArtifact; 3],
+) -> anyhow::Result<()> {
+    use vmservice::get_pcie_removal_status_response::Outcome;
+
+    let tempdir = tempfile::tempdir()?;
+    let socket_path = tempdir.path().join("ttrpc.sock");
+    let (mut child, mut client, _stderr_task) = launch_openvmm(
+        &driver,
+        params.log_source,
+        &openvmm,
+        &socket_path,
+        &tempdir.path().join("openvmm.pid"),
+    )
+    .await?;
+    client
+        .call()
+        .start(
+            vmservice::Vm::CreateVm,
+            vmservice::CreateVmRequest {
+                config: Some(vmservice::VmConfig {
+                    pcie: Some(vmservice::PcieTopologyConfig {
+                        root_complexes: vec![vmservice::PcieRootComplex {
+                            name: "rc0".into(),
+                            end_bus: 255,
+                            low_mmio: 64 << 20,
+                            high_mmio: 1 << 30,
+                            root_ports: vec![vmservice::PciePort {
+                                name: "rp0".into(),
+                                hotplug_mode: vmservice::PcieHotplugMode::Acpi as i32,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    memory_config: Some(vmservice::MemoryConfig {
+                        memory_mb: 256,
+                        ..Default::default()
+                    }),
+                    boot_config: Some(vmservice::vm_config::BootConfig::DirectBoot(
+                        vmservice::DirectBoot {
+                            kernel_path: kernel.get().to_string_lossy().into(),
+                            initrd_path: initrd.get().to_string_lossy().into(),
+                            kernel_cmdline: "acpiphp.disable=1 panic=-1".into(),
+                        },
+                    )),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .call()
+        .start(vmservice::Vm::ResumeVm, ())
+        .await
+        .unwrap();
+
+    let disk = tempfile::NamedTempFile::new_in(tempdir.path())?;
+    disk.as_file().set_len(1 << 20)?;
+    let add = || vmservice::AddPcieDeviceRequest {
+        port_name: "rp0".into(),
+        device: Some(virtio_device(vmservice::virtio_device::Kind::Blk(
+            vmservice::VirtioBlk {
+                backend: Some(file_disk(disk.path())),
+                ..Default::default()
+            },
+        ))),
+    };
+    let remove = |mode: vmservice::PcieRemovalMode| vmservice::RemovePcieDeviceRequest {
+        port_name: "rp0".into(),
+        mode: mode as i32,
+        request_id: Guid::new_random().to_string(),
+    };
+    let wait = async |client: &mesh_rpc::Client, id: &str| {
+        CancelContext::new()
+            .with_timeout(Duration::from_secs(10))
+            .until_cancelled(async {
+                loop {
+                    let response = client
+                        .call()
+                        .start(
+                            vmservice::Vm::GetPcieRemovalStatus,
+                            vmservice::GetPcieRemovalStatusRequest {
+                                request_id: id.into(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    if response.outcome != Outcome::Pending as i32 {
+                        break response;
+                    }
+                    pal_async::timer::PolledTimer::new(&driver)
+                        .sleep(Duration::from_millis(10))
+                        .await;
+                }
+            })
+            .await
+            .context("waiting for PCIe removal status")
+    };
+    for orderly in [false, true] {
+        client
+            .call()
+            .start(vmservice::Vm::AddPcieDevice, add())
+            .await
+            .unwrap();
+        let eject = if orderly {
+            let eject = remove(vmservice::PcieRemovalMode::Orderly);
+            client
+                .call()
+                .start(vmservice::Vm::RemovePcieDevice, eject.clone())
+                .await
+                .unwrap();
+            drop(client);
+            client = mesh_rpc::Client::new(
+                &driver,
+                mesh_rpc::client::UnixDialier::new(driver.clone(), socket_path.clone()),
+            );
+            client
+                .call()
+                .start(vmservice::Vm::RemovePcieDevice, eject.clone())
+                .await
+                .unwrap();
+            let status = client
+                .call()
+                .start(
+                    vmservice::Vm::GetPcieRemovalStatus,
+                    vmservice::GetPcieRemovalStatusRequest {
+                        request_id: eject.request_id.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(status.outcome, Outcome::Pending as i32);
+            Some(eject)
+        } else {
+            None
+        };
+        let surprise = remove(vmservice::PcieRemovalMode::Surprise);
+        client
+            .call()
+            .start(vmservice::Vm::RemovePcieDevice, surprise.clone())
+            .await
+            .unwrap();
+        let response = wait(&client, &surprise.request_id).await?;
+        assert_eq!(
+            response.outcome,
+            Outcome::Removed as i32,
+            "{}",
+            response.error
+        );
+        if let Some(eject) = eject {
+            let response = wait(&client, &eject.request_id).await?;
+            assert_eq!(response.outcome, Outcome::Failed as i32);
+            assert!(response.error.contains("superseded by surprise removal"));
+        }
+    }
+
+    let _ = client.call().start(vmservice::Vm::Quit, ()).await;
+    assert!(child.wait().await?.success());
+    Ok(())
+}
+
 async fn test_ttrpc_interface(
     params: petri::PetriTestParams<'_>,
     driver: DefaultDriver,
@@ -813,6 +992,7 @@ async fn test_ttrpc_interface(
                     vmservice::PciePort {
                         name: "sw0-dp0".to_string(),
                         hotplug: false,
+                        hotplug_mode: 0,
                         attached: Some(attachment_device(virtio_device(
                             vmservice::virtio_device::Kind::Blk(vmservice::VirtioBlk {
                                 backend: Some(file_disk(&blk_disk_path)),
@@ -827,6 +1007,7 @@ async fn test_ttrpc_interface(
                     vmservice::PciePort {
                         name: "sw0-dp1".to_string(),
                         hotplug: false,
+                        hotplug_mode: 0,
                         attached: None,
                         devfn: None,
                         acs_capabilities_supported: None,
@@ -1273,6 +1454,7 @@ async fn test_ttrpc_interface(
                     vmservice::Vm::RemovePcieDevice,
                     vmservice::RemovePcieDeviceRequest {
                         port_name: "rphp".to_string(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1298,6 +1480,7 @@ async fn test_ttrpc_interface(
                     vmservice::Vm::RemovePcieDevice,
                     vmservice::RemovePcieDeviceRequest {
                         port_name: "rphp".to_string(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1343,6 +1526,7 @@ async fn test_ttrpc_interface(
                     vmservice::Vm::RemovePcieDevice,
                     vmservice::RemovePcieDeviceRequest {
                         port_name: "rphp".to_string(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1374,6 +1558,7 @@ async fn test_ttrpc_interface(
                     vmservice::Vm::RemovePcieDevice,
                     vmservice::RemovePcieDeviceRequest {
                         port_name: "rphp".to_string(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -2579,6 +2764,7 @@ fn pcie_root_port(
     vmservice::PciePort {
         name: name.to_string(),
         hotplug,
+        hotplug_mode: 0,
         attached,
         devfn: None,
         acs_capabilities_supported: None,

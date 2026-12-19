@@ -33,7 +33,9 @@ impl PerfGuestMemory {
     }
 }
 
-// SAFETY: implements the trait with a valid mapping.
+// SAFETY: the mapping and max address are forwarded from an owned
+// `AlignedHeapMemory`, which upholds the contract, and the bitmap is owned
+// heap storage covering every page that is never mutated.
 unsafe impl GuestMemoryAccess for PerfGuestMemory {
     fn mapping(&self) -> Option<NonNull<u8>> {
         self.memory.mapping()
@@ -60,14 +62,12 @@ fn bench_access(c: &mut criterion::Criterion) {
     let backing = PerfGuestMemory::new(16 * 1024 * 1024);
     let mem = GuestMemory::new("perf", backing);
     c.bench_function("read-plain-1", |b| {
-        // SAFETY: passing a valid src.
         b.iter(|| {
             let v = mem.read_plain::<u8>(0).unwrap();
             black_box(v);
         });
     })
     .bench_function("read-plain-8", |b| {
-        // SAFETY: passing a valid src.
         b.iter(|| {
             let v = mem.read_plain::<u64>(0).unwrap();
             black_box(v);
