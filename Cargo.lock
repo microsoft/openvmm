@@ -7438,6 +7438,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "psp"
+version = "0.0.0"
+dependencies = [
+ "chipset_device",
+ "device_emulators",
+ "inspect",
+ "pal_async",
+ "pci_core",
+ "pci_resources",
+ "vmcore",
+]
+
+[[package]]
 name = "ptr_meta"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
