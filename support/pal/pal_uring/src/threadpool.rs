@@ -474,21 +474,23 @@ impl IoInitiator {
     ///
     /// The caller must guarantee that the given io_mem is compatible with the given sqe.
     unsafe fn submit_io(&self, sqe: squeue::Entry, io_mem: IoMemory, waker: Waker) -> usize {
-        // Only submit if the worker is not currently running on this thread--if it is, the
-        // IO will be submitted soon.
-        let needs_submit = THREADPOOL_WORKER_STATE.with(|state| {
-            state.borrow(|state| {
-                state.is_none_or(|state| !Arc::ptr_eq(&state.worker, &self.client.worker))
-            })
-        });
-
         // SAFETY: caller guarantees sqe and io_mem are compatible.
         unsafe {
             self.client
                 .worker
                 .io_ring
-                .new_io(sqe, io_mem, waker, needs_submit)
+                .new_io(sqe, io_mem, waker, self.needs_submit())
         }
+    }
+
+    /// Returns whether submitted entries must be submitted immediately. If the
+    /// worker is running on this thread, it will submit them soon.
+    fn needs_submit(&self) -> bool {
+        THREADPOOL_WORKER_STATE.with(|state| {
+            state.borrow(|state| {
+                state.is_none_or(|state| !Arc::ptr_eq(&state.worker, &self.client.worker))
+            })
+        })
     }
 
     fn poll_io(&self, cx: &mut Context<'_>, idx: usize) -> Poll<(i32, IoMemory)> {
@@ -499,8 +501,11 @@ impl IoInitiator {
         self.client.worker.io_ring.drop_io(idx);
     }
 
-    fn revoke_io(&self, idx: usize) -> bool {
-        self.client.worker.io_ring.revoke_io(idx)
+    fn cancel_io(&self, idx: usize, cancel: squeue::Entry) {
+        self.client
+            .worker
+            .io_ring
+            .cancel_io(idx, cancel, self.needs_submit());
     }
 }
 
@@ -572,20 +577,9 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
     /// Caller must ensure that `f` produces a safe sqe entry.
     unsafe fn cancel_inner(&self, f: impl FnOnce(u64) -> squeue::Entry) {
         let user_data = self.user_data().unwrap();
-        // If the kernel has not seen the IO yet, prevent it from ever being
-        // issued. This also guarantees that the kernel will not look up the
-        // IO's file descriptor after the caller closes it.
-        if self.initiator.borrow().revoke_io(user_data as usize) {
-            return;
-        }
-        let sqe = f(user_data);
-        // SAFETY: guaranteed by caller
-        let idx = unsafe {
-            self.initiator
-                .borrow()
-                .submit_io(sqe, IoMemory::new(()), Waker::noop().clone())
-        };
-        self.initiator.borrow().drop_io(idx);
+        self.initiator
+            .borrow()
+            .cancel_io(user_data as usize, f(user_data));
     }
 
     /// Retrieves the IO memory.
