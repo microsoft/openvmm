@@ -5,7 +5,7 @@
 
 use crate::driver::Driver;
 use crate::driver::PollImpl;
-use crate::io_safe::IoSafe;
+use crate::stable_io_handle::StableIoHandle;
 use std::future::Future;
 use std::future::poll_fn;
 use std::io;
@@ -81,7 +81,7 @@ pub struct PolledWait<T> {
 }
 
 #[cfg(windows)]
-impl<T: AsHandle + IoSafe> PolledWait<T> {
+impl<T: AsHandle + StableIoHandle> PolledWait<T> {
     /// Returns a new polled wait object wrapping `event`.
     ///
     /// Typically `T` will be [`pal_event::Event`].
@@ -92,7 +92,7 @@ impl<T: AsHandle + IoSafe> PolledWait<T> {
 }
 
 #[cfg(unix)]
-impl<T: AsFd + IoSafe> PolledWait<T> {
+impl<T: AsFd + StableIoHandle> PolledWait<T> {
     /// Returns a new polled wait object wrapping `event`.
     ///
     /// Typically `T` will be [`pal_event::Event`]. The read size for consuming the
@@ -110,7 +110,7 @@ impl<T: AsFd + IoSafe> PolledWait<T> {
     ) -> io::Result<Self> {
         // SAFETY: `self` owns `event` and provides no way to replace or close
         // it while `wait` is alive (there is intentionally no `get_mut`), and
-        // `T: IoSafe` guarantees that `event` does not close or replace it
+        // `T: StableIoHandle` guarantees that `event` does not close or replace it
         // either.
         // `wait` is declared first so it is dropped before `event`, and
         // `into_inner` moves the event out to the caller, so `wait` is dropped

@@ -18,6 +18,7 @@ pub mod local;
 pub mod pipe;
 pub mod process;
 pub mod socket;
+pub mod stable_io_handle;
 pub mod timer;
 pub mod wait;
 
@@ -25,7 +26,6 @@ pub mod driver;
 #[cfg(any(test, feature = "tests"))]
 pub mod executor_tests;
 pub mod io_pool;
-pub mod io_safe;
 pub mod multi_waker;
 mod sparsevec;
 #[cfg_attr(unix, path = "unix/mod.rs")]

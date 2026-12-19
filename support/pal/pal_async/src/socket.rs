@@ -17,7 +17,7 @@ use super::interest::InterestSlot;
 use super::interest::PollEvents;
 use crate::driver::Driver;
 use crate::driver::PollImpl;
-use crate::io_safe::IoSafe;
+use crate::stable_io_handle::StableIoHandle;
 use futures::AsyncRead;
 use futures::AsyncWrite;
 use parking_lot::Mutex;
@@ -153,11 +153,11 @@ where
 impl<T: AsSockRef> PolledSocket<T> {
     /// Creates a new polled socket.
     ///
-    /// `T` must implement [`IoSafe`] so that the registered socket cannot be
-    /// closed or replaced while this object is alive.
+    /// `T` must implement [`StableIoHandle`] so that the registered socket
+    /// cannot be closed or replaced while this object is alive.
     pub fn new(driver: &(impl ?Sized + Driver), socket: T) -> io::Result<Self>
     where
-        T: IoSafe,
+        T: StableIoHandle,
     {
         let sock_ref = socket.as_sock_ref();
         sock_ref.set_nonblocking(true)?;
@@ -166,15 +166,15 @@ impl<T: AsSockRef> PolledSocket<T> {
             unix => sock_ref.as_raw_fd(),
         };
         // SAFETY: `self` owns `socket` and provides no way to replace or close
-        // it while `poll` is alive, and `T: IoSafe` guarantees that `socket`
-        // does not close or replace it either. `poll` is declared first so it is dropped
-        // before `socket`; `into_inner` moves the socket out to the caller, so
-        // `poll` is dropped while the socket is still open.
+        // it while `poll` is alive, and `T: StableIoHandle` guarantees that
+        // `socket` does not close or replace it either. `poll` is declared
+        // first so it is dropped before `socket`; `into_inner` moves the
+        // socket out to the caller after dropping `poll`.
         let poll = unsafe { driver.new_dyn_socket_ready(fd)? };
         Ok(Self { poll, socket })
     }
 
-    /// Extracts the inner socket.
+    /// Extracts the inner socket, dropping its readiness registration.
     pub fn into_inner(self) -> T {
         let sock_ref = self.socket.as_sock_ref();
         sock_ref.set_nonblocking(false).unwrap();
@@ -231,17 +231,6 @@ impl<T> PolledSocket<T> {
     // `poll_io`.
     pub fn get(&self) -> &T {
         &self.socket
-    }
-
-    /// Converts the inner socket type.
-    ///
-    /// `T2` must implement [`IoSafe`], whose contract requires the conversion
-    /// to preserve the underlying socket, which remains registered.
-    pub fn convert<T2: From<T> + IoSafe>(self) -> PolledSocket<T2> {
-        PolledSocket {
-            socket: T2::from(self.socket),
-            poll: self.poll,
-        }
     }
 }
 
@@ -355,10 +344,10 @@ fn is_connect_incomplete_error(err: &io::Error) -> bool {
     false
 }
 
-impl PolledSocket<socket2::Socket> {
-    /// Connects the socket to address `addr`.
-    pub async fn connect(&mut self, addr: &socket2::SockAddr) -> io::Result<()> {
-        match self.socket.connect(addr) {
+impl<T: AsSockRef> PolledSocket<T> {
+    async fn connect_inner(&mut self, addr: &socket2::SockAddr) -> io::Result<()> {
+        let socket = self.socket.as_sock_ref();
+        match socket.connect(addr) {
             Ok(()) => Ok(()),
             Err(err) if is_connect_incomplete_error(&err) => {
                 self.poll.clear_socket_ready(InterestSlot::Write);
@@ -367,13 +356,20 @@ impl PolledSocket<socket2::Socket> {
                         .poll_socket_ready(cx, InterestSlot::Write, PollEvents::OUT)
                 })
                 .await;
-                if let Some(err) = self.socket.take_error()? {
+                if let Some(err) = socket.take_error()? {
                     return Err(err);
                 }
                 Ok(())
             }
             Err(err) => Err(err),
         }
+    }
+}
+
+impl PolledSocket<socket2::Socket> {
+    /// Connects the socket to address `addr`.
+    pub async fn connect(&mut self, addr: &socket2::SockAddr) -> io::Result<()> {
+        self.connect_inner(addr).await
     }
 }
 
@@ -384,11 +380,11 @@ impl PolledSocket<UnixStream> {
         addr: impl AsRef<Path>,
     ) -> io::Result<Self> {
         let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-        let mut socket = PolledSocket::new(driver, socket)?;
+        let mut socket = Self::new(driver, socket.into())?;
         socket
-            .connect(&socket2::SockAddr::unix(addr.as_ref())?)
+            .connect_inner(&socket2::SockAddr::unix(addr.as_ref())?)
             .await?;
-        Ok(socket.convert())
+        Ok(socket)
     }
 }
 
@@ -404,9 +400,9 @@ impl PolledSocket<std::net::TcpStream> {
         };
         let socket =
             socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-        let mut socket = PolledSocket::new(driver, socket)?;
-        socket.connect(&addr.into()).await?;
-        Ok(socket.convert())
+        let mut socket = Self::new(driver, socket.into())?;
+        socket.connect_inner(&addr.into()).await?;
+        Ok(socket)
     }
 }
 
@@ -470,9 +466,9 @@ impl<T: AsSockRef + Write> AsyncWrite for PolledSocket<T> {
 }
 
 /// Trait for listening sockets.
-pub trait Listener: AsSockRef + IoSafe {
+pub trait Listener: AsSockRef + StableIoHandle {
     /// The socket type.
-    type Socket: AsSockRef + Read + Write + Into<socket2::Socket> + IoSafe;
+    type Socket: AsSockRef + Read + Write + Into<socket2::Socket> + StableIoHandle;
     /// The socket address type.
     type Address: Debug;
 
@@ -486,6 +482,7 @@ impl<'a, T> Listener for &'a T
 where
     T: Listener,
     &'a T: AsSockRef,
+    &'a T: StableIoHandle,
 {
     type Socket = T::Socket;
     type Address = T::Address;

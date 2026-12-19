@@ -1,10 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The [`IoSafe`] marker trait.
+//! The [`StableIoHandle`] marker trait.
 
-/// Marker trait for I/O objects whose underlying OS resource (fd, socket, or
-/// handle) is stable for the lifetime of the object.
+/// Marker trait for I/O objects that keep the same fd, socket, or handle open
+/// for the lifetime of the object.
 ///
 /// Wrappers such as [`PolledSocket`](crate::socket::PolledSocket) and
 /// [`PolledWait`](crate::wait::PolledWait) register the object's raw fd or
@@ -26,34 +26,27 @@
 ///   resource.
 /// - The exact fd, socket, or handle returned for registration is never closed
 ///   or replaced while this value is alive, including through `&self` methods
-///   or interior mutability. (Closing it in `Drop`, or transferring ownership
-///   of it by consuming the value, is fine.)
-///
-/// In addition, any `From`/`Into` conversion between this type and another
-/// `IoSafe` type that is implemented by the implementor's crate must keep the
-/// exact fd, socket, or handle open throughout the conversion, including if
-/// the conversion panics and unwinds.
-pub unsafe trait IoSafe {}
+///   or interior mutability. Methods called by a polled wrapper through
+///   `&mut self` (such as `Read::read` or `Write::write`) must not close or
+///   replace it either. (Closing it in `Drop`, or transferring ownership of it
+///   by consuming the value, is fine.)
+pub unsafe trait StableIoHandle {}
 
-// SAFETY: a shared reference cannot outlive its referent, and only exposes
-// `&self` access, so it inherits `T`'s guarantees.
-unsafe impl<T: ?Sized + IoSafe> IoSafe for &T {}
-// SAFETY: `Box<T>` owns `T`, and only exposes `T` through its own accessors.
-unsafe impl<T: ?Sized + IoSafe> IoSafe for Box<T> {}
-// SAFETY: `Arc<T>` only exposes `&T`, so it inherits `T`'s guarantees.
-unsafe impl<T: ?Sized + IoSafe> IoSafe for std::sync::Arc<T> {}
+// SAFETY: `Arc<T>` forwards standard OS-handle accessors to `T`, and polled
+// wrappers do not expose mutable access to the `Arc`.
+unsafe impl<T: ?Sized + StableIoHandle> StableIoHandle for std::sync::Arc<T> {}
 
-macro_rules! impl_io_safe {
+macro_rules! impl_stable_io_handle {
     ($($ty:ty),* $(,)?) => {
         $(
             // SAFETY: these types own a single OS resource, close it only
             // when dropped, and provide no way to replace it through `&self`.
-            unsafe impl IoSafe for $ty {}
+            unsafe impl StableIoHandle for $ty {}
         )*
     };
 }
 
-impl_io_safe!(
+impl_stable_io_handle!(
     std::fs::File,
     std::net::TcpListener,
     std::net::TcpStream,
@@ -64,11 +57,17 @@ impl_io_safe!(
     unix_socket::UnixStream,
 );
 
+// Do not blanket-implement this for `&T` or `Box<T>`: their I/O trait
+// implementations need not forward to `T`.
+// SAFETY: this reference forwards to the listener, whose socket cannot be
+// closed or replaced through shared access.
+unsafe impl StableIoHandle for &unix_socket::UnixListener {}
+
 #[cfg(unix)]
-impl_io_safe!(std::os::fd::OwnedFd, std::os::unix::net::UnixDatagram);
+impl_stable_io_handle!(std::os::fd::OwnedFd, std::os::unix::net::UnixDatagram);
 
 #[cfg(windows)]
-impl_io_safe!(
+impl_stable_io_handle!(
     std::os::windows::io::OwnedHandle,
     std::os::windows::io::OwnedSocket,
     pal::windows::alpc::Port,

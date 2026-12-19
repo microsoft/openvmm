@@ -170,14 +170,13 @@ impl From<VmSocket> for Socket {
     }
 }
 
-// SAFETY: these types own a single socket, close it only when dropped, provide
-// no way to replace it through `&self`, and their conversions to and from
-// `Socket` transfer ownership of the same socket.
-unsafe impl pal_async::io_safe::IoSafe for VmSocket {}
+// SAFETY: these types own a single socket and close it only when dropped.
+// Shared access and their `Read`/`Write` implementations do not replace it.
+unsafe impl pal_async::stable_io_handle::StableIoHandle for VmSocket {}
 // SAFETY: see above.
-unsafe impl pal_async::io_safe::IoSafe for VmListener {}
+unsafe impl pal_async::stable_io_handle::StableIoHandle for VmListener {}
 // SAFETY: see above.
-unsafe impl pal_async::io_safe::IoSafe for VmStream {}
+unsafe impl pal_async::stable_io_handle::StableIoHandle for VmStream {}
 
 /// A VM socket listener.
 #[derive(Debug)]
