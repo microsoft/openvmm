@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+
+<!-- Copyright (c) Microsoft Corporation. -->
+<!-- Licensed under the MIT License. -->
+
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>OpenVMM Test Run</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="common.js"></script>
+    <script>
+        function getTestList(runName) {
+            const url = `${baseUrl}/runs/${runName}/index.json`;
+            fetch(url)
+                .then(response => response.text())
+                .then(data => {
+                    const run = JSON.parse(data);
+                    run.tests.sort((a, b) => b.status - a.status);
+                    const testListBody = document.getElementById("testListBody");
+                    for (const test of run.tests) {
+                        const marker = test.status > 1 ? cross : test.status > 0 ? cross_unstable : check;
+                        let tr = node("tr", {},
+                            node("td", {}, marker),
+                            node("td", {}, test.job),
+                            node("td", {}, node("a", { href: `test.html?run=${runName}&job=${encodeURIComponent(test.job)}&test=${encodeURIComponent(test.name)}` }, test.name)),
+                        );
+                        testListBody.append(tr);
+                    }
+                    if (run.tests.length === 0) {
+                        testListBody.textContent = "No tests jobs.";
+                    }
+                    add_filter_options("testListBody");
+                    document.getElementById("runName").innerText = `${run.id} #${run.attempt} ${run.title}`;
+                    document.getElementById("jobList").style.display = "block";
+                    document.getElementById("loading").style.display = "none";
+                })
+                .catch(error => console.error('Error fetching json:', error));
+        }
+
+
+        window.onload = function () {
+            const urlParams = new URLSearchParams(window.location.search);
+            const run = urlParams.get('run');
+            if (run) {
+                add_sort_and_filter("testListBody");
+                getTestList(run);
+            } else {
+                document.getElementById("runName").innerText = "No Run Specified";
+            }
+        };
+    </script>
+</head>
+
+<body>
+    <h1 id="title">OpenVMM Test Results: <a href="index.html">Runs</a> <a href="tests.html">Tests</a></h1>
+    <h2 id="runName">Loading...</h2>
+    <h2 id="loading">Loading...</h2>
+    <div id="jobList" style="display: none;">
+        <table>
+            <thead>
+                <tr>
+                    <th>Status</th>
+                    <th>Job</th>
+                    <th>Title</th>
+                </tr>
+            </thead>
+            <tbody id="testListBody">
+            </tbody>
+        </table>
+    </div>
+</body>
+
+</html>

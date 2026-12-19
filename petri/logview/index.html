@@ -1,27 +1,87 @@
+<!DOCTYPE html>
+
 <!-- Copyright (c) Microsoft Corporation. -->
 <!-- Licensed under the MIT License. -->
 
-<!doctype html>
-<html lang="en" style="font-size: 13px">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <!--
-    This page is a minimal HTML shell for a TypeScript/TSX single-page app.
-    It expects your entry module to be at `src/main.tsx` and a bundler/dev server
-    (Vite, webpack, esbuild, etc.) to resolve and compile TypeScript.
-  -->
-    <title>Petri Website</title>
-  </head>
+<html lang="en">
 
-  <body>
-    <div id="root"></div>
+<head>
+    <meta charset="UTF-8">
+    <title>OpenVMM Test Runs</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="common.js"></script>
+    <script>
+        function getRunList() {
+            const url = `${baseUrl}/runs/index.json`;
+            fetch(url)
+                .then(response => response.text())
+                .then(data => {
+                    const runs = JSON.parse(data);
+                    const runListBody = document.getElementById("runListBody");
+                    for (const run of runs) {
+                        const marker = run.failed > 0 ? cross : run.failed_unstable > 0 ? cross_unstable : check;
+                        const time = new Date(run.time);
 
-    <!--
-    Load the app entry. Keep `type="module"` so modern bundlers/dev servers can
-    import this file directly. Adjust the path if your `main.tsx` is placed
-    elsewhere (e.g. "./main.tsx" or "/main.tsx").
-  -->
-    <script type="module" src="./src/main.tsx"></script>
-  </body>
+                        let tr = node("tr", {},
+                            node("td", {}, marker),
+                            node("td", {}, time.toLocaleString()),
+                            node("td", {}, node("a", { href: `run.html?run=${run.id}_${run.attempt}` }, run.title)),
+                            node("td", {}, run.failed),
+                            node("td", {}, run.failed_unstable),
+                            node("td", {}, run.total),
+                            node("td", {}, run.pipeline),
+                            node("td", {}, node("a", { href: `https://github.com/${run.fork}/openvmm` }, run.fork)),
+                            node("td", {}, node("a", { href: `https://github.com/${run.fork}/openvmm/tree/${run.branch}` }, run.branch)),
+                            node("td", {}, node("a", { href: `https://github.com/${run.fork}/openvmm/commit/${run.commit}` }, run.commit.substring(0,7))),
+                            node("td", {}, run.author),
+                            node("td", {}, node("a", { href: `https://github.com/microsoft/openvmm/actions/runs/${run.id}/attempts/${run.attempt}` }, `${run.id} #${run.attempt}`)),
+                            node("td", {}, run.pr == 0 ? "-" : node("a", { href: `https://github.com/microsoft/openvmm/pull/${run.pr}` }, run.pr)),
+                        );
+                        runListBody.append(tr);
+                    }
+                    if (runs.length === 0) {
+                        document.getElementById("runList").textContent = "No runs found.";
+                    }
+                    add_filter_options("runListBody");
+                    document.getElementById("runList").style.display = "block";
+                    document.getElementById("loading").style.display = "none";
+                })
+                .catch(error => console.error('Error fetching json:', error));
+        }
+
+        window.onload = function () {
+            add_sort_and_filter("runListBody");
+            getRunList();
+        };
+    </script>
+</head>
+
+<body>
+    <h1 id="title">OpenVMM Test Results: <i>Runs</i> <a href="tests.html">Tests</a></h1>
+    <h2 id="loading">Loading...</h2>
+    <div id="runList" style="display: none;">
+        <table>
+            <thead>
+                <tr>
+                    <th>Status</th>
+                    <th>Time</th>
+                    <th>Title</th>
+                    <th>Failed<br>(Stable)</th>
+                    <th>Failed<br>(Unstable)</th>
+                    <th>Total</th>
+                    <th>Pipeline</th>
+                    <th>Fork</th>
+                    <th>Branch</th>
+                    <th>Commit</th>
+                    <th>Author</th>
+                    <th>Run</th>
+                    <th>PR</th>
+                </tr>
+            </thead>
+            <tbody id="runListBody">
+            </tbody>
+        </table>
+    </div>
+</body>
+
 </html>
