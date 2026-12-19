@@ -39,6 +39,7 @@ use crate::meshworker::VmmMesh;
 use crate::serial_io::bind_serial;
 use crate::serial_io::connect_serial;
 use crate::serial_io::file_serial;
+use crate::vm_controller::FlushableDisks;
 use crate::vm_controller::GuestPowerActions;
 use crate::vm_controller::InspectTarget;
 use crate::vm_controller::VmController;
@@ -601,6 +602,8 @@ struct Vm {
     scsi_rpc: Option<mesh::Sender<ScsiControllerRequest>>,
     consomme_rpc: std::collections::HashMap<Guid, mesh::Sender<ConsommeRequest>>,
     iommufds: Arc<IommufdContexts>,
+    /// Flushes the VM's writable disks, including hot-added ones.
+    flushable_disks: FlushableDisks,
 }
 
 struct PcieRemoval {
@@ -1302,7 +1305,9 @@ impl VmService {
             );
         }
 
-        let vmgs = build_vmgs(req_config.vmgs.take()).await?;
+        let vm_flushable_disks = FlushableDisks::default();
+        let flushable_disks = &vm_flushable_disks;
+        let vmgs = build_vmgs(req_config.vmgs.take(), flushable_disks).await?;
         let iommufds = IommufdContexts::new(std::mem::take(&mut req_config.iommufds))?;
 
         // Snapshot the registry so devices can resolve resources passed in
@@ -1484,6 +1489,7 @@ impl VmService {
             build_pcie_topology(
                 pcie,
                 &registry,
+                flushable_disks,
                 &iommufds,
                 arch == vm_manifest_builder::MachineArch::X86_64,
             )
@@ -1629,7 +1635,7 @@ impl VmService {
             if !devices_config.scsi_disks.is_empty() {
                 let mut devices = Vec::new();
                 for disk in devices_config.scsi_disks {
-                    devices.push(make_disk_config(disk).await?);
+                    devices.push(make_disk_config(disk, flushable_disks).await?);
                 }
                 let (send, recv) = mesh::channel();
                 config.vmbus_devices.push((
@@ -1819,6 +1825,7 @@ impl VmService {
             processors,
             log_file: None,
             crash_dump_path: req_config.crash_dump_path.map(Into::into),
+            flushable_disks: vm_flushable_disks.clone(),
             guest_power_actions,
         };
 
@@ -1839,6 +1846,7 @@ impl VmService {
             worker_rpc: send,
             pcie_removals: Default::default(),
             iommufds: Arc::new(iommufds),
+            flushable_disks: vm_flushable_disks,
         }));
         self.snapshot_saved = false;
         self.memory_backing_file = active_memory_backing_file;
@@ -2219,11 +2227,18 @@ impl VmService {
         let vm = self.vm.as_ref().context("VM not created yet")?;
         let worker_rpc = vm.worker_rpc.clone();
         let iommufds = vm.iommufds.clone();
+        let flushable_disks = vm.flushable_disks.clone();
         let registry = self.registry.clone();
         Ok(async move {
+            let flushable_disks = &flushable_disks;
             let vmservice::AddPcieDeviceRequest { port_name, device } = request;
-            let resource =
-                build_pci_device(device.context("missing device")?, &registry, &iommufds).await?;
+            let resource = build_pci_device(
+                device.context("missing device")?,
+                &registry,
+                flushable_disks,
+                &iommufds,
+            )
+            .await?;
             worker_rpc
                 .call_failable(VmRpc::AddPcieDevice, (port_name, resource))
                 .await
@@ -2317,8 +2332,10 @@ impl VmService {
         let vm = self.vm.as_ref().context("VM not created yet")?;
         let worker_rpc = vm.worker_rpc.clone();
         let iommufds = vm.iommufds.clone();
+        let flushable_disks = vm.flushable_disks.clone();
         let registry = self.registry.clone();
         Ok(async move {
+            let flushable_disks = &flushable_disks;
             let instance_id = request
                 .instance_id
                 .parse()
@@ -2326,6 +2343,7 @@ impl VmService {
             let resource = build_pci_device(
                 request.device.context("missing device")?,
                 &registry,
+                flushable_disks,
                 &iommufds,
             )
             .await?;
@@ -2374,8 +2392,9 @@ impl VmService {
                         anyhow::bail!("controller must be 0");
                     }
                     let scsi_rpc = vm.scsi_rpc.as_ref().context("no scsi controller")?.clone();
+                    let flushable_disks = vm.flushable_disks.clone();
                     Ok(async move {
-                        let config = make_disk_config(disk).await?;
+                        let config = make_disk_config(disk, &flushable_disks).await?;
                         scsi_rpc
                             .call_failable(ScsiControllerRequest::AddDevice, config)
                             .await
@@ -2828,7 +2847,10 @@ fn parse_nic_config(
     })
 }
 
-async fn make_disk_config(disk: vmservice::ScsiDisk) -> anyhow::Result<ScsiDeviceAndPath> {
+async fn make_disk_config(
+    disk: vmservice::ScsiDisk,
+    flushable_disks: &FlushableDisks,
+) -> anyhow::Result<ScsiDeviceAndPath> {
     Ok(ScsiDeviceAndPath {
         path: storvsp_resources::ScsiPath {
             path: 0,
@@ -2836,15 +2858,18 @@ async fn make_disk_config(disk: vmservice::ScsiDisk) -> anyhow::Result<ScsiDevic
             lun: disk.lun.try_into().ok().context("lun value out of range")?,
         },
         device: SimpleScsiDiskHandle {
-            disk: open_disk_type(
-                disk.host_path.as_ref(),
-                OpenDiskOptions {
-                    read_only: disk.read_only,
-                    direct: false,
-                },
-            )
-            .await
-            .with_context(|| format!("failed to open {}", disk.host_path))?,
+            disk: flushable_disks.wrap_writable(
+                open_disk_type(
+                    disk.host_path.as_ref(),
+                    OpenDiskOptions {
+                        read_only: disk.read_only,
+                        direct: false,
+                    },
+                )
+                .await
+                .with_context(|| format!("failed to open {}", disk.host_path))?,
+                disk.read_only,
+            ),
             read_only: disk.read_only,
             parameters: Default::default(),
         }
@@ -3031,6 +3056,7 @@ fn pcie_hotplug_mode(hotplug: bool, mode: i32) -> anyhow::Result<Option<PcieHotp
 async fn build_pcie_topology(
     topology: vmservice::PcieTopologyConfig,
     registry: &ResourceRegistry,
+    flushable_disks: &FlushableDisks,
     iommufds: &IommufdContexts,
     enable_legacy_pci_config_io: bool,
 ) -> anyhow::Result<BuiltPcieTopology> {
@@ -3127,7 +3153,7 @@ async fn build_pcie_topology(
 
     let mut devices = Vec::new();
     for (port_name, device) in pending_devices {
-        let resource = build_pci_device(device, registry, iommufds).await?;
+        let resource = build_pci_device(device, registry, flushable_disks, iommufds).await?;
         devices.push(PcieDeviceConfig {
             port_name,
             resource,
@@ -3253,16 +3279,17 @@ fn walk_pcie_attachment(
 async fn build_pci_device(
     device: vmservice::PcieDeviceKind,
     registry: &ResourceRegistry,
+    flushable_disks: &FlushableDisks,
     iommufds: &IommufdContexts,
 ) -> anyhow::Result<Resource<PciDeviceHandleKind>> {
     use vmservice::pcie_device_kind::Kind;
     let vmservice::PcieDeviceKind { kind } = device;
     Ok(match kind.context("missing PCIe device kind")? {
         Kind::Virtio(virtio) => {
-            let resource = build_virtio_device(virtio, registry).await?;
+            let resource = build_virtio_device(virtio, registry, flushable_disks).await?;
             VirtioPciDeviceHandle(resource).into_resource()
         }
-        Kind::Nvme(nvme) => build_nvme_controller(nvme, registry).await?,
+        Kind::Nvme(nvme) => build_nvme_controller(nvme, registry, flushable_disks).await?,
         Kind::Vfio(vfio) => build_vfio_device(vfio, iommufds)?,
     })
 }
@@ -3382,6 +3409,7 @@ fn build_vfio_device(
 async fn build_nvme_controller(
     nvme: vmservice::NvmeConfig,
     registry: &ResourceRegistry,
+    flushable_disks: &FlushableDisks,
 ) -> anyhow::Result<Resource<PciDeviceHandleKind>> {
     let vmservice::NvmeConfig {
         controller_id,
@@ -3395,7 +3423,7 @@ async fn build_nvme_controller(
             read_only,
         } = ns;
         let disk = DeviceDiskBackend::try_from(backend.context("missing namespace backend")?)?
-            .into_resource(read_only, registry)
+            .into_resource(read_only, registry, flushable_disks)
             .await?;
         namespaces.push(nvme_resources::NamespaceDefinition {
             nsid,
@@ -3418,6 +3446,7 @@ async fn build_nvme_controller(
 async fn build_virtio_device(
     device: vmservice::VirtioDevice,
     registry: &ResourceRegistry,
+    flushable_disks: &FlushableDisks,
 ) -> anyhow::Result<Resource<VirtioDeviceHandle>> {
     use vmservice::virtio_device::Kind;
     let vmservice::VirtioDevice { kind } = device;
@@ -3428,7 +3457,7 @@ async fn build_virtio_device(
             serial,
         }) => {
             let disk = DeviceDiskBackend::try_from(backend.context("missing blk backend")?)?
-                .into_resource(read_only, registry)
+                .into_resource(read_only, registry, flushable_disks)
                 .await?;
             virtio_resources::blk::VirtioBlkHandle {
                 disk,
@@ -3654,8 +3683,9 @@ impl DeviceDiskBackend {
         self,
         read_only: bool,
         registry: &ResourceRegistry,
+        flushable_disks: &FlushableDisks,
     ) -> anyhow::Result<Resource<DiskHandleKind>> {
-        match self {
+        let disk = match self {
             Self::Open(kind) => crate::disk_open(&kind, read_only).await,
             Self::Registered(name) => {
                 let file: File = registry
@@ -3665,7 +3695,8 @@ impl DeviceDiskBackend {
                 Self::identify_registered(file)
                     .with_context(|| format!("invalid disk resource '{name}'"))
             }
-        }
+        }?;
+        Ok(flushable_disks.wrap_writable(disk, read_only))
     }
 
     /// Returns the disk resource for a registered disk resource's file.
@@ -3700,7 +3731,10 @@ impl DeviceDiskBackend {
     }
 }
 
-async fn build_vmgs(config: Option<vmservice::VmgsConfig>) -> anyhow::Result<Option<VmgsResource>> {
+async fn build_vmgs(
+    config: Option<vmservice::VmgsConfig>,
+    flushable_disks: &FlushableDisks,
+) -> anyhow::Result<Option<VmgsResource>> {
     let Some(config) = config else {
         return Ok(None);
     };
@@ -3721,9 +3755,14 @@ async fn build_vmgs(config: Option<vmservice::VmgsConfig>) -> anyhow::Result<Opt
     let kind = DiskCliKind::try_from(config.backend.context("missing VMGS backend")?)
         .context("failed to open VMGS disk")?;
     Ok(Some(
-        crate::open_vmgs(&kind, provision, GuestStateEncryptionPolicy::None(true))
-            .await
-            .context("failed to open VMGS disk")?,
+        crate::open_vmgs(
+            &kind,
+            provision,
+            GuestStateEncryptionPolicy::None(true),
+            flushable_disks,
+        )
+        .await
+        .context("failed to open VMGS disk")?,
     ))
 }
 
@@ -4498,6 +4537,7 @@ mod tests {
                         kind: Some(vmservice::virtio_device::Kind::Pmem(config)),
                     },
                     &ResourceRegistry::default(),
+                    &FlushableDisks::default(),
                 )
                 .await
                 .unwrap_err();
@@ -4579,6 +4619,7 @@ mod tests {
                     ..Default::default()
                 },
                 &ResourceRegistry::default(),
+                &FlushableDisks::default(),
                 &IommufdContexts::default(),
                 false,
             )
@@ -4624,11 +4665,17 @@ mod tests {
             let registry = ResourceRegistry::default();
             let iommufds = IommufdContexts::default();
             for _ in 0..2 {
-                let topology = build_pcie_topology(config.clone(), &registry, &iommufds, false)
-                    .await
-                    .unwrap();
+                let topology = build_pcie_topology(
+                    config.clone(),
+                    &registry,
+                    &FlushableDisks::default(),
+                    &iommufds,
+                    false,
+                )
+                .await
+                .unwrap();
                 assert!(
-                    build_virtio_device(device.clone(), &registry)
+                    build_virtio_device(device.clone(), &registry, &FlushableDisks::default())
                         .await
                         .is_err()
                 );
@@ -4653,6 +4700,7 @@ mod tests {
                 scsi_rpc: None,
                 consomme_rpc: Default::default(),
                 iommufds: Arc::new(IommufdContexts::default()),
+                flushable_disks: FlushableDisks::default(),
             })),
             vm_controller: None,
             vm_controller_events: None,
@@ -4975,7 +5023,12 @@ mod tests {
     #[test]
     fn vmgs_defaults_and_provisioning() {
         futures::executor::block_on(async {
-            assert!(build_vmgs(None).await.unwrap().is_none());
+            assert!(
+                build_vmgs(None, &FlushableDisks::default())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             assert!(vmservice::VmConfig::default().vmgs.is_none());
             assert_eq!(
                 vmservice::VmgsConfig::default().provision_condition,
@@ -5011,10 +5064,13 @@ mod tests {
                 vmservice::vmgs_config::ProvisionCondition::OnFailure,
                 vmservice::vmgs_config::ProvisionCondition::Single,
             ] {
-                let resource = build_vmgs(Some(vmservice::VmgsConfig {
-                    backend: Some(memory_disk()),
-                    provision_condition: provision_condition as i32,
-                }))
+                let resource = build_vmgs(
+                    Some(vmservice::VmgsConfig {
+                        backend: Some(memory_disk()),
+                        provision_condition: provision_condition as i32,
+                    }),
+                    &FlushableDisks::default(),
+                )
                 .await
                 .unwrap()
                 .unwrap();
@@ -5093,7 +5149,9 @@ mod tests {
                     "missing disk backend kind",
                 ),
             ] {
-                let error = build_vmgs(Some(config)).await.unwrap_err();
+                let error = build_vmgs(Some(config), &FlushableDisks::default())
+                    .await
+                    .unwrap_err();
                 assert!(
                     format!("{error:#}").contains(expected),
                     "expected {expected}, got {error:#}"
@@ -5119,13 +5177,17 @@ mod tests {
                 }),
                 provision_condition: vmservice::vmgs_config::ProvisionCondition::OnEmpty as i32,
             };
-            let error = build_vmgs(Some(config(backend.clone()))).await.unwrap_err();
+            let error = build_vmgs(Some(config(backend.clone())), &FlushableDisks::default())
+                .await
+                .unwrap_err();
             assert!(format!("{error:#}").contains("failed to open VMGS disk"));
             assert!(!path.exists());
 
             backend.create_size_bytes = Some(vmgs_format::VMGS_DEFAULT_CAPACITY);
             assert!(matches!(
-                build_vmgs(Some(config(backend.clone()))).await.unwrap(),
+                build_vmgs(Some(config(backend.clone())), &FlushableDisks::default())
+                    .await
+                    .unwrap(),
                 Some(VmgsResource::Disk(_))
             ));
             let original = std::fs::read(&path).unwrap();
@@ -5136,15 +5198,22 @@ mod tests {
 
             backend.create_size_bytes = None;
             assert!(matches!(
-                build_vmgs(Some(config(backend.clone()))).await.unwrap(),
+                build_vmgs(Some(config(backend.clone())), &FlushableDisks::default())
+                    .await
+                    .unwrap(),
                 Some(VmgsResource::Disk(_))
             ));
             assert_eq!(std::fs::read(&path).unwrap(), original);
 
             backend.direct = true;
             assert!(
-                format!("{:#}", build_vmgs(Some(config(backend))).await.unwrap_err())
-                    .contains("direct I/O is not supported")
+                format!(
+                    "{:#}",
+                    build_vmgs(Some(config(backend)), &FlushableDisks::default())
+                        .await
+                        .unwrap_err()
+                )
+                .contains("direct I/O is not supported")
             );
         });
     }
@@ -5204,12 +5273,14 @@ mod tests {
         }
     }
 
+    /// Builds the disk resource read-only, so it is not wrapped for flushing
+    /// and the backend's own resource ID can be checked.
     async fn build_disk_resource(
         name: &str,
         registry: &ResourceRegistry,
     ) -> anyhow::Result<Resource<DiskHandleKind>> {
         DeviceDiskBackend::try_from(disk_resource(name))?
-            .into_resource(false, registry)
+            .into_resource(true, registry, &FlushableDisks::default())
             .await
     }
 
@@ -5240,6 +5311,7 @@ mod tests {
                     ..Default::default()
                 },
                 &registry,
+                &FlushableDisks::default(),
             )
             .await
             .unwrap();
@@ -5252,6 +5324,7 @@ mod tests {
                     })),
                 },
                 &registry,
+                &FlushableDisks::default(),
             )
             .await
             .unwrap();
@@ -6187,15 +6260,20 @@ mod tests {
                 let registry = ResourceRegistry::default();
                 let iommufds = IommufdContexts::default();
                 if hotplug {
-                    let resource =
-                        futures::executor::block_on(build_pci_device(device, &registry, &iommufds))
-                            .unwrap();
+                    let resource = futures::executor::block_on(build_pci_device(
+                        device,
+                        &registry,
+                        &FlushableDisks::default(),
+                        &iommufds,
+                    ))
+                    .unwrap();
                     assert_eq!(resource.id(), "virtio");
                 } else {
                     let config = snp_pcie_config(device);
                     let topology = futures::executor::block_on(build_pcie_topology(
                         config.pcie.unwrap(),
                         &registry,
+                        &FlushableDisks::default(),
                         &iommufds,
                         true,
                     ))
@@ -6567,6 +6645,7 @@ mod tests {
                     ..Default::default()
                 },
                 &ResourceRegistry::default(),
+                &FlushableDisks::default(),
                 &IommufdContexts::default(),
                 false,
             ));
@@ -6614,6 +6693,7 @@ mod tests {
         let topology = futures::executor::block_on(build_pcie_topology(
             topology,
             &ResourceRegistry::default(),
+            &FlushableDisks::default(),
             &IommufdContexts::default(),
             true,
         ))
@@ -6642,6 +6722,7 @@ mod tests {
                     ..Default::default()
                 },
                 &ResourceRegistry::default(),
+                &FlushableDisks::default(),
                 &IommufdContexts::default(),
                 false,
             ))
@@ -6713,6 +6794,7 @@ mod tests {
                             ..Default::default()
                         },
                         &ResourceRegistry::default(),
+                        &FlushableDisks::default(),
                         &IommufdContexts::default(),
                         false,
                     ))

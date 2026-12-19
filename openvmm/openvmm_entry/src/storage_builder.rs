@@ -7,6 +7,7 @@ use crate::VmResources;
 use crate::cli_args::DiskCliKind;
 use crate::cli_args::UnderhillDiskSource;
 use crate::disk_open;
+use crate::vm_controller::FlushableDisks;
 use anyhow::Context;
 use guid::Guid;
 use ide_resources::GuestMedia;
@@ -135,6 +136,7 @@ pub(super) struct StorageBuilder {
     underhill_nvme_luns: Vec<Lun>,
     vtl0_virtio_blk_disks: Vec<VirtioBlkDisk>,
     openhcl_vtl: Option<DeviceVtl>,
+    flushable_disks: FlushableDisks,
 }
 
 struct VirtioBlkDisk {
@@ -218,7 +220,13 @@ impl StorageBuilder {
             underhill_nvme_luns: Vec::new(),
             vtl0_virtio_blk_disks: Vec::new(),
             openhcl_vtl,
+            flushable_disks: FlushableDisks::default(),
         }
+    }
+
+    /// Flushes the writable disks this builder opens.
+    pub fn flushable_disks(&self) -> &FlushableDisks {
+        &self.flushable_disks
     }
 
     pub fn has_vtl0_nvme(&self) -> bool {
@@ -349,7 +357,10 @@ impl StorageBuilder {
         is_dvd: bool,
         read_only: bool,
     ) -> anyhow::Result<Option<u32>> {
-        let disk = disk_open(kind, read_only || is_dvd).await?;
+        let disk = self.flushable_disks.wrap_writable(
+            disk_open(kind, read_only || is_dvd).await?,
+            read_only || is_dvd,
+        );
         let location = match target {
             DiskLocation::Ide(channel, device) => {
                 let guest_media = if is_dvd {
@@ -397,7 +408,9 @@ impl StorageBuilder {
                 // drive itself is built in openvmm_core's worker. OpenVMM has no CLI
                 // surface for per-disk SCSI parameters, so they are left as Default here.
                 if !is_dvd {
-                    let storvsp_disk = disk_open(kind, read_only).await?;
+                    let storvsp_disk = self
+                        .flushable_disks
+                        .wrap_writable(disk_open(kind, read_only).await?, read_only);
                     self.storvsp_ide_handles.push((
                         DeviceVtl::Vtl0,
                         StorvspIdeDeviceHandle {

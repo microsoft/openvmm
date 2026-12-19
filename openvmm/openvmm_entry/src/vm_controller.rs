@@ -8,6 +8,7 @@ use crate::DiagInspector;
 use crate::cli_args::GuestPowerAction;
 use crate::meshworker::VmmMesh;
 use anyhow::Context;
+use disk_backend_resources::FlushableDiskHandle;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures_concurrency::stream::Merge;
@@ -15,6 +16,7 @@ use get_resources::ged::GuestServicingFlags;
 use guid::Guid;
 use inspect::InspectMut;
 use mesh::rpc::Rpc;
+use mesh::rpc::RpcError;
 use mesh::rpc::RpcSend;
 use mesh_worker::WorkerEvent;
 use mesh_worker::WorkerHandle;
@@ -24,6 +26,9 @@ use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Instant;
+use vm_resource::IntoResource;
+use vm_resource::Resource;
+use vm_resource::kind::DiskHandleKind;
 use vmm_core_defs::HaltReason;
 
 /// Inspection target: host-side workers or the paravisor.
@@ -122,6 +127,7 @@ pub struct VmController {
     pub(crate) paravisor_diag: Option<Arc<diag_client::DiagClient>>,
     pub(crate) igvm_path: Option<PathBuf>,
     pub(crate) memory_backing_file: Option<PathBuf>,
+    pub(crate) flushable_disks: FlushableDisks,
     pub(crate) memory: u64,
     pub(crate) processors: u32,
     pub(crate) log_file: Option<PathBuf>,
@@ -153,6 +159,81 @@ impl Default for GuestPowerActions {
             watchdog: GuestPowerAction::Reset,
         }
     }
+}
+
+/// Flush requests for the VM's disks, sent when a snapshot is saved so that the
+/// disks hold every write the saved guest state has seen.
+#[derive(Clone, Default)]
+pub(crate) struct FlushableDisks(Arc<parking_lot::Mutex<Vec<FlushSender>>>);
+
+type FlushSender = mesh::Sender<Rpc<(), Result<(), mesh::error::RemoteError>>>;
+
+impl FlushableDisks {
+    /// Wraps `disk` so that [`Self::flush`] reaches it.
+    pub(crate) fn wrap(&self, disk: Resource<DiskHandleKind>) -> Resource<DiskHandleKind> {
+        let (send, recv) = mesh::channel();
+        self.0.lock().push(send);
+        FlushableDiskHandle { disk, flush: recv }.into_resource()
+    }
+
+    /// Wraps `disk` unless it is read-only: a read-only disk has nothing to
+    /// flush.
+    pub(crate) fn wrap_writable(
+        &self,
+        disk: Resource<DiskHandleKind>,
+        read_only: bool,
+    ) -> Resource<DiskHandleKind> {
+        if read_only { disk } else { self.wrap(disk) }
+    }
+
+    /// Flushes every wrapped disk the VM still uses, and forgets the others.
+    pub(crate) async fn flush(&self) -> anyhow::Result<()> {
+        let senders = self.0.lock().clone();
+        let results =
+            futures::future::join_all(senders.iter().map(|send| send.call_failable(|rpc| rpc, ())))
+                .await;
+        let mut first_err = None;
+        let mut gone = Vec::new();
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Ok(()) => {}
+                Err(err) if disk_gone(&err) => gone.push(index),
+                Err(err) => {
+                    first_err.get_or_insert(anyhow::Error::from(err));
+                }
+            }
+        }
+        // Disks wrapped meanwhile were appended, so these indices still name
+        // the same senders.
+        let mut senders = self.0.lock();
+        for index in gone.into_iter().rev() {
+            senders.remove(index);
+        }
+        match first_err {
+            Some(err) => Err(err.context("failed to flush disk")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whether a flush failed only because the disk's flush task has ended, which
+/// it does once the VM no longer uses the disk. A failed channel is not that:
+/// the flush may not have happened, so it fails the snapshot.
+fn disk_gone(err: &RpcError<mesh::error::RemoteError>) -> bool {
+    matches!(err, RpcError::Channel(mesh::RecvError::Closed))
+}
+
+/// Pauses the VM and flushes its disks, so that the disks hold every write the
+/// guest has seen complete before its state is saved.
+async fn pause_and_flush_disks(
+    vm_rpc: &mesh::Sender<VmRpc>,
+    disks: &FlushableDisks,
+) -> anyhow::Result<()> {
+    vm_rpc
+        .call(VmRpc::Pause, ())
+        .await
+        .context("failed to pause VM")?;
+    disks.flush().await.context("failed to flush disks")
 }
 
 /// Decide what to do for a guest halt, given the per-event actions.
@@ -473,11 +554,7 @@ impl VmController {
         // with the VM paused.
         openvmm_helpers::snapshot::check_snapshot_destination(dir)?;
 
-        // Pause the VM.
-        self.vm_rpc
-            .call(VmRpc::Pause, ())
-            .await
-            .context("failed to pause VM")?;
+        pause_and_flush_disks(&self.vm_rpc, &self.flushable_disks).await?;
 
         // Get device state via existing VmRpc::Save.
         let saved_state_msg = self
@@ -708,5 +785,116 @@ impl VmController {
         })
         .await?;
         Ok(removed_lun)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    type FlushRequests = mesh::Receiver<Rpc<(), Result<(), mesh::error::RemoteError>>>;
+
+    fn add_disk(disks: &FlushableDisks) -> FlushRequests {
+        let (send, recv) = mesh::channel();
+        disks.0.lock().push(send);
+        recv
+    }
+
+    async fn answer_flush(
+        requests: &mut FlushRequests,
+        result: Result<(), mesh::error::RemoteError>,
+    ) {
+        let rpc = requests.next().await.expect("a flush request");
+        rpc.complete(result);
+    }
+
+    #[test]
+    fn flush_reaches_every_disk() {
+        futures::executor::block_on(async {
+            let disks = FlushableDisks::default();
+            let mut a = add_disk(&disks);
+            let mut b = add_disk(&disks);
+            let (result, (), ()) = futures::join!(
+                disks.flush(),
+                answer_flush(&mut a, Ok(())),
+                answer_flush(&mut b, Ok(())),
+            );
+            result.unwrap();
+            assert_eq!(disks.0.lock().len(), 2);
+        });
+    }
+
+    #[test]
+    fn disk_no_longer_in_use_is_forgotten() {
+        futures::executor::block_on(async {
+            let disks = FlushableDisks::default();
+            drop(add_disk(&disks));
+            let mut kept = add_disk(&disks);
+            let (result, ()) = futures::join!(disks.flush(), answer_flush(&mut kept, Ok(())));
+            result.unwrap();
+            assert_eq!(disks.0.lock().len(), 1);
+        });
+    }
+
+    #[test]
+    fn only_a_closed_channel_means_the_disk_is_gone() {
+        assert!(disk_gone(&RpcError::Channel(mesh::RecvError::Closed)));
+        let failed =
+            mesh::ChannelError::from(mesh::payload::Error::new(std::io::Error::other("corrupt")));
+        assert!(!disk_gone(&RpcError::Channel(mesh::RecvError::Error(
+            failed
+        ))));
+        assert!(!disk_gone(&RpcError::Call(mesh::error::RemoteError::new(
+            std::io::Error::other("no")
+        ))));
+    }
+
+    #[test]
+    fn flush_reports_failure() {
+        futures::executor::block_on(async {
+            let disks = FlushableDisks::default();
+            let mut failing = add_disk(&disks);
+            let (result, ()) = futures::join!(
+                disks.flush(),
+                answer_flush(
+                    &mut failing,
+                    Err(mesh::error::RemoteError::new(std::io::Error::other("no")))
+                ),
+            );
+            let err = result.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("failed to flush disk"),
+                "{err:#}"
+            );
+        });
+    }
+
+    #[test]
+    fn snapshot_flushes_disks_after_pause() {
+        futures::executor::block_on(async {
+            let (vm_rpc, mut worker) = mesh::channel();
+            let disks = FlushableDisks::default();
+            let mut requests = add_disk(&disks);
+            let order = parking_lot::Mutex::new(Vec::new());
+            let pause = async {
+                match worker.next().await {
+                    Some(VmRpc::Pause(rpc)) => {
+                        order.lock().push("pause");
+                        rpc.handle_sync(|()| true)
+                    }
+                    _ => panic!("expected a pause"),
+                }
+            };
+            let flush = async {
+                let rpc = requests.next().await.expect("a flush request");
+                order.lock().push("flush");
+                rpc.complete(Ok(()));
+            };
+            let (result, (), ()) =
+                futures::join!(pause_and_flush_disks(&vm_rpc, &disks), pause, flush);
+            result.unwrap();
+            assert_eq!(*order.lock(), ["pause", "flush"]);
+        });
     }
 }

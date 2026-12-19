@@ -135,6 +135,7 @@ use uidevices_resources::SynthMouseHandle;
 use uidevices_resources::SynthVideoHandle;
 use video_core::SharedFramebufferHandle;
 use virtio_resources::VirtioPciDeviceHandle;
+use vm_controller::FlushableDisks;
 use vm_manifest_builder::BaseChipsetType;
 use vm_manifest_builder::MachineArch;
 use vm_manifest_builder::VmChipsetResult;
@@ -205,6 +206,8 @@ struct VmResources {
     consomme_rpc: Option<mesh::Sender<net_backend_resources::consomme::ConsommeRequest>>,
     ged_rpc: Option<mesh::Sender<get_resources::ged::GuestEmulationRequest>>,
     vtl2_settings: Option<vtl2_settings_proto::Vtl2Settings>,
+    /// Flushes the VM's writable disks.
+    flushable_disks: FlushableDisks,
     /// Receives dirty rectangles from the synthetic video device for the VNC worker.
     dirty_rect_recv: Option<mesh::Receiver<Vec<video_core::DirtyRect>>>,
     #[cfg(windows)]
@@ -592,6 +595,8 @@ async fn vm_config_from_command_line(
     let with_get = opt.get || (opt.vtl2 && !opt.no_get);
 
     let mut storage = storage_builder::StorageBuilder::new(with_get.then_some(openhcl_vtl));
+    let flushable_disks = storage.flushable_disks().clone();
+    resources.flushable_disks = flushable_disks.clone();
 
     // Register named controllers first, so that --disk on=<name>
     // references can be resolved.
@@ -816,7 +821,7 @@ async fn vm_config_from_command_line(
             read_only,
         } = disk;
         floppy_disks.push(FloppyDiskConfig {
-            disk_type: disk_open(kind, read_only).await?,
+            disk_type: flushable_disks.wrap_writable(disk_open(kind, read_only).await?, read_only),
             read_only,
         });
     }
@@ -1622,9 +1627,14 @@ async fn vm_config_from_command_line(
         } else {
             GuestStateEncryptionPolicy::None(true)
         };
-        open_vmgs(&vmgs.kind, vmgs.provision, encryption_policy)
-            .await
-            .context("failed to open vmgs disk")?
+        open_vmgs(
+            &vmgs.kind,
+            vmgs.provision,
+            encryption_policy,
+            &flushable_disks,
+        )
+        .await
+        .context("failed to open vmgs disk")?
     } else {
         VmgsResource::Ephemeral
     });
@@ -2586,9 +2596,10 @@ async fn open_vmgs(
     kind: &DiskCliKind,
     provision: ProvisionCondition,
     encryption_policy: GuestStateEncryptionPolicy,
+    flushable_disks: &FlushableDisks,
 ) -> anyhow::Result<VmgsResource> {
     let disk = VmgsDisk {
-        disk: disk_open(kind, false).await?,
+        disk: flushable_disks.wrap(disk_open(kind, false).await?),
         encryption_policy,
     };
     Ok(match provision {
@@ -3170,6 +3181,7 @@ async fn run_control_inner(
         processors: opt.processors,
         log_file: opt.log_file.clone(),
         crash_dump_path: opt.crash_dump_path.clone(),
+        flushable_disks: resources.flushable_disks.clone(),
         guest_power_actions: vm_controller::GuestPowerActions {
             shutdown: opt.guest_shutdown_action,
             reset: opt.guest_reset_action,
@@ -3199,6 +3211,7 @@ async fn run_control_inner(
             kvp_ic: resources.kvp_ic,
             console_in: resources.console_in,
             has_vtl2,
+            flushable_disks: resources.flushable_disks,
         },
     )
     .await;
@@ -3414,6 +3427,7 @@ mod tests {
                         &DiskCliKind::Memory(vmgs_format::VMGS_DEFAULT_CAPACITY),
                         provision,
                         encryption_policy,
+                        &FlushableDisks::default(),
                     )
                     .await
                     .unwrap();
