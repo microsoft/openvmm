@@ -441,7 +441,7 @@ pub async fn process_tests(driver: impl Driver) {
         let mut polled = StdPolledChild::new(&driver, child).unwrap();
         let pending = poll_fn(|cx| Poll::Ready(polled.poll_wait(cx))).await;
         assert!(pending.is_pending());
-        polled.get_mut().kill().unwrap();
+        polled.kill().unwrap();
         let status = polled.wait().await.unwrap();
         assert!(!status.success());
     }
@@ -462,7 +462,7 @@ pub async fn process_tests(driver: impl Driver) {
         let mut polled = StdPolledChild::new(&driver, child).unwrap();
         let status = polled.wait().await.unwrap();
         assert!(status.success());
-        let status2 = polled.get_mut().try_wait().unwrap();
+        let status2 = polled.try_wait().unwrap();
         assert!(status2.is_some());
         assert!(status2.unwrap().success());
     }

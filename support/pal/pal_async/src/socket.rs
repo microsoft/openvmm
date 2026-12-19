@@ -111,17 +111,42 @@ pub struct PolledSocket<T> {
 }
 
 /// Trait implemented by socket types.
-pub trait AsSockRef: Unpin {
+///
+/// The standard descriptor trait is a supertrait so `SockRef` always borrows
+/// the same socket that readiness registration uses.
+#[cfg(unix)]
+pub trait AsSockRef: Unpin + AsFd {
     /// Returns a socket reference.
     fn as_sock_ref(&self) -> socket2::SockRef<'_>;
 }
 
+/// Trait implemented by socket types.
+///
+/// The standard socket trait is a supertrait so `SockRef` always borrows the
+/// same socket that readiness registration uses.
+#[cfg(windows)]
+pub trait AsSockRef: Unpin + AsSocket {
+    /// Returns a socket reference.
+    fn as_sock_ref(&self) -> socket2::SockRef<'_>;
+}
+
+#[cfg(unix)]
 impl<T: Unpin> AsSockRef for T
 where
-    for<'a> &'a T: Into<socket2::SockRef<'a>>,
+    T: AsFd,
 {
     fn as_sock_ref(&self) -> socket2::SockRef<'_> {
-        self.into()
+        socket2::SockRef::from(self)
+    }
+}
+
+#[cfg(windows)]
+impl<T: Unpin> AsSockRef for T
+where
+    T: AsSocket,
+{
+    fn as_sock_ref(&self) -> socket2::SockRef<'_> {
+        socket2::SockRef::from(self)
     }
 }
 

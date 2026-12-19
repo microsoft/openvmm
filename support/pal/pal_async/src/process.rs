@@ -93,14 +93,19 @@ impl PolledChild<std::process::Child> {
         Self::new_inner(driver, child)
     }
 
-    /// Gets a mutable reference to the inner child.
-    //
-    // This is sound because the driver registration never uses an fd owned by
-    // `std::process::Child`: on Linux it uses a separately owned pidfd, and on
-    // macOS it waits on the pid. Do not add this for child types that own the
-    // registered fd.
-    pub fn get_mut(&mut self) -> &mut std::process::Child {
-        &mut self.child
+    /// Sends a kill signal to the child.
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    /// Checks whether the child has exited and, if so, returns its exit status.
+    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Waits for the child process to exit, blocking the current thread.
+    pub fn wait_blocking(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.child.wait()
     }
 
     /// Polls for the child process to exit.

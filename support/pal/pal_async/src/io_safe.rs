@@ -22,13 +22,17 @@
 /// consumed:
 ///
 /// - Its I/O safety trait implementations always return the same OS resource.
-/// - That resource is never closed or replaced, including through `&self`
-///   methods or interior mutability. (Closing it in `Drop`, or transferring
-///   ownership of it by consuming the value, is fine.)
+///   For sockets, [`crate::socket::AsSockRef`] must refer to that same
+///   resource.
+/// - The exact fd, socket, or handle returned for registration is never closed
+///   or replaced while this value is alive, including through `&self` methods
+///   or interior mutability. (Closing it in `Drop`, or transferring ownership
+///   of it by consuming the value, is fine.)
 ///
 /// In addition, any `From`/`Into` conversion between this type and another
-/// `IoSafe` type that is implemented by the implementor's crate must transfer
-/// ownership of the same OS resource, without closing it.
+/// `IoSafe` type that is implemented by the implementor's crate must keep the
+/// exact fd, socket, or handle open throughout the conversion, including if
+/// the conversion panics and unwinds.
 pub unsafe trait IoSafe {}
 
 // SAFETY: a shared reference cannot outlive its referent, and only exposes
