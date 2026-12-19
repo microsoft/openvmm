@@ -752,6 +752,22 @@ mod tests {
             let err = driver.new_fd_ready(kq.0.as_raw_fd()).unwrap_err();
             assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
 
+            let err = driver
+                .inner
+                .kqfd
+                .run(
+                    &[libc::kevent64_s {
+                        ident: kq.0.as_raw_fd() as u64,
+                        filter: libc::EVFILT_READ,
+                        flags: libc::EV_DELETE,
+                        ..empty_event()
+                    }],
+                    &mut [],
+                    Some(&zero_timespec()),
+                )
+                .unwrap_err();
+            assert_eq!(err, super::Errno(libc::ENOENT));
+
             // Make the kqueue fd readable. If the read filter were still
             // registered, the event loop would dereference the freed op.
             kq.run(
