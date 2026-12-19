@@ -535,7 +535,9 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
     /// # Safety
     ///
     /// The caller must guarantee that the `submission_queue_entry` only references memory
-    /// owned by the supplied `io_mem` object.
+    /// owned by the supplied `io_mem` object. It must not use `IOSQE_ASYNC`,
+    /// `IOSQE_IO_DRAIN`, `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`, since these can
+    /// defer file lookup beyond `io_uring_enter`.
     pub unsafe fn new(initiator: Init, submission_queue_entry: squeue::Entry, io_mem: T) -> Self {
         Self {
             initiator,

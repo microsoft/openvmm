@@ -3,8 +3,6 @@
 
 //! Lower-level async io-uring support, not tied to an executor model.
 
-use crate::sqes;
-use crate::sqes::SqeMapping;
 use ::smallbox::SmallBox;
 use ::smallbox::space::S4;
 use io_uring::IoUring;
@@ -69,7 +67,6 @@ pub struct IoRing {
 
 struct RingInner {
     ring: IoUring,
-    sqes: SqeMapping,
     state: Mutex<RingState>,
     pending_io_count: AtomicUsize,
 }
@@ -79,15 +76,16 @@ struct RingState {
     // IOs are generally expected to be issued and completed on a single thread,
     // so contention should be rare.
     iocbs: Slab<Iocb>,
-    // The submission IO overflow queue.
+    // Entries not yet pushed into the submission ring, including deferred
+    // submissions and entries that did not fit in the ring.
     //
     // FUTURE: instead of maintaining a queue, consider providing backpressure
     // to initiators.
     queue: VecDeque<QueueEntry>,
     // The number of entries ever pushed to the submission queue. Only this
     // process pushes entries, always with this lock held, so the low 32 bits
-    // track the kernel's tail. This is 64 bits so that positions never wrap;
-    // a long-lived IO's position must not alias a newer entry's.
+    // track the kernel's tail. A 64-bit count prevents a long-lived IO's
+    // position from aliasing a newer entry's.
     sq_tail: u64,
 }
 
@@ -142,16 +140,6 @@ impl IoCompletionRing {
                 if cqe.user_data() != !0 {
                     let idx = cqe.user_data() as usize;
                     let iocb = &mut state.iocbs[idx];
-                    // Report a revoked IO as cancelled. If the kernel issued
-                    // the IO before seeing the revocation, the result is
-                    // genuine.
-                    let result = if matches!(iocb.submission, Submission::Revoked)
-                        && result == -sqes::REVOKED_ERRNO
-                    {
-                        -libc::ECANCELED
-                    } else {
-                        result
-                    };
                     match std::mem::replace(&mut iocb.state, IoState::Completed(result)) {
                         IoState::Waiting(waker) => {
                             self.results.push(Ok(waker));
@@ -193,11 +181,10 @@ impl IoRing {
     pub fn new(size: u32) -> Result<(IoRing, IoCompletionRing), io::Error> {
         // `cancel_io` relies on the kernel consuming submission queue entries
         // only within `io_uring_enter`, with the lock that the syscall takes to
-        // submit held. Do not enable SQPOLL, or use SQE flags (drain, link,
-        // async) that defer file lookup past submission.
+        // submit held. SQPOLL is disabled, and callers must not use SQE flags
+        // that defer file lookup past submission.
         let ring = IoUring::builder().build(size)?;
         let inner = Arc::new(RingInner {
-            sqes: SqeMapping::new(&ring)?,
             ring,
             state: Mutex::new(RingState {
                 iocbs: Slab::new(),
@@ -269,8 +256,8 @@ impl IoRing {
             .user_data(entry.iocb_idx.unwrap_or(!0) as u64)
     }
 
-    // Flushes as many entries as possible from the overflow queue to the submission queue and
-    // optionally queues a new entry.
+    // Flushes as many entries as possible from the userspace queue to the
+    // submission queue and optionally queues a new entry.
     fn flush_queue(&self, state: &mut RingState, new_entry: Option<QueueEntry>) -> bool {
         assert_eq!(std::ptr::from_mut(state), self.inner.state.data_ptr());
         // SAFETY: Callers of submission_shared must ensure that no other
@@ -307,7 +294,7 @@ impl IoRing {
 
     /// Submits as many entries as possible.
     pub fn submit(&self) {
-        // Push entries from the overflow queue.
+        // Push entries from the userspace queue.
         if self.flush_queue(&mut self.inner.state.lock(), None) {
             self.try_submit();
         }
@@ -315,7 +302,7 @@ impl IoRing {
 
     /// Submits as many entries as possible and waits for the next completion.
     pub fn submit_and_wait(&self) {
-        // Push entries from the overflow queue.
+        // Push entries from the userspace queue.
         self.flush_queue(&mut self.inner.state.lock(), None);
 
         // Attempt to submit all entries
@@ -346,7 +333,10 @@ impl IoRing {
     /// # Safety
     ///
     /// The caller must ensure that `sqe` is valid and that `io_mem` will ensure
-    /// the lifetime of any required buffers.
+    /// the lifetime of any required buffers. The SQE must not use
+    /// `IOSQE_ASYNC`, `IOSQE_IO_DRAIN`, `IOSQE_IO_LINK`, or
+    /// `IOSQE_IO_HARDLINK`, since these can defer file lookup beyond
+    /// `io_uring_enter`.
     pub unsafe fn new_io(
         &self,
         sqe: squeue::Entry,
@@ -363,13 +353,15 @@ impl IoRing {
                 io_mem,
             });
             self.inner.pending_io_count.fetch_add(1, Ordering::Relaxed);
-            self.flush_queue(
-                &mut state,
-                Some(QueueEntry {
-                    sqe,
-                    iocb_idx: Some(iocb_idx),
-                }),
-            );
+            let entry = QueueEntry {
+                sqe,
+                iocb_idx: Some(iocb_idx),
+            };
+            if submit {
+                self.flush_queue(&mut state, Some(entry));
+            } else {
+                state.queue.push_back(entry);
+            }
         }
 
         if submit {
@@ -384,13 +376,19 @@ impl IoRing {
     /// # Safety
     ///
     /// The caller must ensure that `sqe` is valid and does not reference any
-    /// external buffers.
+    /// external buffers. The SQE must not use `IOSQE_ASYNC`, `IOSQE_IO_DRAIN`,
+    /// `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`, since these can defer file
+    /// lookup beyond `io_uring_enter`.
     pub unsafe fn push(&self, sqe: squeue::Entry, submit: bool) {
         let entry = QueueEntry {
             sqe,
             iocb_idx: None,
         };
-        self.flush_queue(&mut self.inner.state.lock(), Some(entry));
+        if submit {
+            self.flush_queue(&mut self.inner.state.lock(), Some(entry));
+        } else {
+            self.inner.state.lock().queue.push_back(entry);
+        }
         if submit {
             self.try_submit();
         }
@@ -470,10 +468,19 @@ impl IoRing {
     /// IO's file descriptor immediately afterward, even though the IO may not
     /// have completed yet.
     ///
-    /// If `submit` is false, `cancel` may remain unsubmitted until the next
-    /// call to [`Self::submit_and_wait`].
+    /// A request not yet pushed to the submission ring is removed from the
+    /// userspace queue and completed as cancelled. For a request already in
+    /// the ring, the cancel SQE is queued after it. If the request has not
+    /// been consumed yet, this method submits until the kernel has passed it;
+    /// this makes any later fd-number reuse safe. The request itself may run
+    /// before the cancel takes effect.
+    ///
+    /// If `submit` is false and the target has already been consumed, `cancel`
+    /// may remain queued until the next call to [`Self::submit`] or
+    /// [`Self::submit_and_wait`].
     pub fn cancel_io(&self, idx: usize, cancel: squeue::Entry, submit: bool) {
         let mut must_submit = submit;
+        let mut target_pos = None;
         let mut guard = self.inner.state.lock();
         let state = &mut *guard;
         let iocb = &mut state.iocbs[idx];
@@ -509,35 +516,39 @@ impl IoRing {
                 // `SubmissionQueue` exists.
                 let unconsumed = unsafe { self.inner.ring.submission_shared() }.len() as u64;
                 if state.sq_tail - pos <= unconsumed {
-                    // The kernel has not finished consuming the entry, so
-                    // revoke it. This races with a concurrent
-                    // `io_uring_enter`, which might have read the original
-                    // opcode already, so `cancel` is still needed below.
-                    //
-                    // The kernel advances the head past an entry only after
-                    // issuing it, including looking up its file, and does
-                    // so with its submission lock held. Entering with a
-                    // nonzero submission count takes that lock, so once
-                    // that returns, any batch that read the original opcode
-                    // has finished looking up its files, and any later
-                    // batch will see the revoked opcode.
-                    self.inner.sqes.revoke(pos);
-                    iocb.submission = Submission::Revoked;
+                    // Entering with a nonzero submission count takes the
+                    // kernel's submission lock. Wait until the published head
+                    // passes this entry before allowing its fd to be closed.
+                    target_pos = Some(pos);
                     must_submit = true;
                 }
             }
-            Submission::Revoked => {}
         }
-        self.flush_queue(
-            state,
-            Some(QueueEntry {
-                sqe: cancel,
-                iocb_idx: None,
-            }),
-        );
+        let cancel = QueueEntry {
+            sqe: cancel,
+            iocb_idx: None,
+        };
+        if must_submit {
+            self.flush_queue(state, Some(cancel));
+        } else {
+            state.queue.push_back(cancel);
+        }
         drop(guard);
         if must_submit {
-            self.try_submit();
+            if let Some(target_pos) = target_pos {
+                loop {
+                    self.try_submit();
+                    let state = self.inner.state.lock();
+                    // SAFETY: holding `state` excludes all other submission
+                    // queue handles.
+                    let unconsumed = unsafe { self.inner.ring.submission_shared() }.len() as u64;
+                    if state.sq_tail - target_pos > unconsumed {
+                        break;
+                    }
+                }
+            } else {
+                self.try_submit();
+            }
         }
     }
 }
@@ -576,10 +587,6 @@ enum Submission {
     Queued,
     /// Pushed to this submission queue position.
     Pushed(u64),
-    /// Pushed, and then revoked before the kernel finished consuming it. If
-    /// the kernel saw the revocation, the IO completes with
-    /// [`sqes::REVOKED_ERRNO`].
-    Revoked,
 }
 
 /// The completion state of an asynchronous IO.
@@ -828,47 +835,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cancel_overflowed_io() {
-        let Some(mut ring) = WaitRing::new() else {
-            return;
-        };
-        let event = Event::new();
-        event.signal();
-        // Queue a read in the overflow queue, as if the submission queue had
-        // been full.
-        let mut buf = Box::new(0u64);
-        let sqe = opcode::Read::new(
-            io_uring::types::Fd(event.as_fd().as_raw_fd()),
-            std::ptr::from_mut(&mut *buf).cast(),
-            8,
-        )
-        .build();
-        let index = {
-            let mut state = ring.ring.inner.state.lock();
-            let index = state.iocbs.insert(Iocb {
-                state: IoState::Waiting(Waker::noop().clone()),
-                submission: Submission::Queued,
-                io_mem: IoMemory::new(buf),
-            });
-            ring.ring
-                .inner
-                .pending_io_count
-                .fetch_add(1, Ordering::Relaxed);
-            state.queue.push_back(QueueEntry {
-                sqe,
-                iocb_idx: Some(index),
-            });
-            index
-        };
-        assert_eq!(cancel(&mut ring, index), -libc::ECANCELED);
-        assert!(ring.ring.inner.state.lock().queue.is_empty());
-        assert!(event.try_wait());
-        ring.drain();
+    fn reuse_fd(replacement: &Event, fd: RawFd) -> Option<OwnedFd> {
+        let replacement_fd = replacement.as_fd().as_raw_fd();
+        if replacement_fd == fd {
+            None
+        } else {
+            // SAFETY: `fd` was closed before this call; dup2 installs a
+            // duplicate of the replacement eventfd at that exact descriptor.
+            let result = unsafe { libc::dup2(replacement_fd, fd) };
+            assert_eq!(result, fd);
+            // SAFETY: dup2 created this independently-owned descriptor.
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
     }
 
     #[test]
-    fn cancel_unconsumed_io() {
+    fn cancel_queued_io() {
         let Some(mut ring) = WaitRing::new() else {
             return;
         };
@@ -876,26 +858,85 @@ mod tests {
         event.signal();
         let index = new_read(&ring.ring, &event, false);
         assert_eq!(cancel(&mut ring, index), -libc::ECANCELED);
-        // The read was revoked before it ran, so the signal is still there.
+        assert!(ring.ring.inner.state.lock().queue.is_empty());
         assert!(event.try_wait());
         ring.drain();
     }
 
     #[test]
-    fn cancel_consumed_io() {
+    fn cancel_pushed_io_waits_until_its_fd_is_looked_up() {
         let Some(mut ring) = WaitRing::new() else {
             return;
         };
         let event = Event::new();
-        let index = new_read(&ring.ring, &event, true);
-        assert!(matches!(
-            ring.ring.inner.state.lock().iocbs[index].submission,
-            Submission::Pushed(_)
-        ));
-        assert_eq!(cancel(&mut ring, index), -libc::ECANCELED);
-        event.signal();
-        assert!(event.try_wait());
+        let original_fd = event.as_fd().as_raw_fd();
+        let index = new_read(&ring.ring, &event, false);
+
+        let target_pos = {
+            let mut state = ring.ring.inner.state.lock();
+            ring.ring.flush_queue(&mut state, None);
+            match state.iocbs[index].submission {
+                Submission::Pushed(pos) => pos,
+                Submission::Queued => panic!("read was not pushed"),
+            }
+        };
+        ring.ring
+            .cancel_io(index, opcode::AsyncCancel::new(index as u64).build(), false);
+        {
+            let state = ring.ring.inner.state.lock();
+            // SAFETY: holding `state` excludes all other submission queue handles.
+            let unconsumed = unsafe { ring.ring.inner.ring.submission_shared() }.len() as u64;
+            assert!(state.sq_tail - target_pos > unconsumed);
+        }
+
+        // Reuse the closed descriptor for a new eventfd. If the read had not
+        // looked up its fd by now, it could consume this event's signal.
+        drop(event);
+        let replacement = Event::new();
+        let reused_fd = reuse_fd(&replacement, original_fd);
+        replacement.signal();
+
+        ring.ring.drop_io(index);
         ring.drain();
+        assert!(replacement.try_wait());
+        drop(reused_fd);
+    }
+
+    #[test]
+    fn cancel_races_submit_and_wait_before_fd_reuse() {
+        let Some(mut ring) = WaitRing::new() else {
+            return;
+        };
+        let event = Event::new();
+        let original_fd = event.as_fd().as_raw_fd();
+        let index = new_read(&ring.ring, &event, false);
+        {
+            let mut state = ring.ring.inner.state.lock();
+            ring.ring.flush_queue(&mut state, None);
+        }
+
+        let barrier = Barrier::new(2);
+        let submitter = IoRing {
+            inner: ring.ring.inner.clone(),
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                submitter.submit_and_wait();
+            });
+            barrier.wait();
+            ring.ring
+                .cancel_io(index, opcode::AsyncCancel::new(index as u64).build(), false);
+        });
+
+        drop(event);
+        let replacement = Event::new();
+        let reused_fd = reuse_fd(&replacement, original_fd);
+        replacement.signal();
+        ring.ring.drop_io(index);
+        ring.drain();
+        assert!(replacement.try_wait());
+        drop(reused_fd);
     }
 
     #[test]
