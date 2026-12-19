@@ -498,6 +498,10 @@ impl IoInitiator {
     fn drop_io(&self, idx: usize) {
         self.client.worker.io_ring.drop_io(idx);
     }
+
+    fn revoke_io(&self, idx: usize) -> bool {
+        self.client.worker.io_ring.revoke_io(idx)
+    }
 }
 
 /// A future representing an IO request submitted to an `IoRingPool`.
@@ -567,7 +571,14 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
     ///
     /// Caller must ensure that `f` produces a safe sqe entry.
     unsafe fn cancel_inner(&self, f: impl FnOnce(u64) -> squeue::Entry) {
-        let sqe = f(self.user_data().unwrap());
+        let user_data = self.user_data().unwrap();
+        // If the kernel has not seen the IO yet, prevent it from ever being
+        // issued. This also guarantees that the kernel will not look up the
+        // IO's file descriptor after the caller closes it.
+        if self.initiator.borrow().revoke_io(user_data as usize) {
+            return;
+        }
+        let sqe = f(user_data);
         // SAFETY: guaranteed by caller
         let idx = unsafe {
             self.initiator
