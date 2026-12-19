@@ -8,6 +8,7 @@
 //! descriptor rings just as a guest driver would.
 
 use crate::VirtioConsoleDevice;
+use crate::resolver::VirtioConsoleResolver;
 use futures::AsyncRead;
 use futures::AsyncWrite;
 use futures::FutureExt;
@@ -20,6 +21,7 @@ use pal_async::wait::PolledWait;
 use pal_event::Event;
 use parking_lot::Mutex;
 use serial_core::SerialIo;
+use serial_core::resources::DisconnectedSerialBackendHandle;
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
@@ -34,6 +36,7 @@ use test_with_tracing::test;
 use virtio::QueueResources;
 use virtio::VirtioDevice;
 use virtio::queue::QueueParams;
+use virtio::resolve::VirtioResolveInput;
 use virtio::spec::VirtioDeviceFeatures;
 use virtio::spec::queue::DescriptorFlags;
 use virtio::test_helpers::init_avail_ring;
@@ -41,6 +44,10 @@ use virtio::test_helpers::init_used_ring;
 use virtio::test_helpers::make_available;
 use virtio::test_helpers::wait_for_used;
 use virtio::test_helpers::write_descriptor;
+use virtio_resources::console::VirtioConsoleHandle;
+use vm_resource::AsyncResolveResource;
+use vm_resource::IntoResource;
+use vm_resource::ResourceResolver;
 use vmcore::interrupt::Interrupt;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
@@ -326,11 +333,9 @@ impl TestHarness {
         }
     }
 
-    /// Enable the device with both queues.
-    async fn enable(&mut self) {
+    /// Enable only queue 0 (receiveq).
+    async fn enable_rx(&mut self) {
         let features = VirtioDeviceFeatures::new();
-
-        // Queue 0: receiveq (host→guest)
         self.device
             .start_queue(
                 0,
@@ -351,8 +356,11 @@ impl TestHarness {
             )
             .await
             .unwrap();
+    }
 
-        // Queue 1: transmitq (guest→host)
+    /// Enable only queue 1 (transmitq).
+    async fn enable_tx(&mut self) {
+        let features = VirtioDeviceFeatures::new();
         self.device
             .start_queue(
                 1,
@@ -373,6 +381,73 @@ impl TestHarness {
             )
             .await
             .unwrap();
+    }
+
+    /// Enable the device with both queues.
+    async fn enable(&mut self) {
+        self.enable_rx().await;
+        self.enable_tx().await;
+    }
+
+    fn alloc_and_write(&mut self, data: &[u8]) -> u64 {
+        let gpa = self.alloc_data(data.len() as u32);
+        self.mem.write_at(gpa, data).unwrap();
+        gpa
+    }
+
+    fn post_tx_chain(&mut self, head: u16, tail: u16, first: (u64, u32), second: (u64, u32)) {
+        let next = DescriptorFlags::new().with_next(true);
+        write_descriptor(&self.mem, TX_DESC_ADDR, head, first.0, first.1, next, tail);
+        write_descriptor(
+            &self.mem,
+            TX_DESC_ADDR,
+            tail,
+            second.0,
+            second.1,
+            DescriptorFlags::new(),
+            0,
+        );
+        make_available(
+            &self.mem,
+            TX_AVAIL_ADDR,
+            QUEUE_SIZE,
+            head,
+            &mut self.tx_avail_idx,
+        );
+        self.tx_event.signal();
+    }
+
+    fn post_raw_rx(&mut self, desc_index: u16, gpa: u64, len: u32) {
+        let flags = DescriptorFlags::new().with_write(true);
+        write_descriptor(&self.mem, RX_DESC_ADDR, desc_index, gpa, len, flags, 0);
+        make_available(
+            &self.mem,
+            RX_AVAIL_ADDR,
+            QUEUE_SIZE,
+            desc_index,
+            &mut self.rx_avail_idx,
+        );
+        self.rx_event.signal();
+    }
+
+    fn post_raw_tx(&mut self, desc_index: u16, gpa: u64, len: u32) {
+        write_descriptor(
+            &self.mem,
+            TX_DESC_ADDR,
+            desc_index,
+            gpa,
+            len,
+            DescriptorFlags::new(),
+            0,
+        );
+        make_available(
+            &self.mem,
+            TX_AVAIL_ADDR,
+            QUEUE_SIZE,
+            desc_index,
+            &mut self.tx_avail_idx,
+        );
+        self.tx_event.signal();
     }
 
     /// Allocate a data region in guest memory and return its GPA.
@@ -567,6 +642,45 @@ async fn guest_tx_basic(driver: DefaultDriver) {
     // The worker should have forwarded the data to the backend.
     let written = harness.handle.take_tx_data();
     assert_eq!(written, payload);
+}
+
+const GAP_LEN: usize = 32;
+const GAP_FILL: u8 = 0x5a;
+const MAX_SHORT_WRITE_SIZE: usize = 7;
+const FIRST_FRAGMENT: [u8; 3] = [0, 0xaa, 0xff];
+const SECOND_FRAGMENT_LEN: usize = 5000;
+const PATTERN_MODULUS: usize = 251;
+const CHAIN_HEAD_DESC: u16 = 4;
+const CHAIN_TAIL_DESC: u16 = 9;
+
+// Test: Transmit a noncontiguous descriptor chain through a backend accepting
+//       short writes.
+// Expected: The host receives exact concatenated bytes, one zero-length
+//           completion, and no gap bytes.
+#[async_test]
+async fn guest_tx_noncontiguous_chain_preserves_binary_order(driver: DefaultDriver) {
+    let mut h = TestHarness::new(&driver);
+    h.enable().await;
+    h.handle.set_max_write_size(MAX_SHORT_WRITE_SIZE);
+    let second: Vec<u8> = (0..SECOND_FRAGMENT_LEN)
+        .map(|i| (i % PATTERN_MODULUS) as u8)
+        .collect();
+    let g1 = h.alloc_and_write(&FIRST_FRAGMENT);
+    let gap_gpa = h.alloc_and_write(&[GAP_FILL; GAP_LEN]);
+    let g2 = h.alloc_and_write(&second);
+    h.post_tx_chain(
+        CHAIN_HEAD_DESC,
+        CHAIN_TAIL_DESC,
+        (g1, FIRST_FRAGMENT.len() as u32),
+        (g2, second.len() as u32),
+    );
+    assert_eq!(h.wait_for_tx_used().await, (CHAIN_HEAD_DESC, 0));
+    let expected = [FIRST_FRAGMENT.as_slice(), &second].concat();
+    assert_eq!(h.handle.take_tx_data(), expected);
+    let mut gap = [0; GAP_LEN];
+    h.mem.read_at(gap_gpa, &mut gap).unwrap();
+    assert_eq!(gap, [GAP_FILL; GAP_LEN]);
+    h.disable().await;
 }
 
 /// Backend injects data; guest receives it via the receiveq.
@@ -986,4 +1100,108 @@ async fn rx_only_single_queue(driver: DefaultDriver) {
     let mut readback = vec![0u8; b"rx-only".len()];
     harness.mem.read_at(gpa, &mut readback).unwrap();
     assert_eq!(&readback, b"rx-only");
+}
+
+const UNMAPPED_GPA: u64 = 0x1000_0000;
+const BOGUS_CONFIG_VALUE: u32 = 0xdead_beef;
+const TX_ERROR_SETTLE_DELAY: Duration = Duration::from_millis(20);
+const RX_UNMAPPED_LEN: u32 = 64;
+const RX_ALIVE_BUF_LEN: u32 = 32;
+const SMALL_BUF_LEN: u32 = 16;
+
+// Test: Stop queues while idle, write read-only config, and start transmitq
+//       before receiveq.
+// Expected: Idle stop returns None, config bytes stay unchanged, and both
+//           queues work in reverse order.
+#[async_test]
+async fn config_write_ignored_stop_when_idle_and_tx_first_queue_order(driver: DefaultDriver) {
+    let mut h = TestHarness::new(&driver);
+    assert!(h.device.stop_queue(0).await.is_none());
+    let mut before = [0u8; 4];
+    h.device.read_config(0, &mut before).await;
+    h.device.write_registers_u32(0, BOGUS_CONFIG_VALUE).await;
+    let mut after = [0u8; 4];
+    h.device.read_config(0, &mut after).await;
+    assert_eq!(after, before);
+    h.enable_tx().await;
+    h.enable_rx().await;
+    h.post_tx_and_signal(0, b"tx1");
+    assert_eq!(h.wait_for_tx_used().await, (0, 0));
+    assert_eq!(h.handle.take_tx_data(), b"tx1");
+    let gpa = h.post_rx_buffer_and_signal(0, SMALL_BUF_LEN);
+    h.handle.inject_rx_data(b"rx1");
+    assert_eq!(h.wait_for_rx_used().await, (0, 3));
+    let mut got = [0u8; 3];
+    h.mem.read_at(gpa, &mut got).unwrap();
+    assert_eq!(&got, b"rx1");
+    h.disable().await;
+}
+
+// Test: Post an unmapped RX descriptor followed by a valid RX buffer when host
+//       input arrives.
+// Expected: Unmapped descriptor completes with length 0 and subsequent valid
+//           RX succeeds cleanly.
+#[async_test]
+async fn unmapped_rx_buffer_completes_zero_and_keeps_console_alive(driver: DefaultDriver) {
+    let mut h = TestHarness::new(&driver);
+    h.enable().await;
+    h.post_raw_rx(0, UNMAPPED_GPA, RX_UNMAPPED_LEN);
+    h.handle.inject_rx_data(b"dropped");
+    assert_eq!(h.wait_for_rx_used().await, (0, 0));
+    let gpa = h.post_rx_buffer_and_signal(1, RX_ALIVE_BUF_LEN);
+    h.handle.inject_rx_data(b"alive");
+    assert_eq!(h.wait_for_rx_used().await, (1, 5));
+    let mut got = [0u8; 5];
+    h.mem.read_at(gpa, &mut got).unwrap();
+    assert_eq!(&got, b"alive");
+    h.disable().await;
+}
+
+// Test: Disconnect/reconnect with only receiveq active, then trigger a
+//       guest-memory TX error.
+// Expected: Disconnected RX-only worker reconnects cleanly; unmapped TX
+//           terminates loop without panic.
+#[async_test]
+async fn disconnected_rx_only_reconnects_and_unmapped_tx_stops_cleanly(driver: DefaultDriver) {
+    let mut h = TestHarness::new(&driver);
+    h.handle.disconnect();
+    h.enable_rx().await;
+    h.wait_for_connect().await;
+    h.handle.reconnect();
+    let gpa = h.post_rx_buffer_and_signal(0, SMALL_BUF_LEN);
+    h.handle.inject_rx_data(b"ok");
+    assert_eq!(h.wait_for_rx_used().await, (0, 2));
+    let mut got = [0u8; 2];
+    h.mem.read_at(gpa, &mut got).unwrap();
+    assert_eq!(&got, b"ok");
+    h.enable_tx().await;
+    h.post_raw_tx(0, UNMAPPED_GPA, SMALL_BUF_LEN);
+    PolledTimer::new(&driver).sleep(TX_ERROR_SETTLE_DELAY).await;
+    h.disable().await;
+}
+
+// Test: Resolve VirtioConsoleHandle through VirtioConsoleResolver with a
+//       registered serial backend.
+// Expected: Resolution succeeds and yields a virtio console device with
+//           CONSOLE ID and 2 queues.
+#[async_test]
+async fn resolver_builds_virtio_console_device(driver: DefaultDriver) {
+    let mut resolver = ResourceResolver::new();
+    resolver.add_resolver(serial_core::disconnected::resolver::DisconnectedSerialBackendResolver);
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+    let control = virtio::VirtioDeviceControl::new();
+    let input = VirtioResolveInput {
+        driver_source: &driver_source,
+        control: &control,
+    };
+    let handle = VirtioConsoleHandle {
+        backend: DisconnectedSerialBackendHandle.into_resource(),
+    };
+    let resolved = VirtioConsoleResolver
+        .resolve(&resolver, handle, input)
+        .await
+        .unwrap();
+    let traits = resolved.0.traits();
+    assert_eq!(traits.device_id, virtio::spec::VirtioDeviceType::CONSOLE);
+    assert_eq!(traits.max_queues, 2);
 }
