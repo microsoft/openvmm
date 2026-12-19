@@ -94,15 +94,91 @@ impl Stream for SlimEventStream<'_> {
 mod tests {
     use crate::slim_event::SlimEvent;
     use futures::FutureExt;
+    use futures::StreamExt;
     use futures::executor::block_on;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Wake;
+    use std::task::Waker;
+    use test_with_tracing::test;
 
+    #[derive(Default)]
+    struct FlagWake(AtomicBool);
+
+    impl Wake for FlagWake {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // Test: Replace a pending waiter and send two signals before consuming the event.
+    // Expected: Only the latest waiter wakes and the signals coalesce into one delivery.
     #[test]
-    fn test() {
+    fn waiter_replacement_coalesces_signals() {
+        let e = SlimEvent::new();
+        let first = Arc::new(FlagWake::default());
+        let second = Arc::new(FlagWake::default());
+        let first_waker = Waker::from(first.clone());
+        let second_waker = Waker::from(second.clone());
+        assert_eq!(
+            e.poll_wait(&mut Context::from_waker(&first_waker)),
+            Poll::Pending
+        );
+        assert_eq!(
+            e.poll_wait(&mut Context::from_waker(&second_waker)),
+            Poll::Pending
+        );
+        e.signal();
+        e.signal();
+        assert!(!first.0.load(Ordering::SeqCst));
+        assert!(second.0.load(Ordering::SeqCst));
+        assert!(e.wait().now_or_never().is_some());
+        assert!(e.wait().now_or_never().is_none());
+    }
+
+    // Test: Signal an event again after the same waiter consumes its first notification.
+    // Expected: Re-registration lets that waiter wake again, with each notification consumed once.
+    #[test]
+    fn consumed_signal_can_wake_the_same_waiter_again() {
+        let e = SlimEvent::new();
+        let waiter = Arc::new(FlagWake::default());
+        let waker = Waker::from(waiter.clone());
+        assert_eq!(e.poll_wait(&mut Context::from_waker(&waker)), Poll::Pending);
+        e.signal();
+        assert!(waiter.0.load(Ordering::SeqCst));
+        assert!(e.wait().now_or_never().is_some());
+        assert!(e.wait().now_or_never().is_none());
+        waiter.0.store(false, Ordering::SeqCst);
+        assert_eq!(e.poll_wait(&mut Context::from_waker(&waker)), Poll::Pending);
+        e.signal();
+        assert!(waiter.0.load(Ordering::SeqCst));
+        assert!(e.wait().now_or_never().is_some());
+        assert!(e.wait().now_or_never().is_none());
+    }
+
+    // Test: Signal a slim event repeatedly before and after consuming a stream item.
+    // Expected: Multiple outstanding signals coalesce into one item, each item consumes its signal, and future signals remain observable through either stream or wait APIs.
+    #[test]
+    fn slim_event_stream_coalesces_signals_and_consumes_each_notification() {
         block_on(async {
-            let e = SlimEvent::new();
-            assert!(e.wait().now_or_never().is_none());
-            e.signal();
-            e.wait().await;
-        })
+            let event = SlimEvent::new();
+            {
+                let mut stream = event.as_stream();
+                assert!(stream.next().now_or_never().is_none());
+                event.signal();
+                event.signal();
+                assert_eq!(stream.next().await, Some(()));
+                assert!(stream.next().now_or_never().is_none());
+                event.signal();
+                assert_eq!(stream.next().await, Some(()));
+            }
+            assert!(event.wait().now_or_never().is_none());
+            event.signal();
+            event.wait().await;
+            assert!(event.wait().now_or_never().is_none());
+        });
     }
 }

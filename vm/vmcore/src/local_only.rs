@@ -66,3 +66,76 @@ impl<T, R> FieldDecode<'_, T, R> for LocalOnlyField {
         Err(Error::new(LocalOnlyError))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::LocalOnly;
+    use super::LocalOnlyError;
+    use mesh::payload::SerializedMessage;
+    use std::sync::Arc;
+    use test_with_tracing::test;
+
+    const SAMPLE_VALUE: u32 = 0xfeed_beef;
+    const SERIALIZED_VALUE: u32 = 7;
+
+    #[derive(mesh::MeshPayload)]
+    struct Envelope {
+        value: LocalOnly<Arc<u32>>,
+    }
+
+    #[derive(mesh::MeshPayload)]
+    struct WireEnvelope {
+        value: Empty,
+    }
+
+    #[derive(mesh::MeshPayload)]
+    struct Empty;
+
+    fn contains_local_only_error(mut error: &(dyn std::error::Error + 'static)) -> bool {
+        loop {
+            if error.is::<LocalOnlyError>() {
+                return true;
+            }
+            let Some(next) = error.source() else {
+                return false;
+            };
+            error = next;
+        }
+    }
+
+    // Test: Clone a local-only shared object and send it through an in-process mesh channel.
+    // Expected: Cloning/conversion/channel delivery preserve Arc identity, not merely an equal copy of the value.
+    #[test]
+    fn local_mesh_delivery_preserves_shared_object_identity() {
+        let value = Arc::new(SAMPLE_VALUE);
+        let wrapped: LocalOnly<_> = value.clone().into();
+        let cloned = wrapped.clone();
+        assert!(Arc::ptr_eq(&value, &cloned.0));
+        let (send, mut receive) = mesh::channel::<Envelope>();
+        send.send(Envelope { value: cloned });
+        let received = futures::executor::block_on(receive.recv()).unwrap();
+        assert!(Arc::ptr_eq(&value, &received.value.0));
+    }
+
+    // Test: Serialize a local-only object or omit its field entirely before decoding the destination message.
+    // Expected: Both explicit and default field decoding reject the process-bound object with LocalOnlyError in the error chain.
+    #[test]
+    fn serialized_and_missing_local_only_fields_fail_with_the_typed_boundary_error() {
+        for serialized in [
+            SerializedMessage::from_message(Envelope {
+                value: Arc::new(SERIALIZED_VALUE).into(),
+            }),
+            SerializedMessage::from_message(Empty),
+            SerializedMessage::from_message(WireEnvelope { value: Empty }),
+        ] {
+            let result: Result<Envelope, _> = serialized.into_message();
+            let error = result
+                .err()
+                .expect("local-only message must not deserialize");
+            assert!(
+                contains_local_only_error(&error),
+                "missing LocalOnlyError in {error:?}"
+            );
+        }
+    }
+}

@@ -70,11 +70,13 @@ impl Debug for Target {
     }
 }
 
+type LineKey = u8;
+
 #[derive(Debug)]
 struct LineInterruptInner {
     targets: Vec<Target>,
-    lines: BTreeMap<u8, Line>,
-    fresh_line_key: u8,
+    lines: BTreeMap<LineKey, Line>,
+    fresh_line_key: LineKey,
     vector: u32,
 }
 
@@ -117,6 +119,9 @@ impl Inspect for LineInterruptInner {
     }
 }
 
+/// Maximum number of [`LineInterrupt`] handles that can share a single IRQ.
+const MAX_SHARED: usize = 16; // arbitrary choice
+
 impl LineInterruptInner {
     fn new(debug_label: Cow<'static, str>, vector: u32, targets: Vec<Target>) -> Self {
         Self {
@@ -127,8 +132,7 @@ impl LineInterruptInner {
         }
     }
 
-    fn add_line(&mut self, debug_label: Cow<'static, str>) -> Option<u8> {
-        const MAX_SHARED: usize = 16; // arbitrary choice
+    fn add_line(&mut self, debug_label: Cow<'static, str>) -> Option<LineKey> {
         if self.lines.len() >= MAX_SHARED {
             return None;
         }
@@ -160,7 +164,7 @@ impl LineInterruptInner {
 // was absentmindedly cloned.
 pub struct LineInterrupt {
     inner: Arc<Mutex<LineInterruptInner>>,
-    line_key: u8,
+    line_key: LineKey,
 }
 
 impl Debug for LineInterrupt {
@@ -492,7 +496,33 @@ pub mod test_helpers {
 mod tests {
     use super::*;
     use crate::line_interrupt::test_helpers::TestLineInterruptTarget;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Wake;
+    use std::task::Waker;
+    use test_with_tracing::test;
 
+    const MULTI_SOURCE_IRQ: u32 = 2;
+    const INTCON1_START: u32 = 1;
+    const INTCON1_END: u32 = 5;
+    const INTCON1_TARGET_BASE: u32 = 7;
+    const INTCON2_TARGET_VECTOR: u32 = 3;
+    const SHARE_DROP_ITERATIONS: usize = (LineKey::MAX as usize + 1) * 4;
+    const LEFT_START_IRQ: u32 = 10;
+    const SHARED_BOUNDARY_IRQ: u32 = 12;
+    const RIGHT_END_IRQ: u32 = 14;
+    const LEFT_TARGET_BASE: u32 = 40;
+    const RIGHT_TARGET_BASE: u32 = 80;
+    const SHARED_SOURCE_IRQ: u32 = 37;
+    const SHARED_TARGET_VECTOR: u32 = 77;
+    const WAITER_VECTOR: u32 = 42;
+    const HOT_UNPLUG_VECTOR: u32 = 42;
+    const WRAP_GENERATIONS: usize = (LineKey::MAX as usize + 1) * 2;
+
+    // Test: Assert and deassert two independently routed interrupt lines.
+    // Expected: Each transition changes only its own target vector.
     #[test]
     fn basic() {
         let intcon = TestLineInterruptTarget::new_arc();
@@ -502,32 +532,57 @@ mod tests {
 
         line0.set_level(true);
         assert!(intcon.is_high(0));
+        assert!(!intcon.is_high(1));
         line0.set_level(false);
         assert!(!intcon.is_high(0));
+        assert!(!intcon.is_high(1));
 
         line1.set_level(true);
+        assert!(!intcon.is_high(0));
         assert!(intcon.is_high(1));
         line1.set_level(false);
+        assert!(!intcon.is_high(0));
         assert!(!intcon.is_high(1));
     }
 
+    // Test: Attach a second target while a mapped source line is asserted.
+    // Expected: Both targets inherit the level at their offsets and deassert
+    //       together without changing neighboring vectors.
     #[test]
     fn multi_target() {
         let intcon1 = TestLineInterruptTarget::new_arc();
         let intcon2 = TestLineInterruptTarget::new_arc();
-
         let line_set = LineSet::new();
+        let line = line_set.new_line(MULTI_SOURCE_IRQ, "line").unwrap();
 
-        let line = line_set.new_line(2, "line").unwrap();
-
-        line_set.add_target(1..=5, 7, "intcon1", intcon1.clone());
+        line_set.add_target(
+            INTCON1_START..=INTCON1_END,
+            INTCON1_TARGET_BASE,
+            "intcon1",
+            intcon1.clone(),
+        );
         line.set_level(true);
-        line_set.add_target(2..=2, 3, "intcon2", intcon2.clone());
+        line_set.add_target(
+            MULTI_SOURCE_IRQ..=MULTI_SOURCE_IRQ,
+            INTCON2_TARGET_VECTOR,
+            "intcon2",
+            intcon2.clone(),
+        );
 
-        assert!(intcon1.is_high(8));
-        assert!(intcon2.is_high(3));
+        let mapped1 = MULTI_SOURCE_IRQ - INTCON1_START + INTCON1_TARGET_BASE;
+        assert!(intcon1.is_high(mapped1));
+        assert!(intcon2.is_high(INTCON2_TARGET_VECTOR));
+        assert!(!intcon1.is_high(mapped1 - 1));
+        assert!(!intcon1.is_high(mapped1 + 1));
+        assert!(!intcon2.is_high(INTCON2_TARGET_VECTOR - 1));
+        assert!(!intcon2.is_high(INTCON2_TARGET_VECTOR + 1));
+        line.set_level(false);
+        assert!(!intcon1.is_high(mapped1));
+        assert!(!intcon2.is_high(INTCON2_TARGET_VECTOR));
     }
 
+    // Test: Assert and independently deassert two sharers of one source IRQ.
+    // Expected: The target stays high until the last assertion is removed.
     #[test]
     fn shared_line() {
         let intcon = TestLineInterruptTarget::new_arc();
@@ -548,6 +603,8 @@ mod tests {
         assert!(!intcon.is_high(0)); // finally low
     }
 
+    // Test: Drop an asserted sharer after the surviving sharer deasserts.
+    // Expected: Dropping the last assertion lowers the target.
     #[test]
     fn drop_impl() {
         let intcon = TestLineInterruptTarget::new_arc();
@@ -568,6 +625,9 @@ mod tests {
         assert!(!intcon.is_high(0)); // low, because line01 disappeared
     }
 
+    // Test: Repeatedly allocate, assert and drop a sharer beside a live root.
+    // Expected: Reused slots remain independent across wrapping generations,
+    //       and dropping each asserted sharer lowers the target.
     #[test]
     fn share_drop_loop() {
         let intcon = TestLineInterruptTarget::new_arc();
@@ -577,12 +637,225 @@ mod tests {
 
         let _line00 = line_set.new_line(0, "line00").unwrap();
 
-        for _ in 0..1000 {
+        for _ in 0..SHARE_DROP_ITERATIONS {
             let line01 = line_set.new_line(0, "line01").unwrap();
             line01.set_level(true);
             assert!(intcon.is_high(0));
             drop(line01);
             assert!(!intcon.is_high(0));
         }
+    }
+
+    fn attach_overlapping_targets(
+        set: &LineSet,
+    ) -> (Arc<TestLineInterruptTarget>, Arc<TestLineInterruptTarget>) {
+        let left = TestLineInterruptTarget::new_arc();
+        let right = TestLineInterruptTarget::new_arc();
+        set.add_target(
+            LEFT_START_IRQ..=SHARED_BOUNDARY_IRQ,
+            LEFT_TARGET_BASE,
+            "left",
+            left.clone(),
+        );
+        set.add_target(
+            SHARED_BOUNDARY_IRQ..=RIGHT_END_IRQ,
+            RIGHT_TARGET_BASE,
+            "right",
+            right.clone(),
+        );
+        (left, right)
+    }
+
+    // Test: Attach overlapping targets after lines at both inclusive endpoints and just outside them already exist.
+    // Expected: Only matching target vectors inherit asserted levels, including the shared endpoint.
+    #[test]
+    fn late_target_attachment_respects_inclusive_range_boundaries_and_offsets() {
+        let set = LineSet::new();
+        let below = set.new_line(LEFT_START_IRQ - 1, "below").unwrap();
+        let first = set.new_line(LEFT_START_IRQ, "first").unwrap();
+        let last = set.new_line(SHARED_BOUNDARY_IRQ, "last").unwrap();
+        let above = set.new_line(SHARED_BOUNDARY_IRQ + 1, "above").unwrap();
+        below.set_level(true);
+        first.set_level(true);
+        let (left, right) = attach_overlapping_targets(&set);
+        let left_last = LEFT_TARGET_BASE + (SHARED_BOUNDARY_IRQ - LEFT_START_IRQ);
+        assert!(left.is_high(LEFT_TARGET_BASE));
+        assert!(!left.is_high(LEFT_TARGET_BASE - 1));
+        assert!(!left.is_high(left_last));
+        assert!(!right.is_high(RIGHT_TARGET_BASE));
+        last.set_level(true);
+        above.set_level(true);
+        assert!(left.is_high(left_last));
+        assert!(right.is_high(RIGHT_TARGET_BASE));
+        assert!(right.is_high(RIGHT_TARGET_BASE + 1));
+        assert!(!left.is_high(left_last + 1));
+    }
+
+    // Test: Deassert and drop sources after attaching targets with overlapping ranges.
+    // Expected: Each target loses only the corresponding vector while its neighboring assertion remains.
+    #[test]
+    fn overlapping_target_deassertion_preserves_independent_offsets() {
+        let set = LineSet::new();
+        let first = set.new_line(LEFT_START_IRQ, "first").unwrap();
+        let last = set.new_line(SHARED_BOUNDARY_IRQ, "last").unwrap();
+        let above = set.new_line(SHARED_BOUNDARY_IRQ + 1, "above").unwrap();
+        let (left, right) = attach_overlapping_targets(&set);
+        let left_last = LEFT_TARGET_BASE + (SHARED_BOUNDARY_IRQ - LEFT_START_IRQ);
+        first.set_level(true);
+        last.set_level(true);
+        above.set_level(true);
+        first.set_level(false);
+        assert!(!left.is_high(LEFT_TARGET_BASE));
+        assert!(left.is_high(left_last));
+        drop(last);
+        assert!(!left.is_high(left_last));
+        assert!(!right.is_high(RIGHT_TARGET_BASE));
+        assert!(right.is_high(RIGHT_TARGET_BASE + 1));
+    }
+
+    // Test: Fill an IRQ's MAX_SHARED handle capacity through the direct sharing API.
+    // Expected: Both allocation APIs report the source IRQ when the limit is reached.
+    #[test]
+    fn shared_handle_limit_reports_source_irq() {
+        let set = LineSet::new();
+        let root = set.new_line(SHARED_SOURCE_IRQ, "root").unwrap();
+        let _shared: Vec<_> = (0..MAX_SHARED - 1)
+            .map(|index| root.new_shared(format!("shared-{index}")).unwrap())
+            .collect();
+        assert!(matches!(
+            root.new_shared("overflow"),
+            Err(NewLineError::TooMany(SHARED_SOURCE_IRQ))
+        ));
+        assert!(matches!(
+            set.new_line(SHARED_SOURCE_IRQ, "overflow"),
+            Err(NewLineError::TooMany(SHARED_SOURCE_IRQ))
+        ));
+    }
+
+    // Test: Free one handle from a full shared IRQ and allocate its replacement.
+    // Expected: The freed slot is reusable and each remaining assertion contributes independently.
+    #[test]
+    fn freed_shared_handle_slots_retain_or_combined_levels() {
+        let set = LineSet::new();
+        let target = TestLineInterruptTarget::new_arc();
+        set.add_target(
+            SHARED_SOURCE_IRQ..=SHARED_SOURCE_IRQ,
+            SHARED_TARGET_VECTOR,
+            "target",
+            target.clone(),
+        );
+        let root = set.new_line(SHARED_SOURCE_IRQ, "root").unwrap();
+        let mut shared: Vec<_> = (0..MAX_SHARED - 1)
+            .map(|index| root.new_shared(format!("shared-{index}")).unwrap())
+            .collect();
+        root.set_level(true);
+        shared[0].set_level(true);
+        drop(shared.pop());
+        let reused = root.new_shared("reused").unwrap();
+        assert!(target.is_high(SHARED_TARGET_VECTOR));
+        drop(root);
+        assert!(target.is_high(SHARED_TARGET_VECTOR));
+        shared[0].set_level(false);
+        assert!(!target.is_high(SHARED_TARGET_VECTOR));
+        reused.set_level(true);
+        assert!(target.is_high(SHARED_TARGET_VECTOR));
+        drop(reused);
+        assert!(!target.is_high(SHARED_TARGET_VECTOR));
+    }
+
+    #[derive(Default)]
+    struct CountWake(AtomicUsize);
+
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn poll_high_with_waker(
+        target: &TestLineInterruptTarget,
+        vector: u32,
+        waker: &Waker,
+    ) -> Poll<()> {
+        target.poll_high(&mut Context::from_waker(waker), vector)
+    }
+
+    // Test: Register two successive waiters on a low line and then assert it.
+    // Expected: Only the latest waiter wakes, polling a high line is ready immediately, and repeated assertions do not re-wake a consumed waiter.
+    #[test]
+    fn line_waiter_replacement_and_high_polling_have_exact_wake_semantics() {
+        let target = TestLineInterruptTarget::new_arc();
+        let line = LineInterrupt::new_with_target("line", target.clone(), WAITER_VECTOR);
+        let first = Arc::new(CountWake::default());
+        let second = Arc::new(CountWake::default());
+        let first_waker = Waker::from(first.clone());
+        let second_waker = Waker::from(second.clone());
+        assert_eq!(
+            poll_high_with_waker(&target, WAITER_VECTOR, &first_waker),
+            Poll::Pending
+        );
+        assert_eq!(
+            poll_high_with_waker(&target, WAITER_VECTOR, &second_waker),
+            Poll::Pending
+        );
+        line.set_level(true);
+        assert_eq!(first.0.load(Ordering::SeqCst), 0);
+        assert_eq!(second.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            poll_high_with_waker(&target, WAITER_VECTOR, &first_waker),
+            Poll::Ready(())
+        );
+        line.set_level(true);
+        assert_eq!(first.0.load(Ordering::SeqCst), 0);
+        assert_eq!(second.0.load(Ordering::SeqCst), 1);
+    }
+
+    fn replace_asserted_sharer(
+        root: &LineInterrupt,
+        shared: &mut Vec<LineInterrupt>,
+        target: &TestLineInterruptTarget,
+        vector: u32,
+        generation: usize,
+    ) {
+        let departing = shared.remove(generation % shared.len());
+        departing.set_level(true);
+        root.set_level(true);
+        drop(departing);
+        assert!(target.is_high(vector));
+        let replacement = root
+            .new_shared(format!("replacement-{generation}"))
+            .unwrap();
+        root.set_level(false);
+        assert!(!target.is_high(vector));
+        replacement.set_level(true);
+        assert!(target.is_high(vector));
+        root.set_level(true);
+        replacement.set_level(false);
+        assert!(target.is_high(vector));
+        root.set_level(false);
+        assert!(!target.is_high(vector));
+        shared.push(replacement);
+    }
+
+    // Test: Repeatedly replace an asserted sharer on a fully shared IRQ while a peer keeps it high.
+    // Expected: Removal never loses the peer's assertion; replacements start low and retain independent ownership.
+    #[test]
+    fn asserted_shared_irq_hot_unplug_preserves_peer_across_repeated_replacement() {
+        let target = TestLineInterruptTarget::new_arc();
+        let root = LineInterrupt::new_with_target("root", target.clone(), HOT_UNPLUG_VECTOR);
+        let mut shared: Vec<_> = (0..MAX_SHARED - 1)
+            .map(|index| root.new_shared(format!("device-{index}")).unwrap())
+            .collect();
+        for generation in 0..WRAP_GENERATIONS {
+            replace_asserted_sharer(&root, &mut shared, &target, HOT_UNPLUG_VECTOR, generation);
+        }
+        for source in &shared {
+            source.set_level(true);
+        }
+        for source in shared {
+            assert!(target.is_high(HOT_UNPLUG_VECTOR));
+            drop(source);
+        }
+        assert!(!target.is_high(HOT_UNPLUG_VECTOR));
     }
 }

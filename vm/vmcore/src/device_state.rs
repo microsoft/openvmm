@@ -163,3 +163,114 @@ pub trait ChangeDeviceState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::task::Waker;
+    use test_with_tracing::test;
+
+    struct Device(Arc<AtomicUsize>);
+
+    impl ChangeDeviceState for Device {
+        fn start(&mut self) {
+            panic!("teardown must not restart the device");
+        }
+        async fn stop(&mut self) {
+            panic!("teardown requires an already stopped device");
+        }
+        async fn reset(&mut self) {
+            panic!("teardown must not reset the device");
+        }
+    }
+
+    impl Drop for Device {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct PendingGateDevice {
+        released: Arc<AtomicUsize>,
+        gate_rx: Option<mesh::OneshotReceiver<anyhow::Result<()>>>,
+    }
+
+    impl ChangeDeviceState for PendingGateDevice {
+        fn start(&mut self) {}
+
+        fn quiesce_input(&mut self) -> InputGateWait {
+            let rx = self.gate_rx.take().expect("gate receiver present");
+            InputGateWait::new(async move { rx.await.expect("gate sender dropped") })
+        }
+
+        async fn stop(&mut self) {}
+
+        async fn reset(&mut self) {}
+    }
+
+    impl Drop for PendingGateDevice {
+        fn drop(&mut self) {
+            self.released.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // Test: Create a default teardown future for a stopped device and then drive it to completion.
+    // Expected: Construction retains ownership without releasing the device; completing teardown releases it exactly once without restarting/resetting it.
+    #[test]
+    fn default_teardown_releases_the_device_only_when_driven_to_completion() {
+        let released = Arc::new(AtomicUsize::new(0));
+        let teardown = Device(released.clone()).teardown();
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        futures::executor::block_on(teardown);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+    }
+
+    // Test: Call default quiesce_input and resume_input on a device whose
+    //       start, stop, and reset methods panic.
+    // Expected: Both waits resolve immediately to Ok(()) on the first poll
+    //           without releasing, starting, stopping, or resetting the device.
+    #[test]
+    fn default_input_gate_changes_complete_immediately() {
+        let released = Arc::new(AtomicUsize::new(0));
+        let mut device = Device(released.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let mut quiesce = device.quiesce_input();
+        assert!(matches!(
+            Pin::new(&mut quiesce).poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let mut resume = device.resume_input();
+        assert!(matches!(
+            Pin::new(&mut resume).poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+    }
+
+    // Test: Start an asynchronous input gate change, drop the device while the
+    //       wait is still pending, then complete the gate change with Ok(()).
+    // Expected: The wait stays Pending after the device is released and
+    //           completes with Ok(()) once the background gate finishes.
+    #[test]
+    fn async_input_gate_wait_completes_after_device_release() {
+        let released = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mesh::oneshot();
+        let mut device = PendingGateDevice {
+            released: released.clone(),
+            gate_rx: Some(rx),
+        };
+        let mut wait = device.quiesce_input();
+        drop(device);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
+        tx.send(Ok(()));
+        futures::executor::block_on(wait).expect("gate change should succeed");
+    }
+}

@@ -107,3 +107,39 @@ impl PolledNotify {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+
+    // Test: Poll and await notifications backed by an OS event and by a slim event, then convert the pollable handle back.
+    // Expected: Cloned interrupts signal the same object before/after round-trip conversion, consumed signals do not repeat, and event availability reflects the backing type.
+    #[async_test]
+    async fn notification_backings_preserve_signal_identity_across_pollable_round_trips(
+        driver: DefaultDriver,
+    ) {
+        for (notify, os_event) in [
+            (Notify::from_slim_event(Arc::new(SlimEvent::new())), false),
+            (Notify::from_event(Event::new()), true),
+        ] {
+            assert_eq!(notify.event().is_some(), os_event);
+            let interrupt = notify.clone().interrupt();
+            let mut polled = notify.pollable(&driver).unwrap();
+            assert!(poll_fn(|cx| polled.poll_wait(cx)).now_or_never().is_none());
+            interrupt.deliver();
+            polled.wait().await;
+            assert!(poll_fn(|cx| polled.poll_wait(cx)).now_or_never().is_none());
+            let notify = polled.into_inner();
+            assert_eq!(notify.event().is_some(), os_event);
+            let mut restored = notify.pollable(&driver).unwrap();
+            interrupt.deliver();
+            poll_fn(|cx| restored.poll_wait(cx)).await;
+            assert!(restored.wait().now_or_never().is_none());
+            interrupt.deliver();
+            restored.wait().await;
+        }
+    }
+}
