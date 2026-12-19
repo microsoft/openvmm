@@ -21,15 +21,17 @@ use thiserror::Error;
 
 /// Receives one-shot page invalidations after writes or backing changes.
 pub trait WriteObserver: Send + Sync {
-    /// Supply the fixed bitmap for this backing's observer address range.
+    /// Supply a fixed bitmap covering `range`, with its address origin at
+    /// `range.start`. A larger shared bitmap is allowed; `range` requests
+    /// coverage rather than restricting the returned descriptor.
     /// Aliases or replacement backings can return a shared bitmap, but all
     /// views sharing its bits must notify the same invalidation domain.
     fn write_bitmap(&self, range: Range<u64>) -> Result<WriteBitmap, WriteNotifierError>;
 
     /// Invalidate all observations on every page touched by `range`.
     ///
-    /// The range is page-wide, clipped to the notifier's extent, and can include
-    /// bytes that did not change. The callback runs before the write returns,
+    /// The range is page-wide, clipped to the shared bitmap's extent, and can
+    /// include bytes that did not change. The callback runs before the write returns,
     /// including after partial failure. Delivery is not guaranteed if the write
     /// unwinds.
     /// It can run inside an existing cached-memory RCU scope and must not wait
@@ -117,6 +119,7 @@ impl WriteBitmap {
         Ok(())
     }
 
+    /// Shift the address origin without creating a separately bounded view.
     pub fn with_offset(&self, offset: u64) -> Result<Self, WriteNotifierError> {
         self.validate_end(offset)?;
         Ok(Self {
@@ -163,6 +166,7 @@ impl WriteBitmap {
 }
 
 /// A backing's notification filter and the callback to invoke when it is armed.
+/// Memory-access bounds are enforced by the backing or `GuestMemory`, not here.
 #[derive(Clone)]
 pub struct WriteNotifier {
     bitmap: WriteBitmap,
@@ -178,6 +182,11 @@ impl std::fmt::Debug for WriteNotifier {
 }
 
 impl WriteNotifier {
+    /// Pair the observer's bitmap with its callback.
+    ///
+    /// `range` specifies the required coverage and address origin. If the
+    /// observer supplies a larger bitmap, this notifier can use its remaining
+    /// extent; it does not retain `range` as a separate backing-size limit.
     pub fn new(
         range: Range<u64>,
         observer: Arc<dyn WriteObserver>,
@@ -197,6 +206,7 @@ impl WriteNotifier {
         self.bitmap.arm(range)
     }
 
+    /// Shift the address origin while retaining the shared bitmap's extent.
     pub fn with_offset(&self, offset: u64) -> Result<Self, WriteNotifierError> {
         Ok(Self {
             bitmap: self.bitmap.with_offset(offset)?,
@@ -208,6 +218,11 @@ impl WriteNotifier {
         self.bitmap.validate_end(end)
     }
 
+    /// Report a completed write without accessing memory.
+    ///
+    /// Nonempty ranges are checked against the shared bitmap, not the coverage
+    /// requested at construction. The caller must check the actual write
+    /// against its backing's bounds before modifying memory.
     pub fn notify_write(&self, address: u64, len: usize) -> Result<(), WriteNotifierError> {
         if len != 0 {
             let end = address
