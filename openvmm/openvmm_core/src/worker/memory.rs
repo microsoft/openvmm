@@ -61,13 +61,7 @@ enum RamManagementRequest {
     ValidateControllers(FailableRpc<(), ()>),
     Resize(FailableRpc<(u32, u64), ()>),
     Query(FailableRpc<(), Vec<NodeMemoryState>>),
-    Reset(FailableRpc<(Vec<RamResetCount>, RamResetStatus), ()>),
-}
-
-#[derive(Clone, Copy, MeshPayload)]
-enum RamResetStatus {
-    Complete,
-    Incomplete,
+    Reset(FailableRpc<Vec<RamResetCount>, ()>),
 }
 
 #[derive(MeshPayload)]
@@ -75,6 +69,7 @@ struct RamResetCount {
     node: u32,
     window_bytes: u64,
     total_bytes: u64,
+    backing_reset_complete: bool,
 }
 
 enum NodeController {
@@ -120,19 +115,19 @@ impl NodeController {
         }
     }
 
-    async fn reset(&self, count: RamResetCount, status: RamResetStatus) -> anyhow::Result<()> {
-        match (self, status) {
-            (Self::Window(sender), _) => {
+    async fn reset(&self, count: RamResetCount) -> anyhow::Result<()> {
+        match self {
+            Self::Window(sender) => {
                 sender
                     .call_failable(RamTargetRequest::Reset, count.window_bytes)
                     .await?
             }
-            (Self::Vm(sender), RamResetStatus::Complete) => {
+            Self::Vm(sender) if count.backing_reset_complete => {
                 sender
                     .call_failable(RamNodeTargetRequest::Reset, (count.node, count.total_bytes))
                     .await?
             }
-            (Self::Vm(sender), RamResetStatus::Incomplete) => {
+            Self::Vm(sender) => {
                 sender
                     .call_failable(RamNodeTargetRequest::ResetIncomplete, ())
                     .await?
@@ -262,12 +257,12 @@ impl RamResize {
                         }).await;
                     }
                     RamManagementRequest::Reset(rpc) => {
-                        rpc.handle_failable(async |(counts, status)| {
+                        rpc.handle_failable(async |counts| {
                             for count in counts {
                                 let vnode = count.node;
                                 let (startup, maximum, endpoint) = nodes.get(vnode as usize).context("unknown NUMA node")?;
                                 if let Some(endpoint) = endpoint {
-                                    endpoint.reset(count, status).await?;
+                                    endpoint.reset(count).await?;
                                 } else {
                                     anyhow::ensure!(startup == maximum, "NUMA node {vnode} has no memory controller during reset");
                                 }
@@ -310,7 +305,7 @@ impl RamResize {
         client: &DynamicRamClient,
         windows: &[MemoryRangeWithNode],
         boot_ram: &[MemoryRangeWithNode],
-        status: RamResetStatus,
+        backing_reset_complete: bool,
     ) -> anyhow::Result<()> {
         let mut counts = Vec::new();
         for window in windows {
@@ -327,6 +322,7 @@ impl RamResize {
                 node: window.vnode,
                 window_bytes: size,
                 total_bytes: total,
+                backing_reset_complete,
             });
         }
         for boot in boot_ram {
@@ -343,10 +339,11 @@ impl RamResize {
                 node: boot.vnode,
                 window_bytes: 0,
                 total_bytes: total,
+                backing_reset_complete,
             });
         }
         self.sender
-            .call_failable(RamManagementRequest::Reset, (counts, status))
+            .call_failable(RamManagementRequest::Reset, counts)
             .await?;
         Ok(())
     }
@@ -687,16 +684,7 @@ pub(super) async fn reset(
             .dynamic_ram()
             .context("RAM controller has no backing")?;
         resize
-            .reset_counts(
-                client,
-                layout.hotplug_ram(),
-                layout.ram(),
-                if result.is_ok() {
-                    RamResetStatus::Complete
-                } else {
-                    RamResetStatus::Incomplete
-                },
-            )
+            .reset_counts(client, layout.hotplug_ram(), layout.ram(), result.is_ok())
             .await?;
     }
     result.map_err(|error| {
