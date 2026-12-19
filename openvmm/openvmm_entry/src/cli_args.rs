@@ -211,6 +211,11 @@ Examples:
     /// zero dynamic RAM requested.
     #[clap(long, value_name = "PARAMS")]
     pub virtio_mem: Vec<VirtioMemCli>,
+    /// Attach one balloon: `size=<BYTES>,bus=pci|mmio|pcie:<PORT>`,
+    /// `deflate_on_oom=on|off,free_page_reporting=on|off`.
+    /// Linux hosts only; incompatible with RAM growth and reclaim-unsafe backing.
+    #[clap(long, value_name = "PARAMS", num_args = 0..=1, default_missing_value = "")]
+    pub virtio_balloon: Option<VirtioBalloonCli>,
 
     /// NUMA node configuration (repeatable, one per node).
     ///
@@ -1512,6 +1517,18 @@ Syntax: id=<name>
 pub struct VirtioMemCli {
     pub node: u32,
     pub bus: VirtioBusCli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, vmm_cli::KeyValueArgs)]
+pub struct VirtioBalloonCli {
+    #[kv(default = vmm_cli::MemorySize(0))]
+    pub size: vmm_cli::MemorySize,
+    #[kv(default = VirtioBusCli::Auto)]
+    pub bus: VirtioBusCli,
+    #[kv(flag)]
+    pub deflate_on_oom: bool,
+    #[kv(flag)]
+    pub free_page_reporting: bool,
 }
 
 impl Options {
@@ -5974,6 +5991,44 @@ mod tests {
                 size: Some(vmm_cli::MemorySize(64 * 1024 * 1024 * 1024)),
                 ..Default::default()
             }
+        );
+    }
+
+    #[test]
+    fn virtio_balloon_defaults_and_explicit_parameters() {
+        assert!(
+            Options::try_parse_from(["openvmm"])
+                .unwrap()
+                .virtio_balloon
+                .is_none()
+        );
+        let defaults = Options::try_parse_from(["openvmm", "--virtio-balloon"])
+            .unwrap()
+            .virtio_balloon
+            .unwrap();
+        assert_eq!(defaults.size.0, 0);
+        assert!(!defaults.deflate_on_oom && !defaults.free_page_reporting);
+        let selected = Options::try_parse_from([
+            "openvmm",
+            "--virtio-balloon",
+            "size=128M,bus=pcie:balloon0,deflate_on_oom=on,free_page_reporting=on",
+        ])
+        .unwrap()
+        .virtio_balloon
+        .unwrap();
+        assert_eq!(selected.size.0, 128 * 1024 * 1024);
+        assert_eq!(selected.bus, VirtioBusCli::Pcie("balloon0".into()));
+        assert!(selected.deflate_on_oom && selected.free_page_reporting);
+        for value in [
+            "size=bad",
+            "bus=unknown",
+            "unknown=1",
+            "free_page_reporting=bad",
+        ] {
+            assert!(Options::try_parse_from(["openvmm", "--virtio-balloon", value]).is_err());
+        }
+        assert!(
+            Options::try_parse_from(["openvmm", "--virtio-balloon", "--virtio-balloon"]).is_err()
         );
     }
 

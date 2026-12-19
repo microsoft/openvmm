@@ -702,6 +702,7 @@ impl PetriVmConfigOpenVmm {
             // CPU and RAM
             numa,
             disable_guest_memory_locking: false,
+            balloon: None,
             processor_topology,
 
             // Base chipset

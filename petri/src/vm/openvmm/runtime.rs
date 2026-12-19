@@ -370,6 +370,14 @@ impl PetriVmOpenVmm {
         pub async fn query_memory(&mut self) -> anyhow::Result<Vec<openvmm_defs::rpc::NodeMemoryState>>
     );
     petri_vm_fn!(
+        /// Requests balloon occupancy in bytes, without waiting for convergence.
+        pub async fn set_balloon(&mut self, size: u64) -> anyhow::Result<()>
+    );
+    petri_vm_fn!(
+        /// Returns cached balloon state and optionally requests a guest sample.
+        pub async fn query_balloon(&mut self, refresh: bool) -> anyhow::Result<vmcore::balloon_control::BalloonState>
+    );
+    petri_vm_fn!(
         /// Hot-add a VPCI device to VTL0 with the supplied instance ID.
         pub async fn add_vpci_device(
             &mut self,
@@ -691,6 +699,17 @@ impl PetriVmInner {
 
     async fn query_memory(&mut self) -> anyhow::Result<Vec<openvmm_defs::rpc::NodeMemoryState>> {
         self.worker.query_memory().await
+    }
+
+    async fn set_balloon(&mut self, size: u64) -> anyhow::Result<()> {
+        self.worker.set_balloon(size).await
+    }
+
+    async fn query_balloon(
+        &mut self,
+        refresh: bool,
+    ) -> anyhow::Result<vmcore::balloon_control::BalloonState> {
+        self.worker.query_balloon(refresh).await
     }
 
     async fn reset(&mut self) -> anyhow::Result<()> {

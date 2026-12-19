@@ -70,6 +70,21 @@ fn translate_error(error: super::RamError) -> RamError {
 }
 
 #[async_trait::async_trait]
+impl vmcore::balloon_control::BalloonMemory for DynamicRamClient {
+    fn page_size(&self) -> u64 {
+        sparse_mmap::SparseMapping::page_size() as u64
+    }
+
+    async fn discard(&self, address: u64, len: u64) -> Result<(), RamError> {
+        self.discard(address, len).await.map_err(translate_error)
+    }
+
+    async fn watch_failure(&self) -> Result<mesh::Receiver<mesh::error::RemoteError>, RamError> {
+        self.watch_failure().await.map_err(translate_error)
+    }
+}
+
+#[async_trait::async_trait]
 impl RamControl for WindowControl {
     fn base(&self) -> u64 {
         self.range.start()

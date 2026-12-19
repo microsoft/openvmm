@@ -69,6 +69,8 @@ mod secureboot;
 mod tpm;
 /// TPM tests that run against the 1.38 TPM reference implementation.
 mod tpm138;
+#[cfg(target_os = "linux")]
+mod virtio_balloon;
 /// Tests that explicitly force owned virtio I/O staging.
 mod virtio_bounce;
 /// Linux virtio-mem guest-driver and host-control integration.

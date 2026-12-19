@@ -1136,6 +1136,14 @@ impl VmService {
                 let r = self.resize_ram(ctx, request);
                 self.start_rpc(response, r);
             }
+            vmservice::Vm::SetBalloon(request, response) => {
+                let r = self.set_balloon(ctx, request);
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::QueryBalloon(request, response) => {
+                let r = self.query_balloon(ctx, request);
+                self.start_rpc(response, r);
+            }
         }
         HandleAction::None
     }
@@ -1575,6 +1583,11 @@ impl VmService {
             vpci_devices: vec![],
             numa,
             disable_guest_memory_locking: false,
+            balloon: req_config
+                .balloon
+                .take()
+                .map(build_balloon_config)
+                .transpose()?,
             chipset: chipset.chipset,
             processor_topology: ProcessorTopologyConfig {
                 proc_count: config_proc_count,
@@ -1927,7 +1940,7 @@ impl VmService {
         use vmservice::capabilities_vm_response::SupportedGuestOs;
         use vmservice::capabilities_vm_response::SupportedResource;
 
-        vmservice::CapabilitiesVmResponse {
+        let mut capabilities = vmservice::CapabilitiesVmResponse {
             supported_resources: vec![
                 SupportedResource {
                     resource: Resource::Scsi as i32,
@@ -1949,7 +1962,16 @@ impl VmService {
                 },
             ],
             supported_guest_os: vec![SupportedGuestOs::Linux as i32],
+        };
+        if cfg!(target_os = "linux") {
+            capabilities.supported_resources.push(SupportedResource {
+                resource: Resource::Balloon as i32,
+                add: false,
+                remove: false,
+                update: true,
+            });
         }
+        capabilities
     }
 
     fn shutdown_vm(
@@ -2209,6 +2231,55 @@ impl VmService {
                 .await
                 .context("RAM resize request cancelled or timed out")?
                 .map_err(anyhow::Error::from)
+        })
+    }
+
+    fn set_balloon(
+        &self,
+        mut ctx: mesh::CancelContext,
+        request: vmservice::SetBalloonRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
+        let worker_rpc = &self.vm.as_ref().context("VM not created yet")?.worker_rpc;
+        if let Some(reason) = ctx.cancelled().now_or_never() {
+            return Err(anyhow!(reason).context("balloon request cancelled or timed out"));
+        }
+        let recv = worker_rpc.call_failable(VmRpc::SetBalloon, request.target_bytes);
+        Ok(async move {
+            ctx.until_cancelled(recv)
+                .await
+                .context("balloon request cancelled or timed out")?
+                .map_err(anyhow::Error::from)
+        })
+    }
+
+    fn query_balloon(
+        &self,
+        mut ctx: mesh::CancelContext,
+        request: vmservice::QueryBalloonRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<vmservice::BalloonState>> + use<>> {
+        let worker_rpc = &self.vm.as_ref().context("VM not created yet")?.worker_rpc;
+        if let Some(reason) = ctx.cancelled().now_or_never() {
+            return Err(anyhow!(reason).context("balloon query cancelled or timed out"));
+        }
+        let recv = worker_rpc.call_failable(VmRpc::QueryBalloon, request.refresh_statistics);
+        Ok(async move {
+            let state = ctx
+                .until_cancelled(recv)
+                .await
+                .context("balloon query cancelled or timed out")??;
+            Ok(vmservice::BalloonState {
+                target_bytes: state.target,
+                actual_bytes: state.actual,
+                last_update: state.last_update,
+                statistics: state
+                    .statistics
+                    .into_iter()
+                    .map(|stat| vmservice::balloon_state::Counter {
+                        tag: u32::from(stat.tag),
+                        value: stat.value,
+                    })
+                    .collect(),
+            })
         })
     }
 
@@ -2878,6 +2949,42 @@ fn apply_mmio_overrides(
     }
 
     Ok(layout)
+}
+
+fn build_balloon_config(
+    config: vmservice::BalloonConfig,
+) -> anyhow::Result<openvmm_defs::config::BalloonConfig> {
+    use openvmm_defs::config::{BalloonAttachment, BalloonConfig};
+    use vmservice::balloon_config::Transport;
+    anyhow::ensure!(cfg!(target_os = "linux"), "balloon requires a Linux host");
+    let transport = Transport::from_i32(config.transport).context("unknown balloon transport")?;
+    let attachment = match transport {
+        Transport::Pci | Transport::Mmio => {
+            anyhow::ensure!(
+                config.pcie_port.is_empty(),
+                "pcie_port requires PCIE transport"
+            );
+            if transport == Transport::Pci {
+                BalloonAttachment::Pci
+            } else {
+                BalloonAttachment::Mmio
+            }
+        }
+        Transport::Pcie => {
+            anyhow::ensure!(
+                !config.pcie_port.is_empty(),
+                "balloon PCIE transport requires pcie_port"
+            );
+            BalloonAttachment::Pcie(config.pcie_port)
+        }
+        Transport::Unspecified => anyhow::bail!("balloon transport must be specified"),
+    };
+    Ok(BalloonConfig {
+        initial_size: config.initial_bytes,
+        deflate_on_oom: config.deflate_on_oom,
+        free_page_reporting: config.free_page_reporting,
+        attachment,
+    })
 }
 
 fn build_vm_memory(
@@ -4344,6 +4451,124 @@ mod tests {
                 assert!(recv.next().now_or_never().is_none());
             }
         });
+    }
+
+    #[test]
+    fn balloon_management_uses_separate_rpcs_and_preserves_optional_counters() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            let (send, mut recv) = mesh::channel();
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+            let update = service
+                .set_balloon(
+                    mesh::CancelContext::new(),
+                    vmservice::SetBalloonRequest { target_bytes: 4096 },
+                )
+                .unwrap();
+            let worker = async {
+                let VmRpc::SetBalloon(rpc) = recv.recv().await.unwrap() else {
+                    panic!("expected balloon target")
+                };
+                assert_eq!(*rpc.input(), 4096);
+                rpc.complete(Ok(()));
+            };
+            let (result, ()) = futures::join!(update, worker);
+            result.unwrap();
+            let query = service
+                .query_balloon(
+                    mesh::CancelContext::new(),
+                    vmservice::QueryBalloonRequest {
+                        refresh_statistics: true,
+                    },
+                )
+                .unwrap();
+            let worker = async {
+                let VmRpc::QueryBalloon(rpc) = recv.recv().await.unwrap() else {
+                    panic!("expected balloon query")
+                };
+                assert!(*rpc.input());
+                rpc.complete(Ok(vmcore::balloon_control::BalloonState {
+                    target: 4096,
+                    actual: 0,
+                    last_update: 123,
+                    statistics: vec![vmcore::balloon_control::BalloonStat {
+                        tag: 4,
+                        value: 5678,
+                    }],
+                }));
+            };
+            let (result, ()) = futures::join!(query, worker);
+            let state = result.unwrap();
+            assert_eq!(
+                (state.target_bytes, state.actual_bytes, state.last_update),
+                (4096, 0, 123)
+            );
+            assert_eq!(state.statistics.len(), 1);
+            assert_eq!(
+                (state.statistics[0].tag, state.statistics[0].value),
+                (4, 5678)
+            );
+            let (mut ctx, mut cancel) = mesh::CancelContext::new().with_cancel();
+            cancel.cancel();
+            assert!(
+                service
+                    .set_balloon(ctx.clone(), vmservice::SetBalloonRequest::default())
+                    .is_err()
+            );
+            assert!(
+                service
+                    .query_balloon(ctx.clone(), vmservice::QueryBalloonRequest::default())
+                    .is_err()
+            );
+            assert!(recv.next().now_or_never().is_none());
+            ctx.cancelled().await;
+            service.vm = None;
+            assert!(
+                service
+                    .set_balloon(
+                        mesh::CancelContext::new(),
+                        vmservice::SetBalloonRequest::default()
+                    )
+                    .is_err()
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn balloon_config_requires_an_unambiguous_attachment() {
+        use vmservice::balloon_config::Transport;
+        for transport in [Transport::Pci, Transport::Mmio] {
+            let config = vmservice::BalloonConfig {
+                transport: transport as i32,
+                ..Default::default()
+            };
+            assert!(build_balloon_config(config.clone()).is_ok());
+            assert!(
+                build_balloon_config(vmservice::BalloonConfig {
+                    pcie_port: "port".into(),
+                    ..config
+                })
+                .is_err()
+            );
+        }
+        assert!(build_balloon_config(vmservice::BalloonConfig::default()).is_err());
+        assert!(
+            build_balloon_config(vmservice::BalloonConfig {
+                transport: 123,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            build_balloon_config(vmservice::BalloonConfig {
+                transport: Transport::Pcie as i32,
+                ..Default::default()
+            })
+            .is_err()
+        );
     }
 
     #[test]

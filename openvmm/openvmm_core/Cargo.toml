@@ -99,6 +99,7 @@ mesh.workspace = true
 pal_async.workspace = true
 range_map_vec.workspace = true
 sparse_mmap.workspace = true
+virtio_resources.workspace = true
 
 anyhow.workspace = true
 async-trait.workspace = true

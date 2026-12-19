@@ -68,6 +68,20 @@ describes the source definitions.
   --memory size=4G,file=path/to/memory.bin
   --memory size=4G,thp=off
   ```
+* `--virtio-balloon[=<PARAMS>]`: Attach a boot-only [virtio-balloon](../../devices/virtio/balloon.md)
+  on Linux KVM or MSHV. Parameters are `size=<SIZE>` (initial occupied size,
+  default zero), `bus=pci|mmio|pcie:<PORT>` (default PCI), `deflate_on_oom=on|off`
+  and `free_page_reporting=on|off` (both default off). For example:
+
+  ```bash
+  --virtio-balloon size=128M,bus=pci,free_page_reporting=on
+  ```
+
+  Runtime control is available through the console's `balloon` command and
+  the `SetBalloon`/`QueryBalloon` ttrpc methods. Use `balloon <SIZE>` to set
+  the target and `balloon --stats` separately to refresh statistics.
+  RAM growth, snapshots, existing backing files, explicit hugepages, prefetch,
+  isolation and VTL2 are unsupported.
 * `--force-guest-memory-bounce`: Disable guest-memory locking and backing
   exports, using copying paths where supported. Intended for testing; defaults
   to off. MSHV SNP applies this restriction automatically. This option does not

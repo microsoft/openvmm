@@ -149,6 +149,27 @@ pub mod rng {
     }
 }
 
+/// Boot-configured memory balloon.
+pub mod balloon {
+    use mesh::MeshPayload;
+    use vm_resource::Resource;
+    use vm_resource::ResourceId;
+    use vm_resource::kind::BalloonMemoryHandleKind;
+    use vm_resource::kind::VirtioDeviceHandle;
+
+    #[derive(MeshPayload)]
+    pub struct VirtioBalloonHandle {
+        pub memory: Resource<BalloonMemoryHandleKind>,
+        pub initial_size: u64,
+        pub deflate_on_oom: bool,
+        pub free_page_reporting: bool,
+    }
+
+    impl ResourceId<VirtioDeviceHandle> for VirtioBalloonHandle {
+        const ID: &'static str = "virtio-balloon";
+    }
+}
+
 pub mod rtc {
     use mesh::MeshPayload;
     use vm_resource::ResourceId;
