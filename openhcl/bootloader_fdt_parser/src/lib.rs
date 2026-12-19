@@ -1175,4 +1175,340 @@ mod tests {
 
         assert_eq!(orig_info, parsed);
     }
+
+    const PAGE_SIZE: u64 = 0x1000;
+    const SMALL_DT_BUF_LEN: usize = 512;
+    const SMALL_STRING_TABLE_CAP: usize = 128;
+    const CUSTOM_DT_BUF_LEN: usize = 4096;
+    const CUSTOM_STRING_TABLE_CAP: usize = 1024;
+
+    const BOOT_TIME_START: u64 = 0x1_0000_0001;
+    const BOOT_TIME_END: u64 = 0x2_0000_0002;
+    const SIDECAR_TIME_START: u64 = 0x3_0000_0003;
+    const SIDECAR_TIME_END: u64 = 0x4_0000_0004;
+    const BOOT_TIME_START_BIT: u8 = 1 << 0;
+    const BOOT_TIME_END_BIT: u8 = 1 << 1;
+    const SIDECAR_TIME_START_BIT: u8 = 1 << 2;
+    const SIDECAR_TIME_END_BIT: u8 = 1 << 3;
+    const BOOT_TIME_MASK_COUNT: u8 = 1 << 4;
+    const TRUNCATED_TIMESTAMP_U32: u32 = 123;
+    const BOOT_TIME_PROPS: [&str; 4] = [
+        "reftime_boot_start",
+        "reftime_boot_end",
+        "reftime_sidecar_start",
+        "reftime_sidecar_end",
+    ];
+
+    const PERSISTED_HEADER_BASE: u64 = 0x50000;
+    const PERSISTED_PROTOBUF_BASE: u64 = 0x51000;
+    const DUP_RANGE_BASE_A: u64 = 0x70000;
+    const DUP_RANGE_BASE_B: u64 = 0x80000;
+    const ADDRESS_CELLS_64BIT: u32 = 2;
+    const INVALID_CPU_ADDRESS_CELLS: u32 = 3;
+    const MPIDR_64BIT: u64 = 0x0000_0001_0000_0002;
+    const TEST_CPU_VNODE: u32 = 3;
+    const INVALID_MMIO_USAGE: u32 = 0xff;
+    const GIC_DISTRIBUTOR_BASE: u64 = 0x10000;
+    const GIC_SPI_TYPE: u32 = 0;
+    const GIC_PPI_TYPE: u32 = 1;
+    const IRQ_TYPE_LEVEL_HIGH: u32 = 4;
+    const OUT_OF_RANGE_PPI_INDEX: u32 = 16;
+
+    // Test: Parse independently optional timestamps with values above 32 bits.
+    // Expected: Missing properties stay absent and present 64-bit values
+    //   survive.
+    #[test]
+    fn sparse_boot_times_preserve_full_width_values() {
+        for mask in 0..BOOT_TIME_MASK_COUNT {
+            let info = BootTimes {
+                start: (mask & BOOT_TIME_START_BIT != 0).then_some(BOOT_TIME_START),
+                end: (mask & BOOT_TIME_END_BIT != 0).then_some(BOOT_TIME_END),
+                sidecar_start: (mask & SIDECAR_TIME_START_BIT != 0).then_some(SIDECAR_TIME_START),
+                sidecar_end: (mask & SIDECAR_TIME_END_BIT != 0).then_some(SIDECAR_TIME_END),
+            };
+            let dt = build_boottime_dt(info).unwrap();
+            assert_eq!(BootTimes::new_from_raw(&dt).unwrap(), info);
+        }
+    }
+
+    fn build_single_u32_root_dt(property: &str, value: u32) -> Vec<u8> {
+        let mut buf = vec![0; SMALL_DT_BUF_LEN];
+        let mut builder = Builder::new(fdt::builder::BuilderConfig {
+            blob_buffer: &mut buf,
+            string_table_cap: SMALL_STRING_TABLE_CAP,
+            memory_reservations: &[],
+        })
+        .unwrap();
+        let name = builder.add_string(property).unwrap();
+        builder
+            .start_node("")
+            .unwrap()
+            .add_u32(name, value)
+            .unwrap()
+            .end_node()
+            .unwrap()
+            .build(0)
+            .unwrap();
+        buf
+    }
+
+    fn minimal_boot_info(
+        isolation: IsolationType,
+        memory_allocation_mode: MemoryAllocationMode,
+    ) -> ParsedBootDtInfo {
+        let header_range =
+            MemoryRange::new(PERSISTED_HEADER_BASE..PERSISTED_HEADER_BASE + PAGE_SIZE);
+        let protobuf_range =
+            MemoryRange::new(PERSISTED_PROTOBUF_BASE..PERSISTED_PROTOBUF_BASE + PAGE_SIZE);
+        ParsedBootDtInfo {
+            cpus: vec![Cpu { reg: 0, vnode: 0 }],
+            vtl2_memory: vec![],
+            partition_memory_map: vec![
+                AddressRange::Memory(Memory {
+                    range: MemoryRangeWithNode {
+                        range: header_range,
+                        vnode: 0,
+                    },
+                    vtl_usage: MemoryVtlType::VTL2_PERSISTED_STATE_HEADER,
+                    igvm_type: MemoryMapEntryType::VTL2_PROTECTABLE,
+                }),
+                AddressRange::Memory(Memory {
+                    range: MemoryRangeWithNode {
+                        range: protobuf_range,
+                        vnode: 0,
+                    },
+                    vtl_usage: MemoryVtlType::VTL2_PERSISTED_STATE_PROTOBUF,
+                    igvm_type: MemoryMapEntryType::VTL2_PROTECTABLE,
+                }),
+            ],
+            vtl0_mmio: vec![],
+            config_ranges: vec![],
+            vtl0_alias_map: None,
+            gic: None,
+            accepted_ranges: vec![],
+            memory_allocation_mode,
+            isolation,
+            vtl2_reserved_range: MemoryRange::EMPTY,
+            private_pool_ranges: vec![],
+            vtl2_persisted_header: header_range,
+            vtl2_persisted_protobuf_region: protobuf_range,
+        }
+    }
+
+    fn build_custom_dt(
+        add_nodes: impl for<'a> FnOnce(
+            Builder<'a, fdt::builder::Nest<()>>,
+        ) -> anyhow::Result<Builder<'a, fdt::builder::Nest<()>>>,
+    ) -> Vec<u8> {
+        let mut buf = vec![0; CUSTOM_DT_BUF_LEN];
+        let builder = Builder::new(fdt::builder::BuilderConfig {
+            blob_buffer: &mut buf,
+            string_table_cap: CUSTOM_STRING_TABLE_CAP,
+            memory_reservations: &[],
+        })
+        .unwrap();
+        let root = builder.start_node("").unwrap();
+        add_nodes(root)
+            .unwrap()
+            .end_node()
+            .unwrap()
+            .build(0)
+            .unwrap();
+        buf
+    }
+
+    // Test: Supply a present timestamp encoded with only one 32-bit cell.
+    // Expected: Each malformed property is rejected instead of treated as
+    //   absent.
+    #[test]
+    fn short_boot_time_properties_are_rejected() {
+        for property in BOOT_TIME_PROPS {
+            let dt = build_single_u32_root_dt(property, TRUNCATED_TIMESTAMP_U32);
+            assert!(BootTimes::new_from_raw(&dt).is_err(), "{property}");
+        }
+    }
+
+    fn build_openhcl_modes_dt(iso: &str, mode: &str) -> Vec<u8> {
+        build_custom_dt(|mut root| {
+            let p_iso = root.add_string("isolation-type")?;
+            let p_mode = root.add_string("memory-allocation-mode")?;
+            root = root
+                .start_node("openhcl")?
+                .add_str(p_iso, iso)?
+                .add_str(p_mode, mode)?
+                .end_node()?;
+            Ok(root)
+        })
+    }
+
+    fn build_bad_memory_node_dt(
+        in_openhcl: bool,
+        node_name: &str,
+        usage: Option<u32>,
+        reg: &[u64],
+    ) -> Vec<u8> {
+        build_custom_dt(|mut root| {
+            let p_reg = root.add_string("reg")?;
+            let p_usage = root.add_string("openhcl,memory-type")?;
+            if !in_openhcl {
+                root = root
+                    .start_node(node_name)?
+                    .add_u64_array(p_reg, reg)?
+                    .end_node()?;
+            } else {
+                let mut oh = root
+                    .start_node("openhcl")?
+                    .start_node(node_name)?
+                    .add_u64_array(p_reg, reg)?;
+                if let Some(u) = usage {
+                    oh = oh.add_u32(p_usage, u)?;
+                }
+                root = oh.end_node()?.end_node()?;
+            }
+            Ok(root)
+        })
+    }
+
+    fn build_64bit_cpu_and_extra_node_dt(mpidr: u64, vnode: u32) -> Vec<u8> {
+        build_custom_dt(|mut root| {
+            let p_cells = root.add_string("#address-cells")?;
+            let p_reg = root.add_string("reg")?;
+            let p_numa = root.add_string("numa-node-id")?;
+            root = root
+                .start_node("cpus")?
+                .add_u32(p_cells, ADDRESS_CELLS_64BIT)?
+                .start_node("cpu@0")?
+                .add_u64(p_reg, mpidr)?
+                .add_u32(p_numa, vnode)?
+                .end_node()?
+                .end_node()?
+                .start_node("chosen")?
+                .end_node()?;
+            Ok(root)
+        })
+    }
+
+    fn build_pmu_dt(intr: &[u32; 3]) -> Vec<u8> {
+        build_custom_dt(|mut root| {
+            let p_intr = root.add_string("interrupts")?;
+            root = root
+                .start_node("pmu")?
+                .add_u32_array(p_intr, intr)?
+                .end_node()?;
+            Ok(root)
+        })
+    }
+
+    fn push_memory_range(info: &mut ParsedBootDtInfo, base: u64, usage: MemoryVtlType) {
+        info.partition_memory_map.push(AddressRange::Memory(Memory {
+            range: MemoryRangeWithNode {
+                range: MemoryRange::new(base..base + PAGE_SIZE),
+                vnode: 0,
+            },
+            vtl_usage: usage,
+            igvm_type: MemoryMapEntryType::VTL2_PROTECTABLE,
+        }));
+    }
+
+    // Test: Parse None/Snp/Tdx isolation, Host allocation, 64-bit CPU regs,
+    //   and extra root nodes.
+    // Expected: Modes round-trip, 64-bit CPU regs are preserved, and unknown
+    //   nodes are ignored.
+    #[test]
+    fn isolation_modes_host_allocation_and_64bit_cpu_regs_parse() {
+        for isolation in [IsolationType::None, IsolationType::Snp, IsolationType::Tdx] {
+            let expected = minimal_boot_info(isolation, MemoryAllocationMode::Host);
+            let parsed = ParsedBootDtInfo::new_from_raw(&build_dt(&expected).unwrap()).unwrap();
+            assert_eq!(parsed, expected);
+        }
+        let dt = build_64bit_cpu_and_extra_node_dt(MPIDR_64BIT, TEST_CPU_VNODE);
+        let parsed = ParsedBootDtInfo::new_from_raw(&dt).unwrap();
+        assert_eq!(
+            parsed.cpus,
+            vec![Cpu {
+                reg: MPIDR_64BIT,
+                vnode: TEST_CPU_VNODE
+            }]
+        );
+    }
+
+    // Test: Reject invalid isolation/allocation strings and missing or
+    //   duplicate required VTL2 ranges.
+    // Expected: Parser rejects every invalid openhcl property or range
+    //   cardinality violation.
+    #[test]
+    fn invalid_openhcl_modes_and_vtl2_range_cardinality_are_rejected() {
+        for (iso, mode) in [("bogus", "host"), ("none", "bogus")] {
+            assert!(ParsedBootDtInfo::new_from_raw(&build_openhcl_modes_dt(iso, mode)).is_err());
+        }
+        let mut missing_pb = minimal_boot_info(IsolationType::None, MemoryAllocationMode::Host);
+        missing_pb.partition_memory_map.pop();
+        assert!(ParsedBootDtInfo::new_from_raw(&build_dt(&missing_pb).unwrap()).is_err());
+        for usage in [
+            MemoryVtlType::VTL2_RESERVED,
+            MemoryVtlType::VTL2_PERSISTED_STATE_HEADER,
+            MemoryVtlType::VTL2_PERSISTED_STATE_PROTOBUF,
+        ] {
+            let mut dup = minimal_boot_info(IsolationType::None, MemoryAllocationMode::Host);
+            push_memory_range(&mut dup, DUP_RANGE_BASE_A, usage);
+            push_memory_range(&mut dup, DUP_RANGE_BASE_B, usage);
+            assert!(ParsedBootDtInfo::new_from_raw(&build_dt(&dup).unwrap()).is_err());
+        }
+    }
+
+    // Test: Reject malformed reg lengths on memory/MMIO/accepted-memory nodes
+    //   and invalid MMIO usage.
+    // Expected: Each malformed node fails parsing instead of yielding a
+    //   truncated or misclassified range.
+    #[test]
+    fn malformed_memory_mmio_and_accepted_nodes_are_rejected() {
+        let bad_cases: [(bool, &str, Option<u32>, &[u64]); 4] = [
+            (false, "memory@0", None, &[PAGE_SIZE]),
+            (
+                true,
+                "memory@1000",
+                Some(MemoryVtlType::VTL0_MMIO.0),
+                &[PAGE_SIZE],
+            ),
+            (
+                true,
+                "memory@2000",
+                Some(INVALID_MMIO_USAGE),
+                &[2 * PAGE_SIZE, PAGE_SIZE],
+            ),
+            (true, "accepted-memory@3000", None, &[3 * PAGE_SIZE]),
+        ];
+        for (in_openhcl, name, usage, reg) in bad_cases {
+            let dt = build_bad_memory_node_dt(in_openhcl, name, usage, reg);
+            assert!(ParsedBootDtInfo::new_from_raw(&dt).is_err(), "{name}");
+        }
+    }
+
+    // Test: Reject invalid CPU address-cells, truncated GIC reg, and
+    //   out-of-range PMU interrupts.
+    // Expected: Parser rejects address-cells > 2, non-4-entry GIC reg,
+    //   non-PPI PMU, and PPI index >= 16.
+    #[test]
+    fn invalid_cpus_gic_and_pmu_nodes_are_rejected() {
+        let bad_cpus = build_custom_dt(|mut r| {
+            let p = r.add_string("#address-cells")?;
+            Ok(r.start_node("cpus")?
+                .add_u32(p, INVALID_CPU_ADDRESS_CELLS)?
+                .end_node()?)
+        });
+        assert!(ParsedBootDtInfo::new_from_raw(&bad_cpus).is_err());
+        let bad_gic = build_custom_dt(|mut r| {
+            let p = r.add_string("reg")?;
+            Ok(r.start_node("intc@10000")?
+                .add_u64_array(p, &[GIC_DISTRIBUTOR_BASE, 0])?
+                .end_node()?)
+        });
+        assert!(ParsedBootDtInfo::new_from_raw(&bad_gic).is_err());
+        for intr in [
+            [GIC_SPI_TYPE, 0, IRQ_TYPE_LEVEL_HIGH],
+            [GIC_PPI_TYPE, OUT_OF_RANGE_PPI_INDEX, IRQ_TYPE_LEVEL_HIGH],
+        ] {
+            assert!(ParsedBootDtInfo::new_from_raw(&build_pmu_dt(&intr)).is_err());
+        }
+    }
 }
