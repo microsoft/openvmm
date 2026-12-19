@@ -188,7 +188,10 @@ impl PolledProcess {
         use std::os::windows::prelude::*;
 
         let handle = process.as_handle().as_raw_handle();
-        let wait = driver.new_dyn_wait(handle)?;
+        // SAFETY: `self` owns `process`, which owns the handle, and provides
+        // no way to close or replace it. `wait` is declared first so it is
+        // dropped before `process`.
+        let wait = unsafe { driver.new_dyn_wait(handle)? };
         Ok(Self {
             wait: Some(HandleProcessWait::new(wait)),
             process,
@@ -349,7 +352,11 @@ mod windows {
             child: std::process::Child,
         ) -> io::Result<Self> {
             let handle = child.as_handle().as_raw_handle();
-            let wait = driver.new_dyn_wait(handle)?;
+            // SAFETY: `self` owns `child`, which owns the process handle, and
+            // exposes no mutable access to it; `kill`, `try_wait` and
+            // `wait_blocking` do not close the handle. `wait` is declared
+            // first so it is dropped before `child`.
+            let wait = unsafe { driver.new_dyn_wait(handle)? };
             Ok(Self {
                 wait: Some(HandleProcessWait::new(wait)),
                 child,

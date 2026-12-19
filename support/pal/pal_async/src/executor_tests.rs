@@ -140,7 +140,8 @@ async fn pend_once() {
 pub async fn wait_tests(driver: impl Driver) {
     let event = Event::new();
     let mut poller = cfg_select! {
-        windows => driver.new_dyn_wait(event.as_handle().as_raw_handle()),
+        // SAFETY: `event` is declared before `poller`, so it outlives it.
+        windows => unsafe { driver.new_dyn_wait(event.as_handle().as_raw_handle()) },
         // SAFETY: `event` is declared before `poller`, so it outlives it.
         unix => unsafe { driver.new_dyn_wait(event.as_fd().as_raw_fd(), 8) },
     }
@@ -343,13 +344,12 @@ pub async fn socket_tests(driver: impl Driver) {
 
     // accept/connect
     {
-        let listener = tempfile::Builder::new()
+        let (listener, path) = tempfile::Builder::new()
             .make(|path| UnixListener::bind(path))
-            .unwrap();
-        let mut l = PolledSocket::new(&driver, listener.as_file()).unwrap();
-        let _c = PolledSocket::connect_unix(&driver, listener.path())
-            .await
-            .unwrap();
+            .unwrap()
+            .into_parts();
+        let mut l = PolledSocket::new(&driver, listener).unwrap();
+        let _c = PolledSocket::connect_unix(&driver, &path).await.unwrap();
         let _s = l.accept().await.unwrap();
     }
 

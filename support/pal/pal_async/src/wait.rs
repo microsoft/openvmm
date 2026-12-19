@@ -22,8 +22,17 @@ pub trait WaitDriver: Unpin {
     type Wait: 'static + PollWait;
 
     /// Creates a new wait.
+    ///
+    /// Prefer [`PolledWait`], which owns the handle.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must remain open and refer to the same object until the
+    /// returned object is dropped. The backend waits on the raw handle
+    /// later, and waiting on a closed or reused handle would operate on an
+    /// object this caller does not own.
     #[cfg(windows)]
-    fn new_wait(&self, handle: RawHandle) -> io::Result<Self::Wait>;
+    unsafe fn new_wait(&self, handle: RawHandle) -> io::Result<Self::Wait>;
     /// Creates a new wait.
     ///
     /// Signals will be consumed using reads of `read_size` bytes, with 8-byte
@@ -86,7 +95,11 @@ impl<T: AsHandle + StableIoHandle> PolledWait<T> {
     ///
     /// Typically `T` will be [`pal_event::Event`].
     pub fn new(driver: &(impl ?Sized + Driver), event: T) -> io::Result<Self> {
-        let wait = driver.new_dyn_wait(event.as_handle().as_raw_handle())?;
+        // SAFETY: `self` owns `event` and provides no way to replace or close
+        // it while `wait` is alive, and `T: StableIoHandle` guarantees that
+        // `event` does not close or replace it either. `wait` is declared
+        // first so it is dropped before `event`.
+        let wait = unsafe { driver.new_dyn_wait(event.as_handle().as_raw_handle())? };
         Ok(Self { wait, event })
     }
 }

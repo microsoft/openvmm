@@ -268,7 +268,7 @@ impl ArcWake for IocpBackend {
 impl WaitDriver for IocpDriver {
     type Wait = Wait;
 
-    fn new_wait(&self, handle: RawHandle) -> io::Result<Self::Wait> {
+    unsafe fn new_wait(&self, handle: RawHandle) -> io::Result<Self::Wait> {
         let op = Arc::new(WaitOp {
             inner: Mutex::new(WaitInner {
                 state: WaitState::NotWaiting,
@@ -286,8 +286,10 @@ impl WaitDriver for IocpDriver {
 impl WaitDriver for Arc<IocpDriver> {
     type Wait = Wait;
 
-    fn new_wait(&self, handle: RawHandle) -> io::Result<Self::Wait> {
-        self.as_ref().new_wait(handle)
+    unsafe fn new_wait(&self, handle: RawHandle) -> io::Result<Self::Wait> {
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.as_ref().new_wait(handle) }
     }
 }
 
@@ -325,10 +327,9 @@ impl PollWait for Wait {
                 Poll::Ready(Ok(()))
             }
             WaitState::NotWaiting => {
-                // SAFETY: the waited handle is not dereferenced by this
-                // process; the creator of the `Wait` is responsible for it
-                // referring to the intended object, and an invalid handle just
-                // fails (and panics in) the association. The leaked `op`
+                // SAFETY: the creator of the `Wait` guaranteed (via the
+                // `new_wait` contract) that the handle remains open and refers
+                // to the same object until the `Wait` is dropped. The leaked `op`
                 // reference is reclaimed when the packet is delivered (in
                 // `IocpBackend::run`) or cancelled.
                 unsafe {

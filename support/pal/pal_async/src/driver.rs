@@ -76,8 +76,13 @@ pub trait Driver: 'static + Send + Sync {
     ) -> io::Result<PollImpl<dyn PollSocketReady>>;
 
     /// Creates a new wait.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must remain open and refer to the same object until the
+    /// returned object is dropped. See [`WaitDriver::new_wait`].
     #[cfg(windows)]
-    fn new_dyn_wait(&self, handle: RawHandle) -> io::Result<PollImpl<dyn PollWait>>;
+    unsafe fn new_dyn_wait(&self, handle: RawHandle) -> io::Result<PollImpl<dyn PollWait>>;
 
     /// Creates a new wait.
     ///
@@ -314,8 +319,10 @@ where
         }?))
     }
 
-    fn new_dyn_wait(&self, handle: RawHandle) -> io::Result<PollImpl<dyn PollWait>> {
-        Ok(smallbox::smallbox!(self.new_wait(handle)?))
+    unsafe fn new_dyn_wait(&self, handle: RawHandle) -> io::Result<PollImpl<dyn PollWait>> {
+        // SAFETY: the inner method has the same contract as this one, which
+        // the caller upholds.
+        Ok(smallbox::smallbox!(unsafe { self.new_wait(handle) }?))
     }
 
     unsafe fn new_dyn_overlapped_file(
@@ -397,8 +404,10 @@ impl Driver for Box<dyn Driver> {
         unsafe { self.as_ref().new_dyn_socket_ready(socket) }
     }
 
-    fn new_dyn_wait(&self, handle: RawHandle) -> io::Result<PollImpl<dyn PollWait>> {
-        self.as_ref().new_dyn_wait(handle)
+    unsafe fn new_dyn_wait(&self, handle: RawHandle) -> io::Result<PollImpl<dyn PollWait>> {
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.as_ref().new_dyn_wait(handle) }
     }
 
     unsafe fn new_dyn_overlapped_file(
@@ -478,8 +487,10 @@ impl Driver for Arc<dyn Driver> {
         unsafe { self.as_ref().new_dyn_socket_ready(socket) }
     }
 
-    fn new_dyn_wait(&self, handle: RawHandle) -> io::Result<PollImpl<dyn PollWait>> {
-        self.as_ref().new_dyn_wait(handle)
+    unsafe fn new_dyn_wait(&self, handle: RawHandle) -> io::Result<PollImpl<dyn PollWait>> {
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.as_ref().new_dyn_wait(handle) }
     }
 
     unsafe fn new_dyn_overlapped_file(

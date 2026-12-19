@@ -291,11 +291,13 @@ impl Driver for VmTaskDriver {
     }
 
     #[cfg(windows)]
-    fn new_dyn_wait(
+    unsafe fn new_dyn_wait(
         &self,
         handle: std::os::windows::io::RawHandle,
     ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::wait::PollWait>> {
-        self.inner.driver().new_dyn_wait(handle)
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
+        unsafe { self.inner.driver().new_dyn_wait(handle) }
     }
 
     #[cfg(windows)]
@@ -577,11 +579,13 @@ pub mod thread {
         }
 
         #[cfg(windows)]
-        fn new_dyn_wait(
+        unsafe fn new_dyn_wait(
             &self,
             handle: std::os::windows::io::RawHandle,
         ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::wait::PollWait>> {
-            self.with_driver(|d| d.new_dyn_wait(handle))
+            // SAFETY: forwarding to the same method with the same contract, which
+            // the caller upholds.
+            unsafe { self.with_driver(|d| d.new_dyn_wait(handle)) }
         }
 
         #[cfg(windows)]

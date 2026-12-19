@@ -393,7 +393,7 @@ impl WaitCancel {
 impl WaitDriver for LocalDriver {
     type Wait = Wait;
 
-    fn new_wait(&self, handle: RawHandle) -> io::Result<Self::Wait> {
+    unsafe fn new_wait(&self, handle: RawHandle) -> io::Result<Self::Wait> {
         let id = self.inner.lock_sys_state().add_handle(handle);
         Ok(Wait {
             inner: self.inner.clone(),
