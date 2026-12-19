@@ -100,7 +100,7 @@ impl MonitorPage {
 
     /// Sets the GPA of the monitor page currently in use.
     pub fn set_gpa(&self, gpa: Option<u64>) -> Option<u64> {
-        assert!(gpa.is_none_or(|gpa| gpa % HV_PAGE_SIZE == 0));
+        assert!(gpa.is_none_or(|gpa| gpa.is_multiple_of(HV_PAGE_SIZE)));
         let old = self
             .gpa
             .swap(gpa.unwrap_or(INVALID_MONITOR_GPA), Ordering::Relaxed);

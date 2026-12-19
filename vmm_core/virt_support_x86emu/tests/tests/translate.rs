@@ -937,9 +937,11 @@ async fn canonical_address_faults_and_la57() {
                         false,
                         &gm,
                     );
-                    support.state.cr4 = if la57 { x86defs::X64_CR4_LA57 } else { 0 };
+                    support.state.cr4 = x86defs::Cr4::new().with_la57(la57).into_bits();
                     if !valid {
-                        support.state.cr0 |= x86defs::X64_CR0_AM;
+                        support.state.cr0 = x86defs::Cr0::from(support.state.cr0)
+                            .with_am(true)
+                            .into_bits();
                         support.state.rflags.set_alignment_check(true);
                         support.state.segs[Segment::SS as usize]
                             .attributes
@@ -1116,7 +1118,9 @@ async fn canonical_address_range_checks_the_last_byte() {
                 true,
                 &gm,
             );
-            support.state.cr0 |= x86defs::X64_CR0_AM;
+            support.state.cr0 = x86defs::Cr0::from(support.state.cr0)
+                .with_am(true)
+                .into_bits();
             support.state.rflags.set_alignment_check(true);
             support.state.gps[Gp::RBP as usize] = 0x0000_7fff_ffff_fffc;
             let mut asm = CodeAssembler::new(64).unwrap();

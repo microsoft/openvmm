@@ -425,10 +425,7 @@ impl SimpleScsiDisk {
         .0; // TODO: zerocopy: from-prefix (read_from_prefix): use-rest-of-range, zerocopy: err (https://github.com/microsoft/openvmm/issues/759)
         if page.page_code != scsi::MODE_PAGE_CACHING
             || (page.page_length as usize) < MODE_CACHING_PAGE_SIZE
-            || ((page.flags & scsi::MODE_CACHING_WRITE_CACHE_ENABLE == 0)
-                && self.scsi_parameters.write_cache_enabled)
-            || ((page.flags & scsi::MODE_CACHING_WRITE_CACHE_ENABLE != 0)
-                && !self.scsi_parameters.write_cache_enabled)
+            || page.flags.write_cache_enable() != self.scsi_parameters.write_cache_enabled
         {
             // Attempts to turn off write caching must be failed, otherwise
             // storage migration might lead to the initiator believing that it
@@ -445,7 +442,7 @@ impl SimpleScsiDisk {
             tracing::debug!(
                 page_code = page.page_code,
                 page_length = page.page_length,
-                flags = page.flags,
+                flags = page.flags.into_bits(),
                 write_cache_enabled = self.scsi_parameters.write_cache_enabled,
                 "invalid parameter list"
             );
@@ -513,14 +510,9 @@ impl SimpleScsiDisk {
             return Err(ScsiError::UnsupportedModePageCode(page_control, page_code));
         }
 
-        let mut dsp = 0;
-        if self.disk.is_read_only() {
-            dsp |= scsi::MODE_DSP_WRITE_PROTECT;
-        }
-
-        if self.scsi_parameters.support_fua {
-            dsp |= scsi::MODE_DSP_FUA_SUPPORTED;
-        }
+        let dsp = scsi::ModeDeviceSpecificParameter::new()
+            .with_write_protect(self.disk.is_read_only())
+            .with_dpo_fua_supported(self.scsi_parameters.support_fua);
 
         let temp;
         let temp10;
@@ -550,9 +542,8 @@ impl SimpleScsiDisk {
             || page_control == scsi::MODE_CONTROL_DEFAULT_VALUES)
             && external_data.len() - header_size >= scsi::WRITE_CACHE_ENABLE_BYTE_OFFSET
         {
-            if self.scsi_parameters.write_cache_enabled {
-                page.flags |= scsi::MODE_CACHING_WRITE_CACHE_ENABLE;
-            }
+            page.flags
+                .set_write_cache_enable(self.scsi_parameters.write_cache_enabled);
         }
 
         // HEADER10_SIZE > HEADER_SIZE ensures we have enough space.
@@ -600,7 +591,7 @@ impl SimpleScsiDisk {
                     // report trim capabilities:
                     //  - trim is supported
                     //  - read zero after trim is not supported
-                    data.lowest_aligned_block_msb |= scsi::READ_CAPACITY16_LBPME;
+                    data.lbp_flags.set_lbpme(true);
                 }
 
                 let tx = std::cmp::min(external_data.len(), size_of::<scsi::ReadCapacity16Data>());

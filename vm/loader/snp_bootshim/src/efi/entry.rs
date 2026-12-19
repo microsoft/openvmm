@@ -7,14 +7,9 @@
 //!
 //! Each service checks and dereferences the pointers that the stub passes,
 //! as the UEFI calling convention requires, and calls the `services` and
-//! `tables` modules for everything else.
-
-// The guest build allows unsafe code for the whole crate. Host tests build
-// this module too, so that Miri can check its pointer handling.
-#![cfg_attr(
-    not(minimal_rt),
-    expect(unsafe_code, reason = "the boot services follow the UEFI ABI")
-)]
+//! `tables` modules for everything else. The services that dereference
+//! pointers are `unsafe`: their caller must pass the arguments that the UEFI
+//! specification requires for that service.
 
 use super::services;
 use super::services::Handles;
@@ -163,7 +158,11 @@ extern "efiapi" fn restore_tpl(_old_tpl: usize) {}
 
 /// `AllocatePages`. The allocator accepts unaccepted pages on demand, so the
 /// stub can allocate past the pre-accepted boot pool.
-extern "efiapi" fn allocate_pages(
+///
+/// # Safety
+///
+/// `memory` must be null or valid for reads and writes of a `u64`.
+unsafe extern "efiapi" fn allocate_pages(
     allocate_type: u32,
     memory_type: u32,
     pages: usize,
@@ -176,8 +175,9 @@ extern "efiapi" fn allocate_pages(
         return code(EfiStatus::INVALID_PARAMETER);
     }
     let allocate_type = match services::allocate_type(allocate_type, || {
-        // SAFETY: The caller passes a valid pointer. This runs only for the
-        // types for which `*memory` is an input.
+        // SAFETY: `memory` is non-null (checked above), so the caller
+        // guarantees that it is valid for reads. This runs only for the types
+        // for which `*memory` is an input.
         unsafe { memory.read() }
     }) {
         Ok(allocate_type) => allocate_type,
@@ -192,7 +192,8 @@ extern "efiapi" fn allocate_pages(
         )
     }) {
         Ok(address) => {
-            // SAFETY: The caller passes a valid pointer.
+            // SAFETY: `memory` is non-null, so the caller guarantees that it is
+            // valid for writes.
             unsafe { memory.write(address) };
             code(EfiStatus::SUCCESS)
         }
@@ -214,7 +215,13 @@ extern "efiapi" fn free_pages(memory: u64, pages: usize) -> usize {
 /// `GetMemoryMap`. The stub first calls it with a small or null buffer to
 /// learn the size, so `descriptor_size` and `map_size` are written before the
 /// buffer check.
-extern "efiapi" fn get_memory_map(
+///
+/// # Safety
+///
+/// Each pointer must be null or valid for reads and writes of its type, and a
+/// non-null `map` must be valid for writes of the number of bytes in
+/// `*map_size` on entry.
+unsafe extern "efiapi" fn get_memory_map(
     map_size: *mut usize,
     map: *mut u8,
     map_key: *mut usize,
@@ -227,16 +234,20 @@ extern "efiapi" fn get_memory_map(
     with_state(|state| {
         let memory_map = &state.map;
         let needed = memory_map.descriptors().len() * DESCRIPTOR_SIZE;
-        // SAFETY: The caller passes valid pointers, and a buffer of
-        // `*map_size` bytes at `map`.
+        // SAFETY: Each pointer is written only if it is non-null, so the caller
+        // guarantees that it is valid. The capacity is read before any output
+        // is written, so an output that overlaps `map_size` cannot change it.
+        // `map` is written only if that capacity is at least the `needed`
+        // bytes that the loop copies.
         unsafe {
+            let capacity = map_size.read();
             if !descriptor_size.is_null() {
                 descriptor_size.write(DESCRIPTOR_SIZE);
             }
             if !descriptor_version.is_null() {
                 descriptor_version.write(EFI_MEMORY_DESCRIPTOR_VERSION);
             }
-            if map.is_null() || map_size.read() < needed {
+            if map.is_null() || capacity < needed {
                 map_size.write(needed);
                 return code(EfiStatus::BUFFER_TOO_SMALL);
             }
@@ -260,7 +271,15 @@ extern "efiapi" fn get_memory_map(
 /// `AllocatePool`. Each allocation takes whole pages, with a header in front
 /// of the buffer, so that `FreePool` can find the page count. The stub makes
 /// only a few small pool allocations, so the wasted space does not matter.
-extern "efiapi" fn allocate_pool(memory_type: u32, size: usize, buffer: *mut *mut c_void) -> usize {
+///
+/// # Safety
+///
+/// `buffer` must be null or valid for writes of a pointer.
+unsafe extern "efiapi" fn allocate_pool(
+    memory_type: u32,
+    size: usize,
+    buffer: *mut *mut c_void,
+) -> usize {
     if exited() {
         return code(EfiStatus::UNSUPPORTED);
     }
@@ -279,8 +298,11 @@ extern "efiapi" fn allocate_pool(memory_type: u32, size: usize, buffer: *mut *mu
         )
     }) {
         Ok(address) => {
-            // SAFETY: The allocator handed out these accepted, identity-mapped
-            // pages. The caller passes a valid pointer.
+            // SAFETY: The allocator handed out these accepted, identity-mapped,
+            // page-aligned pages, which nothing else uses, so the header fits
+            // at their start and the buffer follows it in the same pages.
+            // `buffer` is non-null, so the caller guarantees that it is valid
+            // for writes.
             unsafe {
                 let header = with_exposed_provenance_mut::<[u64; 2]>(address as usize);
                 header.write(services::pool_header(pages));
@@ -294,7 +316,13 @@ extern "efiapi" fn allocate_pool(memory_type: u32, size: usize, buffer: *mut *mu
 
 /// `FreePool`. Checks the header magic, so a pointer that `AllocatePool` did
 /// not return cannot free pages.
-extern "efiapi" fn free_pool(buffer: *mut c_void) -> usize {
+///
+/// # Safety
+///
+/// If `buffer` is `POOL_HEADER_SIZE` bytes past a page boundary, as a buffer
+/// that `AllocatePool` returned is, the 16 bytes at that page boundary must be
+/// valid for reads and writes, and nothing else may use them.
+unsafe extern "efiapi" fn free_pool(buffer: *mut c_void) -> usize {
     if exited() {
         return code(EfiStatus::UNSUPPORTED);
     }
@@ -302,15 +330,18 @@ extern "efiapi" fn free_pool(buffer: *mut c_void) -> usize {
         return code(EfiStatus::INVALID_PARAMETER);
     };
     let header = with_exposed_provenance_mut::<[u64; 2]>(address as usize);
-    // SAFETY: A pool buffer starts one header after its first page, which is
-    // mapped. The magic check rejects other pointers before the map frees
+    // SAFETY: `pool_header_address` returned the page boundary
+    // `POOL_HEADER_SIZE` bytes before `buffer`, which is aligned and which
+    // the caller guarantees is valid for reads. The magic check rejects
+    // pointers that `AllocatePool` did not return before the map frees
     // anything.
     let Some(pages) = services::pool_header_pages(unsafe { header.read() }) else {
         return code(EfiStatus::INVALID_PARAMETER);
     };
     match with_state(|state| state.map.free(address, pages)) {
         Ok(()) => {
-            // SAFETY: As above. The pages are still accepted and mapped.
+            // SAFETY: As above, the caller guarantees that the header is
+            // valid for writes.
             unsafe { header.write([0; 2]) };
             code(EfiStatus::SUCCESS)
         }
@@ -320,7 +351,12 @@ extern "efiapi" fn free_pool(buffer: *mut c_void) -> usize {
 
 /// `HandleProtocol`. Only the image handle (`LOADED_IMAGE`) and the initrd
 /// handle (`LoadFile2` and its device path) have protocols.
-extern "efiapi" fn handle_protocol(
+///
+/// # Safety
+///
+/// `protocol` must be null or valid for reads of a GUID, and `interface` must
+/// be null or valid for writes of a pointer.
+unsafe extern "efiapi" fn handle_protocol(
     handle: usize,
     protocol: *const Guid,
     interface: *mut *mut c_void,
@@ -328,7 +364,8 @@ extern "efiapi" fn handle_protocol(
     if protocol.is_null() || interface.is_null() {
         return code(EfiStatus::INVALID_PARAMETER);
     }
-    // SAFETY: The caller passes a valid pointer.
+    // SAFETY: `protocol` is non-null, so the caller guarantees that it is
+    // valid for reads.
     let protocol = unsafe { protocol.read_unaligned() };
     let has_initrd = with_state(|state| state.has_initrd());
     let found = match services::find_interface(&handles(), has_initrd, handle as u64, protocol) {
@@ -337,7 +374,8 @@ extern "efiapi" fn handle_protocol(
         Some(Interface::InitrdDevicePath) => efi_field(offset_of!(Efi, initrd_path)),
         None => return code(EfiStatus::UNSUPPORTED),
     };
-    // SAFETY: The caller passes a valid pointer.
+    // SAFETY: `interface` is non-null, so the caller guarantees that it is
+    // valid for writes.
     unsafe { interface.write(with_exposed_provenance_mut(found as usize)) };
     code(EfiStatus::SUCCESS)
 }
@@ -346,7 +384,14 @@ extern "efiapi" fn handle_protocol(
 /// `LINUX_EFI_INITRD_MEDIA_GUID`'s vendor media path to find the handle that
 /// provides its initrd. That is the only path that the shim knows. On success,
 /// `device_path` moves past the matched node, as the spec requires.
-extern "efiapi" fn locate_device_path(
+///
+/// # Safety
+///
+/// `protocol` must be null or valid for reads of a GUID, `device_path` must be
+/// null or valid for reads and writes of a pointer, and `device` must be null
+/// or valid for writes of a `usize`. A non-null `*device_path` must point to a
+/// device path that ends with an end node.
+unsafe extern "efiapi" fn locate_device_path(
     protocol: *const Guid,
     device_path: *mut *const u8,
     device: *mut usize,
@@ -354,7 +399,8 @@ extern "efiapi" fn locate_device_path(
     if protocol.is_null() || device_path.is_null() || device.is_null() {
         return code(EfiStatus::INVALID_PARAMETER);
     }
-    // SAFETY: The caller passes valid pointers.
+    // SAFETY: Both pointers are non-null, so the caller guarantees that they
+    // are valid for reads.
     let (protocol, path) = unsafe { (protocol.read_unaligned(), device_path.read()) };
     if protocol != LOAD_FILE2_PROTOCOL_GUID || !with_state(|state| state.has_initrd()) {
         return code(EfiStatus::NOT_FOUND);
@@ -362,9 +408,9 @@ extern "efiapi" fn locate_device_path(
     if path.is_null() {
         return code(EfiStatus::INVALID_PARAMETER);
     }
-    // SAFETY: A device path ends with an end node, so its first node has at
-    // least a four-byte header. Read the whole vendor node only if the header
-    // says that the node is that long.
+    // SAFETY: The caller passes a device path that ends with an end node, so
+    // its first node has at least a four-byte header. Read the whole vendor
+    // node only if the header says that the node is that long.
     let header = unsafe { path.cast::<[u8; 4]>().read_unaligned() };
     if u16::from_le_bytes([header[2], header[3]]) as usize != VENDOR_NODE_SIZE {
         return code(EfiStatus::NOT_FOUND);
@@ -374,7 +420,9 @@ extern "efiapi" fn locate_device_path(
     if !services::is_initrd_node(&node) {
         return code(EfiStatus::NOT_FOUND);
     }
-    // SAFETY: The caller passes valid pointers. The next node follows.
+    // SAFETY: Both pointers are non-null, so the caller guarantees that they
+    // are valid for writes. The next node follows the vendor node in the same
+    // device path.
     unsafe {
         device_path.write(path.add(VENDOR_NODE_SIZE));
         device.write(handles().initrd as usize);
@@ -390,7 +438,13 @@ extern "efiapi" fn locate_device_path(
 /// implement it the same way. The stub calls it once without a buffer to learn
 /// the size, then again to copy the initrd. `boot_policy` is for boot-option
 /// loading, which `LoadFile2` does not support.
-extern "efiapi" fn load_file(
+///
+/// # Safety
+///
+/// `buffer_size` must be null or valid for reads and writes of a `usize`, and
+/// a non-null `buffer` must be valid for writes of `*buffer_size` bytes and
+/// must not overlap the initrd.
+unsafe extern "efiapi" fn load_file(
     _this: *mut c_void,
     _file_path: *const c_void,
     boot_policy: u8,
@@ -403,18 +457,22 @@ extern "efiapi" fn load_file(
     if boot_policy != 0 {
         return code(EfiStatus::UNSUPPORTED);
     }
-    // SAFETY: The caller passes a valid pointer.
+    // SAFETY: `buffer_size` is non-null, so the caller guarantees that it is
+    // valid for reads.
     let available = (!buffer.is_null()).then(|| unsafe { buffer_size.read() });
     match with_state(|state| state.load_file(available)) {
         LoadFile::NotFound => code(EfiStatus::NOT_FOUND),
         LoadFile::TooSmall { size } => {
-            // SAFETY: The caller passes a valid pointer.
+            // SAFETY: `buffer_size` is non-null, so the caller guarantees that
+            // it is valid for writes.
             unsafe { buffer_size.write(size) };
             code(EfiStatus::BUFFER_TOO_SMALL)
         }
         LoadFile::Copy { source, size } => {
-            // SAFETY: The caller passes a buffer of at least `size` bytes. The
-            // initrd is measured, accepted memory.
+            // SAFETY: `State::load_file` returns `Copy` only if the caller's
+            // `*buffer_size`, the size of the non-null `buffer`, is at least
+            // `size`. The source is the measured, accepted initrd of at least
+            // `size` bytes, which the caller's buffer does not overlap.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     with_exposed_provenance(source as usize),
@@ -431,11 +489,19 @@ extern "efiapi" fn load_file(
 /// `InstallConfigurationTable`. The stub installs tables such as the
 /// unaccepted-memory bitmap here. This does not change the memory-map key,
 /// because the stub calls it between `GetMemoryMap` and `ExitBootServices`.
-extern "efiapi" fn install_configuration_table(guid: *const Guid, table: *mut c_void) -> usize {
+///
+/// # Safety
+///
+/// `guid` must be null or valid for reads of a GUID.
+unsafe extern "efiapi" fn install_configuration_table(
+    guid: *const Guid,
+    table: *mut c_void,
+) -> usize {
     if guid.is_null() {
         return code(EfiStatus::INVALID_PARAMETER);
     }
-    // SAFETY: The caller passes a valid GUID.
+    // SAFETY: `guid` is non-null, so the caller guarantees that it is valid
+    // for reads.
     let guid = unsafe { guid.read_unaligned() };
     code(with_efi(|efi| {
         efi.install_configuration_table(guid, table as u64)
@@ -459,25 +525,36 @@ extern "efiapi" fn exit_boot_services(_image_handle: usize, map_key: usize) -> u
     code(with_state(|state| state.exit_boot_services(map_key as u64)))
 }
 
-extern "efiapi" fn get_next_monotonic_count(count: *mut u64) -> usize {
+/// `GetNextMonotonicCount`.
+///
+/// # Safety
+///
+/// `count` must be null or valid for writes of a `u64`.
+unsafe extern "efiapi" fn get_next_monotonic_count(count: *mut u64) -> usize {
     if count.is_null() {
         return code(EfiStatus::INVALID_PARAMETER);
     }
     let next = with_state(|state| state.next_monotonic_count());
-    // SAFETY: The caller passes a valid pointer.
+    // SAFETY: `count` is non-null, so the caller guarantees that it is valid
+    // for writes.
     unsafe { count.write(next) };
     code(EfiStatus::SUCCESS)
 }
 
 /// `LocateProtocol`. The shim installs no global protocols, so every optional
 /// feature that the stub looks for (for example RNG, TCG, or GOP) is absent.
-extern "efiapi" fn locate_protocol(
+///
+/// # Safety
+///
+/// `interface` must be null or valid for writes of a pointer.
+unsafe extern "efiapi" fn locate_protocol(
     _protocol: *const Guid,
     _registration: *mut c_void,
     interface: *mut *mut c_void,
 ) -> usize {
     if !interface.is_null() {
-        // SAFETY: The caller passes a valid pointer.
+        // SAFETY: `interface` is non-null, so the caller guarantees that it is
+        // valid for writes.
         unsafe { interface.write(core::ptr::null_mut()) };
     }
     code(EfiStatus::NOT_FOUND)
@@ -485,14 +562,20 @@ extern "efiapi" fn locate_protocol(
 
 /// `LocateHandleBuffer`. As for `LocateHandle`, no handle matches. The stub
 /// uses this to look for optional devices, such as a GOP framebuffer.
-extern "efiapi" fn locate_handle_buffer(
+///
+/// # Safety
+///
+/// `handle_count` and `buffer` must each be null or valid for writes of their
+/// type.
+unsafe extern "efiapi" fn locate_handle_buffer(
     _search_type: u32,
     _protocol: *const Guid,
     _search_key: *mut c_void,
     handle_count: *mut usize,
     buffer: *mut *mut usize,
 ) -> usize {
-    // SAFETY: The caller passes valid pointers.
+    // SAFETY: Each pointer is written only if it is non-null, so the caller
+    // guarantees that it is valid for writes.
     unsafe {
         if !handle_count.is_null() {
             handle_count.write(0);
@@ -504,7 +587,13 @@ extern "efiapi" fn locate_handle_buffer(
     code(EfiStatus::NOT_FOUND)
 }
 
-extern "efiapi" fn calculate_crc32(data: *const u8, size: usize, crc: *mut u32) -> usize {
+/// `CalculateCrc32`.
+///
+/// # Safety
+///
+/// A non-null `data` must be valid for reads of `size` bytes, and a non-null
+/// `crc` must be valid for writes of a `u32`.
+unsafe extern "efiapi" fn calculate_crc32(data: *const u8, size: usize, crc: *mut u32) -> usize {
     if data.is_null() || crc.is_null() || size == 0 {
         return code(EfiStatus::INVALID_PARAMETER);
     }
@@ -513,12 +602,23 @@ extern "efiapi" fn calculate_crc32(data: *const u8, size: usize, crc: *mut u32) 
     code(EfiStatus::SUCCESS)
 }
 
-extern "efiapi" fn copy_mem(destination: *mut u8, source: *const u8, length: usize) {
+/// `CopyMem`.
+///
+/// # Safety
+///
+/// `source` must be valid for reads and `destination` for writes of `length`
+/// bytes. The buffers may overlap.
+unsafe extern "efiapi" fn copy_mem(destination: *mut u8, source: *const u8, length: usize) {
     // SAFETY: The caller passes valid, possibly overlapping, buffers.
     unsafe { core::ptr::copy(source, destination, length) };
 }
 
-extern "efiapi" fn set_mem(buffer: *mut u8, size: usize, value: u8) {
+/// `SetMem`.
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `size` bytes.
+unsafe extern "efiapi" fn set_mem(buffer: *mut u8, size: usize, value: u8) {
     // SAFETY: The caller passes a valid buffer.
     unsafe { core::ptr::write_bytes(buffer, value, size) };
 }
@@ -598,10 +698,11 @@ pub fn enter_linux(map: MemoryMap, boot: &Boot) -> ! {
             "push r11",
             // Reserve the 32-byte shadow space and keep RSP 16-byte aligned
             // at the call.
-            "sub rsp, 40",
+            "sub rsp, {call_frame_size}",
             "call r8",
-            "add rsp, 40",
+            "add rsp, {call_frame_size}",
             "pop rsp",
+            call_frame_size = const 32 + 8,
             in("rcx") image_handle,
             in("rdx") system_table,
             in("r8") boot.kernel_entry,
@@ -718,30 +819,32 @@ mod tests {
         let mut key = 0;
         let mut descriptor_size = 0;
         let mut version = 0;
-        assert_eq!(
+        // SAFETY: The pointers are to locals, and `map` is null.
+        let result = unsafe {
             get_memory_map(
                 &mut size,
                 core::ptr::null_mut(),
                 &mut key,
                 &mut descriptor_size,
                 &mut version,
-            ),
-            status(EfiStatus::BUFFER_TOO_SMALL)
-        );
+            )
+        };
+        assert_eq!(result, status(EfiStatus::BUFFER_TOO_SMALL));
         assert_eq!(descriptor_size, DESCRIPTOR_SIZE);
         assert_eq!(version, EFI_MEMORY_DESCRIPTOR_VERSION);
         let mut buffer = vec![0u8; size + DESCRIPTOR_SIZE];
         size = buffer.len();
-        assert_eq!(
+        // SAFETY: The pointers are to locals, and `buffer` has `size` bytes.
+        let result = unsafe {
             get_memory_map(
                 &mut size,
                 buffer.as_mut_ptr(),
                 &mut key,
                 &mut descriptor_size,
                 &mut version,
-            ),
-            status(EfiStatus::SUCCESS)
-        );
+            )
+        };
+        assert_eq!(result, status(EfiStatus::SUCCESS));
         let descriptors = buffer[..size]
             .chunks_exact(DESCRIPTOR_SIZE)
             // SAFETY: Each chunk is one descriptor that `get_memory_map` wrote.
@@ -760,15 +863,16 @@ mod tests {
         let guest = Guest::new();
         // `AllocateAnyPages` must not read the uninitialized address.
         let mut address = MaybeUninit::<u64>::uninit();
-        assert_eq!(
+        // SAFETY: `address` is a local `u64`. Miri checks that it is not read.
+        let result = unsafe {
             allocate_pages(
                 0,
                 EfiMemoryType::EFI_LOADER_DATA.0,
                 20,
-                address.as_mut_ptr()
-            ),
-            status(EfiStatus::SUCCESS)
-        );
+                address.as_mut_ptr(),
+            )
+        };
+        assert_eq!(result, status(EfiStatus::SUCCESS));
         // SAFETY: `allocate_pages` succeeded, so it wrote the address.
         let address = unsafe { address.assume_init() };
         assert!(guest.contains(address, 20 * EFI_PAGE_SIZE as usize));
@@ -776,38 +880,40 @@ mod tests {
         assert_eq!(free_pages(address, 20), status(EfiStatus::NOT_FOUND));
 
         let mut address = 0;
-        assert_eq!(
-            allocate_pages(3, EfiMemoryType::EFI_LOADER_DATA.0, 1, &mut address),
-            status(EfiStatus::INVALID_PARAMETER)
-        );
-        assert_eq!(
-            allocate_pages(0, 0, 1, core::ptr::null_mut()),
-            status(EfiStatus::INVALID_PARAMETER)
-        );
+        // SAFETY: `address` is a local `u64`.
+        let result =
+            unsafe { allocate_pages(3, EfiMemoryType::EFI_LOADER_DATA.0, 1, &mut address) };
+        assert_eq!(result, status(EfiStatus::INVALID_PARAMETER));
+        // SAFETY: A null pointer is allowed.
+        let result = unsafe { allocate_pages(0, 0, 1, core::ptr::null_mut()) };
+        assert_eq!(result, status(EfiStatus::INVALID_PARAMETER));
     }
 
     #[test]
     fn allocates_and_frees_pool() {
         let guest = Guest::new();
         let mut buffer = core::ptr::null_mut();
-        assert_eq!(
-            allocate_pool(EfiMemoryType::EFI_LOADER_DATA.0, 100, &mut buffer),
-            status(EfiStatus::SUCCESS)
-        );
+        // SAFETY: `buffer` is a local pointer.
+        let result = unsafe { allocate_pool(EfiMemoryType::EFI_LOADER_DATA.0, 100, &mut buffer) };
+        assert_eq!(result, status(EfiStatus::SUCCESS));
         assert!(guest.contains(buffer.addr() as u64, 100));
         // SAFETY: The pool buffer has 100 writable bytes.
         unsafe { buffer.cast::<u8>().write_bytes(0xaa, 100) };
-        assert_eq!(free_pool(buffer), status(EfiStatus::SUCCESS));
+        // SAFETY: `AllocatePool` returned `buffer`.
+        assert_eq!(unsafe { free_pool(buffer) }, status(EfiStatus::SUCCESS));
         // The header is cleared, so a second free fails.
-        assert_eq!(free_pool(buffer), status(EfiStatus::INVALID_PARAMETER));
+        // SAFETY: The freed header is still in the test's RAM.
+        let result = unsafe { free_pool(buffer) };
+        assert_eq!(result, status(EfiStatus::INVALID_PARAMETER));
 
         // A page that `AllocatePool` did not return has no header.
         let not_pool = with_exposed_provenance_mut::<c_void>(guest.page(2) as usize + 16);
-        assert_eq!(free_pool(not_pool), status(EfiStatus::INVALID_PARAMETER));
-        assert_eq!(
-            free_pool(core::ptr::null_mut()),
-            status(EfiStatus::INVALID_PARAMETER)
-        );
+        // SAFETY: The page is in the test's RAM, and nothing else uses it.
+        let result = unsafe { free_pool(not_pool) };
+        assert_eq!(result, status(EfiStatus::INVALID_PARAMETER));
+        // SAFETY: A null pointer is allowed.
+        let result = unsafe { free_pool(core::ptr::null_mut()) };
+        assert_eq!(result, status(EfiStatus::INVALID_PARAMETER));
     }
 
     #[test]
@@ -828,10 +934,32 @@ mod tests {
         assert_eq!(exit_boot_services(0, key), status(EfiStatus::SUCCESS));
         // Allocation stops after ExitBootServices.
         let mut buffer = core::ptr::null_mut();
-        assert_eq!(
-            allocate_pool(EfiMemoryType::EFI_LOADER_DATA.0, 1, &mut buffer),
-            status(EfiStatus::UNSUPPORTED)
-        );
+        // SAFETY: `buffer` is a local pointer.
+        let result = unsafe { allocate_pool(EfiMemoryType::EFI_LOADER_DATA.0, 1, &mut buffer) };
+        assert_eq!(result, status(EfiStatus::UNSUPPORTED));
+    }
+
+    #[test]
+    fn memory_map_outputs_do_not_change_the_capacity() {
+        let _guest = Guest::new();
+        let mut buffer = vec![0u8; 16 * DESCRIPTOR_SIZE];
+        let mut size = 1usize;
+        let mut key = 0;
+        let size_ptr = &raw mut size;
+        // Writing the version into the upper half of `size` would turn a
+        // capacity of 1 into more than 4 GiB if it were read afterward.
+        let version_ptr = size_ptr.cast::<u32>().wrapping_add(1);
+        // SAFETY: All pointers are to locals. The outputs may overlap `size`.
+        let result = unsafe {
+            get_memory_map(
+                size_ptr,
+                buffer.as_mut_ptr(),
+                &mut key,
+                size_ptr,
+                version_ptr,
+            )
+        };
+        assert_eq!(result, status(EfiStatus::BUFFER_TOO_SMALL));
     }
 
     #[test]
@@ -840,10 +968,10 @@ mod tests {
         let path = with_efi(|efi| efi.initrd_path);
         let mut remaining = path.as_bytes().as_ptr();
         let mut device = 0;
-        assert_eq!(
-            locate_device_path(&LOAD_FILE2_PROTOCOL_GUID, &mut remaining, &mut device),
-            status(EfiStatus::SUCCESS)
-        );
+        // SAFETY: The pointers are to locals, and `path` ends with an end node.
+        let result =
+            unsafe { locate_device_path(&LOAD_FILE2_PROTOCOL_GUID, &mut remaining, &mut device) };
+        assert_eq!(result, status(EfiStatus::SUCCESS));
         assert_eq!(device as u64, handles().initrd);
         // The rest of the path is the end node.
         // SAFETY: `remaining` points into `path`, at its end node.
@@ -851,38 +979,39 @@ mod tests {
         assert_eq!(end.device_type, uefi_specs::uefi::boot::EfiDeviceType::END);
 
         let mut load_file2 = core::ptr::null_mut();
-        assert_eq!(
-            handle_protocol(device, &LOAD_FILE2_PROTOCOL_GUID, &mut load_file2),
-            status(EfiStatus::SUCCESS)
-        );
+        // SAFETY: The pointers are to a static and a local.
+        let result = unsafe { handle_protocol(device, &LOAD_FILE2_PROTOCOL_GUID, &mut load_file2) };
+        assert_eq!(result, status(EfiStatus::SUCCESS));
         assert_eq!(
             load_file2.addr() as u64,
             efi_field(offset_of!(Efi, load_file2))
         );
 
         let mut size = 0;
-        assert_eq!(
+        // SAFETY: `size` is a local, and `buffer` is null.
+        let result = unsafe {
             load_file(
                 load_file2,
                 remaining.cast(),
                 0,
                 &mut size,
-                core::ptr::null_mut()
-            ),
-            status(EfiStatus::BUFFER_TOO_SMALL)
-        );
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, status(EfiStatus::BUFFER_TOO_SMALL));
         assert_eq!(size, INITRD.len());
         let mut buffer = vec![0; size];
-        assert_eq!(
+        // SAFETY: `buffer` is a separate allocation of `size` bytes.
+        let result = unsafe {
             load_file(
                 load_file2,
                 remaining.cast(),
                 0,
                 &mut size,
-                buffer.as_mut_ptr()
-            ),
-            status(EfiStatus::SUCCESS)
-        );
+                buffer.as_mut_ptr(),
+            )
+        };
+        assert_eq!(result, status(EfiStatus::SUCCESS));
         assert_eq!(buffer, INITRD);
     }
 
@@ -893,80 +1022,84 @@ mod tests {
         path.vendor[VENDOR_NODE_SIZE - 1] ^= 1;
         let mut remaining = path.as_bytes().as_ptr();
         let mut device = 0;
-        assert_eq!(
-            locate_device_path(&LOAD_FILE2_PROTOCOL_GUID, &mut remaining, &mut device),
-            status(EfiStatus::NOT_FOUND)
-        );
+        // SAFETY: The pointers are to locals, and `path` ends with an end node.
+        let result =
+            unsafe { locate_device_path(&LOAD_FILE2_PROTOCOL_GUID, &mut remaining, &mut device) };
+        assert_eq!(result, status(EfiStatus::NOT_FOUND));
         // A short first node is not read past its end.
         let end_only = [0x7f_u8, 0xff, 4, 0];
         let mut remaining = end_only.as_ptr();
-        assert_eq!(
-            locate_device_path(&LOAD_FILE2_PROTOCOL_GUID, &mut remaining, &mut device),
-            status(EfiStatus::NOT_FOUND)
-        );
+        // SAFETY: The pointers are to locals, and `end_only` is an end node.
+        let result =
+            unsafe { locate_device_path(&LOAD_FILE2_PROTOCOL_GUID, &mut remaining, &mut device) };
+        assert_eq!(result, status(EfiStatus::NOT_FOUND));
 
         let mut interface = core::ptr::null_mut();
-        assert_eq!(
+        // SAFETY: The pointers are to a static and a local.
+        let result = unsafe {
             handle_protocol(
                 handles().image as usize,
                 &LOADED_IMAGE_PROTOCOL_GUID,
-                &mut interface
-            ),
-            status(EfiStatus::SUCCESS)
-        );
+                &mut interface,
+            )
+        };
+        assert_eq!(result, status(EfiStatus::SUCCESS));
         assert_eq!(interface.addr() as u64, handles().image);
-        assert_eq!(
+        // SAFETY: As above.
+        let result = unsafe {
             handle_protocol(
                 handles().image as usize,
                 &LOAD_FILE2_PROTOCOL_GUID,
-                &mut interface
-            ),
-            status(EfiStatus::UNSUPPORTED)
-        );
+                &mut interface,
+            )
+        };
+        assert_eq!(result, status(EfiStatus::UNSUPPORTED));
     }
 
     #[test]
     fn installs_configuration_tables_and_runs_the_helpers() {
         let _guest = Guest::new();
-        assert_eq!(
-            install_configuration_table(&ACPI_20_TABLE_GUID, core::ptr::null_mut()),
-            status(EfiStatus::SUCCESS)
-        );
+        // SAFETY: The GUID is a static.
+        let result =
+            unsafe { install_configuration_table(&ACPI_20_TABLE_GUID, core::ptr::null_mut()) };
+        assert_eq!(result, status(EfiStatus::SUCCESS));
         assert_eq!(with_efi(|efi| efi.system_table.number_of_table_entries), 3);
 
         let data = *b"123456789";
         let mut crc = 0;
-        assert_eq!(
-            calculate_crc32(data.as_ptr(), data.len(), &mut crc),
-            status(EfiStatus::SUCCESS)
-        );
+        // SAFETY: `data` has `data.len()` bytes, and `crc` is a local.
+        let result = unsafe { calculate_crc32(data.as_ptr(), data.len(), &mut crc) };
+        assert_eq!(result, status(EfiStatus::SUCCESS));
         assert_eq!(crc, 0xcbf4_3926);
 
         let mut buffer = *b"abcdef";
+        let base = buffer.as_mut_ptr();
         // CopyMem allows overlapping buffers.
-        copy_mem(buffer.as_mut_ptr().wrapping_add(1), buffer.as_ptr(), 4);
+        // SAFETY: Both ranges lie in `buffer`, which has 6 bytes.
+        unsafe { copy_mem(base.wrapping_add(1), base, 4) };
         assert_eq!(&buffer, b"aabcdf");
-        set_mem(buffer.as_mut_ptr(), 2, b'z');
+        // SAFETY: `buffer` has at least 2 bytes.
+        unsafe { set_mem(buffer.as_mut_ptr(), 2, b'z') };
         assert_eq!(&buffer, b"zzbcdf");
 
         let mut count = 0;
-        assert_eq!(
-            get_next_monotonic_count(&mut count),
-            status(EfiStatus::SUCCESS)
-        );
+        // SAFETY: `count` is a local.
+        let result = unsafe { get_next_monotonic_count(&mut count) };
+        assert_eq!(result, status(EfiStatus::SUCCESS));
         assert_eq!(count, 1);
         let mut handles = 5;
         let mut list = core::ptr::dangling_mut();
-        assert_eq!(
+        // SAFETY: The output pointers are to locals.
+        let result = unsafe {
             locate_handle_buffer(
                 0,
                 core::ptr::null(),
                 core::ptr::null_mut(),
                 &mut handles,
-                &mut list
-            ),
-            status(EfiStatus::NOT_FOUND)
-        );
+                &mut list,
+            )
+        };
+        assert_eq!(result, status(EfiStatus::NOT_FOUND));
         assert_eq!((handles, list), (0, core::ptr::null_mut()));
     }
 
@@ -983,13 +1116,12 @@ mod tests {
         });
         // SAFETY: The table holds the address of `allocate_pages`, whose type
         // this is.
-        let allocate: extern "efiapi" fn(u32, u32, usize, *mut u64) -> usize =
+        let allocate: unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> usize =
             unsafe { core::mem::transmute(with_exposed_provenance::<()>(allocate as usize)) };
         let mut address = 0;
-        assert_eq!(
-            allocate(0, EfiMemoryType::EFI_LOADER_DATA.0, 1, &mut address),
-            status(EfiStatus::SUCCESS)
-        );
+        // SAFETY: `address` is a local `u64`.
+        let result = unsafe { allocate(0, EfiMemoryType::EFI_LOADER_DATA.0, 1, &mut address) };
+        assert_eq!(result, status(EfiStatus::SUCCESS));
         assert!(guest.contains(address, EFI_PAGE_SIZE as usize));
     }
 
@@ -999,10 +1131,10 @@ mod tests {
         // More than the 15 free pages, so the allocation spans unaccepted
         // memory.
         let mut address = 0;
-        assert_eq!(
-            allocate_pages(0, EfiMemoryType::EFI_LOADER_DATA.0, 20, &mut address),
-            status(EfiStatus::SUCCESS)
-        );
+        // SAFETY: `address` is a local `u64`.
+        let result =
+            unsafe { allocate_pages(0, EfiMemoryType::EFI_LOADER_DATA.0, 20, &mut address) };
+        assert_eq!(result, status(EfiStatus::SUCCESS));
         assert!(guest.contains(address, 20 * EFI_PAGE_SIZE as usize));
         // SAFETY: The allocation is 20 pages of the test's RAM.
         unsafe {

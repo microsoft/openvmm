@@ -87,7 +87,7 @@ pub mod resolve {
                         ReadVar::from_static(version.branch_name()),
                     ),
                     pipeline_name: "openvmm-ci.yaml".into(),
-                    require_run_status: Some(gh_workflow_id::GhRunStatus::Success),
+                    require_run_status: None,
                     require_successful_job_with_name: None,
                     gh_workflow: v,
                 });

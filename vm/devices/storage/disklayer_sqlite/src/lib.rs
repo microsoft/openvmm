@@ -194,7 +194,7 @@ impl SqliteDiskLayer {
             conn.execute(schema::DEFINE_TABLE_SECTORS, [])?;
             conn.execute(schema::DEFINE_TABLE_METADATA, [])?;
 
-            if len % sector_size as u64 != 0 {
+            if !len.is_multiple_of(sector_size as u64) {
                 anyhow::bail!(
                     "failed to format: len={len} must be multiple of sector_size={sector_size}"
                 );

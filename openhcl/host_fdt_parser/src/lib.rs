@@ -108,6 +108,11 @@ enum ErrorKind<'a> {
         base: u64,
         len: u64,
     },
+    RangeOverflow {
+        node_name: &'a str,
+        base: u64,
+        len: u64,
+    },
     MemoryRegOverlap {
         lower: MemoryEntry,
         upper: MemoryEntry,
@@ -183,6 +188,9 @@ impl Display for ErrorKind<'_> {
                 len,
             } => f.write_fmt(format_args!(
                 "memory node {node_name} contains 4K unaligned base {base} or len {len}"
+            )),
+            ErrorKind::RangeOverflow { node_name, base, len } => f.write_fmt(format_args!(
+                "node {node_name} range base {base} plus len {len} overflows"
             )),
             ErrorKind::MemoryRegOverlap { lower, upper,  } => {
                 f.write_fmt(format_args!("ram at {}..{} of type {:?} overlaps ram at {}..{} of type {:?}", lower.range.start(), lower.range.end(), lower.mem_type, upper.range.start(), upper.range.end(), upper.mem_type))
@@ -610,7 +618,7 @@ impl<
                         let base = reg.read_u64(i * 2).map_err(ErrorKind::Prop)?;
                         let len = reg.read_u64(i * 2 + 1).map_err(ErrorKind::Prop)?;
 
-                        if base % HV_PAGE_SIZE != 0 || len % HV_PAGE_SIZE != 0 {
+                        if !base.is_multiple_of(HV_PAGE_SIZE) || !len.is_multiple_of(HV_PAGE_SIZE) {
                             return Err(ErrorKind::MemoryRegUnaligned {
                                 node_name: child.name,
                                 base,
@@ -618,11 +626,15 @@ impl<
                             });
                         }
 
+                        let end = base.checked_add(len).ok_or(ErrorKind::RangeOverflow {
+                            node_name: child.name,
+                            base,
+                            len,
+                        })?;
                         insert_memory_entry(
                             &mut storage.memory,
                             MemoryEntry {
-                                range: MemoryRange::try_new(base..(base + len))
-                                    .expect("valid range"),
+                                range: MemoryRange::try_new(base..end).expect("valid range"),
                                 mem_type: igvm_type,
                                 vnode,
                             },
@@ -884,7 +896,8 @@ fn parse_vmbus<'a>(node: &fdt::parser::Node<'a>) -> Result<VmbusInfo, ErrorKind<
                         });
                     }
 
-                    if child_base % HV_PAGE_SIZE != 0 || len % HV_PAGE_SIZE != 0 {
+                    if !child_base.is_multiple_of(HV_PAGE_SIZE) || !len.is_multiple_of(HV_PAGE_SIZE)
+                    {
                         return Err(ErrorKind::VmbusRangesNotAligned {
                             node_name: node.name,
                             base: child_base,
@@ -892,9 +905,14 @@ fn parse_vmbus<'a>(node: &fdt::parser::Node<'a>) -> Result<VmbusInfo, ErrorKind<
                         });
                     }
 
-                    mmio.push(
-                        MemoryRange::try_new(child_base..(child_base + len)).expect("valid range"),
-                    );
+                    let end = child_base
+                        .checked_add(len)
+                        .ok_or(ErrorKind::RangeOverflow {
+                            node_name: node.name,
+                            base: child_base,
+                            len,
+                        })?;
+                    mmio.push(MemoryRange::try_new(child_base..end).expect("valid range"));
                 }
 
                 // The DT ranges field might not have been sorted. Swap them if the
@@ -2082,5 +2100,82 @@ mod tests {
 
         assert_eq!(&orig, parsed);
         assert_eq!(parsed.com3_serial, com3_serial);
+    }
+
+    #[test]
+    fn memory_range_end_overflow_is_rejected() {
+        let mut buffer = vec![0; 4096];
+        let mut builder = Builder::new(BuilderConfig {
+            blob_buffer: &mut buffer,
+            string_table_cap: 128,
+            memory_reservations: &[],
+        })
+        .unwrap();
+        let reg = builder.add_string("reg").unwrap();
+        let vnode = builder.add_string("numa-node-id").unwrap();
+        let root = builder
+            .start_node("")
+            .unwrap()
+            .start_node("memory@0")
+            .unwrap()
+            .add_u64_array(reg, &[u64::MAX - 0xfff, 0x1000])
+            .unwrap()
+            .add_u32(vnode, 0)
+            .unwrap()
+            .end_node()
+            .unwrap();
+        let len = root.end_node().unwrap().build(0).unwrap();
+
+        let mut storage = TestParsedDeviceTree::new();
+        let err = TestParsedDeviceTree::parse(&buffer[..len], &mut storage).unwrap_err();
+        assert!(matches!(err.0, ErrorKind::RangeOverflow { .. }), "{err}");
+    }
+
+    #[test]
+    fn vmbus_range_end_overflow_is_rejected() {
+        let mut buffer = vec![0; 4096];
+        let mut builder = Builder::new(BuilderConfig {
+            blob_buffer: &mut buffer,
+            string_table_cap: 128,
+            memory_reservations: &[],
+        })
+        .unwrap();
+        let compatible = builder.add_string("compatible").unwrap();
+        let address_cells = builder.add_string("#address-cells").unwrap();
+        let size_cells = builder.add_string("#size-cells").unwrap();
+        let ranges = builder.add_string("ranges").unwrap();
+        let vtl = builder
+            .add_string(igvm_defs::dt::IGVM_DT_VTL_PROPERTY)
+            .unwrap();
+        let root = builder
+            .start_node("")
+            .unwrap()
+            .start_node("bus")
+            .unwrap()
+            .add_str(compatible, "simple-bus")
+            .unwrap()
+            .add_prop_array(ranges, &[])
+            .unwrap()
+            .start_node("vmbus-vtl0")
+            .unwrap()
+            .add_u32(address_cells, 2)
+            .unwrap()
+            .add_u32(size_cells, 2)
+            .unwrap()
+            .add_str(compatible, "microsoft,vmbus")
+            .unwrap()
+            .add_u64_array(ranges, &[u64::MAX - 0xfff, u64::MAX - 0xfff, 0x1000])
+            .unwrap()
+            .add_u32(vtl, 0)
+            .unwrap()
+            .end_node()
+            .unwrap()
+            .end_node()
+            .unwrap();
+        let len = root.end_node().unwrap().build(0).unwrap();
+
+        let mut storage = TestParsedDeviceTree::new();
+        let err = TestParsedDeviceTree::parse(&buffer[..len], &mut storage).unwrap_err();
+        assert!(matches!(err.0, ErrorKind::RangeOverflow { .. }), "{err}");
     }
 }

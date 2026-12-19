@@ -360,7 +360,7 @@ impl DiagServiceHandler {
         let mut raw_stdout = None;
         let mut raw_stderr = None;
         let mut child = {
-            let (stdin_pipes, stdout_pipes, stderr_pipes);
+            let (stdin_pipe, stdout_pipe, stderr_pipe);
             let stdin_socket;
             let stdout_socket;
             let stderr_socket;
@@ -408,30 +408,33 @@ impl DiagServiceHandler {
                 }
             } else {
                 if let Some(stdin) = stdin {
-                    stdin_pipes = pal::unix::pipe::pair().context("failed to create pipe pair")?;
-                    let pipe = PolledPipe::new(driver, stdin_pipes.1)
-                        .context("failed to create polled pipe")?;
+                    let (child_end, pipe) = io::pipe().context("failed to create pipe")?;
+                    let pipe =
+                        PolledPipe::new(driver, pipe).context("failed to create polled pipe")?;
+                    stdin_pipe = child_end;
                     stdin_relay = Some(driver.spawn("stdin relay", async move {
                         relay(stdin, pipe).await;
                     }));
-                    builder.stdin(Stdio::Fd(stdin_pipes.0.as_fd()));
+                    builder.stdin(Stdio::Fd(stdin_pipe.as_fd()));
                 }
                 if let Some(stdout) = stdout {
-                    stdout_pipes = pal::unix::pipe::pair().context("failed to create pipe pair")?;
-                    let pipe = PolledPipe::new(driver, stdout_pipes.0)
-                        .context("failed to create polled pipe")?;
+                    let (pipe, child_end) = io::pipe().context("failed to create pipe")?;
+                    let pipe =
+                        PolledPipe::new(driver, pipe).context("failed to create polled pipe")?;
+                    stdout_pipe = child_end;
                     stdout_relay = Some(driver.spawn("stdout relay", relay(pipe, stdout)));
-                    builder.stdout(Stdio::Fd(stdout_pipes.1.as_fd()));
+                    builder.stdout(Stdio::Fd(stdout_pipe.as_fd()));
                     if request.combine_stderr {
-                        builder.stderr(Stdio::Fd(stdout_pipes.1.as_fd()));
+                        builder.stderr(Stdio::Fd(stdout_pipe.as_fd()));
                     }
                 }
                 if let Some(stderr) = stderr {
-                    stderr_pipes = pal::unix::pipe::pair().context("failed to create pipe pair")?;
-                    let pipe = PolledPipe::new(driver, stderr_pipes.0)
-                        .context("failed to create polled pipe")?;
+                    let (pipe, child_end) = io::pipe().context("failed to create pipe")?;
+                    let pipe =
+                        PolledPipe::new(driver, pipe).context("failed to create polled pipe")?;
+                    stderr_pipe = child_end;
                     stderr_relay = Some(driver.spawn("stderr relay", relay(pipe, stderr)));
-                    builder.stderr(Stdio::Fd(stderr_pipes.1.as_fd()));
+                    builder.stderr(Stdio::Fd(stderr_pipe.as_fd()));
                 }
             }
 
@@ -662,8 +665,7 @@ impl DiagServiceHandler {
         let file_meta = file.metadata()?;
 
         if file_meta.file_type().is_char_device() {
-            let file =
-                PolledPipe::new(driver, file.into()).context("failed to create polled pipe")?;
+            let file = PolledPipe::new(driver, file).context("failed to create polled pipe")?;
 
             driver
                 .spawn("read file relay", async move {
@@ -846,3 +848,6 @@ async fn relay_read_file(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

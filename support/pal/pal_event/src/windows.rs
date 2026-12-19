@@ -22,7 +22,10 @@ impl Clone for Event {
 
 impl Event {
     pub(crate) fn new_inner() -> std::io::Result<Self> {
-        // SAFETY: passing valid parameters as documented.
+        // SAFETY: null security attributes and a null name are both
+        // documented as valid inputs, and no pointers are retained. The handle
+        // is checked for failure before passing it to from_raw_handle, so it
+        // is a newly created event handle that nothing else owns.
         let handle = unsafe {
             let handle = Threading::CreateEventW(
                 std::ptr::null_mut(),

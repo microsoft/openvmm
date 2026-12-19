@@ -282,7 +282,9 @@ pub fn start_sidecar<'a>(
         return None;
     }
 
-    // SAFETY: the parameter blob is trusted.
+    // SAFETY: The sidecar entry address comes from the measured shim
+    // parameters and points to the loaded sidecar image's entry point, which
+    // implements this C ABI signature.
     let sidecar_entry: extern "C" fn(&SidecarParams, &mut SidecarOutput) -> bool =
         unsafe { core::mem::transmute(p.sidecar_entry_address) };
 

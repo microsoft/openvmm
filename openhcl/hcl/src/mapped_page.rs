@@ -6,17 +6,29 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::ptr::NonNull;
+use zerocopy::FromBytes;
 
-pub(crate) struct MappedPage<T>(NonNull<UnsafeCell<T>>);
+/// A page of a device file, mapped shared and viewed as a `T`.
+///
+/// The page may be concurrently modified by the kernel or hypervisor, so its
+/// contents are only exposed through an [`UnsafeCell`].
+pub(crate) struct MappedPage<T> {
+    ptr: NonNull<UnsafeCell<T>>,
+    len: usize,
+}
 
-impl<T> MappedPage<T> {
+impl<T: FromBytes> MappedPage<T> {
     pub fn new(fd: &File, pg_off: i64) -> io::Result<Self> {
-        // Make sure any T we're using can fit in any size page.
-        assert!(size_of::<T>() <= 4096);
+        // Make sure any T we're using fits in, and is aligned by, any size page.
+        const { assert!(size_of::<T>() <= 4096 && align_of::<T>() <= 4096) };
 
-        // SAFETY: calling mmap as documented to create a new mapping.
+        // SAFETY: `sysconf` has no preconditions.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        // SAFETY: passing a null address hint, so this creates a new mapping
+        // without replacing any existing memory. `fd` is an open file for the
+        // duration of the call, and the kernel holds its own reference to the
+        // file for the lifetime of the mapping.
         let ptr = unsafe {
-            let page_size = libc::sysconf(libc::_SC_PAGESIZE);
             libc::mmap(
                 std::ptr::null_mut(),
                 page_size as usize,
@@ -30,39 +42,42 @@ impl<T> MappedPage<T> {
             return Err(io::Error::last_os_error());
         }
 
-        Ok(Self(NonNull::new(ptr).unwrap().cast()))
-    }
-
-    pub fn as_ptr(&self) -> *mut T {
-        UnsafeCell::raw_get(self.0.as_ptr())
-    }
-
-    pub fn as_ref(&self) -> &UnsafeCell<T> {
-        // SAFETY: The pointer is valid and mapped for the lifetime of the struct,
-        // it will only every point to a T, and UnsafeCell allows interior mutability.
-        unsafe { self.0.as_ref() }
+        Ok(Self {
+            ptr: NonNull::new(ptr).unwrap().cast(),
+            len: page_size as usize,
+        })
     }
 }
 
-impl<T> std::fmt::Debug for MappedPage<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("MappedPage").field(&self.0).finish()
+impl<T> MappedPage<T> {
+    pub fn as_ptr(&self) -> *mut T {
+        UnsafeCell::raw_get(self.ptr.as_ptr())
+    }
+
+    pub fn as_ref(&self) -> &UnsafeCell<T> {
+        // SAFETY: `ptr` is page-aligned (and so aligned for `T`) and points to
+        // a mapping of at least `size_of::<T>()` bytes that stays mapped until
+        // `self` is dropped. Any bit pattern is a valid `T`, since `new`
+        // requires `T: FromBytes`, and all mutation goes through the
+        // `UnsafeCell`.
+        unsafe { self.ptr.as_ref() }
     }
 }
 
 impl<T> Drop for MappedPage<T> {
     fn drop(&mut self) {
-        // SAFETY: unmapping memory mapped at construction.
+        // SAFETY: `ptr` and `len` describe the mapping created in `new`, which
+        // is owned by `self`. References returned by `as_ref` borrow `self`, so
+        // none outlive this call.
         unsafe {
-            libc::munmap(
-                self.0.as_ptr().cast(),
-                libc::sysconf(libc::_SC_PAGESIZE) as usize,
-            );
+            libc::munmap(self.ptr.as_ptr().cast(), self.len);
         }
     }
 }
 
-// SAFETY: this is just a pointer value.
-unsafe impl<T> Send for MappedPage<T> {}
-// SAFETY: see above comment
-unsafe impl<T> Sync for MappedPage<T> {}
+// SAFETY: the mapping can be accessed and unmapped from any thread. The page
+// contents are only reachable through `UnsafeCell` or raw pointers, so callers
+// must synchronize accesses themselves.
+unsafe impl<T: Send> Send for MappedPage<T> {}
+// SAFETY: see above.
+unsafe impl<T: Sync> Sync for MappedPage<T> {}

@@ -122,11 +122,16 @@ struct SimpleSavedState {
 }
 
 /// A wrapper around [`SimpleVmbusDevice`] that implements [`VmbusDevice`].
+#[derive(InspectMut)]
 pub struct SimpleDeviceWrapper<T: SimpleVmbusDevice> {
     driver: VmTaskDriver,
+    #[inspect(skip)]
     offer: OfferParams,
+    #[inspect(skip)]
     resources: DeviceResources,
+    #[inspect(flatten, mut)]
     device: TaskControl<DeviceTask<T>, T::Runner>,
+    #[inspect(skip)]
     running: bool,
 }
 
@@ -291,14 +296,6 @@ impl<T: SimpleVmbusDevice> SaveRestoreVmbusDevice for SimpleDeviceWrapper<T> {
         self.restore(open_request[0].as_ref(), state)
             .map_err(RestoreError::Other)?;
         Ok(())
-    }
-}
-
-impl<T: SimpleVmbusDevice> InspectMut for SimpleDeviceWrapper<T> {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.respond()
-            .field("driver", &self.driver)
-            .merge(&mut self.device);
     }
 }
 

@@ -575,9 +575,14 @@ mod tests {
             X86Register::Rip(TEST_SHIM_ENTRY),
             X86Register::Rsi(params_gpa),
             X86Register::Cr3(0x4000 | TEST_C_BIT_MASK),
-            X86Register::Cr0(x86defs::X64_CR0_PE | x86defs::X64_CR0_PG),
-            X86Register::Cr4(x86defs::X64_CR4_PAE),
-            X86Register::Efer(x86defs::X64_EFER_LME | x86defs::X64_EFER_LMA),
+            X86Register::Cr0(x86defs::Cr0::new().with_pe(true).with_pg(true).into_bits()),
+            X86Register::Cr4(x86defs::Cr4::new().with_pae(true).into_bits()),
+            X86Register::Efer(
+                x86defs::Efer::new()
+                    .with_lme(true)
+                    .with_lma(true)
+                    .into_bits(),
+            ),
         ] {
             importer.import_vp_register(register).unwrap();
         }
@@ -654,8 +659,8 @@ mod tests {
                     assert!(!vmsa.sev_features.vtom());
                     assert_eq!(vmsa.virtual_tom, 0);
                     assert_ne!(vmsa.cr3 & TEST_C_BIT_MASK, 0);
-                    assert_ne!(vmsa.cr0 & x86defs::X64_CR0_ET, 0);
-                    assert_ne!(vmsa.cr4 & x86defs::X64_CR4_MCE, 0);
+                    assert!(x86defs::Cr0::from(vmsa.cr0).et());
+                    assert!(x86defs::Cr4::from(vmsa.cr4).mce());
                     assert_eq!(vmsa.rflags, u64::from(x86defs::RFlags::at_reset()));
                     assert_eq!(vmsa.dr6, 0xffff_0ff0);
                     assert_eq!(vmsa.dr7, 0x400);
@@ -705,9 +710,14 @@ mod tests {
             X86Register::Rip(TEST_SHIM_ENTRY),
             X86Register::Rsi(params_gpa),
             X86Register::Cr3(0x4000 | TEST_C_BIT_MASK),
-            X86Register::Cr0(x86defs::X64_CR0_PE | x86defs::X64_CR0_PG),
-            X86Register::Cr4(x86defs::X64_CR4_PAE),
-            X86Register::Efer(x86defs::X64_EFER_LME | x86defs::X64_EFER_LMA),
+            X86Register::Cr0(x86defs::Cr0::new().with_pe(true).with_pg(true).into_bits()),
+            X86Register::Cr4(x86defs::Cr4::new().with_pae(true).into_bits()),
+            X86Register::Efer(
+                x86defs::Efer::new()
+                    .with_lme(true)
+                    .with_lma(true)
+                    .into_bits(),
+            ),
         ] {
             context.import_vp_register(register);
         }
@@ -716,8 +726,8 @@ mod tests {
         assert_eq!(vmsa.rip, TEST_SHIM_ENTRY);
         assert_eq!(vmsa.rsi, params_gpa);
         assert_ne!(vmsa.cr3 & TEST_C_BIT_MASK, 0);
-        assert_ne!(vmsa.cr0 & x86defs::X64_CR0_ET, 0);
-        assert_ne!(vmsa.cr4 & x86defs::X64_CR4_MCE, 0);
+        assert!(x86defs::Cr0::from(vmsa.cr0).et());
+        assert!(x86defs::Cr4::from(vmsa.cr4).mce());
         assert!(vmsa.sev_features.snp());
         assert!(!vmsa.sev_features.vtom());
         assert!(!vmsa.sev_features.debug_swap());

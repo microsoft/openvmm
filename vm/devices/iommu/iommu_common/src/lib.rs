@@ -28,6 +28,7 @@ use pci_core::bus_range::AssignedBusRange;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicU8;
 
 /// Trait for IOMMU translation backends.
 ///
@@ -251,10 +252,16 @@ unsafe impl<T: IommuTranslator> guestmem::GuestMemoryAccess for TranslatingMemor
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
         self.do_translated_op(addr, len, false, |gpa, offset, chunk_len| {
-            // SAFETY: dest is valid for len bytes per the trait contract.
-            let chunk_dest = unsafe { std::slice::from_raw_parts_mut(dest.add(offset), chunk_len) };
+            // SAFETY: The caller guarantees `dest[..len]` is valid for writes,
+            // and `offset + chunk_len <= len`. `dest` may be concurrently
+            // accessed by other threads or the guest, so it is viewed as
+            // `AtomicU8` (same layout as `u8`, shared mutation allowed) rather
+            // than as an exclusive `&mut [u8]`.
+            let chunk_dest = unsafe {
+                std::slice::from_raw_parts(dest.add(offset).cast::<AtomicU8>(), chunk_len)
+            };
             self.inner_gm
-                .read_at(gpa, chunk_dest)
+                .read_to_atomic(gpa, chunk_dest)
                 .map_err(|e| GuestMemoryBackingError::other(addr, e))
         })
     }
@@ -403,25 +410,48 @@ where
 // Interrupt Remapping Infrastructure
 // =============================================================================
 
-/// Trait for IOMMU interrupt remapping backends.
+/// The IOMMU's decision, consumed at interrupt resolution rather than delivery.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum InterruptRemapOutcome {
+    /// Decode the original MSI without remapping.
+    PassThrough,
+    /// Deliver the resolved interrupt from the interrupt remapping table.
+    Remapped(vmcore::apic::ApicInterrupt),
+}
+
+impl InterruptRemapOutcome {
+    /// Resolves a remapping decision at the raw-MSI ingress boundary.
+    pub fn resolve(self, message: vmcore::msi::MsiMessage) -> Option<vmcore::apic::ApicInterrupt> {
+        match self {
+            Self::PassThrough => message.decode_x86(),
+            Self::Remapped(interrupt) => Some(interrupt),
+        }
+    }
+}
+
+/// An IOMMU's interrupt-remapping decision and invalidation interface.
 ///
-/// Each IOMMU implementation (AMD IOMMU, SMMU, etc.) provides a type that
-/// implements this trait. Consumers use it both for on-demand MSI translation
-/// and for registering pre-cached routes that need retranslation on IOMMU
-/// invalidation commands.
-///
-/// When the IOMMU is disabled or interrupt remapping is not enabled,
-/// [`remap_msi`](InterruptRemapper::remap_msi) should return the input
-/// values unchanged (passthrough).
-///
-/// On remapping faults, the implementation is responsible for queuing any
-/// IOMMU-specific fault events internally before returning `None`.
+/// Disabled remapping returns [`InterruptRemapOutcome::PassThrough`].
+/// On a fault, queue the IOMMU-specific event before returning `None`.
 pub trait InterruptRemapper: Send + Sync {
-    /// Translate an MSI address/data pair for a device.
+    /// Translate a raw MSI message for a device.
     ///
-    /// Returns `Some((address, data))` with the translated values, or `None`
+    /// Returns a passthrough decision or a remapped APIC interrupt, or `None`
     /// if the MSI should be masked (remapping fault or abort).
-    fn remap_msi(&self, device_id: u16, address: u64, data: u32) -> Option<(u64, u32)>;
+    fn remap_msi(
+        &self,
+        device_id: u16,
+        message: vmcore::msi::MsiMessage,
+    ) -> Option<InterruptRemapOutcome>;
+
+    /// Resolves a guest MSI into the APIC interrupt accepted by a backend.
+    fn resolve_msi(
+        &self,
+        device_id: u16,
+        message: vmcore::msi::MsiMessage,
+    ) -> Option<vmcore::apic::ApicInterrupt> {
+        self.remap_msi(device_id, message)?.resolve(message)
+    }
 
     /// Register a route for invalidation callbacks.
     ///
@@ -506,7 +536,7 @@ impl RetranslateInterruptsList {
         };
 
         for route in routes {
-            if device_id.is_none() || device_id == Some(route.device_id()) {
+            if device_id.is_none_or(|device_id| device_id == route.device_id()) {
                 route.retranslate();
             }
         }
@@ -641,5 +671,187 @@ mod tests {
         let mut buf = [0u8; 1];
         gm.read_at(0x40, &mut buf).unwrap();
         assert_eq!(buf, [0x11]);
+    }
+
+    /// Maps IOVA page `n` (of 4) to GPA page `3 - n`, so accesses must be
+    /// split and offset correctly at every page boundary.
+    #[derive(Clone)]
+    struct ReversePagesTranslator;
+
+    impl IommuTranslator for ReversePagesTranslator {
+        type Error = NeverFault;
+
+        fn max_iova(&self) -> u64 {
+            0x4000
+        }
+
+        fn translate<R>(
+            &self,
+            _rid: u16,
+            iova: u64,
+            _write: bool,
+            op: impl FnOnce(u64) -> R,
+        ) -> Result<R, TranslationFault<Self::Error>> {
+            Ok(op(((3 - (iova >> 12)) << 12) | (iova & 0xfff)))
+        }
+    }
+
+    /// A backing without a mapping, served entirely by the fallback routines.
+    /// Unlike `GuestMemory::allocate`, this can run under Miri.
+    struct FallbackMemory(Mutex<Vec<u8>>);
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("access out of range")]
+    struct OutOfRange;
+
+    fn checked_range(
+        mem: &[u8],
+        addr: u64,
+        len: usize,
+    ) -> Result<std::ops::Range<usize>, GuestMemoryBackingError> {
+        let start =
+            usize::try_from(addr).map_err(|_| GuestMemoryBackingError::other(addr, OutOfRange))?;
+        start
+            .checked_add(len)
+            .filter(|&end| end <= mem.len())
+            .map(|end| start..end)
+            .ok_or_else(|| GuestMemoryBackingError::other(addr, OutOfRange))
+    }
+
+    /// Views a caller-provided fallback buffer as atomics, since the fallback
+    /// contracts allow it to be concurrently accessed by others.
+    ///
+    /// # Safety
+    /// `ptr[..len]` must be valid for the accesses made through the returned
+    /// slice for its lifetime.
+    unsafe fn shared_buffer<'a>(ptr: *const u8, len: usize) -> &'a [AtomicU8] {
+        // SAFETY: `AtomicU8` has the same layout as `u8` and permits shared
+        // mutation; validity is guaranteed by the caller.
+        unsafe { std::slice::from_raw_parts(ptr.cast::<AtomicU8>(), len) }
+    }
+
+    // SAFETY: `mapping()` returns `None` and no bitmaps or cache backings are
+    // provided, so only the fallback contracts apply; `read_fallback`
+    // initializes all of `dest[..len]` whenever it succeeds.
+    unsafe impl guestmem::GuestMemoryAccess for FallbackMemory {
+        fn mapping(&self) -> Option<NonNull<u8>> {
+            None
+        }
+
+        fn max_address(&self) -> u64 {
+            self.0.lock().len() as u64
+        }
+
+        unsafe fn read_fallback(
+            &self,
+            addr: u64,
+            dest: *mut u8,
+            len: usize,
+        ) -> Result<(), GuestMemoryBackingError> {
+            let mem = self.0.lock();
+            let range = checked_range(&mem, addr, len)?;
+            // SAFETY: The caller guarantees `dest[..len]` is valid for writes.
+            let dest = unsafe { shared_buffer(dest, len) };
+            for (d, &s) in dest.iter().zip(&mem[range]) {
+                d.store(s, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+
+        unsafe fn write_fallback(
+            &self,
+            addr: u64,
+            src: *const u8,
+            len: usize,
+        ) -> Result<(), GuestMemoryBackingError> {
+            let mut mem = self.0.lock();
+            let range = checked_range(&mem, addr, len)?;
+            // SAFETY: The caller guarantees `src[..len]` is valid for reads,
+            // and it cannot overlap the privately owned `Vec`.
+            //
+            // Unlike `read_fallback`, this cannot view `src` as atomics: for
+            // `write_at` it is derived from a `&[u8]`, and Stacked Borrows
+            // rejects retagging that as `&[AtomicU8]`. These tests never
+            // mutate a source buffer concurrently, so a plain copy is race-free.
+            unsafe { std::ptr::copy_nonoverlapping(src, mem[range].as_mut_ptr(), len) };
+            Ok(())
+        }
+
+        fn fill_fallback(
+            &self,
+            addr: u64,
+            val: u8,
+            len: usize,
+        ) -> Result<(), GuestMemoryBackingError> {
+            let mut mem = self.0.lock();
+            let range = checked_range(&mem, addr, len)?;
+            mem[range].fill(val);
+            Ok(())
+        }
+    }
+
+    fn reverse_pages_memory() -> (GuestMemory, GuestMemory) {
+        let inner = GuestMemory::new("inner", FallbackMemory(Mutex::new(vec![0; 0x4000])));
+        let gm = TranslatingMemory::new_guest_memory(
+            "test",
+            ReversePagesTranslator,
+            bus_range(0, 0),
+            inner.clone(),
+        );
+        (gm, inner)
+    }
+
+    #[test]
+    fn translated_access_splits_at_page_boundaries() {
+        let (gm, inner) = reverse_pages_memory();
+
+        // Covers the tail of IOVA page 0, all of page 1, and the head of page
+        // 2, which land on GPA pages 3, 2, and 1 respectively.
+        let data: Vec<u8> = (0..0x1020).map(|i| (i % 251) as u8).collect();
+        gm.write_at(0xff0, &data).unwrap();
+
+        let mut page = vec![0; 0x1000];
+        inner.read_at(0x3ff0, &mut page[..0x10]).unwrap();
+        assert_eq!(&page[..0x10], &data[..0x10]);
+        inner.read_at(0x2000, &mut page).unwrap();
+        assert_eq!(&page[..], &data[0x10..0x1010]);
+        inner.read_at(0x1000, &mut page[..0x10]).unwrap();
+        assert_eq!(&page[..0x10], &data[0x1010..]);
+
+        let mut read_back = vec![0; data.len()];
+        gm.read_at(0xff0, &mut read_back).unwrap();
+        assert_eq!(read_back, data);
+
+        gm.fill_at(0x1ffe, 0xee, 4).unwrap();
+        let mut filled = [0; 2];
+        inner.read_at(0x2ffe, &mut filled).unwrap();
+        assert_eq!(filled, [0xee; 2]);
+        inner.read_at(0x1000, &mut filled).unwrap();
+        assert_eq!(filled, [0xee; 2]);
+    }
+
+    #[test]
+    fn translated_access_with_shared_atomic_buffers() {
+        let (gm, _inner) = reverse_pages_memory();
+
+        let src: Vec<AtomicU8> = (0..0x1800).map(|i| AtomicU8::new(i as u8)).collect();
+        gm.write_from_atomic(0x800, &src).unwrap();
+        let dest: Vec<AtomicU8> = (0..0x1800).map(|_| AtomicU8::new(0)).collect();
+        gm.read_to_atomic(0x800, &dest).unwrap();
+        for (i, (s, d)) in src.iter().zip(&dest).enumerate() {
+            assert_eq!(
+                s.load(Ordering::Relaxed),
+                d.load(Ordering::Relaxed),
+                "byte {i:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn translated_access_beyond_max_iova_fails() {
+        let (gm, _inner) = reverse_pages_memory();
+        let mut buf = [0; 2];
+        assert!(gm.read_at(0x3fff, &mut buf).is_err());
+        assert!(gm.write_at(0x3fff, &buf).is_err());
     }
 }

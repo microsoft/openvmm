@@ -15,9 +15,11 @@ const REGS: [HvArm64RegisterName; 6] = [
     HvArm64RegisterName::GuestCrashCtl,
 ];
 
-/// # Safety
+/// Writes guest crash register `index` (0-4 for P0-P4, 5 for the control
+/// register).
 ///
-/// Caller must ensure that the Hyper-V TLFS contract is followed.
-pub unsafe fn write_crash_reg(index: usize, value: u64) {
-    let _ = set_register_fast(REGS[index].into(), value.into());
+/// Panics if `index` is out of range.
+pub fn write_crash_reg(index: usize, value: u64) {
+    // SAFETY: Only guest crash reporting registers are written.
+    let _ = unsafe { set_register_fast(REGS[index].into(), value.into()) };
 }

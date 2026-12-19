@@ -29,7 +29,7 @@ use vm_topology::processor::ProcessorTopology;
 ///
 /// [`wrap_msi`]: PcieMsiPlatform::wrap_msi
 pub(super) struct PcieMsiPlatform<'a> {
-    /// The partition providing base `SignalMsi` and `IrqFd`.
+    /// The partition providing interrupt delivery and `IrqFd`.
     pub partition: &'a dyn HvlitePartition,
     /// PCIe segment number (for ITS device ID composition on aarch64).
     #[cfg_attr(not(guest_arch = "aarch64"), expect(dead_code))]
@@ -81,17 +81,18 @@ impl PcieMsiRouting {
 }
 
 impl PcieMsiPlatform<'_> {
-    /// Wrap the partition's base `SignalMsi` and `IrqFd` with platform-
-    /// specific MSI controller translation and IOMMU interrupt remapping.
+    /// Resolve guest MSIs using platform-specific controller translation
+    /// and optional IOMMU interrupt remapping.
     ///
     /// On aarch64 with ITS: wraps with segment-based device ID composition.
-    /// On x86_64 with AMD IOMMU: wraps with interrupt remapping; irqfd
+    /// On x86_64 with an IOMMU: wraps with interrupt remapping; irqfd
     /// is disabled because kernel-mediated MSI routes bypass emulated
     /// interrupt remapping.
     pub fn wrap_msi(&self) -> PcieMsiRouting {
-        let mut signal_msi: Option<Arc<dyn pci_core::msi::SignalMsi>> =
-            self.partition.as_signal_msi(Vtl::Vtl0);
         let mut irqfd: Option<Arc<dyn vmcore::irqfd::IrqFd>> = self.partition.irqfd();
+
+        #[cfg(guest_arch = "aarch64")]
+        let mut signal_msi = self.partition.as_signal_msi(Vtl::Vtl0);
 
         // aarch64 ITS: wrap with segment-based device ID composition.
         #[cfg(guest_arch = "aarch64")]
@@ -112,17 +113,21 @@ impl PcieMsiPlatform<'_> {
         // and push the remapped address/data to the kernel, then
         // re-pushing on INVALIDATE_INTERRUPT_TABLE commands.
         #[cfg(guest_arch = "x86_64")]
-        if let Some(iommu_state) = &self.iommu {
-            match iommu_state {
-                X86IommuSharedState::AmdVi(shared) => {
-                    signal_msi = signal_msi.map(|s| shared.wrap_signal_msi(s) as _);
+        let signal_msi = {
+            let target = self.partition.as_signal_apic(Vtl::Vtl0);
+            let signal_msi: Arc<dyn pci_core::msi::SignalMsi> = match &self.iommu {
+                Some(X86IommuSharedState::AmdVi(shared)) => {
+                    irqfd = None;
+                    shared.wrap_signal_msi(target)
                 }
-                X86IommuSharedState::IntelVtd(shared) => {
-                    signal_msi = signal_msi.map(|s| shared.wrap_signal_msi(s) as _);
+                Some(X86IommuSharedState::IntelVtd(shared)) => {
+                    irqfd = None;
+                    shared.wrap_signal_msi(target)
                 }
-            }
-            irqfd = None;
-        }
+                None => Arc::new(vmm_core::emuplat::apic::ApicMsiTarget::new(target)),
+            };
+            Some(signal_msi)
+        };
 
         PcieMsiRouting { signal_msi, irqfd }
     }

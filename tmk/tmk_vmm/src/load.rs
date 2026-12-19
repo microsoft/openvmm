@@ -77,14 +77,20 @@ pub fn load_x86(
             .import_vp_register(reg)
             .context("failed to set register")
     };
-    import_reg(X86Register::Cr0(x86defs::X64_CR0_PG | x86defs::X64_CR0_PE))?;
+    import_reg(X86Register::Cr0(
+        x86defs::Cr0::new().with_pg(true).with_pe(true).into_bits(),
+    ))?;
     import_reg(X86Register::Cr3(page_table_base))?;
-    import_reg(X86Register::Cr4(x86defs::X64_CR4_PAE))?;
+    import_reg(X86Register::Cr4(
+        x86defs::Cr4::new().with_pae(true).into_bits(),
+    ))?;
     import_reg(X86Register::Efer(
-        x86defs::X64_EFER_SCE
-            | x86defs::X64_EFER_LME
-            | x86defs::X64_EFER_LMA
-            | x86defs::X64_EFER_NXE,
+        x86defs::Efer::new()
+            .with_sce(true)
+            .with_lme(true)
+            .with_lma(true)
+            .with_nxe(true)
+            .into_bits(),
     ))?;
     import_reg(X86Register::Rip(load_info.entrypoint))?;
     import_reg(X86Register::Rsi(load_info.param))?;

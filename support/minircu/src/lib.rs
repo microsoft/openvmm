@@ -63,7 +63,7 @@
 //!     }).await;
 //!
 //!     // Asynchronous synchronization
-//!     global().synchronize(|duration| async move {
+//!     global().synchronize(async |duration| {
 //!         // This should be a sleep call, e.g. using tokio::time::sleep.
 //!         std::future::pending().await
 //!     }).await;
@@ -156,13 +156,6 @@ pub struct RcuDomain {
     data: &'static RcuData,
 }
 
-impl std::fmt::Debug for RcuDomain {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { tls: _, data } = self;
-        f.debug_struct("RcuDomain").field("data", data).finish()
-    }
-}
-
 /// Domain-global RCU state.
 #[doc(hidden)]
 #[derive(Debug)]
@@ -238,18 +231,6 @@ pub struct ThreadData {
     current_seq: AtomicU64,
     /// The RCU domain this thread is registered with.
     data: Cell<Option<&'static RcuData>>,
-}
-
-impl std::fmt::Debug for ThreadData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            current_seq: my_seq,
-            data: _,
-        } = self;
-        f.debug_struct("ThreadData")
-            .field("my_seq", my_seq)
-            .finish()
-    }
 }
 
 impl Drop for ThreadData {
@@ -381,7 +362,7 @@ impl RcuDomain {
         let seq = self
             .data
             .seq
-            .fetch_update(SeqCst, Relaxed, |seq| {
+            .try_update(SeqCst, Relaxed, |seq| {
                 seq.checked_add(SEQ_INCREMENT)
                     .filter(|next| next & SEQ_MASK_QUIESCED == 0)
             })

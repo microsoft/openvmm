@@ -3,9 +3,6 @@
 
 //! Handler for the power off request.
 
-// UNSAFETY: required for Windows and Linux shutdown APIs
-#![cfg_attr(any(windows, target_os = "linux"), expect(unsafe_code))]
-
 #[cfg(target_os = "linux")]
 pub fn handle_shutdown(request: pipette_protocol::ShutdownRequest) -> anyhow::Result<()> {
     if crate::init::was_forked_from_pid1() {
@@ -28,11 +25,11 @@ fn handle_shutdown_via_reboot(request: pipette_protocol::ShutdownRequest) -> any
 
     // Flush any pending writes before powering off.
     //
-    // SAFETY: calling as documented.
+    // SAFETY: sync() takes no arguments.
     unsafe { libc::sync() };
     // reboot(2) with RB_POWER_OFF / RB_AUTOBOOT does not return on success.
     //
-    // SAFETY: calling as documented with a valid cmd.
+    // SAFETY: reboot() takes no pointers; `cmd` is a valid command.
     unsafe { libc::reboot(cmd) };
     anyhow::bail!("reboot(2) syscall returned unexpectedly");
 }
@@ -98,16 +95,22 @@ pub fn handle_shutdown(request: pipette_protocol::ShutdownRequest) -> anyhow::Re
 
     // Enable the shutdown privilege on the current process.
 
-    // SAFETY: calling as documented
-    let token = unsafe {
-        let mut token = null_mut();
+    let mut token = null_mut();
+    // SAFETY: The current-process pseudo handle is always valid, and `token`
+    // is a valid out pointer.
+    let r = unsafe {
         OpenProcessToken(
             GetCurrentProcess(),
             TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
             &mut token,
-        );
-        OwnedHandle::from_raw_handle(token)
+        )
     };
+    if r == 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to open process token");
+    }
+    // SAFETY: OpenProcessToken succeeded, so `token` is a new handle owned by
+    // us.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
 
     let tkp = TOKEN_PRIVILEGES {
         PrivilegeCount: 1,
@@ -120,7 +123,10 @@ pub fn handle_shutdown(request: pipette_protocol::ShutdownRequest) -> anyhow::Re
         }],
     };
 
-    // SAFETY: calling as documented with an appropriate initialized struct.
+    // SAFETY: `token` is a valid token handle opened with
+    // TOKEN_ADJUST_PRIVILEGES, `tkp` is an initialized TOKEN_PRIVILEGES with
+    // one entry, and the optional previous-state outputs are null with a zero
+    // buffer length.
     let r =
         unsafe { AdjustTokenPrivileges(token.as_raw_handle(), 0, &tkp, 0, null_mut(), null_mut()) };
     if r == 0 {
@@ -132,7 +138,8 @@ pub fn handle_shutdown(request: pipette_protocol::ShutdownRequest) -> anyhow::Re
         pipette_protocol::ShutdownType::Reboot => SHUTDOWN_RESTART,
     };
 
-    // SAFETY: calling as documented
+    // SAFETY: The machine name and message are null, which the API accepts
+    // (meaning the local machine and no message).
     let win32_err = unsafe {
         InitiateShutdownW(
             null_mut(),

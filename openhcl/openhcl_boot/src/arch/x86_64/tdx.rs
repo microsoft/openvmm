@@ -58,7 +58,8 @@ pub fn uninitialize_hypercalls(io: TdxHypercallPage) {
     change_page_visibility(hypercall_page_range, false);
     accept_pages(hypercall_page_range).expect("pages previously accepted by the bootshim should be reaccepted without failure when sharing permissions are changed");
 
-    // SAFETY: Flushing the TLB has no pre or post conditions required by the caller, and thus is safe
+    // SAFETY: Reloading CR3 with its current value keeps the same page tables
+    // and only flushes the TLB, so the PDE change above takes effect.
     unsafe {
         asm! {
             "mov rax, cr3",
@@ -69,7 +70,7 @@ pub fn uninitialize_hypercalls(io: TdxHypercallPage) {
 }
 
 /// Perform a tdcall instruction with the specified inputs.
-fn tdcall(input: TdcallInput) -> TdcallOutput {
+fn tdcall(input: &TdcallInput) -> TdcallOutput {
     let rax: u64;
     let rcx;
     let rdx;
@@ -83,8 +84,11 @@ fn tdcall(input: TdcallInput) -> TdcallOutput {
     // FUTURE: consider not allowing VMCALL through this path, to avoid needing
     // to save/restore as many registers. Hard code that separately.
     //
-    // SAFETY: Calling tdcall with the correct arguments. It is responsible for
-    // argument validation and error handling.
+    // SAFETY: Calling tdcall with the correct arguments. The TDX module is
+    // responsible for argument validation and error handling. All registers
+    // that the TDX module or a VMCALL may modify are declared as outputs. The
+    // tdcall leaves issued by this boot loader only change the state of pages
+    // that are not in use by Rust code.
     unsafe {
         asm! {
             "tdcall",
@@ -115,7 +119,7 @@ fn tdcall(input: TdcallInput) -> TdcallOutput {
 pub struct TdcallInstruction;
 
 impl Tdcall for TdcallInstruction {
-    fn tdcall(&mut self, input: TdcallInput) -> TdcallOutput {
+    fn tdcall(&mut self, input: &TdcallInput) -> TdcallOutput {
         tdcall(input)
     }
 }
@@ -216,9 +220,16 @@ pub fn tdx_prepare_ap_trampoline(cr3: u64) {
     tdxcontext.idtr_limit = 0;
     tdxcontext.code_selector = 0;
     tdxcontext.task_selector = 0;
-    tdxcontext.cr0 |= x86defs::X64_CR0_PG | x86defs::X64_CR0_PE | x86defs::X64_CR0_NE;
+    tdxcontext.cr0 = x86defs::Cr0::from(tdxcontext.cr0)
+        .with_pg(true)
+        .with_pe(true)
+        .with_ne(true)
+        .into_bits();
     tdxcontext.cr3 = cr3;
-    tdxcontext.cr4 |= x86defs::X64_CR4_PAE | x86defs::X64_CR4_MCE;
+    tdxcontext.cr4 = x86defs::Cr4::from(tdxcontext.cr4)
+        .with_pae(true)
+        .with_mce(true)
+        .into_bits();
 }
 
 pub fn setup_vtl2_vp(partition_info: &PartitionInfo) {

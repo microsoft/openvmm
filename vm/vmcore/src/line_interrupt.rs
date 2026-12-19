@@ -66,7 +66,7 @@ impl Debug for Target {
         f.debug_struct("Target")
             .field("debug_label", &self.debug_label)
             .field("vector", &self.vector)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

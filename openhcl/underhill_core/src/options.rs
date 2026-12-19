@@ -406,7 +406,7 @@ impl Options {
                     } else {
                         Err(anyhow::anyhow!(
                             "invalid boolean environment variable: {}",
-                            v.to_string_lossy()
+                            v.display()
                         ))
                     }
                 })

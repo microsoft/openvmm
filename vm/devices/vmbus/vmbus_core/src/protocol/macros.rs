@@ -56,6 +56,13 @@ macro_rules! vmbus_message_enum {
 
                 Ok(message)
             }
+
+            /// Returns the message type of the parsed message.
+            pub fn message_type(&self) -> $open_enum_name {
+                match self {
+                    $($(Self::$type(_, _) => $open_enum_name::$name,)*)*
+                }
+            }
         }
     };
 

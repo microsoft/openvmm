@@ -31,6 +31,7 @@ pub mod capabilities {
         NESTED_MSHV,
         NESTED_RESET,
         "test_disk",
+        "loop_device",
         "edu_initiator",
         "ivshmem_target",
     ];

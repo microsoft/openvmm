@@ -111,6 +111,13 @@ pub fn compute_variable_mtrrs(
 ) -> Vec<X86Register> {
     const WRITEBACK: u64 = 0x6;
 
+    let end_of_ram = memory.end_of_ram().max(
+        memory
+            .hotplug_ram()
+            .last()
+            .map_or(0, |range| range.range.end()),
+    );
+
     // Clamp the width to something reasonable.
     let gpa_space_size = physical_address_width.clamp(36, 52);
 
@@ -131,7 +138,7 @@ pub fn compute_variable_mtrrs(
 
     // If there is more than 128 MB, use MTRR 202 and MTRR Mask 203 to cover the
     // amount of memory below the 3.8GB memory gap.
-    if memory.end_of_ram() > pcat_mtrr_size {
+    if end_of_ram > pcat_mtrr_size {
         result.push(X86Register::MtrrPhysBase1(pcat_mtrr_size | WRITEBACK));
         result.push(X86Register::MtrrPhysMask1(mtrr_mask(
             gpa_space_size,
@@ -141,7 +148,7 @@ pub fn compute_variable_mtrrs(
 
     // If there is more than ~3.8GB of memory, use MTRR 204 and MTRR Mask 205 to cover
     // the amount of memory above 4GB.
-    if memory.end_of_ram() > chipset_low_mmio.end() {
+    if end_of_ram > chipset_low_mmio.end() {
         result.push(X86Register::MtrrPhysBase2(
             chipset_low_mmio.end() | WRITEBACK,
         ));
@@ -153,13 +160,13 @@ pub fn compute_variable_mtrrs(
             // a bug in older Linux kernels (e.g. RHEL 6.x).
             result.push(X86Register::MtrrPhysMask2(mtrr_mask(
                 gpa_space_size,
-                (1 << std::cmp::min(gpa_space_size, 43)).min(memory.end_of_ram()) - 1,
+                (1 << std::cmp::min(gpa_space_size, 43)).min(end_of_ram) - 1,
             )));
-            if memory.end_of_ram() > (1 << 43) {
+            if end_of_ram > (1 << 43) {
                 result.push(X86Register::MtrrPhysBase3((1 << 43) | WRITEBACK));
                 result.push(X86Register::MtrrPhysMask3(mtrr_mask(
                     gpa_space_size,
-                    memory.end_of_ram() - 1,
+                    end_of_ram - 1,
                 )));
             }
         } else {
@@ -174,7 +181,7 @@ pub fn compute_variable_mtrrs(
     // MTRR 208 and MTRR Mask 209 depending on maximum address width. Both MTRR pairs are
     // used with the magic 8TB boundary to work around a bug in older Linux kernels
     // (e.g. RHEL 6.x, etc.)
-    if !chipset_high_mmio.is_empty() && memory.end_of_ram() > chipset_high_mmio.end() {
+    if !chipset_high_mmio.is_empty() && end_of_ram > chipset_high_mmio.end() {
         result.push(X86Register::MtrrPhysBase3(
             chipset_high_mmio.end() | WRITEBACK,
         ));
@@ -443,6 +450,92 @@ mod tests {
     fn pair_count(regs: &[X86Register]) -> usize {
         assert_eq!(regs.len() % 2, 0, "MTRR registers come in pairs");
         regs.len() / 2
+    }
+
+    fn assert_mtrrs_ignore_boot_hotplug_split(
+        boot_size: u64,
+        growth: MemoryRange,
+        high_mmio: MemoryRange,
+        address_width: u8,
+    ) {
+        use vm_topology::memory::MemoryRangeWithNode;
+
+        let boot = MemoryRangeWithNode {
+            range: MemoryRange::new(0..boot_size),
+            vnode: 0,
+        };
+        let growth = MemoryRangeWithNode {
+            range: growth,
+            vnode: 1,
+        };
+        let gaps = vec![standard_low_mmio(), high_mmio];
+        let all_boot = MemoryLayout::new_from_resolved_ranges(
+            vec![boot.clone(), growth.clone()],
+            vec![],
+            gaps.clone(),
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let split = MemoryLayout::new_from_resolved_ranges(
+            vec![boot],
+            vec![growth],
+            gaps,
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            compute_variable_mtrrs(&split, address_width, standard_low_mmio(), high_mmio),
+            compute_variable_mtrrs(&all_boot, address_width, standard_low_mmio(), high_mmio),
+            "cache setup must not depend on whether RAM is boot or hotplug"
+        );
+    }
+
+    #[test]
+    fn mtrr_hotplug_extends_small_boot_ram_below_4gb() {
+        assert_mtrrs_ignore_boot_hotplug_split(
+            64 * MB,
+            MemoryRange::new(128 * MB..GB),
+            standard_high_mmio(),
+            46,
+        );
+    }
+
+    #[test]
+    fn mtrr_hotplug_extends_boot_ram_above_4gb() {
+        assert_mtrrs_ignore_boot_hotplug_split(
+            2 * GB,
+            MemoryRange::new(4 * GB..10 * GB),
+            MemoryRange::new(10 * GB..10 * GB + 512 * MB),
+            46,
+        );
+        assert_mtrrs_ignore_boot_hotplug_split(
+            2 * GB,
+            MemoryRange::new(standard_high_mmio().end()..9 * (1 << 40)),
+            standard_high_mmio(),
+            46,
+        );
+    }
+
+    #[test]
+    fn mtrr_hotplug_without_high_mmio_preserves_address_width_and_8tb_split() {
+        for width in [40, 46] {
+            assert_mtrrs_ignore_boot_hotplug_split(
+                2 * GB,
+                MemoryRange::new(4 * GB..10 * GB),
+                MemoryRange::EMPTY,
+                width,
+            );
+        }
+        assert_mtrrs_ignore_boot_hotplug_split(
+            2 * GB,
+            MemoryRange::new(4 * GB..9 * (1 << 40)),
+            MemoryRange::EMPTY,
+            46,
+        );
     }
 
     #[test]

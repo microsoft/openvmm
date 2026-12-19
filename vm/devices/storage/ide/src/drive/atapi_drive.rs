@@ -236,12 +236,6 @@ impl AtapiDriveState {
 
 struct Io(Pin<Box<dyn Send + Future<Output = ScsiResult>>>);
 
-impl std::fmt::Debug for Io {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad("io")
-    }
-}
-
 #[derive(Inspect)]
 pub(crate) struct AtapiDrive {
     scsi_disk: Arc<dyn AsyncScsiDisk>,

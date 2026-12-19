@@ -671,15 +671,62 @@ open_enum::open_enum! {
     }
 }
 
-/// GHCB 2.04 feature bitmap bit for unregistering the current GHCB GPA.
-pub const GHCB_HYP_FEATURE_GHCB_UNREGISTER: u64 = 1 << 8;
+/// The GHCB hypervisor feature bitmap, as returned by a
+/// [`GhcbInfo::HYP_FEATURE_REQUEST`].
+#[bitfield(u64)]
+#[derive(PartialEq, Eq)]
+pub struct GhcbHypervisorFeatures {
+    /// SEV-SNP is supported.
+    pub sev_snp: bool,
+    /// SEV-SNP AP creation is supported.
+    pub sev_snp_ap_creation: bool,
+    /// SEV-SNP restricted injection is supported.
+    pub sev_snp_restricted_injection: bool,
+    /// SEV-SNP restricted injection timer is supported.
+    pub sev_snp_restricted_injection_timer: bool,
+    /// The APIC ID list request is supported.
+    pub apic_id_list: bool,
+    /// SEV-SNP multiple VMPLs are supported.
+    pub sev_snp_multi_vmpl: bool,
+    #[bits(2)]
+    _reserved6: u8,
+    /// Unregistering the current GHCB GPA is supported (GHCB 2.04).
+    pub ghcb_unregister: bool,
+    #[bits(55)]
+    _reserved9: u64,
+}
 
-pub const GHCB_DATA_PAGE_STATE_PRIVATE: u64 = 0x001;
-pub const GHCB_DATA_PAGE_STATE_SHARED: u64 = 0x002;
-pub const GHCB_DATA_PAGE_STATE_PSMASH: u64 = 0x003;
-pub const GHCB_DATA_PAGE_STATE_UNSMASH: u64 = 0x004;
-pub const GHCB_DATA_PAGE_STATE_MASK: u64 = 0x00F;
-pub const GHCB_DATA_PAGE_STATE_LARGE_PAGE: u64 = 0x010;
+open_enum::open_enum! {
+    /// The page operation of a GHCB MSR protocol page state change request.
+    pub enum GhcbPageStateOperation: u8 {
+        PRIVATE = 1,
+        SHARED = 2,
+        PSMASH = 3,
+        UNSMASH = 4,
+    }
+}
+
+impl GhcbPageStateOperation {
+    pub const fn into_bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+}
+
+/// The [`GhcbMsr::extra_data`] of a [`GhcbInfo::PAGE_STATE_CHANGE`] request.
+#[bitfield(u16)]
+#[derive(PartialEq, Eq)]
+pub struct GhcbPageStateChangeData {
+    #[bits(4)]
+    pub operation: GhcbPageStateOperation,
+    /// The request applies to a 2MB page.
+    pub large_page: bool,
+    #[bits(11)]
+    _reserved: u16,
+}
 
 open_enum::open_enum! {
     #[derive(FromBytes, IntoBytes)]
@@ -1239,6 +1286,68 @@ pub struct MovCrxDrxInfo {
     pub mov_crx: bool,
 }
 
+open_enum::open_enum! {
+    /// The payload type in [`SnpGuestMessageHeader`].
+    /// See `MSG_TYPE` in Table 108, "SEV Secure Nested Paging Firmware ABI specification", Revision 1.60.
+    #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+    pub enum SnpGuestMessageType: u8 {
+        INVALID = 0,
+        CPUID_REQ = 1,
+        CPUID_RSP = 2,
+        KEY_REQ = 3,
+        KEY_RSP = 4,
+        REPORT_REQ = 5,
+        REPORT_RSP = 6,
+        EXPORT_REQ = 7,
+        EXPORT_RSP = 8,
+        VMRK_REQ = 13,
+        VMRK_RSP = 14,
+        ABSORB_NOMA_REQ = 15,
+        ABSORB_NOMA_RSP = 16,
+        TSC_INFO_REQ = 17,
+        TSC_INFO_RSP = 18,
+        CONFIG_VIOMMU_REQ = 27,
+        CONFIG_VIOMMU_RSP = 28,
+        GET_CSR_REQ = 31,
+        GET_CSR_RSP = 32,
+        GET_TPM_INFO_REQ = 37,
+        GET_TPM_INFO_RSP = 38,
+    }
+}
+
+/// Message header for `SNP_GUEST_REQUEST`.
+/// See "Message Header Format" in Table 106, "SEV Secure Nested Paging Firmware ABI specification", Revision 1.60.
+#[repr(C)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct SnpGuestMessageHeader {
+    /// Message authentication tag, padded with zeros.
+    pub authtag: [u8; 32],
+    /// Message sequence number used to construct the IV.
+    pub msg_seqno: u64,
+    /// Reserved
+    pub _reserved0: [u8; 8],
+    /// AEAD algorithm used to encrypt the message.
+    pub algo: u8,
+    /// Version of the message header.
+    pub hdr_version: u8,
+    /// Size of the message header in bytes.
+    pub hdr_size: u16,
+    /// Type of the payload.
+    pub msg_type: SnpGuestMessageType,
+    /// Version of the payload.
+    pub msg_version: u8,
+    /// Size of the payload in bytes.
+    pub msg_size: u16,
+    /// Reserved
+    pub _reserved1: u32,
+    /// ID of the VMPCK used to protect the message.
+    pub msg_vmpck: u8,
+    /// Reserved
+    pub _reserved2: [u8; 35],
+}
+
+const_assert_eq!(size_of::<SnpGuestMessageHeader>(), 0x60);
+
 /// Request structure for the `SNP_GET_REPORT` request.
 /// See `MSG_REPORT_REQ` in Table 21, "SEV Secure Nested Paging Firmware ABI specification", Revision 1.55.
 #[repr(C)]
@@ -1522,7 +1631,6 @@ static_assertions::const_assert_eq!(
 mod tests {
     use super::*;
     use test_with_tracing::test;
-    use zerocopy::FromZeros;
 
     #[test]
     fn snp_tcb_layouts_and_little_endian_decoding() {
@@ -1846,36 +1954,54 @@ mod tests {
     fn sev_avic_page_field_offsets() {
         // Verify key field offsets match the APIC register map.
         // Each "register" is 16 bytes (128 bits per the AMD spec).
-        let page = SevAvicPage::new_zeroed();
-        let base = core::ptr::from_ref(&page) as usize;
-
         // id is at register index 2 (offset 0x20)
-        let id_offset = core::ptr::from_ref(&page.id) as usize - base;
-        assert_eq!(id_offset, 2 * 16, "APIC ID offset");
+        assert_eq!(
+            core::mem::offset_of!(SevAvicPage, id),
+            2 * 16,
+            "APIC ID offset"
+        );
 
         // version is at register index 3 (offset 0x30)
-        let version_offset = core::ptr::from_ref(&page.version) as usize - base;
-        assert_eq!(version_offset, 3 * 16, "version offset");
+        assert_eq!(
+            core::mem::offset_of!(SevAvicPage, version),
+            3 * 16,
+            "version offset"
+        );
 
         // TPR is at register index 8 (offset 0x80)
-        let tpr_offset = core::ptr::from_ref(&page.tpr) as usize - base;
-        assert_eq!(tpr_offset, 8 * 16, "TPR offset");
+        assert_eq!(
+            core::mem::offset_of!(SevAvicPage, tpr),
+            8 * 16,
+            "TPR offset"
+        );
 
         // ISR starts at register index 0x10 (offset 0x100)
-        let isr_offset = core::ptr::from_ref(&page.isr) as usize - base;
-        assert_eq!(isr_offset, 0x10 * 16, "ISR offset");
+        assert_eq!(
+            core::mem::offset_of!(SevAvicPage, isr),
+            0x10 * 16,
+            "ISR offset"
+        );
 
         // TMR starts at register index 0x18 (offset 0x180)
-        let tmr_offset = core::ptr::from_ref(&page.tmr) as usize - base;
-        assert_eq!(tmr_offset, 0x18 * 16, "TMR offset");
+        assert_eq!(
+            core::mem::offset_of!(SevAvicPage, tmr),
+            0x18 * 16,
+            "TMR offset"
+        );
 
         // IRR starts at register index 0x20 (offset 0x200)
-        let irr_offset = core::ptr::from_ref(&page.irr) as usize - base;
-        assert_eq!(irr_offset, 0x20 * 16, "IRR offset");
+        assert_eq!(
+            core::mem::offset_of!(SevAvicPage, irr),
+            0x20 * 16,
+            "IRR offset"
+        );
 
         // ICR is at register index 0x30 (offset 0x300)
-        let icr_offset = core::ptr::from_ref(&page.icr) as usize - base;
-        assert_eq!(icr_offset, 0x30 * 16, "ICR offset");
+        assert_eq!(
+            core::mem::offset_of!(SevAvicPage, icr),
+            0x30 * 16,
+            "ICR offset"
+        );
     }
 
     // ---- VMSA SecureAvicControl field offset test ----
@@ -1884,11 +2010,9 @@ mod tests {
     fn vmsa_secure_avic_control_at_rsp_offset() {
         // In the VMSA, secure_avic_control occupies the RSP slot (between RBX and RBP).
         // Verify it's at the expected offset by checking it doesn't overlap GPRs.
-        let vmsa = SevVmsa::new_zeroed();
-        let base = core::ptr::from_ref(&vmsa) as usize;
-        let rbx_offset = core::ptr::from_ref(&vmsa.rbx) as usize - base;
-        let savic_offset = core::ptr::from_ref(&vmsa.secure_avic_control) as usize - base;
-        let rbp_offset = core::ptr::from_ref(&vmsa.rbp) as usize - base;
+        let rbx_offset = core::mem::offset_of!(SevVmsa, rbx);
+        let savic_offset = core::mem::offset_of!(SevVmsa, secure_avic_control);
+        let rbp_offset = core::mem::offset_of!(SevVmsa, rbp);
 
         // secure_avic_control should be right after rbx and before rbp.
         assert_eq!(savic_offset, rbx_offset + 8);

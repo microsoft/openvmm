@@ -41,9 +41,46 @@ before their implementation is connected end to end.
 * ModifyResource
 * AddPcieDevice
 * RemovePcieDevice
+* GetPcieRemovalStatus
 * AddVpciDevice
 * RemoveVpciDevice
 * Quit
+
+## ACPI PCIe hotplug
+
+Set `hotplug_mode` to `PCIE_HOTPLUG_MODE_ACPI` on an empty PCIe root port in
+`CreateVM`. The host bridge cannot also have switches, CXL
+ports, or native hotplug ports. Use `AddPcieDevice` to attach a device at
+runtime.
+
+On a running VM, call `RemovePcieDevice` with the port name, mode
+`PCIE_REMOVAL_MODE_ORDERLY`, and a client generated GUID in `request_id`.
+The reply means the service queued the request, not that the worker accepted
+it or that the device was removed. Poll `GetPcieRemovalStatus` with the
+same ID. Orderly removal waits for guest acknowledgment without a VMM
+timeout. `OUTCOME_REMOVED` means host cleanup finished. `OUTCOME_FAILED`
+includes the worker error.
+
+To proceed without guest cooperation, call `RemovePcieDevice` with
+`PCIE_REMOVAL_MODE_SURPRISE` and a new request ID. No prior orderly request
+is required. If surprise removal supersedes a pending orderly request, the
+orderly request reports `OUTCOME_FAILED` with an explanation. Only eligible
+ACPI endpoints support surprise removal, including `virtio-blk`, emulated
+NVMe, and emulated GDMA. Surprise removal can leave stale state in the guest
+and does not flush writes cached by the guest.
+
+If the connection drops, reconnect to the same VM service and poll with
+the original ID. If the start reply was lost, retry with the same ID and
+arguments. This does not start a second operation while the ID is retained.
+The service retains up to 1024 requests per VM and keeps terminal results
+for 10 minutes after it observes completion. Pending requests do not expire.
+Do not retry an old start after its ID may have expired. Request tracking
+does not survive VM teardown or service restart.
+
+An RPC deadline does not stop a queued removal.
+On a native hotplug port, omitting both the mode and request ID preserves
+the original behavior of waiting for removal in the same RPC. Native ports
+also support polled surprise removal, but not orderly removal.
 
 ## Snapshots (SaveVM and RestoreVM)
 
@@ -59,13 +96,34 @@ complete.
 
 `RestoreVM` creates a VM from a snapshot directory and a compatible
 `VMConfig`. Device configuration is not stored in the snapshot and must be
-supplied by the caller. `memory.bin` is used directly as mutable guest memory,
-so `MemoryConfig.backing_file_path` must not be set, and a snapshot can be
-restored only once. If `expected_snapshot_id` is provided, the restore fails
+supplied by the caller. `MemoryConfig.backing_file_path` must not be set.
+`NodeMemoryConfig.source` in `numa_config.nodes[].memory` selects how
+`memory.bin` is used. Use `numa_config` instead of `memory_config` to select
+a population mode. Snapshot restore currently supports only one
+memory-bearing NUMA node, without private anonymous memory or explicit
+hugepages:
+
+* `SNAPSHOT_MEMORY_POPULATION_SHARED_IN_PLACE` (the default): `memory.bin` is
+  used directly as mutable guest memory, so a snapshot can be restored only
+  once.
+* `SNAPSHOT_MEMORY_POPULATION_COPY_ON_WRITE`: `memory.bin` is mapped
+  copy-on-write, so guest writes stay private and the snapshot can be
+  restored any number of times. `memory.bin` must not change while the VM
+  runs, and the VM can't be saved with `SaveVM`.
+
+Omitting `source` keeps shared-in-place behavior, including for existing
+`memory_config` callers. `source` must not be set for `CreateVM`. Node IDs
+are the indices in `numa_config.nodes`; a single-node restore uses node 0.
+
+If `expected_snapshot_id` is provided, the restore fails
 unless it matches the snapshot ID in `manifest.bin`. An empty value is treated
 as not provided, so the ID isn't checked. The restored snapshot's
 ID is returned in `RestoreVMResponse.snapshot_id`. Set `resume` to start the
 restored VM immediately; otherwise it is created paused.
+
+`kind` is required: `RESTORE_KIND_SAME_VM` if the restored VM is the VM that
+was saved, or `RESTORE_KIND_CLONE` if it is a new copy (e.g. from a template
+snapshot, or a rollback).
 
 ## Virtio-console file output
 
@@ -112,10 +170,14 @@ or reopen the file.
 
 Some API fields reference OS handles by name. For example,
 `VirtioFs.WindowsOptions.user_token_name` names an access token that virtio-fs
-impersonates for host file access. `DiskBackend.virtual_disk` names a VHD or
-VHDX handle that the client opened with `OpenVirtualDisk` and attached for raw
-access, so OpenVMM accesses the image with the client's rights rather than its
-own.
+impersonates for host file access. `FileDisk.resource_name` names a disk
+handle: a whole physical disk, such as `\\.\PhysicalDriveN`, opened for
+synchronous (non-overlapped) I/O, or a VHD or VHDX that the client opened with
+`OpenVirtualDisk` and attached for raw access, so OpenVMM accesses the image
+with the client's rights rather than its own. OpenVMM identifies which kind of
+disk the handle is and rejects any other handle, including regular files and
+volumes. `VirtioPmem.backend.resource_name` names a pre-opened pmem
+backing-file handle.
 
 Clients register these handles over the same socket using the
 [resource-passing protocol]. Because Windows Unix sockets cannot carry handles,
@@ -128,9 +190,17 @@ closes its copy in OpenVMM.
 
 `ShutdownVM` requests a cooperative guest power-off, non-forced by default.
 
+Set `operation` to `OPERATION_REBOOT` or `OPERATION_HIBERNATE` to request a
+different power-state change through the Hyper-V IC. Reboot requires shutdown
+protocol version 3.1 or later; hibernate requires version 3.2. Omitting
+`operation`, or setting `OPERATION_UNSPECIFIED` or `OPERATION_POWER_OFF`,
+preserves power-off behavior. ACPI supports only power-off. Unknown operations
+and non-power-off ACPI requests are rejected without issuing a command.
+
 Success means IC acknowledgement or ACPI event injection, not that the guest
-has halted. Neither mechanism falls back to the other or forcibly powers off
-the VM.
+has completed the requested power-state change. Neither mechanism falls back
+to the other or forcibly powers off the VM. For a power-off request, use
+`WaitVM` to observe a halt; it is not a reboot or hibernation completion signal.
 
 See `ShutdownVM` and `ShutdownVMRequest` in [`vmservice.proto`] for prerequisites,
 request fields, shutdown lifecycle.

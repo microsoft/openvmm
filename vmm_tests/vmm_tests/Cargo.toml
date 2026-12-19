@@ -32,12 +32,14 @@ inspect.workspace = true
 inspect_proto.workspace = true
 initrd_cpio.workspace = true
 
+acpi_spec.workspace = true
 get_resources.workspace = true
 openvmm_defs.workspace = true
 openvmm_helpers.workspace = true
 disk_backend_resources.workspace = true
 disk_backend.workspace = true
 disk_vmdk.workspace = true
+gdma_resources.workspace = true
 hyperv_ic_resources.workspace = true
 memory_range.workspace = true
 net_backend_resources.workspace = true
@@ -50,6 +52,8 @@ vfio_assigned_device_resources.workspace = true
 virtio_resources.workspace = true
 vm_resource.workspace = true
 disk_vhd1.workspace = true
+disklayer_vhdx.workspace = true
+vhdx.workspace = true
 
 guid = { workspace = true, features = ["getrandom"] }
 hvs_file.workspace = true
@@ -94,7 +98,7 @@ virt_mshv.workspace = true
 der.workspace = true
 disk_vhdmp.workspace = true
 virt_whp.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Security"] }
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Storage_FileSystem"] }
 x509-cert.workspace = true
 
 [build-dependencies]

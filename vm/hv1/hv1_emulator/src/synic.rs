@@ -187,7 +187,7 @@ impl Timer {
 
         let due_time = self.due_time?;
         let delta = due_time.wrapping_sub(ref_time_now);
-        if (delta as i64) > 0 {
+        if delta.cast_signed() > 0 {
             return Some(due_time);
         }
 

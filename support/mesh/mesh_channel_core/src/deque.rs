@@ -38,7 +38,7 @@ impl fmt::Debug for ErasedVecDeque {
             .field("cap", &self.cap)
             .field("head", &self.head)
             .field("len", &self.len)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

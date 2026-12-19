@@ -239,7 +239,11 @@ impl IoBackend for KqueueBackend {
                             //
                             // Note that this is only true until state reverts
                             // to the Running state, which occurs below.
-                            let op = unsafe { &*(event.udata as usize as *const FdReadyOp) };
+                            let op = unsafe {
+                                &*std::ptr::with_exposed_provenance::<FdReadyOp>(
+                                    event.udata as usize,
+                                )
+                            };
                             let mut revents = PollEvents::EMPTY;
                             if event.filter == libc::EVFILT_READ {
                                 if event.flags & libc::EV_EOF != 0 {
@@ -259,7 +263,11 @@ impl IoBackend for KqueueBackend {
                             // If the ProcessWait was dropped, the op will be
                             // in process_ops_to_delete. The event is one-shot
                             // so no further events will arrive for this pid.
-                            let op = unsafe { &*(event.udata as usize as *const ProcessWaitOp) };
+                            let op = unsafe {
+                                &*std::ptr::with_exposed_provenance::<ProcessWaitOp>(
+                                    event.udata as usize,
+                                )
+                            };
                             op.wake_signaled(&mut wakers);
                         }
                         _ => unreachable!(),
@@ -328,7 +336,10 @@ impl KqueueFd {
         eventlist: &mut [libc::kevent64_s],
         timeout: Option<&libc::timespec>,
     ) -> Result<usize, Errno> {
-        // SAFETY: safe to call with any fd.
+        // SAFETY: `changelist` and `eventlist` are valid for reads and writes
+        // (respectively) of their lengths, and `timeout` is null or points to a
+        // valid timespec, all for the duration of the call. The kernel does not
+        // dereference `udata`.
         let n = unsafe {
             libc::kevent64(
                 self.0.as_raw_fd(),
@@ -386,7 +397,7 @@ impl FdReadyDriver for KqueueDriver {
                 interests: PollInterestSet::default(),
             }),
         });
-        let udata = Arc::as_ptr(&op) as usize as u64;
+        let udata = Arc::as_ptr(&op).expose_provenance() as u64;
         self.inner.kqfd.run(
             &[
                 libc::kevent64_s {
@@ -573,7 +584,7 @@ impl ProcessWaitDriver for KqueueDriver {
                 waker: None,
             }),
         });
-        let udata = Arc::as_ptr(&op) as usize as u64;
+        let udata = Arc::as_ptr(&op).expose_provenance() as u64;
         self.inner.kqfd.run(
             &[libc::kevent64_s {
                 ident: pid as u64,

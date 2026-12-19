@@ -41,7 +41,6 @@ use std::mem::zeroed;
 use std::os::windows::prelude::*;
 use std::path::Path;
 use std::ptr::NonNull;
-use std::ptr::addr_of;
 use std::ptr::null_mut;
 use std::sync::Once;
 use std::sync::atomic::AtomicUsize;
@@ -1035,7 +1034,7 @@ impl Overlapped {
         // SAFETY: The kernel might be mutating the overlapped structure right
         // now, so this gets a &AtomicUsize just to the Internal field that
         // contains the completion status.
-        let internal = unsafe { &*addr_of!((*overlapped).Internal).cast::<AtomicUsize>() };
+        let internal = unsafe { &*(&raw const (*overlapped).Internal).cast::<AtomicUsize>() };
         let status = internal.load(Ordering::Acquire) as NTSTATUS;
         if status != STATUS_PENDING {
             // SAFETY: the IO is complete so it's safe to read this value directly.

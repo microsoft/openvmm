@@ -4,9 +4,6 @@
 //! Implements a filesystem backed by Windows section objects (rather than
 //! files). This is useful for sharing memory between the host and the guest.
 
-// UNSAFETY: Calling Win32 Section Object APIs.
-#![expect(unsafe_code)]
-
 use crate::HandleMap;
 use fuse::Mapper;
 use fuse::protocol::FUSE_SETUPMAPPING_FLAG_WRITE;
@@ -164,7 +161,10 @@ impl Section {
             io::Error::new(io::ErrorKind::InvalidInput, "section size exceeds i64::MAX")
         })?;
 
-        // SAFETY: calling the API according to the NT API
+        // SAFETY: `handle` and `maximum_size` are valid for the duration of the call, and
+        // `obj_attr` keeps the object attributes (and the name they reference) alive. A null
+        // file handle requests a pagefile-backed section. On success, `handle` is a new section
+        // handle owned by us.
         unsafe {
             let mut handle = null_mut();
             chk_status(NtCreateSection(
@@ -182,7 +182,9 @@ impl Section {
 
     /// Opens a named pagefile-backed section object.
     fn open(obj_attr: &ObjectAttributes<'_>, access: u32) -> io::Result<Self> {
-        // SAFETY: calling the API according to the NT API
+        // SAFETY: `handle` is a valid out pointer, and `obj_attr` keeps the object attributes
+        // (and the name they reference) alive for the call. On success, `handle` is a new
+        // section handle owned by us.
         unsafe {
             let mut handle: windows_sys::Win32::Foundation::HANDLE = null_mut();
             chk_status(NtOpenSection(&mut handle, access, obj_attr.as_ptr()))?;
@@ -192,7 +194,11 @@ impl Section {
 
     /// Queries the size of the section object.
     fn query_size(&self) -> io::Result<u64> {
-        // SAFETY: calling the API according to the NT API
+        // SAFETY: SECTION_BASIC_INFORMATION consists of integers, a raw pointer, and an
+        // integer union, all of which are valid when zeroed. The section handle is owned by
+        // `self`, and the output buffer is a valid, writable SECTION_BASIC_INFORMATION whose
+        // size is passed to the call. All variants of the LARGE_INTEGER union are plain
+        // integers.
         unsafe {
             let mut info: SECTION_BASIC_INFORMATION = zeroed();
             chk_status(NtQuerySection(

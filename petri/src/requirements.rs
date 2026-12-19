@@ -62,7 +62,7 @@ pub enum IsolationType {
 }
 
 /// VMM implementation types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VmmType {
     /// OpenVMM.
     OpenVmm,
@@ -87,21 +87,21 @@ pub enum OpenVmmHypervisor {
 
 /// Information about the VM host. On Windows, petri reads it with the
 /// `Get-VMHost` PowerShell cmdlet. On Linux, petri probes MSHV for SNP support.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct VmHostInfo {
     /// VBS support status
-    pub vbs_supported: bool,
+    pub vbs_supported: BTreeSet<VmmType>,
     /// SNP support status
-    pub snp_status: bool,
+    pub snp_status: BTreeSet<VmmType>,
     /// TDX support status
-    pub tdx_status: bool,
+    pub tdx_status: BTreeSet<VmmType>,
 }
 
 /// Platform-specific host context extending the base HostContext
 #[derive(Debug, Clone)]
 pub struct HostContext {
-    /// VM host information, if petri can get it on this host
-    pub vm_host_info: Option<VmHostInfo>,
+    /// VM host information
+    pub vm_host_info: VmHostInfo,
     /// CPU vendor
     pub vendor: Vendor,
     /// Execution environment
@@ -162,29 +162,39 @@ impl HostContext {
             _ => false,
         };
 
-        let vm_host_info = cfg_select! {
-            windows => crate::vm::hyperv::powershell::run_get_vm_host()
-                .await
-                .ok()
-                .map(|info| VmHostInfo {
-                    vbs_supported: info.guest_isolation_types.contains(
-                        &crate::vm::hyperv::powershell::HyperVGuestStateIsolationType::Vbs,
-                    ),
-                    snp_status: info.snp_status,
-                    tdx_status: info.tdx_status,
-                }),
-            _ => {
-                // MSHV has no SNP capability query, so probe by creating a
-                // temporary SNP partition. Only AMD hosts can support SNP.
-                (vendor == Vendor::Amd && openvmm_hypervisor == Some(OpenVmmHypervisor::Mshv)).then(
-                    || VmHostInfo {
-                        vbs_supported: false,
-                        snp_status: openvmm_hypervisors::mshv_snp_available(),
-                        tdx_status: false,
-                    },
-                )
+        let mut vm_host_info = VmHostInfo::default();
+
+        #[cfg(windows)]
+        {
+            if let Ok(info) = crate::vm::hyperv::powershell::run_get_vm_host().await {
+                if info
+                    .guest_isolation_types
+                    .contains(&crate::vm::hyperv::powershell::HyperVGuestStateIsolationType::Vbs)
+                {
+                    vm_host_info.vbs_supported.insert(VmmType::HyperV);
+                }
+                if info.snp_status {
+                    vm_host_info.snp_status.insert(VmmType::HyperV);
+                }
+                if info.tdx_status {
+                    vm_host_info.tdx_status.insert(VmmType::HyperV);
+                }
             }
-        };
+
+            // OpenVMM always supports VBS on WHP
+            vm_host_info.vbs_supported.insert(VmmType::OpenVmm);
+        }
+
+        #[cfg(unix)]
+        {
+            // MSHV has no SNP capability query, so probe by creating a
+            // temporary SNP partition. Only AMD hosts can support SNP.
+            if vendor == Vendor::Amd && openvmm_hypervisor == Some(OpenVmmHypervisor::Mshv) {
+                if openvmm_hypervisors::mshv_snp_available() {
+                    vm_host_info.snp_status.insert(VmmType::OpenVmm);
+                }
+            }
+        }
 
         Self {
             vm_host_info,
@@ -219,7 +229,12 @@ pub enum TestRequirement {
     /// test body rather than treating errors as unsupported capabilities.
     HostCapability(fn() -> bool),
     /// Isolation requirement.
-    Isolation(IsolationType),
+    Isolation {
+        /// The isolation type required.
+        isolation: IsolationType,
+        /// The VMM that must support the required isolation type.
+        vmm: VmmType,
+    },
     /// Requires a named capability advertised by the execution environment or
     /// detected by petri.
     ///
@@ -272,17 +287,11 @@ impl TestRequirement {
                 context.openvmm_hypervisor == Some(*hypervisor)
             }
             TestRequirement::HostCapability(probe) => probe(),
-            TestRequirement::Isolation(isolation_type) => {
-                if let Some(vm_host_info) = &context.vm_host_info {
-                    match isolation_type {
-                        IsolationType::Vbs => vm_host_info.vbs_supported,
-                        IsolationType::Snp => vm_host_info.snp_status,
-                        IsolationType::Tdx => vm_host_info.tdx_status,
-                    }
-                } else {
-                    false
-                }
-            }
+            TestRequirement::Isolation { isolation, vmm } => match *isolation {
+                IsolationType::Vbs => context.vm_host_info.vbs_supported.contains(vmm),
+                IsolationType::Snp => context.vm_host_info.snp_status.contains(vmm),
+                IsolationType::Tdx => context.vm_host_info.tdx_status.contains(vmm),
+            },
             TestRequirement::RequiresCapability { name, vmm } => {
                 available_capabilities(context, *vmm).contains(name)
             }
@@ -413,7 +422,7 @@ mod tests {
 
     fn host_context(openvmm_hypervisor: OpenVmmHypervisor) -> HostContext {
         HostContext {
-            vm_host_info: None,
+            vm_host_info: VmHostInfo::default(),
             vendor: Vendor::Intel,
             execution_environment: ExecutionEnvironment::Baremetal,
             openvmm_hypervisor: Some(openvmm_hypervisor),

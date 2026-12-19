@@ -11,7 +11,10 @@ use crate::defs::*;
 use crate::struct_checksum;
 use core::mem::offset_of;
 use core::mem::size_of;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
 use zerocopy::IntoBytes;
 
 /// Zero buffer for writing alignment padding without allocating.
@@ -408,12 +411,7 @@ impl<W: Write + Seek> HvsFileWriter<W> {
 
             // Pop the stack back to this entry's parent.
             let parent = entry.parent_path();
-            while let Some(top) = loc_stack.last() {
-                if parent == top.0 {
-                    break;
-                }
-                loc_stack.pop();
-            }
+            while loc_stack.pop_if(|top| top.0 != parent).is_some() {}
 
             // Set parent pointer from the stack top (or root sentinel).
             let (pt, po) = loc_stack.last().map(|(_, t, o)| (*t, *o)).unwrap_or((0, 0));

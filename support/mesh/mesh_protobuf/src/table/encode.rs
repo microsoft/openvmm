@@ -417,7 +417,7 @@ impl ErasedEncoderEntry {
     unsafe fn decode<R>(&self) -> Result<&StaticEncoderVtable<R>, &EncoderTable> {
         // SAFETY: `R` is guaranteed by caller to be the right type.
         unsafe {
-            if self.0 as usize & ENTRY_IS_TABLE == 0 {
+            if self.0.addr() & ENTRY_IS_TABLE == 0 {
                 Ok(&*self.0.cast::<StaticEncoderVtable<R>>())
             } else {
                 Err(&*self

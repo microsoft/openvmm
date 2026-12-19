@@ -130,6 +130,11 @@ where
         Ok(())
     }
 
+    fn command_response_buffer_size(&self) -> usize {
+        // The guest cannot query which reference implementation backs the vTPM.
+        tpm_lib::TPM_V185_BUFFER_SIZE
+    }
+
     fn max_nv_index_size(&self) -> u16 {
         // The guest cannot query which reference implementation backs the vTPM,
         // so assume the largest so reads are never truncated.
@@ -206,13 +211,21 @@ mod unix {
 #[cfg(windows)]
 mod windows {
     use parking_lot::Mutex;
+    use std::ffi::c_void;
     use std::io;
 
     /// Struct that holds the TBS handle and the lock.
     pub struct Tpm {
-        handle: u32, // TBS_HCONTEXT
+        handle: win_ffi::TBS_HCONTEXT,
         lock: Mutex<()>,
     }
+
+    // SAFETY: A TBS context handle is not tied to the thread that created it,
+    // and is only closed on drop, which requires exclusive access.
+    unsafe impl Send for Tpm {}
+    // SAFETY: Shared access only submits commands, which are serialized by
+    // `lock`.
+    unsafe impl Sync for Tpm {}
 
     impl Tpm {
         /// Open a TPM device.
@@ -222,8 +235,9 @@ mod windows {
                 Anonymous: win_ffi::TBS_CONTEXT_PARAMS2_FLAGS { asUINT32: 0x6 }, // includeTpm12 | includeTpm20
             };
 
-            let mut handle: u32 = 0;
-            // SAFETY: Make an FFI call.
+            let mut handle: win_ffi::TBS_HCONTEXT = std::ptr::null_mut();
+            // SAFETY: `params2` is a valid TBS_CONTEXT_PARAMS2 (identified by its
+            // version field), and `handle` is a valid, pointer-sized out pointer.
             let rc = unsafe {
                 win_ffi::Tbsi_Context_Create(
                     std::ptr::from_ref(&params2),
@@ -261,7 +275,9 @@ mod windows {
             let _g = self.lock.lock();
             let mut buf = vec![0u8; 8192];
             let mut out_len: u32 = buf.len() as u32;
-            // SAFETY: Make an FFI call.
+            // SAFETY: `self.handle` is an open TBS context, `command` is valid
+            // for `command.len()` bytes (checked to fit in u32 above), and `buf`
+            // is writable for `out_len` bytes.
             let rc = unsafe {
                 win_ffi::Tbsip_Submit_Command(
                     self.handle,
@@ -303,13 +319,19 @@ mod windows {
 
     impl Drop for Tpm {
         fn drop(&mut self) {
-            // SAFETY: Make an FFI call.
+            // SAFETY: `self.handle` is an open TBS context owned by `self`, and
+            // it is not used after this.
             unsafe { win_ffi::Tbsip_Context_Close(self.handle) };
         }
     }
 
     /// Minimal subset of TBS FFI we need (manual because windows crate does not currently expose TBS APIs).
     mod win_ffi {
+        use super::c_void;
+
+        #[expect(non_camel_case_types)]
+        pub type TBS_HCONTEXT = *mut c_void;
+
         pub const TBS_SUCCESS: u32 = 0;
         pub const TPM_VERSION_20: u32 = 2;
         pub const TBS_COMMAND_LOCALITY_ZERO: u32 = 0;
@@ -329,13 +351,17 @@ mod windows {
             pub Anonymous: TBS_CONTEXT_PARAMS2_FLAGS,
         }
 
+        // SAFETY: These declarations match the signatures in tbs.h, where
+        // TBS_HCONTEXT is a pointer-sized handle.
         #[link(name = "tbs")]
         unsafe extern "system" {
-            pub fn Tbsi_Context_Create(params: *const TBS_CONTEXT_PARAMS2, handle: *mut u32)
-            -> u32;
-            pub fn Tbsip_Context_Close(handle: u32);
+            pub fn Tbsi_Context_Create(
+                params: *const TBS_CONTEXT_PARAMS2,
+                handle: *mut TBS_HCONTEXT,
+            ) -> u32;
+            pub fn Tbsip_Context_Close(handle: TBS_HCONTEXT) -> u32;
             pub fn Tbsip_Submit_Command(
-                handle: u32,
+                handle: TBS_HCONTEXT,
                 locality: u32,
                 priority: u32,
                 commandBuffer: *const u8,

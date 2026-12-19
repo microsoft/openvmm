@@ -76,6 +76,8 @@ pub enum ChannelError {
     ChannelAlreadyOpen,
     #[error("trying to close a closed channel")]
     ChannelNotOpen,
+    #[error("invalid GPADL header")]
+    InvalidGpadlHeader,
     #[error("invalid GPADL state for operation")]
     InvalidGpadlState,
     #[error("invalid channel state for operation")]
@@ -2802,6 +2804,11 @@ impl<'a, N: 'a + Notifier> ServerWithNotifier<'a, N> {
             return Err(ChannelError::ChannelReserved);
         }
 
+        // Validate the header.
+        if input.gpadl_id.0 == 0 || input.count == 0 || input.len == 0 {
+            return Err(ChannelError::InvalidGpadlHeader);
+        }
+
         // Create a new GPADL.
         let mut gpadl = Gpadl::new(input.count, input.len as usize / 8);
         let done = gpadl.append(range)?;
@@ -3711,7 +3718,8 @@ impl<'a, N: 'a + Notifier> ServerWithNotifier<'a, N> {
             }
             Message::Pause(protocol::Pause, ..) => self.handle_pause(),
             Message::Resume(protocol::Resume, ..) => {}
-            // Messages that should only be received by a vmbus client.
+            // The remaining messages are only sent by a host to the guest, so should never be
+            // received by the server.
             Message::OfferChannel(..)
             | Message::RescindChannelOffer(..)
             | Message::AllOffersDelivered(..)
@@ -3727,7 +3735,9 @@ impl<'a, N: 'a + Notifier> ServerWithNotifier<'a, N> {
             | Message::ModifyChannelResponse(..)
             | Message::ModifyConnectionResponse(..)
             | Message::PauseResponse(..) => {
-                unreachable!("Server received client message {:?}", msg);
+                return Err(ChannelError::ParseError(
+                    protocol::ParseError::InvalidMessageType(msg.message_type()),
+                ));
             }
         }
         Ok(())

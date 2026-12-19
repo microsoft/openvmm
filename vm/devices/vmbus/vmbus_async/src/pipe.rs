@@ -514,38 +514,25 @@ impl<M: RingMem> PipeReader<'_, M> {
 }
 
 /// An open vmbus pipe in message mode, which can send and receive datagrams.
+#[derive(InspectMut)]
+#[inspect(transparent(mut))]
 pub struct MessagePipe<M: RingMem>(Pipe<M>);
-
-impl<M: RingMem> InspectMut for MessagePipe<M> {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        self.0.inspect_mut(req)
-    }
-}
 
 /// An open vmbus pipe in byte mode, which can be read from and written to as a
 /// byte stream.
+#[derive(InspectMut)]
+#[inspect(transparent(mut))]
 pub struct BytePipe<M: RingMem>(Pipe<M>);
 
-impl<M: RingMem> InspectMut for BytePipe<M> {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        self.0.inspect_mut(req)
-    }
-}
-
 /// An open pipe.
+#[derive(InspectMut)]
 struct Pipe<M: RingMem> {
+    #[inspect(flatten)]
     core: Core<M>,
+    #[inspect(rename = "incoming_ring", with = "|x| &x.read")]
     read: PipeReadState,
+    #[inspect(rename = "outgoing_ring", with = "|x| &x.state")]
     write: PipeWriteState,
-}
-
-impl<M: RingMem> InspectMut for Pipe<M> {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.respond()
-            .merge(&self.core)
-            .field("incoming_ring", &self.read.read)
-            .field("outgoing_ring", &self.write.state);
-    }
 }
 
 /// The read half of a pipe.

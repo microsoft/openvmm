@@ -89,8 +89,6 @@ pub const TPM_DEVICE_MMIO_PORT_DATA: u64 =
     TPM_DEVICE_MMIO_PORT_REGION_BASE_ADDRESS + TPM_DEVICE_IO_PORT_DATA_OFFSET as u64;
 pub const TPM_DEVICE_MMIO_PORT_REGION_SIZE: u64 = 0x8;
 
-const TPM_PAGE_SIZE: usize = 4096;
-
 const SHA_256_OUTPUT_SIZE_BYTES: usize = 32;
 
 /// Use the SNP and TDX-defined report data size for now.
@@ -435,6 +433,13 @@ impl TpmEngine for TpmRefLib {
         }
     }
 
+    fn command_response_buffer_size(&self) -> usize {
+        match self {
+            TpmRefLib::V138(_) => tpm_lib::TPM_V138_BUFFER_SIZE,
+            TpmRefLib::V185(_) => tpm_lib::TPM_V185_BUFFER_SIZE,
+        }
+    }
+
     fn max_nv_index_size(&self) -> u16 {
         match self {
             TpmRefLib::V138(_) => tpm_lib::TPM_V138_MAX_NV_INDEX_SIZE,
@@ -472,7 +477,7 @@ pub struct Tpm {
     tpm_engine_helper: TpmEngineHelper<TpmRefLib>,
 
     // Runtime book-keeping
-    command_buffer: [u8; TPM_PAGE_SIZE],
+    command_buffer: Box<[u8]>,
     #[inspect(rename = "has_pending_nvram", with = "|x| !x.lock().is_empty()")]
     pending_nvram: Arc<Mutex<Vec<u8>>>,
     #[inspect(skip)]
@@ -619,6 +624,7 @@ impl Tpm {
         )
         .map_err(TpmErrorKind::InstantiateTpm)?;
 
+        let command_buffer = vec![0; tpm_engine.command_response_buffer_size()].into_boxed_slice();
         let tpm_engine_helper = TpmEngineHelper::new(tpm_engine);
 
         let io_region = if register_layout == TpmRegisterLayout::IoPort {
@@ -673,7 +679,7 @@ impl Tpm {
 
             tpm_engine_helper,
 
-            command_buffer: [0; TPM_PAGE_SIZE],
+            command_buffer,
             pending_nvram,
             async_ak_cert_request: None,
             waker: None,
@@ -864,23 +870,27 @@ impl Tpm {
             .initialize_tpm_engine()
             .map_err(TpmErrorKind::InitializeTpmEngine)?;
 
-        // Read the mitigation marker before refreshing the TPM seeds. Create a
-        // missing AKCert index if the TPM has a large NVRAM, or if this is a
-        // refresh scenario (where OpenHCL was requested to refresh the TPM
-        // seeds) and there is no mitigation marker.
+        // Look for a mitigation marker before refreshing TPM seeds. A read
+        // error will prevent OpenHCL from handling AKCert renewal in the
+        // refresh scenario.
+        let has_mitigation_marker = if self.refresh_tpm_seeds && !large_vtpm_blob {
+            match self.tpm_engine_helper.find_nv_index(TPM_NV_INDEX_MITIGATED) {
+                Ok(index) => Some(index.is_some()),
+                Err(e) => {
+                    tracing::error!(
+                        CVM_ALLOWED,
+                        err = &e as &dyn std::error::Error,
+                        "error reading TPM mitigation marker"
+                    );
+                    None
+                }
+            }
+        } else {
+            Some(false)
+        };
+
         let create_if_missing = large_vtpm_blob
-            || (self.refresh_tpm_seeds
-                && match self.tpm_engine_helper.find_nv_index(TPM_NV_INDEX_MITIGATED) {
-                    Ok(index) => index.is_none(),
-                    Err(e) => {
-                        tracing::error!(
-                            CVM_ALLOWED,
-                            err = &e as &dyn std::error::Error,
-                            "error reading TPM mitigation marker"
-                        );
-                        false
-                    }
-                });
+            || (self.refresh_tpm_seeds && !recovered && has_mitigation_marker == Some(false));
 
         // If necessary, recreate EPS & PPS.
         // The host indicates this when VM identity changes.
@@ -902,6 +912,24 @@ impl Tpm {
                     CVM_ALLOWED,
                     err = &e as &dyn std::error::Error,
                     "error deleting AKCert after refreshing seeds"
+                );
+            }
+
+            // Deleting the AKCert bypasses the usual path that writes the
+            // mitigation marker. Write it here if needed.
+            if recovered
+                && has_mitigation_marker == Some(false)
+                && let Err(e) = self.tpm_engine_helper.nv_define_space(
+                    TPM20_RH_PLATFORM,
+                    0,
+                    TPM_NV_INDEX_MITIGATED,
+                    1,
+                )
+            {
+                tracing::error!(
+                    CVM_ALLOWED,
+                    err = &e as &dyn std::error::Error,
+                    "error recording TPM recovery mitigation after refreshing seeds"
                 );
             }
 
@@ -1194,10 +1222,11 @@ impl Tpm {
             let mut update_ppi = true;
             match current_io_command {
                 TpmIoCommand::MAP_SHARED_MEMORY => {
-                    self.control_area.command_size = TPM_PAGE_SIZE as u32;
+                    self.control_area.command_size = self.command_buffer.len() as u32;
                     self.control_area.command_pa = val as u64;
-                    self.control_area.response_size = TPM_PAGE_SIZE as u32;
-                    self.control_area.response_pa = val as u64 + (TPM_PAGE_SIZE as u64);
+                    self.control_area.response_size =
+                        self.tpm_engine_helper.reply_buffer.len() as u32;
+                    self.control_area.response_pa = val as u64 + self.command_buffer.len() as u64;
                     update_ppi = false;
                 }
                 TpmIoCommand::PPI_SET_OPERATION_ARG3_INTEGER2 => {
@@ -2545,6 +2574,40 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_recovery_mitigation_survives_seed_refresh() {
+        let mut blob = include_bytes!("../../test_data/vTpmState-corrupt.blob").to_vec();
+
+        for refresh_tpm_seeds in [true, false, true, true] {
+            let mut tpm = new_test_tpm(
+                TpmVersion::V138,
+                Some(LEGACY_VTPM_SIZE),
+                Some(blob),
+                TpmAkCertType::Trusted(Arc::new(TestRequestAkCertHelper::default()), None),
+                refresh_tpm_seeds,
+            )
+            .await
+            .unwrap();
+
+            assert!(
+                tpm.tpm_engine_helper
+                    .find_nv_index(TPM_NV_INDEX_MITIGATED)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                tpm.tpm_engine_helper
+                    .find_nv_index(TPM_NV_INDEX_AIK_CERT)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!tpm.handle_ak_cert_renewal);
+
+            tpm.flush_pending_nvram().await.unwrap();
+            blob = tpm.idle_stores().nvram.restore().await.unwrap().unwrap();
+        }
+    }
+
+    #[async_test]
     async fn test_ready_ak_cert_response_wakes_next_request() {
         #[derive(Default)]
         struct WakeCounter(AtomicUsize);
@@ -2807,7 +2870,7 @@ mod tests {
                     result.unwrap();
                 }
 
-                let mut response = [0; TPM_PAGE_SIZE];
+                let mut response = vec![0; tpm.tpm_engine_helper.reply_buffer.len()];
                 tpm.rt
                     .mem
                     .read_at(tpm.control_area.response_pa, &mut response)
@@ -2970,14 +3033,14 @@ mod tests {
                         .unwrap();
                 }
                 tpm.flush_pending_nvram().await.unwrap();
-                let blob = tpm.idle_stores().nvram.restore().await.unwrap().unwrap();
+                let mut blob = tpm.idle_stores().nvram.restore().await.unwrap().unwrap();
                 assert_eq!(blob.len(), nvram_size);
 
                 // Drop the TPM instance to uninitialize the underlying
                 // platform. Otherwise the next new_test_tpm will fail.
                 drop(tpm);
 
-                for refresh_tpm_seeds in [false, true] {
+                for refresh_tpm_seeds in [false, true, true] {
                     let mut tpm = new_test_tpm(
                         TpmVersion::V138,
                         Some(nvram_size),
@@ -3000,6 +3063,18 @@ mod tests {
                         "size={nvram_size}, refresh={refresh_tpm_seeds}, marker={has_mitigation_marker}"
                     );
                     assert_eq!(tpm.handle_ak_cert_renewal, expected);
+
+                    if nvram_size == LEGACY_VTPM_SIZE && has_mitigation_marker {
+                        assert!(
+                            tpm.tpm_engine_helper
+                                .find_nv_index(TPM_NV_INDEX_MITIGATED)
+                                .unwrap()
+                                .is_some()
+                        );
+                    }
+
+                    tpm.flush_pending_nvram().await.unwrap();
+                    blob = tpm.idle_stores().nvram.restore().await.unwrap().unwrap();
                 }
             }
         }
@@ -3070,6 +3145,72 @@ mod tests {
             guid::guid!("00000000-0000-0000-0000-000000000000"),
         )
         .await
+    }
+
+    #[async_test]
+    async fn test_versioned_command_response_buffers() {
+        use tpm_protocol::tpm20proto::protocol::SelfTestCmd;
+        use tpm_protocol::tpm20proto::protocol::TpmCommand;
+
+        for (version, buffer_size) in [(TpmVersion::V138, 4096), (TpmVersion::V185, 8192)] {
+            let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                .await
+                .unwrap();
+            assert_eq!(tpm.command_buffer.len(), buffer_size);
+            assert_eq!(tpm.tpm_engine_helper.reply_buffer.len(), buffer_size);
+            assert!(tpm.command_buffer.iter().all(|&byte| byte == 0));
+
+            const COMMAND_ADDRESS: u32 = 0x1000;
+            tpm.io_write(
+                TPM_DEVICE_IO_PORT_RANGE_BEGIN + TPM_DEVICE_IO_PORT_CONTROL_OFFSET,
+                &TpmIoCommand::MAP_SHARED_MEMORY.0.to_le_bytes(),
+            )
+            .unwrap();
+            tpm.io_write(
+                TPM_DEVICE_IO_PORT_RANGE_BEGIN + TPM_DEVICE_IO_PORT_DATA_OFFSET,
+                &COMMAND_ADDRESS.to_le_bytes(),
+            )
+            .unwrap();
+            assert_eq!(tpm.control_area.command_size as usize, buffer_size);
+            assert_eq!(tpm.control_area.response_size as usize, buffer_size);
+            assert_eq!(tpm.control_area.command_pa, u64::from(COMMAND_ADDRESS));
+            assert_eq!(
+                tpm.control_area.response_pa,
+                u64::from(COMMAND_ADDRESS) + buffer_size as u64,
+            );
+
+            let command = SelfTestCmd::new(SessionTagEnum::NoSessions.into(), false);
+            let mut command_buffer = vec![0xa5; buffer_size];
+            command_buffer[..size_of::<SelfTestCmd>()].copy_from_slice(command.as_bytes());
+            tpm.rt
+                .mem
+                .write_at(tpm.control_area.command_pa, &command_buffer)
+                .unwrap();
+            let mut reply_buffer = vec![0xa5; buffer_size + 1];
+            tpm.rt
+                .mem
+                .write_at(tpm.control_area.response_pa, &reply_buffer)
+                .unwrap();
+
+            tpm.mmio_write(
+                TPM_DEVICE_MMIO_REGION_BASE_ADDRESS + ControlArea::OFFSET_OF_START as u64,
+                &1u32.to_le_bytes(),
+            )
+            .unwrap();
+
+            assert_eq!(tpm.control_area.start, 0);
+            assert_eq!(tpm.command_buffer[buffer_size - 1], 0xa5);
+            tpm.rt
+                .mem
+                .read_at(tpm.control_area.response_pa, &mut reply_buffer)
+                .unwrap();
+            let (reply, succeeded) =
+                SelfTestCmd::base_validate_reply(&reply_buffer, SessionTagEnum::NoSessions)
+                    .unwrap();
+            assert!(succeeded, "SelfTest failed: {reply:?}");
+            assert_eq!(reply_buffer[buffer_size - 1], 0);
+            assert_eq!(reply_buffer[buffer_size], 0xa5);
+        }
     }
 
     #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -3233,9 +3374,7 @@ mod tests {
             TPM_DEVICE_MMIO_REGION_BASE_ADDRESS + ControlArea::OFFSET_OF_START as u64,
             &1u32.to_le_bytes(),
         );
-        let reply: ReplyHeader = gm
-            .read_plain(u64::from(COMMAND_ADDRESS) + TPM_PAGE_SIZE as u64)
-            .unwrap();
+        let reply: ReplyHeader = gm.read_plain(tpm.control_area.response_pa).unwrap();
         assert!(
             reply
                 .base_validation(

@@ -14,7 +14,7 @@ use loader::importer::TableRegister;
 use loader::importer::X86Register;
 use loader::paravisor::HCL_SECURE_VTL;
 use std::fmt::Debug;
-use x86defs::X64_EFER_SVME;
+use x86defs::Efer;
 use x86defs::snp::SevSelector;
 use x86defs::snp::SevVmsa;
 use zerocopy::FromZeros;
@@ -97,7 +97,7 @@ impl SnpHardwareContext {
         let mut vmsa: SevVmsa = FromZeros::new_zeroed();
 
         // Fill in reset values that are needed for consistency.
-        vmsa.efer = X64_EFER_SVME;
+        vmsa.efer = Efer::new().with_svme(true).into_bits();
 
         // Fill in boilerplate fields of the vmsa
         vmsa.sev_features.set_snp(true);
@@ -154,11 +154,13 @@ impl SnpHardwareContext {
     /// Create a VMSA builder for a Linux-direct guest using the C-bit model.
     pub fn new_linux_direct(c_bit_mask: u64, injection_type: InjectionType) -> Self {
         let mut vmsa: SevVmsa = FromZeros::new_zeroed();
-        vmsa.efer = X64_EFER_SVME;
+        vmsa.efer = Efer::new().with_svme(true).into_bits();
         vmsa.sev_features.set_snp(true);
         vmsa.sev_features
             .set_restrict_injection(injection_type == InjectionType::Restricted);
-        vmsa.xcr0 = x86defs::xsave::XFEATURE_X87;
+        vmsa.xcr0 = x86defs::xsave::XsaveFeatures::new()
+            .with_x87(true)
+            .into_bits();
         vmsa.rflags = u64::from(x86defs::RFlags::at_reset());
         vmsa.dr6 = 0xffff_0ff0;
         vmsa.dr7 = 0x400;
@@ -216,7 +218,9 @@ impl VpContextBuilder for SnpHardwareContext {
             X86Register::Cr0(reg) => {
                 self.vmsa.cr0 = match self.kind {
                     SnpContextKind::Standard => reg,
-                    SnpContextKind::LinuxDirect { .. } => reg | x86defs::X64_CR0_ET,
+                    SnpContextKind::LinuxDirect { .. } => {
+                        x86defs::Cr0::from(reg).with_et(true).into_bits()
+                    }
                 }
             }
             X86Register::Cr3(reg) => {
@@ -228,12 +232,14 @@ impl VpContextBuilder for SnpHardwareContext {
             X86Register::Cr4(reg) => {
                 self.vmsa.cr4 = match self.kind {
                     SnpContextKind::Standard => reg,
-                    SnpContextKind::LinuxDirect { .. } => reg | x86defs::X64_CR4_MCE,
+                    SnpContextKind::LinuxDirect { .. } => {
+                        x86defs::Cr4::from(reg).with_mce(true).into_bits()
+                    }
                 }
             }
             X86Register::Efer(reg) => {
                 // All SEV guests require EFER.SVME for the VMSA to be valid.
-                self.vmsa.efer = reg | X64_EFER_SVME;
+                self.vmsa.efer = Efer::from(reg).with_svme(true).into_bits();
             }
             X86Register::Pat(reg) => self.vmsa.pat = reg,
             X86Register::Rbp(reg) => self.vmsa.rbp = reg,

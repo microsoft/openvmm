@@ -1,9 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// UNSAFETY: Calling Win32 APIs to get DNS server information.
-#![expect(unsafe_code)]
-
 use smoltcp::wire::IpAddress;
 use std::alloc::Layout;
 use std::io;
@@ -24,8 +21,10 @@ use windows_sys::Win32::NetworkManagement::IpHelper::IP_ADAPTER_ADDRESSES_LH;
 use windows_sys::Win32::Networking::WinSock::AF_INET;
 use windows_sys::Win32::Networking::WinSock::AF_INET6;
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+use windows_sys::Win32::Networking::WinSock::SOCKADDR;
 use windows_sys::Win32::Networking::WinSock::SOCKADDR_IN;
 use windows_sys::Win32::Networking::WinSock::SOCKADDR_IN6;
+use windows_sys::Win32::Networking::WinSock::SOCKET_ADDRESS;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -42,56 +41,55 @@ pub fn nameservers() -> Result<Vec<IpAddress>, Error> {
 
     let mut dns_servers = Vec::new();
 
-    // SAFETY: carefully calling APIs with properly aligned and sized buffers,
-    // then walking the results, trusting that the Win32 API produces valid
-    // buffers.
-    unsafe {
-        let mut addrs = Addresses::new(0);
-        loop {
-            let mut size = addrs.size();
-            let r = GetAdaptersAddresses(
+    let mut addrs = Addresses::new(0);
+    loop {
+        let mut size = addrs.size();
+        // SAFETY: `addrs.as_ptr()` is either null with a size of 0 or points to
+        // `size` bytes of writable, suitably aligned memory in `addrs`.
+        let r = unsafe {
+            GetAdaptersAddresses(
                 AF_UNSPEC.into(),
                 flags,
                 null_mut(),
                 addrs.as_ptr(),
                 &mut size,
-            );
-            match r {
-                ERROR_SUCCESS => break,
-                ERROR_BUFFER_OVERFLOW => {}
-                err => {
-                    return Err(Error::AdapterAddresses(io::Error::from_raw_os_error(
-                        err as i32,
-                    )));
-                }
+            )
+        };
+        match r {
+            ERROR_SUCCESS => break,
+            ERROR_BUFFER_OVERFLOW => {}
+            err => {
+                return Err(Error::AdapterAddresses(io::Error::from_raw_os_error(
+                    err as i32,
+                )));
             }
-
-            assert!(size > addrs.size());
-            drop(addrs);
-            addrs = Addresses::new(size);
         }
 
-        // Walk the data structure, finding all DNS servers.
-        let mut addr_p = addrs.as_ptr();
-        while !addr_p.is_null() {
-            let addr = &*addr_p;
-            let mut dns_p = addr.FirstDnsServerAddress;
-            while !dns_p.is_null() {
-                let dns = &*dns_p;
-                let dns_addr = &*dns.Address.lpSockaddr;
-                if dns_addr.sa_family == AF_INET {
-                    let dns_addr = &*dns.Address.lpSockaddr.cast::<SOCKADDR_IN>();
-                    let ipv4_addr = Ipv4Addr::from(u32::from_be(dns_addr.sin_addr.S_un.S_addr));
-                    dns_servers.push(ipv4_addr.into());
-                } else if dns_addr.sa_family == AF_INET6 {
-                    let dns_addr = &*dns.Address.lpSockaddr.cast::<SOCKADDR_IN6>();
-                    let ipv6_addr = Ipv6Addr::from_octets(dns_addr.sin6_addr.u.Byte);
-                    dns_servers.push(ipv6_addr.into());
-                }
-                dns_p = dns.Next;
+        assert!(size > addrs.size());
+        drop(addrs);
+        addrs = Addresses::new(size);
+    }
+
+    // Walk the data structure, finding all DNS servers.
+    let mut addr_p = addrs.as_ptr();
+    while !addr_p.is_null() {
+        // SAFETY: `addr_p` is the head or a `Next` link of the adapter list
+        // that GetAdaptersAddresses wrote into `addrs`, which is not modified
+        // or freed until the end of this function.
+        let addr = unsafe { &*addr_p };
+        let mut dns_p = addr.FirstDnsServerAddress;
+        while !dns_p.is_null() {
+            // SAFETY: `dns_p` is a link of this adapter's DNS server list,
+            // which also lives in `addrs`.
+            let dns = unsafe { &*dns_p };
+            // SAFETY: `dns.Address` was filled in by GetAdaptersAddresses, so
+            // its socket address pointer and length describe bytes in `addrs`.
+            if let Some(ip) = unsafe { socket_address_to_ip(&dns.Address) } {
+                dns_servers.push(ip);
             }
-            addr_p = addr.Next;
+            dns_p = dns.Next;
         }
+        addr_p = addr.Next;
     }
 
     Ok(dns_servers)
@@ -128,8 +126,91 @@ impl Addresses {
 impl Drop for Addresses {
     fn drop(&mut self) {
         if let Some(ptr) = self.ptr {
-            // SAFETY: the pointer is owned.
+            // SAFETY: `ptr` is owned and was allocated via `std::alloc::alloc`
+            // with `self.layout`.
             unsafe { std::alloc::dealloc(ptr.as_ptr().cast(), self.layout) }
         }
+    }
+}
+
+/// Extracts the IPv4 or IPv6 address from a `SOCKET_ADDRESS`, if it holds one.
+///
+/// # Safety
+///
+/// `addr.lpSockaddr` must be null or point to at least `addr.iSockaddrLength`
+/// bytes that are valid for reads.
+unsafe fn socket_address_to_ip(addr: &SOCKET_ADDRESS) -> Option<IpAddress> {
+    let len = usize::try_from(addr.iSockaddrLength).ok()?;
+    let sockaddr = addr.lpSockaddr.cast_const();
+    if sockaddr.is_null() || len < size_of::<SOCKADDR>() {
+        return None;
+    }
+    // SAFETY: the caller guarantees `len` readable bytes, which were checked to
+    // cover a `SOCKADDR`; `read_unaligned` has no alignment requirement.
+    let family = unsafe { sockaddr.read_unaligned() }.sa_family;
+    if family == AF_INET && len >= size_of::<SOCKADDR_IN>() {
+        // SAFETY: as above; `len` covers a `SOCKADDR_IN`.
+        let sin = unsafe { sockaddr.cast::<SOCKADDR_IN>().read_unaligned() };
+        // SAFETY: every variant of the `IN_ADDR` union is plain integer data.
+        let s_addr = unsafe { sin.sin_addr.S_un.S_addr };
+        Some(Ipv4Addr::from(u32::from_be(s_addr)).into())
+    } else if family == AF_INET6 && len >= size_of::<SOCKADDR_IN6>() {
+        // SAFETY: as above; `len` covers a `SOCKADDR_IN6`.
+        let sin6 = unsafe { sockaddr.cast::<SOCKADDR_IN6>().read_unaligned() };
+        // SAFETY: every variant of the `IN6_ADDR` union is plain integer data.
+        let bytes = unsafe { sin6.sin6_addr.u.Byte };
+        Some(Ipv6Addr::from_octets(bytes).into())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    fn convert(bytes: &mut [u8], len: i32) -> Option<IpAddress> {
+        let addr = SOCKET_ADDRESS {
+            lpSockaddr: bytes.as_mut_ptr().cast(),
+            iSockaddrLength: len,
+        };
+        assert!(len <= bytes.len() as i32);
+        // SAFETY: `lpSockaddr` points to `bytes`, which holds at least `len`
+        // readable bytes.
+        unsafe { socket_address_to_ip(&addr) }
+    }
+
+    #[test]
+    fn socket_address_conversion() {
+        // Offset by one byte to exercise unaligned reads.
+        let mut v4 = vec![0; 1 + size_of::<SOCKADDR_IN>()];
+        v4[1..3].copy_from_slice(&AF_INET.to_ne_bytes());
+        v4[5..9].copy_from_slice(&[10, 1, 2, 3]);
+        let len = size_of::<SOCKADDR_IN>() as i32;
+        assert_eq!(
+            convert(&mut v4[1..], len),
+            Some(Ipv4Addr::new(10, 1, 2, 3).into())
+        );
+        assert_eq!(convert(&mut v4[1..], len - 1), None);
+
+        let ip6 = Ipv6Addr::new(0xfd00, 1, 2, 3, 4, 5, 6, 7);
+        let mut v6 = vec![0; size_of::<SOCKADDR_IN6>()];
+        v6[..2].copy_from_slice(&AF_INET6.to_ne_bytes());
+        v6[8..24].copy_from_slice(&ip6.octets());
+        let len = size_of::<SOCKADDR_IN6>() as i32;
+        assert_eq!(convert(&mut v6, len), Some(ip6.into()));
+        assert_eq!(convert(&mut v6, len - 1), None);
+
+        // Unknown family, negative length, and null pointer.
+        v6[..2].copy_from_slice(&AF_UNSPEC.to_ne_bytes());
+        assert_eq!(convert(&mut v6, len), None);
+        assert_eq!(convert(&mut v6, -1), None);
+        let null = SOCKET_ADDRESS {
+            lpSockaddr: null_mut(),
+            iSockaddrLength: len,
+        };
+        // SAFETY: a null `lpSockaddr` is allowed.
+        assert_eq!(unsafe { socket_address_to_ip(&null) }, None);
     }
 }

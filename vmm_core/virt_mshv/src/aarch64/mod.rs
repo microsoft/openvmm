@@ -45,7 +45,6 @@ use virt::aarch64::Aarch64PartitionCapabilities;
 use virt::aarch64::gic_software_device::GicSoftwareDevice;
 use virt::io::CpuIo;
 use virt::irqcon::ControlGic as _;
-use virt::irqcon::MsiRequest;
 use virt::state::HvRegisterState;
 use vmcore::reference_time::ReferenceTimeSource;
 use zerocopy::FromZeros;
@@ -265,21 +264,6 @@ impl virt::Partition for MshvPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, _vtl: Vtl, request: MsiRequest) {
-        self.inner.signal_msi(None, request.address, request.data);
-    }
-
-    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
-        let v2m = match &self.inner.gic_msi {
-            vm_topology::processor::aarch64::GicMsiController::V2m(v2m) => v2m,
-            _ => return None,
-        };
-        let irqcon = self.inner.clone() as Arc<dyn virt::irqcon::ControlGic>;
-        Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
-            v2m, irqcon,
-        )))
-    }
-
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
         Some(Arc::new(crate::irqfd::MshvIrqFd::new(self.inner.clone())))
     }
@@ -306,6 +290,17 @@ impl MshvPartition {
 }
 
 impl virt::Aarch64Partition for MshvPartition {
+    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
+        let v2m = match &self.inner.gic_msi {
+            vm_topology::processor::aarch64::GicMsiController::V2m(v2m) => v2m,
+            _ => return None,
+        };
+        let irqcon = self.inner.clone() as Arc<dyn virt::irqcon::ControlGic>;
+        Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
+            v2m, irqcon,
+        )))
+    }
+
     fn control_gic(&self, _vtl: Vtl) -> Arc<dyn virt::irqcon::ControlGic> {
         self.inner.clone()
     }
@@ -328,7 +323,7 @@ impl virt::irqcon::ControlGic for MshvPartitionInner {
         let mut args = mshv_bindings::mshv_root_hvcall {
             code: hvdef::HypercallCode::HvCallAssertVirtualInterrupt.0,
             in_sz: size_of_val(&input) as u16,
-            in_ptr: std::ptr::addr_of!(input) as u64,
+            in_ptr: (&raw const input) as u64,
             ..Default::default()
         };
         if let Err(e) = self.vmfd.hvcall(&mut args) {

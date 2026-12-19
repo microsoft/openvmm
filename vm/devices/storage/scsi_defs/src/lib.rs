@@ -270,8 +270,6 @@ pub struct InquiryFlags {
     pub reserved: u8,
 }
 
-pub const INQUIRY_ENABLE_VPD: u8 = 0x1;
-pub const INQUIRY_COMMAND_SUPPORT_DATA: u8 = 0x2;
 pub const T10_VERSION_SPC3: u8 = 0x05;
 pub const T10_RESPONSE_DATA_SPC3: u8 = 0x02;
 
@@ -946,7 +944,7 @@ pub const MODE_SENSE_RETURN_ALL: u8 = 0x3f;
 pub struct ModeParameterHeader {
     pub mode_data_length: u8,
     pub medium_type: u8,
-    pub device_specific_parameter: u8,
+    pub device_specific_parameter: ModeDeviceSpecificParameter,
     pub block_descriptor_length: u8,
 }
 
@@ -955,7 +953,7 @@ pub struct ModeParameterHeader {
 pub struct ModeParameterHeader10 {
     pub mode_data_length: U16BE,
     pub medium_type: u8,
-    pub device_specific_parameter: u8,
+    pub device_specific_parameter: ModeDeviceSpecificParameter,
     pub reserved: [u8; 2],
     pub block_descriptor_length: U16BE,
 }
@@ -970,13 +968,7 @@ pub struct ModeCachingPage {
      */
     pub page_code: u8,
     pub page_length: u8,
-    /*
-    UCHAR ReadDisableCache : 1;
-    UCHAR MultiplicationFactor : 1;
-    UCHAR WriteCacheEnable : 1;
-    UCHAR Reserved2 : 5;
-     */
-    pub flags: u8,
+    pub flags: ModeCachingFlags,
     /*
     UCHAR WriteRetensionPriority : 4;
     UCHAR ReadRetensionPriority : 4;
@@ -988,11 +980,30 @@ pub struct ModeCachingPage {
     pub maximum_prefetch_ceiling: [u8; 2],
 }
 
-pub const MODE_CACHING_WRITE_CACHE_ENABLE: u8 = 0x4;
+#[bitfield(u8)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct ModeCachingFlags {
+    pub read_disable_cache: bool,
+    pub multiplication_factor: bool,
+    pub write_cache_enable: bool,
+    #[bits(5)]
+    _reserved: u8,
+}
+
 pub const WRITE_CACHE_ENABLE_BYTE_OFFSET: usize = 3;
 
-pub const MODE_DSP_FUA_SUPPORTED: u8 = 0x10;
-pub const MODE_DSP_WRITE_PROTECT: u8 = 0x80;
+/// Device-specific parameter byte of the mode parameter header for
+/// direct-access block devices.
+#[bitfield(u8)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct ModeDeviceSpecificParameter {
+    #[bits(4)]
+    _reserved0: u8,
+    pub dpo_fua_supported: bool,
+    #[bits(2)]
+    _reserved1: u8,
+    pub write_protect: bool,
+}
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, IntoBytes, Immutable, KnownLayout, FromBytes)]
@@ -1113,19 +1124,21 @@ pub struct ReadCapacity16Data {
     UCHAR ProtectionInfoExponent : 4;
      */
     pub exponents: u8, // low: logical per physical, high: protection info
-    /*
-    UCHAR LowestAlignedBlock_MSB : 6;
-    UCHAR LBPRZ : 1;
-    UCHAR LBPME : 1;
-    UCHAR LowestAlignedBlock_LSB;
-    */
-    pub lowest_aligned_block_msb: u8,
+    pub lbp_flags: ReadCapacity16LbpFlags,
     pub lowest_aligned_block_lsb: u8,
     pub reserved: [u8; 16],
 }
 
-pub const READ_CAPACITY16_LBPRZ: u8 = 1 << 6;
-pub const READ_CAPACITY16_LBPME: u8 = 1 << 7;
+#[bitfield(u8)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct ReadCapacity16LbpFlags {
+    #[bits(6)]
+    pub lowest_aligned_block_msb: u8,
+    /// Logical block provisioning read zeros.
+    pub lbprz: bool,
+    /// Logical block provisioning management enabled.
+    pub lbpme: bool,
+}
 
 // This flag indicates that there is some special behavior required for the
 // request.  The precise meaning of the flag depends on the type/context of the
@@ -1526,7 +1539,7 @@ pub struct CdbGetEventStatusNotification {
     pub operation_code: ScsiOp,
     pub flags: GetEventStatusFlags,
     pub reserved: [u8; 2],
-    pub notification_class_request: u8,
+    pub notification_class_request: NotificationEventClasses,
     pub reserved2: [u8; 2],
     pub event_list_length: U16BE,
     pub control: u8,
@@ -1544,12 +1557,18 @@ pub struct GetEventStatusFlags {
 }
 
 // GET_EVENT_STATUS_NOTIFICATION
-pub const NOTIFICATION_OPERATIONAL_CHANGE_CLASS_MASK: u8 = 0x02;
-pub const NOTIFICATION_POWER_MANAGEMENT_CLASS_MASK: u8 = 0x04;
-pub const NOTIFICATION_EXTERNAL_REQUEST_CLASS_MASK: u8 = 0x08;
-pub const NOTIFICATION_MEDIA_STATUS_CLASS_MASK: u8 = 0x10;
-pub const NOTIFICATION_MULTI_HOST_CLASS_MASK: u8 = 0x20;
-pub const NOTIFICATION_DEVICE_BUSY_CLASS_MASK: u8 = 0x40;
+#[bitfield(u8)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct NotificationEventClasses {
+    _reserved0: bool,
+    pub operational_change: bool,
+    pub power_management: bool,
+    pub external_request: bool,
+    pub media_status: bool,
+    pub multi_host: bool,
+    pub device_busy: bool,
+    _reserved1: bool,
+}
 pub const NOTIFICATION_NO_CLASS_EVENTS: u8 = 0x0;
 pub const NOTIFICATION_OPERATIONAL_CHANGE_CLASS_EVENTS: u8 = 0x1;
 pub const NOTIFICATION_POWER_MANAGEMENT_CLASS_EVENTS: u8 = 0x2;
@@ -1609,7 +1628,7 @@ pub struct MediaFlags {
 pub struct NotificationEventStatusHeader {
     pub event_data_length: U16BE,
     pub flags: EventStatusFlags,
-    pub supported_event_classes: u8,
+    pub supported_event_classes: NotificationEventClasses,
 }
 
 #[bitfield(u8)]

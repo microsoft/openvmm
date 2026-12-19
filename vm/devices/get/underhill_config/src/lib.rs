@@ -365,7 +365,7 @@ impl Serialize for Vtl2SettingsErrorCode {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, thiserror::Error)]
 pub struct Vtl2SettingsErrorInfo {
     error_id: Vtl2SettingsErrorCode,
     message: String,
@@ -399,9 +399,7 @@ impl std::fmt::Display for Vtl2SettingsErrorInfo {
     }
 }
 
-impl std::error::Error for Vtl2SettingsErrorInfo {}
-
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub struct Vtl2SettingsErrorInfoVec {
     pub errors: Vec<Vtl2SettingsErrorInfo>,
 }
@@ -414,5 +412,3 @@ impl std::fmt::Display for Vtl2SettingsErrorInfoVec {
         Ok(())
     }
 }
-
-impl std::error::Error for Vtl2SettingsErrorInfoVec {}

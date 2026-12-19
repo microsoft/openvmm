@@ -24,7 +24,7 @@ use gdma_defs::bnic::ManaQueryDeviceCfgResp;
 use gdma_defs::bnic::ManaQueryFilterStateResponse;
 use gdma_defs::bnic::ManaQueryStatisticsResponse;
 use gdma_defs::bnic::ManaQueryVportCfgResp;
-use gdma_defs::bnic::STATISTICS_FLAGS_ALL;
+use gdma_defs::bnic::ManaStatisticsFlags;
 use inspect::Inspect;
 use net_backend_resources::mac_address::MacAddress;
 use pal_async::driver::SpawnDriver;
@@ -572,7 +572,7 @@ impl<T: DeviceBacking> Vport<T> {
     pub async fn query_stats(&self) -> anyhow::Result<ManaQueryStatisticsResponse> {
         let mut gdma = self.inner.gdma.lock().await;
         BnicDriver::new(&mut *gdma, self.inner.dev_id)
-            .query_stats(STATISTICS_FLAGS_ALL)
+            .query_stats(ManaStatisticsFlags::ALL)
             .await
     }
 

@@ -1909,7 +1909,7 @@ impl ServerTaskInner {
 
         assert_ne!(interrupt_page, 0);
 
-        if interrupt_page % PAGE_SIZE as u64 != 0 {
+        if !interrupt_page.is_multiple_of(PAGE_SIZE as u64) {
             anyhow::bail!("interrupt page {:#x} is not page aligned", interrupt_page);
         }
 

@@ -16,7 +16,8 @@ mod trim_tests;
 mod integration {
     use crate::AsyncFile;
     use crate::cache::PageCache;
-    use crate::create::{self, CreateParams};
+    use crate::create::CreateParams;
+    use crate::create::{self};
     use crate::format;
     use crate::header;
     use crate::known_meta;
@@ -112,10 +113,11 @@ mod integration {
 
 #[cfg(test)]
 mod log_task_integration {
+    use crate::AsyncFile;
+    use crate::AsyncFileExt;
     use crate::format;
     use crate::open::VhdxFile;
     use crate::tests::support::InMemoryFile;
-    use crate::{AsyncFile, AsyncFileExt};
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use zerocopy::FromBytes;
@@ -500,11 +502,10 @@ mod log_task_integration {
         }
     }
 
-    /// Stress test: pump a large number of writes through the pipeline
-    /// without individual flushes, then flush once at the end. This
-    /// exercises batch-full commit (automatic commits when dirty_count
-    /// reaches MAX_COMMIT_PAGES) combined with the log task's LogFull
-    /// retry and permit backpressure from the apply task.
+    /// Write many blocks without individual flushes, then verify their data
+    /// after a final flush and reopen. These blocks share a BAT page; the
+    /// log task tests exercise batch-full commit and permit pressure using
+    /// distinct cache pages.
     #[async_test]
     async fn log_pipeline_stress(driver: DefaultDriver) {
         const BLOCK_COUNT: usize = 500;
@@ -515,11 +516,6 @@ mod log_task_integration {
         let file = create_test_vhdx_file(disk_size).await;
         let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
 
-        // Write to 500 distinct blocks without flushing. The cache will
-        // trigger batch-full commits as dirty pages accumulate, and the
-        // log task will hit LogFull and retry as the circular buffer
-        // fills. The apply task must release permits to keep the
-        // pipeline moving.
         for i in 0..BLOCK_COUNT {
             let offset = i as u64 * BLOCK_SIZE;
             let pattern = (i & 0xFF) as u8;

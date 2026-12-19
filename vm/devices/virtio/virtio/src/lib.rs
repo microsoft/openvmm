@@ -7,6 +7,7 @@
 #![expect(missing_docs)]
 
 mod common;
+mod control;
 pub mod device;
 pub mod in_order;
 pub mod queue;
@@ -18,8 +19,11 @@ mod tests;
 pub mod transport;
 
 pub use common::*;
+pub use control::VirtioDeviceControl;
+pub use device::ConfigRevision;
 pub use device::DynVirtioDevice;
 pub use device::VirtioDevice;
+pub use device::read_config_bytes;
 pub use transport::*;
 pub use virtio_spec as spec;
 

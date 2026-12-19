@@ -148,7 +148,15 @@ impl VhostBackend {
         Ok(())
     }
 
-    fn set_memory(&self, memory: &VhostMemory) -> anyhow::Result<()> {
+    /// Installs the guest-memory table that the kernel uses to translate
+    /// descriptor buffer addresses.
+    ///
+    /// # Safety
+    ///
+    /// The mappings in `memory` must stay mapped for as long as the kernel can
+    /// access them through this backend, that is, until the vhost fd is closed
+    /// or a different table is installed.
+    unsafe fn set_memory(&self, memory: &VhostMemory) -> anyhow::Result<()> {
         let nregions =
             u32::try_from(memory.regions.len()).context("too many vhost memory regions")?;
         let mut table = Vec::with_capacity(
@@ -175,7 +183,8 @@ impl VhostBackend {
 
         // SAFETY: `table` contains a vhost_memory header followed by exactly
         // `nregions` vhost_memory_region entries, and the kernel copies it
-        // during the ioctl.
+        // during the ioctl. The host addresses in it stay mapped as long as
+        // the kernel can use them, per this function's contract.
         unsafe { ioctl::set_mem_table(self.raw_fd(), table.as_ptr().cast::<VhostMemoryHeader>()) }
             .context("VHOST_SET_MEM_TABLE failed")?;
         Ok(())
@@ -215,7 +224,24 @@ impl VhostBackend {
         Ok(state.num)
     }
 
-    fn set_vring_addr(&self, index: u16, desc: u64, used: u64, avail: u64) -> anyhow::Result<()> {
+    /// Sets the host virtual addresses of a queue's rings.
+    ///
+    /// Without a vhost IOTLB, the kernel accesses the rings directly at these
+    /// addresses, writing to the used ring.
+    ///
+    /// # Safety
+    ///
+    /// Each address must be the start of a range of memory that is reserved
+    /// for guest RAM, sized for the corresponding ring area (see
+    /// [`vring_area_sizes`]), and that stays mapped for as long as the kernel
+    /// can access this queue through this backend.
+    unsafe fn set_vring_addr(
+        &self,
+        index: u16,
+        desc: u64,
+        used: u64,
+        avail: u64,
+    ) -> anyhow::Result<()> {
         let addr = VhostVringAddr {
             index: u32::from(index),
             flags: 0,
@@ -225,6 +251,8 @@ impl VhostBackend {
             log_guest_addr: 0,
         };
         // SAFETY: The ioctl copies a VhostVringAddr from the supplied pointer.
+        // The ring addresses are valid for kernel access per this function's
+        // contract.
         unsafe { ioctl::set_vring_addr(self.raw_fd(), &addr) }
             .with_context(|| format!("VHOST_SET_VRING_ADDR failed for queue {index}"))?;
         Ok(())
@@ -397,12 +425,16 @@ impl VhostMemory {
         Ok(Self { regions })
     }
 
-    fn translate(&self, gpa: u64) -> anyhow::Result<u64> {
+    /// Translates the guest range `gpa..gpa + len` to a host address. The
+    /// whole range must lie within a single mapped region.
+    fn translate(&self, gpa: u64, len: u64) -> anyhow::Result<u64> {
         let region = self
             .regions
             .iter()
-            .find(|region| region.contains(gpa, 1))
-            .with_context(|| format!("guest physical address {gpa:#x} is not in RAM"))?;
+            .find(|region| region.contains(gpa, len.max(1)))
+            .with_context(|| {
+                format!("guest physical range {gpa:#x} (len {len:#x}) is not in RAM")
+            })?;
         region.translate(gpa)
     }
 
@@ -444,6 +476,8 @@ pub struct VhostVsockDevice {
     guest_cid: u32,
     #[inspect(skip)]
     driver: VmTaskDriver,
+    // N.B. `backend` must be declared (and so dropped) before `memory`, since
+    //      the kernel accesses `memory`'s mappings until the vhost fd is closed.
     #[inspect(skip)]
     backend: VhostBackend,
     #[inspect(hex)]
@@ -485,7 +519,9 @@ impl VhostVsockDevice {
     ) -> anyhow::Result<()> {
         if self.memory.is_none() {
             let memory = VhostMemory::new(guest_memory).await?;
-            self.backend.set_memory(&memory)?;
+            // SAFETY: `memory` is stored in `self.memory`, which is never
+            // replaced once set and is dropped only after `self.backend`.
+            unsafe { self.backend.set_memory(&memory) }?;
             self.memory = Some(memory);
         }
 
@@ -537,17 +573,22 @@ impl VhostVsockDevice {
                 .read_used_index(&params)
                 .context("split used ring index is not readable")?;
         }
+        // The kernel accesses the rings directly through their host addresses,
+        // so each guest-provided ring area must lie entirely within one mapping.
+        let (desc_len, avail_len, used_len) =
+            vring_area_sizes(self.negotiated_features, params.size);
+        let desc = self.memory().translate(params.desc_addr, desc_len)?;
+        let used = self.memory().translate(params.used_addr, used_len)?;
+        let avail = self.memory().translate(params.avail_addr, avail_len)?;
         self.backend.set_vring_num(index, params.size)?;
         self.backend.set_vring_base(
             index,
             encode_vring_base(self.negotiated_features, initial_state),
         )?;
-        self.backend.set_vring_addr(
-            index,
-            self.memory().translate(params.desc_addr)?,
-            self.memory().translate(params.used_addr)?,
-            self.memory().translate(params.avail_addr)?,
-        )?;
+        // SAFETY: Each address was translated from a ring area that lies
+        // entirely within one of `self.memory`'s mappings. That memory is never
+        // replaced once installed and is dropped only after `self.backend`.
+        unsafe { self.backend.set_vring_addr(index, desc, used, avail) }?;
 
         let kick = resources.event;
         self.backend
@@ -598,21 +639,12 @@ impl VirtioDevice for VhostVsockDevice {
         }
     }
 
-    async fn read_registers_u32(&mut self, offset: u16) -> u32 {
+    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
         let config = VsockConfig {
             guest_cid: u64::from(self.guest_cid).to_le(),
         };
-        let bytes = config.as_bytes();
-        let offset = usize::from(offset);
-        if offset + 4 > bytes.len() {
-            return 0;
-        }
-        u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ])
+        virtio::read_config_bytes(config.as_bytes(), offset, dst);
+        virtio::ConfigRevision::FIXED
     }
 
     async fn write_registers_u32(&mut self, offset: u16, val: u32) {
@@ -720,6 +752,22 @@ impl VirtioDevice for VhostVsockDevice {
     }
 }
 
+/// Returns the sizes of a queue's descriptor, driver (avail), and device
+/// (used) areas, as accessed by the kernel.
+fn vring_area_sizes(features: VirtioDeviceFeatures, size: u16) -> (u64, u64, u64) {
+    let size = u64::from(size);
+    if features.ring_packed() {
+        // 16-byte descriptors and two 4-byte event suppression structures.
+        (16 * size, 4, 4)
+    } else {
+        // 16-byte descriptors; flags, idx, ring entries, and the optional
+        // event index for the avail (2-byte entries) and used (8-byte
+        // entries) rings.
+        let event = if features.ring_event_idx() { 2 } else { 0 };
+        (16 * size, 4 + 2 * size + event, 4 + 8 * size + event)
+    }
+}
+
 fn validate_guest_cid(guest_cid: u32) -> anyhow::Result<()> {
     anyhow::ensure!(
         guest_cid > 2 && guest_cid != u32::MAX,
@@ -799,6 +847,14 @@ mod tests {
             self.size
         }
 
+        fn supports_kernel_lock(&self) -> bool {
+            false
+        }
+
+        fn supports_user_lock(&self) -> bool {
+            false
+        }
+
         fn sharing(&self) -> Option<GuestMemorySharing> {
             Some(GuestMemorySharing::new(TestRegionProvider {
                 file: self.file.clone(),
@@ -859,6 +915,17 @@ mod tests {
     }
 
     #[async_test]
+    async fn rejects_unshared_guest_memory_export() {
+        let guest_memory = GuestMemory::allocate(SparseMapping::page_size());
+        let error = VhostMemory::new(&guest_memory).await.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("requires shared file-backed guest memory")
+        );
+    }
+
+    #[async_test]
     async fn maps_shareable_guest_memory() {
         let guest_memory = GuestMemory::new("vhost-vsock-test", ShareableGuestMemory::new(0x2000));
         guest_memory.write_at(0x102, &[0x34, 0x12]).unwrap();
@@ -883,9 +950,39 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            memory.translate(0x123).unwrap(),
+            memory.translate(0x123, 1).unwrap(),
             memory.regions[0].host_address() + 0x123
         );
-        assert!(memory.translate(0x2000).is_err());
+        assert!(memory.translate(0x2000, 1).is_err());
+    }
+
+    #[async_test]
+    async fn ring_areas_must_fit_in_one_mapping() {
+        let guest_memory = GuestMemory::new("vhost-vsock-test", ShareableGuestMemory::new(0x2000));
+        let memory = VhostMemory::new(&guest_memory).await.unwrap();
+        let base = memory.regions[0].host_address();
+
+        // The kernel writes the whole used ring through its host address, so
+        // a ring that starts in RAM but runs past the mapping must be rejected.
+        let split = VirtioDeviceFeatures::new();
+        let (desc, avail, used) = vring_area_sizes(split, 256);
+        assert_eq!((desc, avail, used), (4096, 516, 2052));
+        assert_eq!(
+            memory.translate(0x2000 - used, used).unwrap(),
+            base + 0x2000 - used
+        );
+        assert!(memory.translate(0x2000 - used + 1, used).is_err());
+        assert!(memory.translate(0x1000, desc).is_ok());
+        assert!(memory.translate(0x1001, desc).is_err());
+        assert!(memory.translate(u64::MAX, 2).is_err());
+
+        let event_idx = VirtioDeviceFeatures::new().with_ring_event_idx(true);
+        assert_eq!(vring_area_sizes(event_idx, 256), (4096, 518, 2054));
+        let packed = VirtioDeviceFeatures::new().with_ring_packed(true);
+        assert_eq!(vring_area_sizes(packed, 256), (4096, 4, 4));
+        assert_eq!(
+            vring_area_sizes(split, u16::MAX),
+            (16 * 65535, 4 + 2 * 65535, 4 + 8 * 65535)
+        );
     }
 }

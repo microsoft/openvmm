@@ -427,7 +427,7 @@ impl KvmPartitionInner {
                 tracing::debug!(
                     gpa = segment.range.start(),
                     size = segment.range.len(),
-                    hva = segment.host_addr as usize,
+                    hva = segment.host_addr.addr(),
                     isolation_name,
                     "discarding shared backing after private conversion"
                 );

@@ -129,7 +129,8 @@ pub struct VpciRelay {
 
 /// Counts the TDISP operations the relay has started on one device. Used to
 /// determine how much TDISP traffic has taken place for this device.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Inspect)]
+#[inspect(with = "Self::get")]
 struct TdispOperationCount(Arc<AtomicU64>);
 
 impl TdispOperationCount {
@@ -141,12 +142,6 @@ impl TdispOperationCount {
     /// The number of TDISP operations the relay has started on the device.
     fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
-    }
-}
-
-impl Inspect for TdispOperationCount {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        req.value(self.get());
     }
 }
 

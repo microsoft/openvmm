@@ -4,8 +4,8 @@
 //! Provides a macro for ensuring only `libcrypto` is linked and not `libssl`.
 
 #![cfg(unix)]
-// UNSAFETY: needed for exporting unmangled names and importing openssl
-// routines.
+// UNSAFETY: declaring `OPENSSL_init_crypto`. (The unmangled export is expanded
+// in the calling crate by the macro below.)
 #![expect(unsafe_code)]
 #![no_std]
 

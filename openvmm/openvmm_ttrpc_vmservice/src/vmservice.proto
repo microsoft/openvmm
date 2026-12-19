@@ -27,6 +27,11 @@ service VM {
     // has had PauseVM called on it, or to start a VM that was created with CreateVM.
     rpc ResumeVM(google.protobuf.Empty) returns (google.protobuf.Empty);
 
+    // Sets a node's desired total RAM, including its fixed startup RAM.
+    // Success means the target was accepted, not that the guest has converged.
+    // Cancellation stops waiting but an accepted target may still take effect.
+    rpc ResizeRAM(ResizeRAMRequest) returns (google.protobuf.Empty);
+
     // SaveVM captures the VM's memory, device state, and processor state into
     // a new snapshot directory and returns a unique snapshot ID, which is also
     // stored in the snapshot manifest. The current implementation hard-links
@@ -37,11 +42,11 @@ service VM {
 
     // RestoreVM creates a VM from a snapshot directory and the supplied device
     // configuration. The service must not already contain a VM. The VM stays
-    // paused unless resume is set. The snapshot's memory.bin is used in place,
-    // so a snapshot can be restored only once.
+    // paused unless resume is set. NodeMemoryConfig.source selects shared-in-place
+    // (the default, which modifies the snapshot) or copy-on-write memory.
     rpc RestoreVM(RestoreVMRequest) returns (RestoreVMResponse);
 
-    // ShutdownVM requests a cooperative guest power-off.
+    // ShutdownVM requests a cooperative guest power-state change.
     // Success does not mean the guest has halted. Use WaitVM to observe a halt
     // and TeardownVM to release resources.
     rpc ShutdownVM(ShutdownVMRequest) returns (google.protobuf.Empty);
@@ -67,8 +72,12 @@ service VM {
     // switch downstream port declared in the topology).
     rpc AddPcieDevice(AddPcieDeviceRequest) returns (google.protobuf.Empty);
 
-    // RemovePcieDevice hot-removes the PCIe device behind the named port.
+    // RemovePcieDevice removes a PCIe device. With a mode and request ID,
+    // it queues removal for polling. Without either, it waits for native removal.
     rpc RemovePcieDevice(RemovePcieDeviceRequest) returns (google.protobuf.Empty);
+
+    // Poll an orderly eject or forced removal request by request ID.
+    rpc GetPcieRemovalStatus(GetPcieRemovalStatusRequest) returns (GetPcieRemovalStatusResponse);
 
     // AddVpciDevice hot-adds a PCI device over the Hyper-V VPCI transport.
     rpc AddVpciDevice(AddVpciDeviceRequest) returns (google.protobuf.Empty);
@@ -83,11 +92,11 @@ service VM {
 
 // Note: VTL assignment is not modeled yet; all devices are assumed to be VTL0.
 
-// Request cooperative guest power-off in a running VM through the selected
+// Request a cooperative guest power-state change in a running VM through the selected
 // mechanism. No fallback to another mechanism or hard power-off is performed.
 //
 // Success means IC acknowledgement or ACPI event injection, not halt.
-// With the default shutdown HALT
+// For power-off with the default shutdown HALT
 // policy, use WaitVM to await halt, PropertiesVM to check for PowerOff, then
 // TeardownVM to release resources. TeardownVM and Quit do not request shutdown.
 message ShutdownVMRequest {
@@ -109,6 +118,25 @@ message ShutdownVMRequest {
     // Set the Hyper-V IC force bit. Interpretation is guest-specific.
     // This is not a host-side hard power-off. Omitted means false.
     bool force = 2;
+
+    enum Operation {
+        // Preserve the legacy power-off behavior when omitted.
+        OPERATION_UNSPECIFIED = 0;
+        OPERATION_POWER_OFF = 1;
+        OPERATION_REBOOT = 2;
+        OPERATION_HIBERNATE = 3;
+    }
+    // ACPI supports only power-off. Reboot and hibernate require Hyper-V IC
+    // protocol versions 3.1 and 3.2 respectively. Unknown values are invalid.
+    Operation operation = 3;
+}
+
+message ResizeRAMRequest {
+    // Guest NUMA node index, not a host NUMA node or guest OS node number.
+    uint32 node = 1;
+    // Total target in bytes. Must be between startup and maximum RAM, with
+    // dynamic capacity aligned to the selected technology's granularity.
+    uint64 memory_bytes = 2;
 }
 
 message DirectBoot {
@@ -205,6 +233,25 @@ message MemoryConfig {
     // Optional host file used to back guest memory. SaveVM requires
     // file-backed memory. Must not be set for RestoreVM.
     optional string backing_file_path = 10;
+}
+
+message MemorySource {
+    oneof kind {
+        SnapshotMemorySource snapshot = 1;
+    }
+}
+
+message SnapshotMemorySource {
+    SnapshotMemoryPopulation population = 1;
+}
+
+enum SnapshotMemoryPopulation {
+    SNAPSHOT_MEMORY_POPULATION_UNSPECIFIED = 0;
+    // Map the snapshot memory directly as mutable guest RAM.
+    SNAPSHOT_MEMORY_POPULATION_SHARED_IN_PLACE = 1;
+    // Map the snapshot memory copy-on-write, keeping guest writes private.
+    // The snapshot must not change while the VM runs. SaveVM is not supported.
+    SNAPSHOT_MEMORY_POPULATION_COPY_ON_WRITE = 2;
 }
 
 message ProcessorConfig {
@@ -304,7 +351,15 @@ message VirtioDevice {
         VirtioRtc      rtc       = 8;
         // File-backed virtio-pmem device.
         VirtioPmem     pmem      = 9;
+        // Controls the growth capacity of one guest NUMA node.
+        VirtioMem      mem       = 10;
     }
+}
+
+// Boot-time virtio-mem controller, attached through the PCIe topology.
+message VirtioMem {
+    // Guest NUMA node index. Its maximum must exceed its startup RAM.
+    uint32 node = 1;
 }
 
 // virtio-pmem device configuration.
@@ -321,6 +376,8 @@ message PmemBackend {
     oneof kind {
         // A host file.
         PmemFile file = 1;
+        // Name of a backing file registered with the resource-passing protocol.
+        string resource_name = 2;
     }
 }
 
@@ -375,8 +432,6 @@ message DiskBackend {
         MemoryDisk memory = 2;
         // A memory-backed writable overlay over a read-only lower disk.
         MemoryDiffDisk memory_diff = 3;
-        // A VHD or VHDX opened by the client (Windows only).
-        VirtualDisk virtual_disk = 4;
     }
 }
 
@@ -386,27 +441,19 @@ message MemoryDisk {
 }
 
 message MemoryDiffDisk {
-    // Read-only lower disk. Registered disk handles cannot be used here.
+    // Read-only lower disk
     DiskBackend lower = 1;
 }
 
-// A VHD or VHDX that the client opened with `OpenVirtualDisk` and attached for
-// raw access with `ATTACH_VIRTUAL_DISK_FLAG_NO_LOCAL_HOST` (plus
-// `ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY` for a read-only disk), so OpenVMM
-// accesses the image with the client's rights rather than its own.
-//
-// The client registers the handle using the resource-passing protocol (see
-// resource_passing.md). OpenVMM duplicates the registered handle while
-// processing the request; the name may be deregistered after the RPC succeeds.
-message VirtualDisk {
-    // Name of the registered virtual disk handle.
-    string handle_name = 1;
-}
-
-// A disk backed by a host file.
+// A disk backed by a host file, or by a disk resource that the client opened.
 message FileDisk {
-    // Path to the backing file.
-    string path = 1;
+    oneof source {
+        // Path to the backing file.
+        string path = 1;
+        // Name of a disk resource registered with the resource-passing
+        // protocol (see resource_passing.md).
+        string resource_name = 4;
+    }
     // Bypass the OS page cache (O_DIRECT).
     bool   direct = 2;
     // Create or truncate the backing file to this size in bytes before use.
@@ -642,6 +689,11 @@ message NodeMemoryConfig {
     bool hugepages             = 6;
     // Hugetlb page size in bytes (requires hugepages). Absent => default.
     optional uint64 hugepage_size_bytes = 7;
+    // How RestoreVM uses the snapshot's memory. Defaults to shared-in-place.
+    // Must not be set for CreateVM.
+    optional MemorySource source = 8;
+    // Total memory limit for this node in MiB, including memory_mb.
+    optional uint64 max_memory_mb = 9;
 }
 
 // An inter-node distance entry for the ACPI SLIT.
@@ -741,7 +793,7 @@ message SmmuConfig {
 message PciePort {
     // Port name, used to target runtime hot-add (AddPcieDevice).
     string name = 1;
-    // Allow runtime hot-plug into this port.
+    // Legacy native hotplug flag. Used only when hotplug_mode is unspecified.
     bool   hotplug = 2;
     // What is attached behind this port. Absent => empty port (available for
     // hotplug if `hotplug` is set).
@@ -754,6 +806,15 @@ message PciePort {
     // Advertise End-to-End TLP Prefix support for downstream PASID use.
     // Defaults to false. All downstream ports of a switch must agree.
     bool pasid = 6;
+    PcieHotplugMode hotplug_mode = 8;
+}
+
+enum PcieHotplugMode {
+    PCIE_HOTPLUG_MODE_UNSPECIFIED = 0;
+    PCIE_HOTPLUG_MODE_DISABLED = 1;
+    PCIE_HOTPLUG_MODE_NATIVE = 2;
+    // Only valid on root ports that start empty.
+    PCIE_HOTPLUG_MODE_ACPI = 3;
 }
 
 // A PCIe switch: a set of downstream ports, each of which may have its own
@@ -944,6 +1005,16 @@ message SaveVMResponse {
     string snapshot_id = 1;
 }
 
+// Whether the restored VM is the VM that was saved, or a clone of it.
+enum RestoreKind {
+    // Rejected: the caller must choose.
+    RESTORE_KIND_UNSPECIFIED = 0;
+    // The same VM that was saved, continuing where it left off.
+    RESTORE_KIND_SAME_VM = 1;
+    // A new copy of the saved VM.
+    RESTORE_KIND_CLONE = 2;
+}
+
 message RestoreVMRequest {
     string source_dir = 1;
     // Device and boot configuration must be compatible with the snapshot.
@@ -954,6 +1025,8 @@ message RestoreVMRequest {
     optional string expected_snapshot_id = 3;
     // Resume the restored VM immediately. Otherwise it remains paused.
     bool resume = 4;
+    // Required. Whether the restored VM is the saved VM or a clone of it.
+    RestoreKind kind = 5;
 }
 
 message RestoreVMResponse {
@@ -966,6 +1039,14 @@ message MemoryStats {
     uint64 available_memory = 2;
     uint64 reserved_memory = 3;
     uint64 assigned_memory = 4;
+}
+
+message NodeMemoryState {
+    uint32 node = 1;
+    uint64 startup_bytes = 2;
+    uint64 maximum_bytes = 3;
+    uint64 requested_bytes = 4;
+    uint64 plugged_bytes = 5;
 }
 
 message ProcessorStats {
@@ -993,6 +1074,9 @@ message PropertiesVMResponse {
     VmState state = 3;
     // Set when state is Halted.
     optional string halt_reason = 4;
+    // Included when Memory is requested. Not host commitment/RSS or guest-OS
+    // onlined-memory measurements. Each node is sampled separately.
+    repeated NodeMemoryState memory = 5;
 }
 
 message CapabilitiesVMResponse {
@@ -1169,6 +1253,9 @@ message VirtioFs {
     string mount_options = 3;
     // Host-specific virtio-fs options. Omit on non-Windows hosts.
     WindowsOptions windows_options = 4;
+    // Number of request queues, each served by its own worker thread.
+    // Absent => device default.
+    optional uint32 num_queues = 5;
 
     message WindowsOptions {
         // Name of an access token registered with the resource-passing
@@ -1258,6 +1345,35 @@ message AddPcieDeviceRequest {
 message RemovePcieDeviceRequest {
     // Name of the PCIe port whose device should be removed.
     string port_name = 1;
+    PcieRemovalMode mode = 2;
+    // Client generated GUID. Retry with the same ID and arguments to recover
+    // the same operation if the start reply is lost.
+    string request_id = 3;
+}
+
+enum PcieRemovalMode {
+    PCIE_REMOVAL_MODE_UNSPECIFIED = 0;
+    // Wait for guest acknowledgment. Only supported on running ACPI guests.
+    PCIE_REMOVAL_MODE_ORDERLY = 1;
+    // Remove without waiting for the guest.
+    PCIE_REMOVAL_MODE_SURPRISE = 2;
+}
+
+message GetPcieRemovalStatusRequest {
+    string request_id = 1;
+}
+
+message GetPcieRemovalStatusResponse {
+    enum Outcome {
+        OUTCOME_UNSPECIFIED = 0;
+        // Host cleanup finished.
+        OUTCOME_REMOVED = 1;
+        OUTCOME_PENDING = 3;
+        OUTCOME_FAILED = 4;
+    }
+    Outcome outcome = 1;
+    // Error details when outcome is OUTCOME_FAILED.
+    string error = 2;
 }
 
 // Request to hot-add a PCI device over VPCI.

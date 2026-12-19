@@ -147,7 +147,7 @@ fn update_flags_arith(
     let overflow_xor = (val1 ^ result) & (val1 ^ val2 ^ if is_add { !0 } else { 0 });
     let op_shift = 64 - operand_size as u32 * 8;
     // Extract the high overflow bit.
-    let overflow = ((overflow_xor << op_shift) as i64) < 0;
+    let overflow = (overflow_xor << op_shift).cast_signed() < 0;
     // Extract the fifth carry bit.
     let aux_carry = carry_xor & 0x10 != 0;
 
@@ -157,7 +157,7 @@ fn update_flags_arith(
     if update_carry {
         // Compute the nth carry bit. For 64-bit values, this is gone, but it
         // can be recomputed as the (n-1)th carry bit ^ (n-1)th overflow bit.
-        let carry = (((carry_xor ^ overflow_xor) << op_shift) as i64) < 0;
+        let carry = ((carry_xor ^ overflow_xor) << op_shift).cast_signed() < 0;
         flags.set_carry(carry);
     }
 }

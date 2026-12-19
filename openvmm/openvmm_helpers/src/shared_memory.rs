@@ -47,3 +47,11 @@ pub fn file_to_shared_memory_fd(file: std::fs::File) -> anyhow::Result<SharedMem
         windows => sparse_mmap::new_mappable_from_file(&file, true, false)?,
     })
 }
+
+/// Convert a file to a backing object for private copy-on-write guest RAM.
+pub fn file_to_copy_on_write_memory_fd(file: std::fs::File) -> anyhow::Result<SharedMemoryFd> {
+    Ok(cfg_select! {
+        unix => std::os::unix::io::OwnedFd::from(file),
+        windows => sparse_mmap::new_mappable_from_file_copy_on_write(&file)?,
+    })
+}

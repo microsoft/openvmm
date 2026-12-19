@@ -283,7 +283,7 @@ impl<'a, T: Cpu> Emulator<'a, T> {
         let gva = base.wrapping_add(offset);
         tracing::trace!(?op, base, offset, gva, "compute_gva");
         if bitness == Bitness::Bit64 {
-            let address_bits = if self.cpu.cr4() & x86defs::X64_CR4_LA57 != 0 {
+            let address_bits = if x86defs::Cr4::from(self.cpu.cr4()).la57() {
                 57
             } else {
                 48
@@ -325,8 +325,7 @@ impl<'a, T: Cpu> Emulator<'a, T> {
         let cs = self.cpu.segment(Segment::CS);
         let bitness = bitness(cr0, efer, cs);
         assert_ne!(bitness, Bitness::Bit64);
-        let protected_mode =
-            cr0 & x86defs::X64_CR0_PE != 0 && !self.cpu.rflags().virtual_8086_mode();
+        let protected_mode = x86defs::Cr0::from(cr0).pe() && !self.cpu.rflags().virtual_8086_mode();
 
         let segment_value = self.cpu.segment(segment);
 
@@ -460,7 +459,7 @@ impl<'a, T: Cpu> Emulator<'a, T> {
             AlignmentMode::Standard => {
                 if self.is_user_mode()
                     && self.cpu.rflags().alignment_check()
-                    && self.cpu.cr0() & x86defs::X64_CR0_AM != 0
+                    && x86defs::Cr0::from(self.cpu.cr0()).am()
                 {
                     if !gva.is_multiple_of(len as u64) {
                         Err(Error::InstructionException(
@@ -705,7 +704,7 @@ impl<'a, T: Cpu> Emulator<'a, T> {
         let value = self.op_value(instr, operand, ReadKind::ReadOnly).await?;
         let size = instr.memory_size().size();
         let shift_size = 64 - (size * 8);
-        let new_value = ((value as i64) << shift_size) >> shift_size;
+        let new_value = (value.cast_signed() << shift_size) >> shift_size;
         Ok(new_value)
     }
 

@@ -52,18 +52,10 @@ impl<T: MeshPayload, U: MeshPayload> mesh_protobuf::DefaultEncoding for Channel<
     type Encoding = PortField;
 }
 
+#[derive(Debug)]
 struct GenericChannel {
     port: PortWithHandler<MessageQueue>,
     queue_drained: bool,
-}
-
-impl Debug for GenericChannel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GenericPort")
-            .field("port", &self.port)
-            .field("queue_drained", &self.queue_drained)
-            .finish()
-    }
 }
 
 impl From<GenericChannel> for Port {
@@ -90,11 +82,9 @@ impl<T: 'static + MeshPayload, U: 'static + MeshPayload> From<Port> for Channel<
 
 impl<T, U> Debug for Channel<T, U> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Port")
+        f.debug_struct("Channel")
             .field("generic", &self.generic)
-            .field("serialize", &self.serialize)
-            .field("deserialize", &self.deserialize)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
