@@ -703,6 +703,7 @@ seccompiler = "0.5"
 # --- Linux / Unix bindings ---
 io-uring = "0.7.11"
 libc = "0.2"
+linux-raw-sys = { version = "0.9.4", default-features = false }
 nix = { version = "0.30.1", default-features = false }
 rlimit = "0.10.1"
 signal-hook = { version = "0.3", default-features = false }

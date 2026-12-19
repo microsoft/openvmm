@@ -72,6 +72,21 @@ impl FdReadyDriver for IoInitiator {
     }
 }
 
+impl<T: Initiate> Drop for FdReady<T> {
+    fn drop(&mut self) {
+        // Cancel outstanding polls so that they do not keep the file open, and
+        // so that a poll the kernel has not consumed yet is never issued
+        // against a reused file descriptor.
+        for interest in &self.interests {
+            if let Some(io) = &interest.io {
+                if !interest.cancelled && io.user_data().is_some() {
+                    io.cancel_poll();
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Interest {
     io: Option<Io<()>>,

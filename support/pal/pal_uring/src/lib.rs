@@ -14,6 +14,7 @@
 #![expect(unsafe_code)]
 
 mod ioring;
+mod sqes;
 mod threadpool;
 mod uring;
 
