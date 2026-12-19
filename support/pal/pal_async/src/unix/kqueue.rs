@@ -285,6 +285,23 @@ impl IoBackend for KqueueBackend {
 }
 
 impl KqueueBackend {
+    /// Releases the reference to `op` owned by its kqueue filters, which must
+    /// already be deleted.
+    ///
+    /// If the event loop is in or processing a kevent64 call, it may hold a
+    /// pointer to `op` from an event retrieved before the filters were
+    /// deleted, so defer freeing `op` until the loop is done with it.
+    fn release_fd_ready_op(&self, op: Arc<FdReadyOp>) {
+        let mut state = self.state.lock();
+        if state.state.is_referencing_ops() {
+            state.fd_ready_to_delete.push(op);
+            if state.state.wake() {
+                drop(state);
+                self.post_user_event();
+            }
+        }
+    }
+
     fn post_user_event(&self) {
         self.kqfd
             .run(
@@ -397,29 +414,58 @@ impl FdReadyDriver for KqueueDriver {
                 interests: PollInterestSet::default(),
             }),
         });
-        let udata = Arc::as_ptr(&op).expose_provenance() as u64;
-        self.inner.kqfd.run(
-            &[
-                libc::kevent64_s {
-                    ident: fd as u64,
-                    filter: libc::EVFILT_READ,
-                    flags: libc::EV_ADD | libc::EV_CLEAR,
-                    udata,
-                    ..empty_event()
-                },
-                libc::kevent64_s {
-                    ident: fd as u64,
-                    filter: libc::EVFILT_WRITE,
-                    flags: libc::EV_ADD | libc::EV_CLEAR,
-                    udata,
-                    ..empty_event()
-                },
-            ],
-            &mut [],
-            Some(&zero_timespec()),
-        )?;
-        // Add reference owned by kqfd, reclaimed in drop.
-        let _ = Arc::into_raw(op.clone());
+        // Add reference owned by the kqueue filters, reclaimed in drop or on
+        // registration failure below.
+        let udata = Arc::into_raw(op.clone()).expose_provenance() as u64;
+        let changes = [libc::EVFILT_READ, libc::EVFILT_WRITE].map(|filter| libc::kevent64_s {
+            ident: fd as u64,
+            filter,
+            flags: libc::EV_ADD | libc::EV_CLEAR | libc::EV_RECEIPT,
+            udata,
+            ..empty_event()
+        });
+        // Without EV_RECEIPT, kevent64 stops at the first failed change and
+        // reports only that error, leaving earlier filters registered. With
+        // it, the kernel reports a result for every change, so a partial
+        // failure can be rolled back precisely.
+        let mut receipts = [empty_event(); 2];
+        // If the call itself fails, it is unknown which filters were
+        // registered, so leak the reference rather than risk freeing the op
+        // while a filter still references it.
+        let n = self
+            .inner
+            .kqfd
+            .run(&changes, &mut receipts, Some(&zero_timespec()))
+            .expect("kevent64 unexpectedly failed while registering fd readiness");
+        assert_eq!(n, changes.len(), "missing kevent64 receipt");
+
+        let mut error = None;
+        let mut deletes = [empty_event(); 2];
+        let mut delete_count = 0;
+        for (change, receipt) in changes.iter().zip(&receipts) {
+            assert_eq!(change.filter, receipt.filter);
+            if receipt.data == 0 {
+                deletes[delete_count] = libc::kevent64_s {
+                    flags: libc::EV_DELETE,
+                    udata: 0,
+                    ..*change
+                };
+                delete_count += 1;
+            } else {
+                error.get_or_insert(io::Error::from_raw_os_error(receipt.data as i32));
+            }
+        }
+        if let Some(error) = error {
+            self.inner
+                .kqfd
+                .run(&deletes[..delete_count], &mut [], Some(&zero_timespec()))
+                .expect("kevent64 unexpectedly failed");
+            // SAFETY: Reclaiming the reference added above. No filter
+            // references it anymore.
+            let op = unsafe { Arc::from_raw(Arc::as_ptr(&op)) };
+            self.inner.release_fd_ready_op(op);
+            return Err(error);
+        }
 
         Ok(FdReady {
             op,
@@ -465,14 +511,7 @@ impl Drop for FdReady {
 
         // SAFETY: Reclaiming the reference added in new_fd_ready.
         let op = unsafe { Arc::from_raw(Arc::as_ptr(&self.op)) };
-        let mut state = self.kqueue.state.lock();
-        if state.state.is_referencing_ops() {
-            state.fd_ready_to_delete.push(op);
-            if state.state.wake() {
-                drop(state);
-                self.kqueue.post_user_event();
-            }
-        }
+        self.kqueue.release_fd_ready_op(op);
     }
 }
 
@@ -662,8 +701,15 @@ impl PollTimer for Timer {
 
 #[cfg(test)]
 mod tests {
+    use super::KqueueFd;
     use super::KqueuePool;
+    use super::empty_event;
+    use super::zero_timespec;
     use crate::executor_tests;
+    use crate::fd::FdReadyDriver;
+    use crate::timer::PolledTimer;
+    use std::os::unix::prelude::*;
+    use std::time::Duration;
 
     #[test]
     fn waker_works() {
@@ -696,5 +742,49 @@ mod tests {
     #[test]
     fn process_works() {
         KqueuePool::run_with(executor_tests::process_tests)
+    }
+
+    #[test]
+    fn partial_registration_failure() {
+        KqueuePool::run_with(async |driver| {
+            // A kqueue fd supports EVFILT_READ but not EVFILT_WRITE, so only
+            // the second filter fails to register.
+            let kq = KqueueFd::new().unwrap();
+            let err = driver.new_fd_ready(kq.0.as_raw_fd()).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+
+            let err = driver
+                .inner
+                .kqfd
+                .run(
+                    &[libc::kevent64_s {
+                        ident: kq.0.as_raw_fd() as u64,
+                        filter: libc::EVFILT_READ,
+                        flags: libc::EV_DELETE,
+                        ..empty_event()
+                    }],
+                    &mut [],
+                    Some(&zero_timespec()),
+                )
+                .unwrap_err();
+            assert_eq!(err, super::Errno(libc::ENOENT));
+
+            // Make the kqueue fd readable. If the read filter were still
+            // registered, the event loop would dereference the freed op.
+            kq.run(
+                &[libc::kevent64_s {
+                    filter: libc::EVFILT_USER,
+                    flags: libc::EV_ADD | libc::EV_ONESHOT,
+                    fflags: libc::NOTE_TRIGGER,
+                    ..empty_event()
+                }],
+                &mut [],
+                Some(&zero_timespec()),
+            )
+            .unwrap();
+            PolledTimer::new(&driver)
+                .sleep(Duration::from_millis(10))
+                .await;
+        })
     }
 }
