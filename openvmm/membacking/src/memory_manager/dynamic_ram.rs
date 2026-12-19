@@ -287,7 +287,7 @@ impl DynamicRam {
             if overlap.is_empty() || !matches!(part.backing, MappingBacking::Hugetlb { .. }) {
                 continue;
             }
-            if let Err(error) = part.prepare_hugetlb(overlap).await {
+            if let Err(error) = part.prepare_hugetlb(mappings, overlap).await {
                 for (part, range) in prepared {
                     part.discard(mappings, range)
                         .await
@@ -344,7 +344,9 @@ impl RamPart<'_> {
         range: MemoryRange,
     ) -> anyhow::Result<()> {
         if let Some(file) = self.backing.mappable() {
-            file.discard(self.file_offset(range), range.len())?;
+            mappings
+                .modify_backing(range, || file.discard(self.file_offset(range), range.len()))
+                .await??;
             Ok(())
         } else {
             assert!(matches!(self.backing, MappingBacking::Private));
@@ -352,14 +354,17 @@ impl RamPart<'_> {
         }
     }
 
-    async fn prepare_hugetlb(&self, range: MemoryRange) -> Result<(), RamError> {
+    async fn prepare_hugetlb(
+        &self,
+        mappings: &MappingManagerClient,
+        range: MemoryRange,
+    ) -> Result<(), RamError> {
         #[cfg(target_os = "linux")]
         {
-            let file = self.backing.mappable().unwrap().clone();
             let offset = self.file_offset(range);
             let len = range.len();
             let node = self.numa_node;
-            let alloc_file = file.clone();
+            let alloc_file = self.backing.mappable().unwrap().clone();
             let result = blocking::unblock(move || {
                 sparse_mmap::allocate_shared_memory_hugetlb_range(&alloc_file, offset, len, node)
             })
@@ -367,7 +372,8 @@ impl RamPart<'_> {
             match result {
                 Ok(()) => Ok(()),
                 Err(sparse_mmap::HugepageAllocationError::Allocation(error)) => {
-                    file.discard(offset, len)
+                    self.discard(mappings, range)
+                        .await
                         .with_context(|| {
                             format!(
                                 "failed to roll back hugetlb allocation of {range} after {error}"
@@ -391,7 +397,7 @@ impl RamPart<'_> {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (range, self.numa_node);
+            let _ = (mappings, range, self.numa_node);
             Err(RamError::failed(std::io::Error::from(
                 std::io::ErrorKind::Unsupported,
             )))
@@ -437,6 +443,65 @@ mod tests {
 
     const BLOCK: u64 = 2 * 1024 * 1024;
     const BASE: u64 = BLOCK;
+
+    #[cfg(feature = "write-observation")]
+    #[pal_async::async_test]
+    async fn observed_shared_and_private_discard_notify_after_mutation_before_completion(
+        _spawn: impl Spawn,
+    ) {
+        #[derive(Default)]
+        struct Observer {
+            mapper: parking_lot::Mutex<Option<std::sync::Weak<crate::mapping_manager::VaMapper>>>,
+            events: parking_lot::Mutex<Vec<(std::ops::Range<u64>, u64)>>,
+        }
+        impl guestmem::WriteObserver for Observer {
+            fn write_bitmap(
+                &self,
+                range: std::ops::Range<u64>,
+            ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
+                guestmem::WriteBitmap::new(range)
+            }
+
+            fn notify_write(&self, range: std::ops::Range<u64>) {
+                if let Some(mapper) = self
+                    .mapper
+                    .lock()
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    let memory = GuestMemory::new("discard-observer", mapper);
+                    let value = memory.read_plain::<u64>(BASE).unwrap();
+                    self.events.lock().push((range, value));
+                }
+            }
+        }
+        let range = MemoryRange::new(BASE..BASE + BLOCK);
+        for private in [false, true] {
+            let observer = Arc::new(Observer::default());
+            let manager = GuestMemoryBuilder::new()
+                .ram_reclaim(BLOCK, vec![range])
+                .write_observer(Some(observer.clone()))
+                .add_backing(
+                    RamBackingRequest::new(vec![MemoryRange::new(0..range.end())])
+                        .private_memory(private),
+                )
+                .build(range.end())
+                .await
+                .unwrap();
+            *observer.mapper.lock() = Some(Arc::downgrade(&manager.va_mapper));
+            let memory = manager.client().guest_memory().await.unwrap();
+            let control = manager.dynamic_ram().unwrap();
+            for value in [123u64, 456] {
+                control.plug(BASE, BLOCK).await.unwrap();
+                memory.write_plain(BASE, &value).unwrap();
+                observer.events.lock().clear();
+                memory.arm_write_notifications(BASE..range.end()).unwrap();
+                control.unplug(BASE, BLOCK).await.unwrap();
+                assert_eq!(*observer.events.lock(), [(BASE..range.end(), 0)]);
+                assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 0);
+            }
+        }
+    }
 
     #[pal_async::async_test]
     #[ignore = "requires Linux 2 MiB hugetlb memfd support; no pool pages needed"]

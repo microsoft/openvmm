@@ -22,6 +22,7 @@ use crate::partition_mapper::PartitionMapper;
 use crate::region_manager::MapParams;
 use crate::region_manager::RegionHandle;
 use crate::region_manager::RegionManager;
+use crate::write_observation::WriteObserverConfig;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use inspect::Inspect;
@@ -490,6 +491,7 @@ pub struct GuestMemoryBuilder {
     supports_memory_fault_resolution: bool,
     backing_requests: Vec<RamBackingRequest>,
     supports_locking: bool,
+    observation: WriteObserverConfig,
     reclaim: Option<dynamic_ram::DynamicRam>,
 }
 
@@ -503,6 +505,7 @@ impl GuestMemoryBuilder {
             supports_memory_fault_resolution: false,
             backing_requests: Vec::new(),
             supports_locking: true,
+            observation: WriteObserverConfig::default(),
             reclaim: None,
         }
     }
@@ -545,6 +548,25 @@ impl GuestMemoryBuilder {
     /// via [`GuestMemoryManager::memory_fault_resolver`].
     pub fn supports_memory_fault_resolution(mut self, enable: bool) -> Self {
         self.supports_memory_fault_resolution = enable;
+        self
+    }
+
+    /// Reports armed writes and backing changes using guest physical addresses.
+    /// The fixed bitmap is allocated with the primary mapper; clones and
+    /// subranges share its bits and report the same GPA for the same byte.
+    ///
+    /// Keep the original local mapper alive and map memory eagerly. Mesh
+    /// clients carry the requirement to notify, not the callback itself.
+    /// A GuestMemory client that cannot reuse the original mapper fails rather
+    /// than creating an unobserved view.
+    ///
+    /// Notifications use the primary mapper's addresses, without VTL0 alias
+    /// offsets. The consumer must account for aliases and native VP stores.
+    /// Page locks, raw exports, device memory and DMA targets are rejected
+    /// because writes through those interfaces bypass notification.
+    #[cfg(feature = "write-observation")]
+    pub fn write_observer(mut self, observer: Option<Arc<dyn guestmem::WriteObserver>>) -> Self {
+        self.observation = WriteObserverConfig::new(observer);
         self
     }
 
@@ -746,15 +768,17 @@ impl GuestMemoryBuilder {
 
         // The primary mapper is created as part of `MappingManager::new`: it is
         // the loader's target and the partition's fault resolver.
+        let config = MappingManagerConfig {
+            supports_memory_fault_resolution: self.supports_memory_fault_resolution,
+            supports_locking: self.supports_locking,
+            supports_reclaim: reclaim.is_some(),
+        };
         let (mapping_manager, va_mapper) = MappingManager::new(
             &spawner,
             max_addr,
             max_hugepage_size,
-            MappingManagerConfig {
-                supports_memory_fault_resolution: self.supports_memory_fault_resolution,
-                supports_locking: self.supports_locking,
-                supports_reclaim: reclaim.is_some(),
-            },
+            config,
+            self.observation,
         )
         .await
         .map_err(MemoryBuildError::VaMapper)?;
@@ -970,7 +994,10 @@ impl GuestMemoryManager {
 
     /// Returns an object to map device memory into the VM.
     pub fn device_memory_mapper(&self) -> DeviceMemoryMapper {
-        DeviceMemoryMapper::new(self.region_manager.client().clone())
+        DeviceMemoryMapper::new(
+            self.region_manager.client().clone(),
+            self.mapping_manager.client().is_observed(),
+        )
     }
 
     /// Returns a client for registering DMA mappers (VFIO, iommufd), unless
@@ -1001,12 +1028,17 @@ impl GuestMemoryManager {
     /// should be managing a given memory backing at a time, though, or the
     /// guest may see unpredictable results.
     ///
-    /// Requires exactly one shared file backing with reclaim disabled. An
-    /// exported file cannot express RAM plug state or participate in withdrawal.
+    /// Requires exactly one shared file backing with reclaim and observation
+    /// disabled. An exported file cannot express RAM plug state, participate
+    /// in withdrawal or guarantee write notification.
     pub fn shared_memory_backing(&self) -> Option<SharedMemoryBacking> {
         if !self.va_mapper.supports_locking() {
             return None;
         }
+        if self.mapping_manager.client().is_observed() {
+            return None;
+        }
+        // Require exactly one backing, and it must be file-backed.
         if self.guest_ram.len() != 1 || self.dynamic_ram.is_some() {
             return None;
         }
@@ -1177,11 +1209,186 @@ impl RamVisibilityControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use guestmem::AccessType;
     use pal_async::async_test;
     use std::error::Error as _;
     use std::io::Read;
     use std::io::Seek;
     use std::io::Write;
+    use test_with_tracing::test;
+
+    #[cfg(feature = "write-observation")]
+    mod observation {
+        use super::*;
+        use guestmem::MemoryMapper;
+        use guestmem::WriteObserver;
+        use parking_lot::Mutex;
+        use std::ops::Range;
+        use test_with_tracing::test;
+
+        #[derive(Default)]
+        struct ObservedWrites(Mutex<Vec<Range<u64>>>);
+
+        impl WriteObserver for ObservedWrites {
+            fn write_bitmap(
+                &self,
+                range: Range<u64>,
+            ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
+                guestmem::WriteBitmap::new(range)
+            }
+
+            fn notify_write(&self, range: Range<u64>) {
+                self.0.lock().push(range);
+            }
+        }
+
+        #[async_test]
+        async fn test_observed_views_and_mapping_changes() {
+            let page = SparseMapping::page_size() as u64;
+            let range = MemoryRange::new(0..4 * page);
+            let observer = Arc::new(ObservedWrites::default());
+            let mgr = GuestMemoryBuilder::new()
+                .write_observer(Some(observer.clone()))
+                .add_backing(RamBackingRequest::new(vec![range]))
+                .build(range.end())
+                .await
+                .unwrap();
+
+            assert!(
+                observer.0.lock().is_empty(),
+                "nothing is armed during construction"
+            );
+            let first = mgr.client().guest_memory().await.unwrap();
+            let client: GuestMemoryClient =
+                mesh::payload::SerializedMessage::from_message(mgr.client())
+                    .into_message()
+                    .unwrap();
+            let second = client.guest_memory().await.unwrap();
+            let nested = second
+                .clone()
+                .subrange(page, 2 * page, true)
+                .unwrap()
+                .subrange(8, 16, true)
+                .unwrap();
+            for view in [&first, &second, &nested] {
+                assert!(!view.supports_kernel_lock());
+                assert!(!view.supports_user_lock());
+                assert!(view.lock_kernel_gpns(AccessType::Write, &[0]).is_err());
+                assert!(view.lock_user_gpns(AccessType::Write, &[0]).is_err());
+                assert!(view.full_mapping().is_none());
+                assert!(view.sharing().is_none());
+            }
+            assert!(mgr.shared_memory_backing().is_none());
+            assert!(
+                mgr.device_memory_mapper()
+                    .new_region(page as usize, "test".into())
+                    .is_err()
+            );
+
+            first.arm_write_notifications(4..6).unwrap();
+            first.write_at(4, &[1, 2]).unwrap();
+            second.arm_write_notifications(6..7).unwrap();
+            second.write_at(6, &[3]).unwrap();
+            nested.arm_write_notifications(2..4).unwrap();
+            nested.write_at(2, &[4, 5]).unwrap();
+            let mut bytes = [0; 2];
+            first.read_at(page + 10, &mut bytes).unwrap();
+            assert_eq!(bytes, [4, 5]);
+            assert_eq!(*observer.0.lock(), [0..4096, 0..4096, page..page + 4096]);
+            observer.0.lock().clear();
+
+            let control = mgr.ram_visibility_control();
+            first.arm_write_notifications(range.into()).unwrap();
+            control
+                .set_ram_visibility(range, RamVisibility::Unmapped)
+                .await
+                .unwrap();
+            assert_eq!(*observer.0.lock(), [Range::from(range)]);
+            assert!(first.read_at(4, &mut bytes).is_err());
+            observer.0.lock().clear();
+            first.arm_write_notifications(range.into()).unwrap();
+            control
+                .set_ram_visibility(range, RamVisibility::ReadWrite)
+                .await
+                .unwrap();
+            assert_eq!(*observer.0.lock(), [Range::from(range)]);
+            first.read_at(4, &mut bytes).unwrap();
+            assert_eq!(bytes, [1, 2]);
+        }
+
+        #[async_test]
+        async fn test_observed_clients_share_one_shot_bits() {
+            let page = SparseMapping::page_size() as u64;
+            let observer = Arc::new(ObservedWrites::default());
+            let mgr = GuestMemoryBuilder::new()
+                .write_observer(Some(observer.clone()))
+                .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..page)]))
+                .build(page)
+                .await
+                .unwrap();
+            let first = mgr.client().guest_memory().await.unwrap();
+            let second = mgr.client().guest_memory().await.unwrap();
+            observer.0.lock().clear();
+            first.arm_write_notifications(0..page).unwrap();
+            second.write_at(0, &[42]).unwrap();
+            first.write_at(1, &[43]).unwrap();
+            assert_eq!(first.read_plain::<[u8; 2]>(0).unwrap(), [42, 43]);
+            assert_eq!(*observer.0.lock(), [0..4096]);
+        }
+
+        #[async_test]
+        async fn test_observed_bitmap_covers_the_reservation_not_just_initial_ram() {
+            let page = SparseMapping::page_size() as u64;
+            let observer = Arc::new(ObservedWrites::default());
+            let manager = GuestMemoryBuilder::new()
+                .write_observer(Some(observer.clone()))
+                .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..page)]))
+                .build(2 * page)
+                .await
+                .unwrap();
+            let memory = manager.client().guest_memory().await.unwrap();
+            memory.arm_write_notifications(0..2 * page).unwrap();
+            memory.write_plain(0, &42u8).unwrap();
+            assert_eq!(memory.read_plain::<u8>(0).unwrap(), 42);
+            assert!(memory.write_at(2 * page - 1, &[7]).is_err());
+            assert_eq!(*observer.0.lock(), [0..4096, 2 * page - 4096..2 * page]);
+            assert!(
+                memory
+                    .arm_write_notifications(2 * page..2 * page + 1)
+                    .is_err()
+            );
+        }
+
+        #[async_test]
+        async fn test_observed_builder_supports_aliases_faults_and_existing_backing() {
+            let observer = Arc::new(ObservedWrites::default());
+            let page = SparseMapping::page_size() as u64;
+            for (alias, faults) in [(false, false), (true, false), (false, true), (true, true)] {
+                for mode in [FileMappingMode::Shared, FileMappingMode::CopyOnWrite] {
+                    let mappable =
+                        sparse_mmap::alloc_shared_memory(page as usize, "observed-test").unwrap();
+                    let manager = GuestMemoryBuilder::new()
+                        .write_observer(Some(observer.clone()))
+                        .vtl0_alias_map(alias.then_some(2 * page))
+                        .supports_memory_fault_resolution(faults)
+                        .add_backing(
+                            RamBackingRequest::new(vec![MemoryRange::new(0..page)])
+                                .existing_mappable(mappable.into())
+                                .file_mapping_mode(mode),
+                        )
+                        .build(page)
+                        .await
+                        .unwrap();
+                    let memory = manager.client().guest_memory().await.unwrap();
+                    memory.arm_write_notifications(0..1).unwrap();
+                    memory.write_plain(0, &42u8).unwrap();
+                    assert_eq!(memory.read_plain::<u8>(0).unwrap(), 42);
+                    assert_eq!(*observer.0.lock(), [0..4096]);
+                    observer.0.lock().clear();
+                }
+            }
+        }
+    }
 
     /// Build a GuestMemoryManager with the given backing range groups,
     /// and return a GuestMemory handle for read/write testing.
@@ -1574,9 +1781,7 @@ mod tests {
         const SIZE: u64 = 2 * 1024 * 1024;
         let (_mgr, gm) = build_thp_primary_memory(SIZE).await;
 
-        let locked = gm
-            .lock_user_gpns(guestmem::AccessType::Write, &[0])
-            .unwrap();
+        let locked = gm.lock_user_gpns(AccessType::Write, &[0]).unwrap();
         // Store directly through the locked pointer (not via `write_at`, which
         // would fault the page in on its own).
         locked.pages()[0][0].store(0xAB, Ordering::SeqCst);
@@ -1597,7 +1802,7 @@ mod tests {
         const SIZE: u64 = 2 * 1024 * 1024;
         let (_mgr, gm) = build_thp_primary_memory(SIZE).await;
 
-        let locked = gm.lock_user_gpns(guestmem::AccessType::Read, &[0]).unwrap();
+        let locked = gm.lock_user_gpns(AccessType::Read, &[0]).unwrap();
         assert_eq!(locked.pages()[0][0].load(Ordering::SeqCst), 0);
         drop(locked);
     }

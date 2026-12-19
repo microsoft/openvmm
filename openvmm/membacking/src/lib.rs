@@ -65,6 +65,13 @@
 //! VTL2 memory. However, eventually we will use the hypervisor's
 //! implementation of a combined partition for VTL0 and VTL2 (and VTL1), which
 //! will require handling this very differently.
+//!
+//! # Optional features
+//!
+//! The `write-observation` feature lets a local memory manager report writes,
+//! mapping changes, and discarded pages to a `guestmem` observer. It enables
+//! the matching `guestmem` feature and is off by default. Observation does not
+//! stop native VPs, track their stores, or keep a mapping alive.
 
 // UNSAFETY: Mapping guest and device memory and implementing raw memory access traits.
 #![expect(unsafe_code)]
@@ -73,6 +80,7 @@ mod mapping_manager;
 mod memory_manager;
 mod partition_mapper;
 mod region_manager;
+mod write_observation;
 
 mod sys {
     cfg_select! {
@@ -96,6 +104,7 @@ mod sys {
 pub type RemoteProcess = sys::RemoteProcess;
 
 pub use mapping_manager::FileMappingMode;
+
 pub use mapping_manager::Mappable;
 pub use memory_manager::DeviceMemoryMapper;
 pub use memory_manager::GuestMemoryBuilder;

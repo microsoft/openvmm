@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [features]
 bitmap = []
+write-observation = []
 
 [dependencies]
 guestmem_core.workspace = true

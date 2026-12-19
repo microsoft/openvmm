@@ -6,6 +6,9 @@ name = "membacking"
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+write-observation = ["guestmem/write-observation"]
+
 [dependencies]
 hvdef.workspace = true
 guestmem.workspace = true
