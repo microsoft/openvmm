@@ -16,6 +16,9 @@ use std::io::Write;
 use std::net::TcpListener;
 use std::net::TcpStream;
 
+pub const BLOB_PATH: &str = "/blob";
+pub const REDIRECT_PATH: &str = "/redirect";
+
 /// How the server should respond to range requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Behavior {
@@ -32,6 +35,14 @@ pub enum Behavior {
     RangeNotSatisfiable,
     /// Send the headers, then close the connection part way through the body.
     CloseMidBody,
+    /// Redirect HEAD requests from `/redirect` to `/blob` with `302 Found`.
+    RedirectOnce,
+    /// Always respond to HEAD with a self-redirect (`302 Found`).
+    RedirectLoop,
+    /// Respond to HEAD with `302 Found` and no `Location` header.
+    MissingRedirectLocation,
+    /// Respond to HEAD with `404 Not Found`.
+    HeadNotFound,
 }
 
 /// A server bound to an ephemeral port on the loopback interface.
@@ -53,7 +64,7 @@ impl TestHttpServer {
                 let Ok(stream) = stream else { break };
                 // A misbehaving response deliberately drops the connection, so
                 // errors here are expected and not worth reporting.
-                let _ = serve(stream, &content, behavior);
+                let _ = serve(stream, port, &content, behavior);
             }
         });
         Self { port }
@@ -61,22 +72,63 @@ impl TestHttpServer {
 
     /// The URL of the blob.
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/blob", self.port)
+        self.url_for(BLOB_PATH)
+    }
+
+    /// A URL on this server for a specific request path.
+    pub fn url_for(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{}", self.port, path)
     }
 }
 
 /// Reads one request and writes one response, then closes the connection.
-fn serve(mut stream: TcpStream, content: &[u8], behavior: Behavior) -> std::io::Result<()> {
+fn serve(
+    mut stream: TcpStream,
+    port: u16,
+    content: &[u8],
+    behavior: Behavior,
+) -> std::io::Result<()> {
     let request = read_headers(&mut stream)?;
     let mut lines = request.lines();
-    let method = lines
-        .next()
-        .and_then(|l| l.split(' ').next())
-        .unwrap_or_default()
-        .to_owned();
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or_default().to_owned();
+    let path = parts.next().unwrap_or_default().to_owned();
 
     // `HttpBlob::new` probes the length with a HEAD request.
     if method.eq_ignore_ascii_case("HEAD") {
+        match behavior {
+            Behavior::RedirectOnce if path == REDIRECT_PATH => {
+                write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\n\
+                     Location: http://127.0.0.1:{port}{BLOB_PATH}\r\n\
+                     Connection: close\r\n\r\n"
+                )?;
+                return Ok(());
+            }
+            Behavior::RedirectLoop => {
+                write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\n\
+                     Location: http://127.0.0.1:{port}{REDIRECT_PATH}\r\n\
+                     Connection: close\r\n\r\n"
+                )?;
+                return Ok(());
+            }
+            Behavior::MissingRedirectLocation => {
+                write!(stream, "HTTP/1.1 302 Found\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
+            Behavior::HeadNotFound => {
+                write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"
+                )?;
+                return Ok(());
+            }
+            _ => {}
+        }
         write!(
             stream,
             "HTTP/1.1 200 OK\r\n\
