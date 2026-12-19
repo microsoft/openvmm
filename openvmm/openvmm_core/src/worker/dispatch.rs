@@ -236,6 +236,7 @@ impl Manifest {
             chipset_capabilities: config.chipset_capabilities,
             layout: config.layout,
             rtc_delta_milliseconds: config.rtc_delta_milliseconds,
+            generation_id_send: config.generation_id_send,
         }
     }
 }
@@ -281,6 +282,7 @@ pub struct Manifest {
     chipset_capabilities: VmChipsetCapabilities,
     layout: vmm_core_defs::LayoutConfig,
     rtc_delta_milliseconds: i64,
+    generation_id_send: Option<mesh::Sender<[u8; 16]>>,
 }
 
 #[derive(Protobuf, SavedStateRoot)]
@@ -338,7 +340,8 @@ impl Worker for VmWorker {
     fn new(parameters: Self::Parameters) -> anyhow::Result<Self> {
         let (device_thread, device_driver) = new_device_thread();
 
-        let manifest = Manifest::from_config(parameters.cfg);
+        let mut manifest = Manifest::from_config(parameters.cfg);
+        let generation_id_send = manifest.generation_id_send.take();
 
         let hypervisor = block_on(ResourceResolver::new().resolve(parameters.hypervisor, ()))
             .context("failed to resolve hypervisor backend")?;
@@ -349,6 +352,10 @@ impl Worker for VmWorker {
             manifest,
             parameters.guest_ram,
         ))?;
+        let new_generation = parameters
+            .restore
+            .as_ref()
+            .is_some_and(|restore| restore.kind == openvmm_defs::worker::RestoreKind::Clone);
         let saved_state = parameters
             .restore
             .map(|restore| {
@@ -359,6 +366,14 @@ impl Worker for VmWorker {
             .context("failed to decode saved state")?;
 
         let vm = block_with_io(|_| vm.load(saved_state, parameters.notify))?;
+
+        // A clone shares the saved VM's state (e.g. its RNG): give it a new
+        // generation ID so the guest can tell.
+        if new_generation && let Some(generation_id_send) = &generation_id_send {
+            let mut generation_id = [0; 16];
+            getrandom::fill(&mut generation_id).expect("rng failure");
+            generation_id_send.send(generation_id);
+        }
 
         LOADED_VM.store(&vm);
 
@@ -2104,6 +2119,14 @@ impl InitializedVm {
             }
         };
 
+        // The standalone generation ID device (Linux direct boot) writes its
+        // buffer in a page of guest RAM that the Linux loader reserves.
+        if cfg.chipset_capabilities.with_generation_id {
+            resolver.add_resolver(generation_id::resolver::GenerationIdResolver::new(
+                super::vm_loaders::linux::generation_id_gpa(&mem_layout),
+            ));
+        }
+
         let BaseChipsetBuilderOutput {
             chipset_builder,
             device_interfaces: base_chipset_device_interfaces,
@@ -3605,6 +3628,7 @@ impl LoadedVmInner {
                                     &self.chipset_mmio,
                                     self.hypervisor_cfg.with_hv,
                                     &self.virtio_mmio_devices,
+                                    super::vm_loaders::linux::generation_id_gpa(&self.mem_layout),
                                 )
                             },
                         )
@@ -3624,6 +3648,7 @@ impl LoadedVmInner {
                     &self.chipset_mmio,
                     &self.virtio_mmio_devices,
                     build_acpi,
+                    self.chipset_capabilities.with_generation_id,
                 )?
             }
             &LoadMode::Uefi {
@@ -4678,6 +4703,7 @@ impl LoadedVm {
                 vtl2_chipset_mmio_size: 0,
             }, // TODO
             rtc_delta_milliseconds: 0, // TODO
+            generation_id_send: None,  // TODO
         };
         #[expect(unreachable_code, reason = "TODO")]
         RestartState {
@@ -4789,6 +4815,15 @@ fn add_devices_to_dsdt_x64(
         );
     }
     dsdt.add_rtc();
+
+    if capabilities.with_generation_id {
+        dsdt.add_generation_id(
+            loader::linux::GENERATION_ID_BASE,
+            dsdt::GenerationIdNotification::Gpe0(
+                chipset_resources::generation_id::GENERATION_ID_GPE0_BIT_X64 as u8,
+            ),
+        );
+    }
 }
 
 #[cfg(guest_arch = "aarch64")]
@@ -4800,12 +4835,21 @@ fn add_devices_to_dsdt_arm64(
     chipset_mmio: &ChipsetMmioRanges,
     with_hv: bool,
     virtio_mmio_devices: &[VirtioMmioResource],
+    generation_id_gpa: u64,
 ) {
     if let Some(gsi) = capabilities.acpi_power_button_gsi {
         dsdt.add_power_button(gsi, ACPI_POWER_BUTTON_MMIO_BASE);
     }
     for (index, resources) in virtio_mmio_devices.iter().enumerate() {
         dsdt.add_object(&resources.acpi_device(index));
+    }
+    if capabilities.with_generation_id {
+        dsdt.add_generation_id(
+            generation_id_gpa,
+            dsdt::GenerationIdNotification::Ged(
+                32 + chipset_resources::generation_id::GENERATION_ID_SPI_AARCH64,
+            ),
+        );
     }
     // VMBus GIC INTID (PPI 2 = INTID 16 + 2 = 18), matching the DT path.
     const VMBUS_INTID: u32 = openvmm_defs::config::DEFAULT_VMBUS_PPI;
@@ -4878,6 +4922,7 @@ mod firmware_tests {
             with_generic_isa_dma: false,
             with_psp: false,
             with_guest_watchdog: false,
+            with_generation_id: false,
             acpi_power_button_gsi: None,
             with_i440bx_host_pci_bridge: false,
             dt_com_ports: [false; 4],
@@ -4913,7 +4958,7 @@ mod firmware_tests {
             let mut dsdt = dsdt::Dsdt::new();
             cfg_select! {
                 guest_arch = "aarch64" => add_devices_to_dsdt_arm64(
-                    &mut dsdt, &capabilities, false, false, &chipset_mmio, false, &devices,
+                    &mut dsdt, &capabilities, false, false, &chipset_mmio, false, &devices, 0,
                 ),
                 guest_arch = "x86_64" => add_devices_to_dsdt_x64(
                     &mut dsdt, &BaseChipsetManifest::empty(), &capabilities,
@@ -4958,6 +5003,7 @@ mod firmware_tests {
             with_generic_isa_dma: false,
             with_psp: false,
             with_guest_watchdog: false,
+            with_generation_id: false,
             acpi_power_button_gsi: None,
             with_i440bx_host_pci_bridge: false,
             dt_com_ports: [true, true, false, true],

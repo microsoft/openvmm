@@ -70,6 +70,38 @@ pub struct SnpKernelConfig {
     pub restricted_injection: bool,
 }
 
+/// Offset from the start of RAM of the AArch64 EFI metadata, which the ACPI
+/// tables follow.
+const AARCH64_EFI_OFFSET: u64 = 0x0080_0000; // 8 MB
+
+/// Offset from the start of RAM of the AArch64 VM Generation ID buffer: the
+/// page before the EFI metadata, reserved in the EFI memory map.
+const AARCH64_GENERATION_ID_OFFSET: u64 = AARCH64_EFI_OFFSET - 0x1000;
+
+/// Returns the guest physical address of the VM Generation ID buffer for Linux
+/// direct boot, a page of guest RAM that the loader reserves.
+pub fn generation_id_gpa(mem_layout: &MemoryLayout) -> u64 {
+    cfg_select! {
+        guest_arch = "x86_64" => {
+            let _ = mem_layout;
+            loader::linux::GENERATION_ID_BASE
+        }
+        guest_arch = "aarch64" => {
+            ram_start(mem_layout) + AARCH64_GENERATION_ID_OFFSET
+        }
+    }
+}
+
+#[cfg_attr(not(guest_arch = "aarch64"), expect(dead_code))]
+fn ram_start(mem_layout: &MemoryLayout) -> u64 {
+    mem_layout
+        .ram()
+        .first()
+        .expect("must be at least one ram range")
+        .range
+        .start()
+}
+
 // Bring-up hack for SNP Linux direct boot. Without a bootshim or firmware to
 // accept memory after launch, every RAM page must be added to the initial SNP
 // launch context. This makes launch extremely slow and should be removed once
@@ -250,8 +282,8 @@ pub fn load_linux_x86(
 ///   - An `EFI_SYSTEM_TABLE` pointing to an ACPI 2.0 configuration table
 ///     entry (the RSDP) and an RT Properties table (advertising no runtime
 ///     services), plus the Linux EFI persistent memory reservation root.
-///   - An EFI memory map describing the metadata, ACPI tables, and
-///     conventional RAM regions.
+///   - An EFI memory map describing the metadata, ACPI tables, VM Generation
+///     ID buffer (if any), and conventional RAM regions.
 ///   - The ACPI tables themselves (RSDP, XSDT, FADT, MADT, GTDT, DSDT, etc.).
 ///
 /// The companion [`build_stub_dt`] function then builds a minimal device tree
@@ -261,6 +293,7 @@ fn write_efi_and_acpi_tables(
     gm: &GuestMemory,
     efi_base: u64,
     rsdp_addr: u64,
+    generation_id_gpa: Option<u64>,
     mem_layout: &MemoryLayout,
     acpi_tables: &vmm_core::acpi_builder::BuiltAcpiTables,
     smbios: &openvmm_defs::config::SmbiosConfig,
@@ -418,11 +451,29 @@ fn write_efi_and_acpi_tables(
         attribute: EFI_MEMORY_WB,
     });
 
+    // VM Generation ID buffer, reserved like the firmware-allocated buffer of
+    // a UEFI boot.
+    let generation_id_page = generation_id_gpa.map(|gpa| MemoryRange::new(gpa..gpa + 0x1000));
+    if let Some(page) = generation_id_page {
+        mmap_entries.push(EfiMemoryDescriptor {
+            typ: EfiMemoryType::EFI_RUNTIME_SERVICES_DATA,
+            _pad: 0,
+            physical_start: page.start(),
+            virtual_start: 0,
+            number_of_pages: 1,
+            attribute: EFI_MEMORY_WB,
+        });
+    }
+
     // Conventional memory — one entry per RAM range, excluding the
-    // EFI/ACPI reserved region to avoid overlapping memory map entries.
+    // EFI/ACPI reserved region and the generation ID page to avoid overlapping
+    // memory map entries.
     let reserved_start = efi_base;
     let reserved_end = align_up(rsdp_addr + 0x1000 + acpi_tables.tables.len() as u64, 0x1000);
-    let reserved = [MemoryRange::new(reserved_start..reserved_end)];
+    let reserved: Vec<_> = generation_id_page
+        .into_iter()
+        .chain([MemoryRange::new(reserved_start..reserved_end)])
+        .collect();
     for range in memory_range::subtract_ranges(mem_layout.ram().iter().map(|r| r.range), reserved) {
         mmap_entries.push(EfiMemoryDescriptor {
             typ: EfiMemoryType::EFI_CONVENTIONAL_MEMORY,
@@ -534,6 +585,7 @@ pub fn load_linux_arm64(
     chipset_mmio: &ChipsetMmioRanges,
     virtio_mmio_devices: &[VirtioMmioResource],
     build_acpi: Option<impl FnOnce(u64) -> vmm_core::acpi_builder::BuiltAcpiTables>,
+    with_generation_id: bool,
 ) -> Result<InitialLoad<Aarch64Register>, Error> {
     let mut loader = Loader::new(gm.clone(), cfg.mem_layout, hvdef::Vtl::Vtl0);
     let mut kernel_file = cfg.kernel;
@@ -555,13 +607,7 @@ pub fn load_linux_arm64(
     //
     // Place the initrd at the bottom of guest memory + 16MB, and set the
     // minimum kernel address above it, aligned to the next 2MB boundary.
-    let mem_start = cfg
-        .mem_layout
-        .ram()
-        .first()
-        .expect("must be at least one ram range")
-        .range
-        .start();
+    let mem_start = ram_start(cfg.mem_layout);
     const INITRD_OFFSET: u64 = 16 << 20; // 16 MB
     let initrd_start: u64 = mem_start + INITRD_OFFSET;
     let initrd_end: u64 = initrd_start + initrd_size;
@@ -572,15 +618,15 @@ pub fn load_linux_arm64(
         // ACPI mode: write EFI + ACPI tables into guest memory, then build a
         // minimal "stub" DT that points the kernel's EFI stub at them. The
         // kernel discovers all devices through ACPI, not the DT.
-        const EFI_OFFSET: u64 = 0x0080_0000; // 8 MB
         const ACPI_TABLES_OFFSET: u64 = 0x2000;
-        const { assert!(EFI_OFFSET < INITRD_OFFSET) };
-        let rsdp_addr = mem_start + EFI_OFFSET + ACPI_TABLES_OFFSET;
+        const { assert!(AARCH64_EFI_OFFSET < INITRD_OFFSET) };
+        let rsdp_addr = mem_start + AARCH64_EFI_OFFSET + ACPI_TABLES_OFFSET;
         let acpi_tables = build_acpi(rsdp_addr);
         let efi_info = write_efi_and_acpi_tables(
             gm,
-            mem_start + EFI_OFFSET,
+            mem_start + AARCH64_EFI_OFFSET,
             rsdp_addr,
+            with_generation_id.then_some(mem_start + AARCH64_GENERATION_ID_OFFSET),
             cfg.mem_layout,
             &acpi_tables,
             cfg.smbios,
