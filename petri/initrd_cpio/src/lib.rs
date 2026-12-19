@@ -184,6 +184,9 @@ fn write_cpio_entry(buf: &mut Vec<u8>, name: &str, data: &[u8], mode: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+    use std::ops::Range;
 
     #[test]
     fn find_trailer_in_simple_archive() {
@@ -215,5 +218,182 @@ mod tests {
         let pipette_pos = s.find("pipette").unwrap();
         let trailer_pos = s.find("TRAILER!!!").unwrap();
         assert!(pipette_pos < trailer_pos);
+    }
+
+    const CPIO_NEWC_HEADER_LEN: usize = 110;
+    const CPIO_ALIGN: usize = 4;
+    const CPIO_MODE_FIELD: Range<usize> = 14..22;
+    const CPIO_FILESIZE_FIELD: Range<usize> = 54..62;
+    const CPIO_NAMESIZE_FIELD: Range<usize> = 94..102;
+    const HEX_RADIX: u32 = 16;
+    const TRAILER_NAME: &str = "TRAILER!!!";
+    const FILE_MODE: u32 = 0o100644;
+    const EXEC_MODE: u32 = 0o100755;
+    const PRIVATE_FILE_MODE: u32 = 0o100600;
+    const PRIVATE_EXEC_MODE: u32 = 0o100700;
+    const ORIGINAL_PAYLOAD: &[u8] = &[0xff, 0, 0x71];
+    const REPLACEMENT_PAYLOAD: &[u8] = &[0x83, 0, 0xff, 0x19, 0x27];
+    const LAYER1_PAYLOAD: &[u8] = &[0, 0x91, 0xff];
+    const LEADING_PAD_LEN: usize = 4;
+    const INVALID_UTF8_FIELD: [u8; 8] = [0xff; 8];
+    const INVALID_HEX_FIELD: &[u8] = b"ZZZZZZZZ";
+    const SMALL_NAMESIZE_HEX: &[u8] = b"00000002";
+    const RESYNC_PAYLOAD: &[u8] = b"injected";
+
+    fn read_entries(data: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
+        let mut entries = Vec::new();
+        let mut offset = 0;
+        while offset < data.len() {
+            let header = &data[offset..offset + CPIO_NEWC_HEADER_LEN];
+            assert_eq!(&header[..CPIO_NEWC_MAGIC.len()], CPIO_NEWC_MAGIC);
+            let field = |range: Range<usize>| {
+                u32::from_str_radix(std::str::from_utf8(&header[range]).unwrap(), HEX_RADIX)
+                    .unwrap()
+            };
+            let mode = field(CPIO_MODE_FIELD);
+            let size = field(CPIO_FILESIZE_FIELD) as usize;
+            let namesize = field(CPIO_NAMESIZE_FIELD) as usize;
+            let name_start = offset + CPIO_NEWC_HEADER_LEN;
+            let name = &data[name_start..name_start + namesize];
+            assert_eq!(name.last(), Some(&0));
+            let name = std::str::from_utf8(&name[..name.len() - 1])
+                .unwrap()
+                .to_owned();
+            let payload = (name_start + namesize).next_multiple_of(CPIO_ALIGN);
+            entries.push((name, mode, data[payload..payload + size].to_vec()));
+            offset = (payload + size).next_multiple_of(CPIO_ALIGN);
+        }
+        entries
+    }
+
+    fn decode_gz_entries(gz: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
+        read_entries(&decompress_gz(gz).unwrap())
+    }
+
+    fn decode_multi_gz_entries(gz: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
+        let mut all = Vec::new();
+        MultiGzDecoder::new(gz).read_to_end(&mut all).unwrap();
+        read_entries(&all)
+    }
+
+    fn corrupt_header(patches: &[(Range<usize>, &[u8])]) -> Vec<u8> {
+        let mut header = vec![b'0'; CPIO_NEWC_HEADER_LEN];
+        header[..CPIO_NEWC_MAGIC.len()].copy_from_slice(CPIO_NEWC_MAGIC);
+        for (range, bytes) in patches {
+            header[range.clone()].copy_from_slice(bytes);
+        }
+        header
+    }
+
+    // Test: Inject a duplicate executable name when an earlier file payload
+    //       contains a fake CPIO trailer.
+    // Expected: Original payloads stay intact and the replacement entry and
+    //           mode appear last before the real trailer.
+    #[test]
+    fn injection_preserves_payload_and_appends_replacement() {
+        let mut fake = Vec::new();
+        write_cpio_entry(&mut fake, TRAILER_NAME, &[], 0);
+        let mut orig = Vec::new();
+        write_cpio_entry(&mut orig, "nested/archive", &fake, FILE_MODE);
+        write_cpio_entry(&mut orig, "pipette", ORIGINAL_PAYLOAD, PRIVATE_FILE_MODE);
+        write_cpio_entry(&mut orig, TRAILER_NAME, &[], 0);
+        let gz = compress_gz(&orig).unwrap();
+        let merged = inject_into_initrd(&gz, "pipette", REPLACEMENT_PAYLOAD, EXEC_MODE).unwrap();
+        let entries = decode_gz_entries(&merged);
+        assert_eq!(
+            entries,
+            [
+                ("nested/archive".into(), FILE_MODE, fake),
+                (
+                    "pipette".into(),
+                    PRIVATE_FILE_MODE,
+                    ORIGINAL_PAYLOAD.to_vec()
+                ),
+                ("pipette".into(), EXEC_MODE, REPLACEMENT_PAYLOAD.to_vec()),
+                (TRAILER_NAME.into(), 0, vec![]),
+            ]
+        );
+    }
+
+    // Test: Append two independent gzip layers to an existing initrd,
+    //       including binary bytes and an empty file.
+    // Expected: Existing compressed prefix stays byte-identical, each appended
+    //           layer decodes as a complete archive, and multi-member
+    //           decompression yields all entries in order.
+    #[test]
+    fn appended_layers_preserve_existing_compressed_bytes() {
+        let mut orig = Vec::new();
+        write_cpio_entry(&mut orig, "init", b"original", EXEC_MODE);
+        write_cpio_entry(&mut orig, TRAILER_NAME, &[], 0);
+        let prefix = compress_gz(&orig).unwrap();
+        let mut initrd = prefix.clone();
+        append_to_initrd(&mut initrd, "bin/a", LAYER1_PAYLOAD, PRIVATE_EXEC_MODE).unwrap();
+        let mid = initrd.len();
+        append_to_initrd(&mut initrd, "empty", &[], FILE_MODE).unwrap();
+        assert_eq!(&initrd[..prefix.len()], prefix);
+        let layer1 = decode_gz_entries(&initrd[prefix.len()..mid]);
+        assert_eq!(
+            layer1,
+            [
+                ("bin/a".into(), PRIVATE_EXEC_MODE, LAYER1_PAYLOAD.to_vec()),
+                (TRAILER_NAME.into(), 0, vec![]),
+            ]
+        );
+        let layer2 = decode_gz_entries(&initrd[mid..]);
+        assert_eq!(
+            layer2,
+            [
+                ("empty".into(), FILE_MODE, vec![]),
+                (TRAILER_NAME.into(), 0, vec![]),
+            ]
+        );
+        let combined = [read_entries(&orig), layer1, layer2].concat();
+        assert_eq!(decode_multi_gz_entries(&initrd), combined);
+    }
+
+    // Test: Attempt injection into invalid gzip bytes or a valid archive
+    //       without a trailer.
+    // Expected: Both unsupported inputs return errors rather than a fabricated
+    //           initrd.
+    #[test]
+    fn injection_rejects_invalid_gzip_and_missing_trailer() {
+        assert!(inject_into_initrd(b"not gzip", "init", b"data", EXEC_MODE).is_err());
+        let mut orig = Vec::new();
+        write_cpio_entry(&mut orig, "init", b"data", EXEC_MODE);
+        let gz = compress_gz(&orig).unwrap();
+        assert!(inject_into_initrd(&gz, "other", b"data", FILE_MODE).is_err());
+    }
+
+    // Test: Inject a file into archives whose real trailer follows leading NUL
+    //       padding or headers with corrupt namesize/filesize hex fields.
+    // Expected: Injection resyncs past padding and malformed headers and
+    //           inserts the new entry directly before the real trailer.
+    #[test]
+    fn injection_resyncs_past_padding_and_corrupt_headers() {
+        let mut padded = vec![0u8; LEADING_PAD_LEN];
+        write_cpio_entry(&mut padded, "a", b"x", FILE_MODE);
+        let prefixes = [
+            padded,
+            corrupt_header(&[(CPIO_NAMESIZE_FIELD, &INVALID_UTF8_FIELD)]),
+            corrupt_header(&[
+                (CPIO_FILESIZE_FIELD, INVALID_HEX_FIELD),
+                (CPIO_NAMESIZE_FIELD, SMALL_NAMESIZE_HEX),
+            ]),
+        ];
+        for prefix in prefixes {
+            let mut archive = prefix.clone();
+            write_cpio_entry(&mut archive, TRAILER_NAME, &[], 0);
+            let gz = compress_gz(&archive).unwrap();
+            let merged = inject_into_initrd(&gz, "added", RESYNC_PAYLOAD, FILE_MODE).unwrap();
+            let decompressed = decompress_gz(&merged).unwrap();
+            assert_eq!(&decompressed[..prefix.len()], prefix.as_slice());
+            assert_eq!(
+                read_entries(&decompressed[prefix.len()..]),
+                vec![
+                    ("added".into(), FILE_MODE, RESYNC_PAYLOAD.to_vec()),
+                    (TRAILER_NAME.into(), 0, vec![]),
+                ]
+            );
+        }
     }
 }
