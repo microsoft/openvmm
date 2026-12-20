@@ -400,6 +400,10 @@ impl IoInitiator {
     /// `io_mem` object passed to `f`. The SQE must not use `IOSQE_ASYNC`,
     /// `IOSQE_IO_DRAIN`, `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`, since these
     /// can defer file lookup beyond `io_uring_enter`.
+    /// If the IO may be cancelled and a referenced descriptor closed or reused
+    /// before completion, the caller must ensure the opcode captures that
+    /// descriptor during submission. Otherwise, keep the descriptor open and
+    /// unchanged until the IO completes.
     ///
     /// # Aborts
     ///
@@ -551,7 +555,11 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
     /// The caller must guarantee that the `submission_queue_entry` only references memory
     /// owned by the supplied `io_mem` object. It must not use `IOSQE_ASYNC`,
     /// `IOSQE_IO_DRAIN`, `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`, since these can
-    /// defer file lookup beyond `io_uring_enter`.
+    /// defer file lookup beyond `io_uring_enter`. If the IO may be cancelled
+    /// and a referenced descriptor closed or reused before completion, the
+    /// caller must ensure the opcode captures that descriptor during
+    /// submission. Otherwise, keep the descriptor open and unchanged until the
+    /// IO completes.
     pub unsafe fn new(initiator: Init, submission_queue_entry: squeue::Entry, io_mem: T) -> Self {
         Self {
             initiator,
@@ -565,6 +573,10 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
     }
 
     /// Issues an async cancel operation for this IO.
+    ///
+    /// This does not wait for the IO to complete. Keep descriptors used by
+    /// operations that can defer or retry file lookup open and unchanged until
+    /// the IO completes, even after requesting cancellation.
     pub fn cancel(&self) {
         // SAFETY: the AsyncCancel entry does not reference any external memory
         // and uses no forbidden SQE flags.

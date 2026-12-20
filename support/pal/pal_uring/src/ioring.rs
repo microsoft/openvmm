@@ -377,6 +377,14 @@ impl IoRing {
     /// `IOSQE_ASYNC`, `IOSQE_IO_DRAIN`, `IOSQE_IO_LINK`, or
     /// `IOSQE_IO_HARDLINK`, since these can defer file lookup beyond
     /// `io_uring_enter`.
+    ///
+    /// If this IO may be cancelled before completion and its file descriptors
+    /// closed or reused, the caller must ensure the opcode captures those
+    /// descriptors during submission. Some opcodes can defer or retry file
+    /// lookup without the flags above, such as `OPENAT`/`OPENAT2` with
+    /// `O_CREAT`, `O_TRUNC`, or `O_TMPFILE`, and `CLOSE` on a file with a flush
+    /// method. Keep descriptors used by such operations open and unchanged
+    /// until completion.
     pub unsafe fn new_io(
         &self,
         sqe: squeue::Entry,
@@ -508,10 +516,13 @@ impl IoRing {
     /// Cancels an IO by submitting `cancel`, an entry such as `AsyncCancel`
     /// that targets the IO's user data.
     ///
-    /// When this returns, the kernel has either looked up any file the IO
-    /// references or will never do so. The caller may therefore close the
-    /// IO's file descriptor immediately afterward, even though the IO may not
-    /// have completed yet.
+    /// When this returns, the kernel has consumed the IO's submission entry or
+    /// the IO was removed before submission. For operations that capture their
+    /// file descriptors during submission, the caller may then close or reuse
+    /// those descriptors even if the IO has not completed. This does not wait
+    /// for cancellation to complete or protect operations that defer or retry
+    /// file lookup; their descriptors must remain open and unchanged until the
+    /// IO completes.
     ///
     /// A request not yet pushed to the submission ring is removed from the
     /// userspace queue and completed as cancelled. For a request already in
@@ -532,6 +543,9 @@ impl IoRing {
     /// external buffers. The SQE must not use `IOSQE_ASYNC`, `IOSQE_IO_DRAIN`,
     /// `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`, since these can defer file
     /// lookup beyond `io_uring_enter`.
+    /// If the caller will close or reuse a descriptor after this returns, the
+    /// target IO must capture that descriptor during submission; otherwise,
+    /// keep it open and unchanged until the target completes.
     pub unsafe fn cancel_io(&self, idx: usize, cancel: squeue::Entry, submit: bool) {
         let mut target_pos = None;
         let mut guard = self.inner.state.lock();
