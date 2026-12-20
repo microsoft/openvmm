@@ -35,6 +35,7 @@ fn build_port_settings(port_cfg: &PciePortConfig) -> PciePortSettings {
                 .with_mem_capable(true),
         ),
         tlp_prefixing_supported: port_cfg.pasid.then_some(MaxEndEndTlpPrefixes::Four),
+        attention_button: port_cfg.hotplug == Some(PcieHotplugMode::NativeAttentionButton),
     }
 }
 
@@ -199,5 +200,22 @@ mod tests {
             ports: vec![acpi_port("downstream0")],
         }];
         assert!(acpi_hotplug_port_count(&[rc("rc0", 0, 0, 4)], &switches).is_err());
+    }
+
+    #[test]
+    fn only_the_attention_button_mode_adds_the_button() {
+        for (hotplug, button) in [
+            (None, false),
+            (Some(PcieHotplugMode::Native), false),
+            (Some(PcieHotplugMode::Acpi), false),
+            (Some(PcieHotplugMode::NativeAttentionButton), true),
+        ] {
+            let definition = build_port_definition(&PciePortConfig {
+                hotplug,
+                ..acpi_port("rp0")
+            });
+            assert_eq!(definition.hotplug, hotplug.is_some());
+            assert_eq!(definition.settings.attention_button, button);
+        }
     }
 }

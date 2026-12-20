@@ -344,7 +344,8 @@ impl PetriVmOpenVmm {
         ) -> anyhow::Result<()>
     );
     petri_vm_fn!(
-        /// Request an orderly eject on an ACPI managed PCIe port.
+        /// Request an orderly eject on an ACPI managed PCIe port, or on a native
+        /// port with an attention button.
         ///
         /// The timeout only bounds how long the caller waits.
         pub async fn eject_pcie_device(

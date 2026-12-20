@@ -56,6 +56,41 @@ everything via config space registers and MSI.
    presence and link active are cleared, changed bits are set,
    and MSI fires.
 
+### Orderly removal
+
+The removal above is a surprise removal: the card disappears while the
+guest driver may still be using it. A driver whose teardown talks to the
+device (for example a reset that polls a status register) then reads all
+ones and can hang.
+
+A root port created with `hotplug=native-attention-button` (gRPC
+`PCIE_HOTPLUG_MODE_NATIVE_ATTENTION_BUTTON`) supports the standard usage
+model instead (PCIe Base Spec §6.7). `RemovePcieDevice` with
+`PCIE_REMOVAL_MODE_ORDERLY` presses the attention button and leaves the
+device attached. The guest stops its driver and powers the slot off
+through Slot Control (Power Controller Control set, Power Indicator off);
+only then is the device detached and the request completed. As with ACPI
+orderly removal there is no VMM timeout: a caller that gives up sends a
+surprise removal, which fails the pending orderly request. One orderly
+request per port can be pending at a time. A VM reset fails it and leaves
+the device attached. The wait does not hold up the VM: other requests and
+state transitions run meanwhile, except a save, which is refused while a
+request is pending.
+
+Whether a request presses the button follows what the guest shows in Slot
+Control and Slot Status. A request that finds an earlier press still
+outstanding (unread, or the power indicator blinking) waits without
+pressing, since a second press inside the guest's five-second window
+cancels the removal. It presses again when the guest acknowledged the
+earlier press and left the indicator alone: the guest dropped that press
+(Linux ignores one while it is still powering the slot on or off). A
+request with no earlier press is refused while the power indicator blinks,
+because the guest is busy with the slot, for example powering on a card
+just hot-added into it.
+
+Hot-adding into such a port also presses the button, because a powered-off
+slot has no link for the guest to notice.
+
 ### Runtime API
 
 Hot-add and hot-remove are triggered via

@@ -681,6 +681,20 @@ impl PetriVmConfigOpenVmm {
         self
     }
 
+    /// Give a named root port an attention button, power controller and power
+    /// indicator, so a device on it can be removed in an orderly way.
+    /// Configure the root port before calling this method.
+    pub fn with_pcie_attention_button_port(mut self, port_name: &str) -> Self {
+        self.config
+            .pcie_root_complexes
+            .iter_mut()
+            .flat_map(|rc| &mut rc.ports)
+            .find(|port| port.name == port_name)
+            .unwrap_or_else(|| panic!("PCIe root port '{port_name}' must be configured first"))
+            .hotplug = Some(PcieHotplugMode::NativeAttentionButton);
+        self
+    }
+
     /// Add a PCIe switch to the VM.
     pub fn with_pcie_switch(
         mut self,

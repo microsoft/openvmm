@@ -8,6 +8,7 @@ mod dump;
 mod ecam_config_access;
 mod intel_vtd_wiring;
 mod ioapic_iommu_wiring;
+mod native_pcie_removal;
 mod pcie_topology;
 mod pcie_wiring;
 mod smmu_wiring;
@@ -968,6 +969,7 @@ struct LoadedVmInner {
     pcie_root_complexes: Vec<Arc<closeable_mutex::CloseableMutex<GenericPcieRootComplex>>>,
     acpi_pcie_hotplug: Vec<acpi_pcie::AcpiPcieHotplug>,
     acpi_pcie_ejected: Option<mesh::Receiver<acpi_pcie::EjectCompletion>>,
+    native_pcie_removals: native_pcie_removal::NativeOrderlyRemovals,
     /// Sources for SRAT generic-initiator entries, one per
     /// [`PcieGenericInitiatorConfig`](openvmm_defs::config::PcieGenericInitiatorConfig).
     /// Each holds the port's live bus-range handle, read at ACPI-build time
@@ -2447,7 +2449,7 @@ impl InitializedVm {
                             && !rc
                                 .ports
                                 .iter()
-                                .any(|port| matches!(port.hotplug, Some(PcieHotplugMode::Native))),
+                                .any(|port| port.hotplug.is_some_and(PcieHotplugMode::is_native)),
                         "ACPI PCIe hotplug requires a non-CXL host bridge without native hotplug on other ports"
                     );
                     anyhow::ensure!(
@@ -3348,6 +3350,7 @@ impl InitializedVm {
                 pcie_root_complexes,
                 acpi_pcie_ejected: (!acpi_pcie_hotplug.is_empty()).then_some(acpi_pcie_ejected),
                 acpi_pcie_hotplug,
+                native_pcie_removals: native_pcie_removal::NativeOrderlyRemovals::new(),
                 generic_initiator_sources,
                 pcie_hotplug_devices: Vec::new(),
                 dynamic_vpci_devices: Vec::new(),
@@ -3893,6 +3896,7 @@ impl LoadedVm {
             Halt(Result<HaltReason, mesh::RecvError>),
             DeviceRemoved,
             AcpiPcieEjected(acpi_pcie::EjectCompletion),
+            NativePcieEjected(native_pcie_removal::NativeEjected),
         }
 
         // Start a task to handle state unit inspections by filtering the worker
@@ -3940,12 +3944,17 @@ impl LoadedVm {
                     }
                     std::future::pending().await
                 };
-                (a, b, c, d, e).race().await
+                let f = self
+                    .inner
+                    .native_pcie_removals
+                    .next()
+                    .map(Event::NativePcieEjected);
+                (a, b, c, d, e, f).race().await
             };
 
             let wait_for_removal = match &event {
                 Event::WorkerRpc(Ok(WorkerRpc::Restart(_))) => true,
-                Event::AcpiPcieEjected(_) => true,
+                Event::AcpiPcieEjected(_) | Event::NativePcieEjected(_) => true,
                 Event::VmRpc(Ok(rpc)) => !can_run_during_device_removal(rpc),
                 _ => false,
             };
@@ -3971,6 +3980,27 @@ impl LoadedVm {
                         let error = anyhow::anyhow!("ACPI PCIe eject on '{port}' has no tracked device");
                         tracing::error!(%error);
                         response.complete(Err(RemoteError::new(error)));
+                    }
+                }
+                Event::NativePcieEjected(ejected) => {
+                    let Some(response) = self.inner.native_pcie_removals.take(&ejected) else {
+                        continue;
+                    };
+                    let port = &ejected.port;
+                    let detached = if ejected.finished {
+                        self.detach_pcie_hotplug_device(port, true)
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "the wait for the guest to power off PCIe slot '{port}' was cancelled"
+                        ))
+                    };
+                    match detached {
+                        Ok((unit, device)) => device_removal.start(driver, async move {
+                            unit.remove().await;
+                            drop(device);
+                            response.complete(Ok(()));
+                        }),
+                        Err(error) => response.complete(Err(RemoteError::new(error))),
                     }
                 }
                 Event::WorkerRpc(Err(_)) => break,
@@ -4136,7 +4166,7 @@ impl LoadedVm {
                             if !self.inner.partition.supports_reset() {
                                 return Err(PulseSaveRestoreError::ResetNotSupported);
                             }
-                            self.ensure_acpi_pcie_slots_idle_for_save()?;
+                            self.ensure_pcie_hotplug_idle_for_save()?;
                             let paused = self.pause().await;
                             self.save_reset_restore().await?;
 
@@ -4310,9 +4340,12 @@ impl LoadedVm {
                                 continue;
                             }
                             (PcieRemovalMode::Orderly, None) => {
-                                response.complete(Err(RemoteError::new(anyhow::anyhow!(
-                                    "orderly removal requires an ACPI PCIe hotplug port"
-                                ))));
+                                match self.request_native_pcie_eject(&port_name) {
+                                    Ok(completion) => self.inner.native_pcie_removals.start(
+                                        driver, port_name, completion, response,
+                                    ),
+                                    Err(error) => response.complete(Err(RemoteError::new(error))),
+                                }
                                 continue;
                             }
                             (PcieRemovalMode::Legacy, Some(_)) => {
@@ -4323,37 +4356,16 @@ impl LoadedVm {
                             }
                             (PcieRemovalMode::Legacy | PcieRemovalMode::Surprise, None) => {}
                         }
-                        let device = (|| {
-                            // Only allow removing dynamically hot-added devices.
-                            // Statically-attached devices don't have a tracked unit
-                            // and removing them would leave their state unit/MMIO
-                            // registrations running.
-                            let idx = self.inner.pcie_hotplug_devices.iter()
-                                .position(|(name, _, _)| name == &port_name)
-                                .ok_or_else(|| anyhow::anyhow!(
-                                    "no hot-added device on port '{}' (only dynamically added devices can be hot-removed)",
-                                    port_name
-                                ))?;
-
-                            // Find the root complex containing the target port
-                            let rc = self.inner.pcie_root_complexes.iter()
-                                .find(|rc| {
-                                    rc.lock().downstream_ports().iter().any(|p| p.name.as_ref() == port_name.as_str())
-                                })
-                                .ok_or_else(|| anyhow::anyhow!("port '{}' not found in any root complex", port_name))?;
-
-                            rc.lock().hotplug_remove_device(&port_name)?;
-
-                            // Remove and stop the device unit
-                            let (_, unit, device) = self.inner.pcie_hotplug_devices.remove(idx);
-                            anyhow::Ok((unit, device))
-                        })();
+                        let device = self.detach_pcie_hotplug_device(&port_name, false);
                         match device {
-                            Ok((unit, device)) => device_removal.start(driver, async move {
-                                unit.remove().await;
-                                drop(device);
-                                response.complete(Ok(()));
-                            }),
+                            Ok((unit, device)) => {
+                                self.inner.native_pcie_removals.supersede(&port_name);
+                                device_removal.start(driver, async move {
+                                    unit.remove().await;
+                                    drop(device);
+                                    response.complete(Ok(()));
+                                })
+                            }
                             Err(error) => response.complete(Err(RemoteError::new(error))),
                         }
                     }
@@ -4584,7 +4596,84 @@ impl LoadedVm {
         }
     }
 
-    fn ensure_acpi_pcie_slots_idle_for_save(&self) -> anyhow::Result<()> {
+    /// Finds the root complex holding `port_name`.
+    fn pcie_root_complex_of(
+        &self,
+        port_name: &str,
+    ) -> anyhow::Result<&Arc<closeable_mutex::CloseableMutex<GenericPcieRootComplex>>> {
+        self.inner
+            .pcie_root_complexes
+            .iter()
+            .find(|rc| {
+                rc.lock()
+                    .downstream_ports()
+                    .iter()
+                    .any(|p| p.name.as_ref() == port_name)
+            })
+            .ok_or_else(|| anyhow::anyhow!("port '{}' not found in any root complex", port_name))
+    }
+
+    /// Finds the device hot-added on `port_name`.
+    ///
+    /// Only dynamically hot-added devices can be hot-removed. Statically attached devices
+    /// don't have a tracked unit, and removing them would leave their state unit and MMIO
+    /// registrations running.
+    fn pcie_hotplug_device_index(&self, port_name: &str) -> anyhow::Result<usize> {
+        self.inner
+            .pcie_hotplug_devices
+            .iter()
+            .position(|(name, _, _)| name == port_name)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no hot-added device on port '{}' (only dynamically added devices can be hot-removed)",
+                    port_name
+                )
+            })
+    }
+
+    /// Presses the attention button of the native PCIe port holding a hot-added device.
+    ///
+    /// The returned receiver fires once the guest has powered the slot off.
+    fn request_native_pcie_eject(
+        &self,
+        port_name: &str,
+    ) -> anyhow::Result<mesh::OneshotReceiver<()>> {
+        anyhow::ensure!(self.running, "VM must be running for orderly PCIe removal");
+        anyhow::ensure!(
+            !self.inner.native_pcie_removals.is_pending(port_name),
+            "orderly PCIe removal is already pending on port '{port_name}'"
+        );
+        self.pcie_hotplug_device_index(port_name)?;
+        self.pcie_root_complex_of(port_name)?
+            .lock()
+            .request_hotplug_remove_device(port_name)
+    }
+
+    /// Detaches the device hot-added on a native PCIe port and hands back its unit and
+    /// device for teardown.
+    ///
+    /// With `orderly`, the port refuses unless the slot is still powered off, because the
+    /// guest can power it back on between signalling and this call.
+    fn detach_pcie_hotplug_device(
+        &mut self,
+        port_name: &str,
+        orderly: bool,
+    ) -> anyhow::Result<(
+        vmotherboard::DynamicDeviceUnit,
+        Arc<closeable_mutex::CloseableMutex<chipset_device_resources::ErasedChipsetDevice>>,
+    )> {
+        let idx = self.pcie_hotplug_device_index(port_name)?;
+        self.pcie_root_complex_of(port_name)?
+            .lock()
+            .hotplug_remove_device(port_name, orderly)?;
+        let (_, unit, device) = self.inner.pcie_hotplug_devices.remove(idx);
+        Ok((unit, device))
+    }
+
+    fn ensure_pcie_hotplug_idle_for_save(&self) -> anyhow::Result<()> {
+        if let Some(port) = self.inner.native_pcie_removals.any_pending() {
+            anyhow::bail!("cannot save while orderly PCIe removal on port '{port}' is pending");
+        }
         for hotplug in &self.inner.acpi_pcie_hotplug {
             anyhow::ensure!(
                 !self
@@ -4603,7 +4692,7 @@ impl LoadedVm {
     ///
     /// TODO: virtio & vmbus unsupported.
     async fn save(&mut self) -> anyhow::Result<SavedState> {
-        self.ensure_acpi_pcie_slots_idle_for_save()?;
+        self.ensure_pcie_hotplug_idle_for_save()?;
         Ok(SavedState {
             units: self.state_units.save().await?,
         })
@@ -4696,6 +4785,7 @@ impl LoadedVm {
         let resume = self.pause().await;
 
         self.state_units.reset().await?;
+        self.inner.native_pcie_removals.reset();
         super::memory::reset(
             &self.inner.memory_manager,
             self.inner.ram_resize.as_ref(),

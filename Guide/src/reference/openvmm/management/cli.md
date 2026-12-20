@@ -483,6 +483,12 @@ name:
   available devfn. Ports are assigned in order, so an explicit `addr` that
   collides with an already-assigned port is an error.
 - `hotplug=native`: enables native hotplug for that root port.
+- `hotplug=native-attention-button`: native hotplug with an attention
+  button, power controller and power indicator. A device on such a port can
+  be removed in an orderly way (`RemovePcieDevice` with
+  `PCIE_REMOVAL_MODE_ORDERLY`): the host presses the button and detaches the
+  device after the guest powers the slot off. An empty slot starts powered
+  off, and the guest powers it on when a device is hot-added.
 - `hotplug=acpi`: configures ACPI hotplug for a root port that is empty at
   boot. Use UEFI or ACPI Linux direct boot (with an IOAPIC on x86). The
   host bridge cannot use CXL, contain switches, or have native hotplug
@@ -503,7 +509,8 @@ name:
 
 - `num_downstream_ports=<N>`: number of downstream ports for the switch.
 - `hotplug=native`: enables native hotplug on all downstream
-  switch ports. ACPI hotplug is supported only on root ports.
+  switch ports. ACPI hotplug and the attention button are supported only on
+  root ports.
 - `acs=<mask>`: ACS capability mask requested for downstream switch ports.
   The upstream switch port does not expose ACS. Default is `0x005f`.
   Use `acs=0` to disable ACS for switch downstream ports.

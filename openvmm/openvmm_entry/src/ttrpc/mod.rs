@@ -3023,6 +3023,7 @@ fn pcie_hotplug_mode(hotplug: bool, mode: i32) -> anyhow::Result<Option<PcieHotp
             Mode::Unspecified => hotplug.then_some(PcieHotplugMode::Native),
             Mode::Disabled => None,
             Mode::Native => Some(PcieHotplugMode::Native),
+            Mode::NativeAttentionButton => Some(PcieHotplugMode::NativeAttentionButton),
             Mode::Acpi => Some(PcieHotplugMode::Acpi),
         },
     )
@@ -3218,6 +3219,10 @@ fn walk_pcie_attachment(
                 anyhow::ensure!(
                     hotplug != Some(PcieHotplugMode::Acpi),
                     "ACPI PCIe hotplug requires a root port, not switch port '{downstream_name}'"
+                );
+                anyhow::ensure!(
+                    hotplug != Some(PcieHotplugMode::NativeAttentionButton),
+                    "the PCIe attention button requires a root port, not switch port '{downstream_name}'"
                 );
                 ports.push(PciePortConfig {
                     name: downstream_name.clone(),
