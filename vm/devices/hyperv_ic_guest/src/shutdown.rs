@@ -88,6 +88,8 @@ enum Error {
     Ring(#[source] std::io::Error),
     #[error("truncated message")]
     TruncatedMessage,
+    #[error("too many negotiation versions")]
+    TooManyVersions,
 }
 
 impl From<Cancelled> for Error {
@@ -185,36 +187,22 @@ impl<M: RingMem + Unpin> ShutdownGuestChannel<M> {
         buf: &'a [u8],
         count: usize,
         supported: &[hyperv_ic_protocol::Version],
-    ) -> (Option<hyperv_ic_protocol::Version>, &'a [u8]) {
+    ) -> Result<(Option<hyperv_ic_protocol::Version>, &'a [u8]), Error> {
         let mut rest = buf;
-        let mut next_version;
-        let mut latest_version = None;
+        let mut latest_version: Option<hyperv_ic_protocol::Version> = None;
         for _ in 0..count {
-            // TODO: zerocopy: err (https://github.com/microsoft/openvmm/issues/759)
-            (next_version, rest) = match hyperv_ic_protocol::Version::read_from_prefix(rest).ok() {
-                Some((n, r)) => (n, r),
-                None => {
-                    tracelimit::error_ratelimited!("truncated message version list");
-                    return (latest_version, rest);
-                }
-            };
-            for known in supported {
-                if known.major == next_version.major && known.minor == next_version.minor {
-                    if latest_version.is_some() {
-                        if next_version.major >= latest_version.unwrap().major {
-                            if next_version.major > latest_version.unwrap().major
-                                || next_version.minor > latest_version.unwrap().minor
-                            {
-                                latest_version = Some(next_version);
-                            }
-                        }
-                    } else {
-                        latest_version = Some(next_version);
-                    }
-                }
+            let (next_version, remaining) = hyperv_ic_protocol::Version::read_from_prefix(rest)
+                .map_err(|_| Error::TruncatedMessage)?;
+            rest = remaining;
+            if supported.contains(&next_version)
+                && latest_version.is_none_or(|latest| {
+                    (next_version.major, next_version.minor) > (latest.major, latest.minor)
+                })
+            {
+                latest_version = Some(next_version);
             }
         }
-        (latest_version, rest)
+        Ok((latest_version, rest))
     }
 
     async fn handle_version_negotiation(
@@ -222,6 +210,7 @@ impl<M: RingMem + Unpin> ShutdownGuestChannel<M> {
         header: &hyperv_ic_protocol::Header,
         msg: &[u8],
     ) -> Result<(), Error> {
+        const MAX_VERSION_COUNT: u16 = 100;
         const FRAMEWORK_VERSIONS: &[hyperv_ic_protocol::Version] =
             &[FRAMEWORK_VERSION_1, FRAMEWORK_VERSION_3];
 
@@ -232,41 +221,44 @@ impl<M: RingMem + Unpin> ShutdownGuestChannel<M> {
             SHUTDOWN_VERSION_3_2,
         ];
 
+        let msg = msg
+            .get(..usize::from(header.message_size))
+            .ok_or(Error::TruncatedMessage)?;
         let (prefix, rest) = hyperv_ic_protocol::NegotiateMessage::read_from_prefix(msg)
             .map_err(|_| Error::TruncatedMessage)?; // TODO: zerocopy: map_err (https://github.com/microsoft/openvmm/issues/759)
+        if prefix.framework_version_count > MAX_VERSION_COUNT
+            || prefix.message_version_count > MAX_VERSION_COUNT
+        {
+            return Err(Error::TooManyVersions);
+        }
         let (latest_framework_version, rest) = Self::find_latest_supported_version(
             rest,
             prefix.framework_version_count as usize,
             FRAMEWORK_VERSIONS,
-        );
-        let framework_version = if let Some(version) = latest_framework_version {
-            version
-        } else {
-            tracelimit::error_ratelimited!("Unsupported framework version");
-            FRAMEWORK_VERSIONS[FRAMEWORK_VERSIONS.len() - 1]
-        };
+        )?;
         let (latest_message_version, _) = Self::find_latest_supported_version(
             rest,
             prefix.message_version_count as usize,
             SHUTDOWN_VERSIONS,
-        );
-        let message_version = if let Some(version) = latest_message_version {
-            version
-        } else {
-            tracelimit::error_ratelimited!("Unsupported message version");
-            SHUTDOWN_VERSIONS[SHUTDOWN_VERSIONS.len() - 1]
+        )?;
+        let selected_versions = match (latest_framework_version, latest_message_version) {
+            (Some(framework_version), Some(message_version)) => {
+                Some([framework_version, message_version])
+            }
+            _ => None,
         };
+        let version_data: &[hyperv_ic_protocol::Version] = selected_versions
+            .as_ref()
+            .map_or(&[], |versions| versions.as_slice());
 
         let message = hyperv_ic_protocol::NegotiateMessage {
-            framework_version_count: 1,
-            message_version_count: 1,
+            framework_version_count: u16::from(selected_versions.is_some()),
+            message_version_count: u16::from(selected_versions.is_some()),
             ..FromZeros::new_zeroed()
         };
         let response = hyperv_ic_protocol::Header {
             message_type: hyperv_ic_protocol::MessageType::VERSION_NEGOTIATION,
-            message_size: (size_of_val(&message)
-                + size_of_val(&framework_version)
-                + size_of_val(&message_version)) as u16,
+            message_size: (size_of_val(&message) + size_of_val(version_data)) as u16,
             status: Status::SUCCESS,
             transaction_id: header.transaction_id,
             flags: hyperv_ic_protocol::HeaderFlags::new()
@@ -278,17 +270,20 @@ impl<M: RingMem + Unpin> ShutdownGuestChannel<M> {
             .send_vectored(&[
                 IoSlice::new(response.as_bytes()),
                 IoSlice::new(message.as_bytes()),
-                IoSlice::new(framework_version.as_bytes()),
-                IoSlice::new(message_version.as_bytes()),
+                IoSlice::new(version_data.as_bytes()),
             ])
             .await
             .map_err(Error::Ring)?;
 
-        tracing::info!(%framework_version, %message_version, "version negotiated");
-        self.state = ShutdownGuestChannelState::Running {
-            framework_version,
-            message_version,
-        };
+        if let Some([framework_version, message_version]) = selected_versions {
+            tracing::info!(%framework_version, %message_version, "version negotiated");
+            self.state = ShutdownGuestChannelState::Running {
+                framework_version,
+                message_version,
+            };
+        } else {
+            tracelimit::warn_ratelimited!("no compatible shutdown IC versions");
+        }
         Ok(())
     }
 
