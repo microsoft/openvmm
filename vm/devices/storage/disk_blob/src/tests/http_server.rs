@@ -140,6 +140,14 @@ fn serve(
         return Ok(());
     }
 
+    if matches!(behavior, Behavior::RedirectOnce) && path != BLOB_PATH {
+        write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"
+        )?;
+        return Ok(());
+    }
+
     // Header names are case-insensitive, and hyper does not necessarily send
     // them in the case they were built with.
     let range = lines.find_map(|line| {

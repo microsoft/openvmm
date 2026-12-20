@@ -290,7 +290,7 @@ async fn fixed_vhd1_rejects_corrupted_or_invalid_footers() {
             .is_err()
     );
     let cases = [
-        vhd_file_with_mutated_footer(|f| f.cookie = INVALID_VHD_COOKIE.into(), false),
+        vhd_file_with_mutated_footer(|f| f.cookie = INVALID_VHD_COOKIE.into(), true),
         vhd_file_with_mutated_footer(|f| f.checksum = (!f.checksum.get()).into(), false),
         vhd_file_with_mutated_footer(
             |f| f.file_format_version = UNSUPPORTED_VHD_VERSION.into(),
