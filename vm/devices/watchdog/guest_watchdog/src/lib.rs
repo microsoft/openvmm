@@ -650,6 +650,7 @@ mod tests {
         advance_to(&mut keeper, 4).await;
         poll_chipset(&mut device);
         assert_eq!(completed.load(Ordering::SeqCst), 1);
+        permit.send(());
         advance_to(&mut keeper, 10).await;
         poll_chipset(&mut device);
         assert_eq!(completed.load(Ordering::SeqCst), 1);
