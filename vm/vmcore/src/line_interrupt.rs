@@ -628,8 +628,10 @@ mod tests {
         (left, right)
     }
 
-    // Test: Attach overlapping targets after lines at both inclusive endpoints and just outside them already exist.
-    // Expected: Only matching target vectors inherit asserted levels, including the shared endpoint.
+    // Test: Attach overlapping targets after lines at both inclusive endpoints
+    //       and just outside them already exist.
+    // Expected: Only matching target vectors inherit asserted levels, including
+    //           the shared endpoint.
     #[test]
     fn late_target_attachment_respects_inclusive_range_boundaries_and_offsets() {
         let set = LineSet::new();
@@ -653,8 +655,10 @@ mod tests {
         assert!(!left.is_high(left_last + 1));
     }
 
-    // Test: Deassert and drop sources after attaching targets with overlapping ranges.
-    // Expected: Each target loses only the corresponding vector while its neighboring assertion remains.
+    // Test: Deassert and drop sources after attaching targets with overlapping
+    //       ranges.
+    // Expected: Each target loses only the corresponding vector while its
+    //           neighboring assertion remains.
     #[test]
     fn overlapping_target_deassertion_preserves_independent_offsets() {
         let set = LineSet::new();
@@ -675,8 +679,10 @@ mod tests {
         assert!(right.is_high(RIGHT_TARGET_BASE + 1));
     }
 
-    // Test: Fill an IRQ's MAX_SHARED handle capacity through the direct sharing API.
-    // Expected: Both allocation APIs report the source IRQ when the limit is reached.
+    // Test: Fill an IRQ's MAX_SHARED handle capacity through the direct sharing
+    //       API.
+    // Expected: Both allocation APIs report the source IRQ when the limit is
+    //           reached.
     #[test]
     fn shared_handle_limit_reports_source_irq() {
         let set = LineSet::new();
@@ -694,8 +700,10 @@ mod tests {
         ));
     }
 
-    // Test: Free one handle from a full shared IRQ and allocate its replacement.
-    // Expected: The freed slot is reusable and each remaining assertion contributes independently.
+    // Test: Free one handle from a full shared IRQ and allocate its
+    //       replacement.
+    // Expected: The freed slot is reusable and each remaining assertion
+    //           contributes independently.
     #[test]
     fn freed_shared_handle_slots_retain_or_combined_levels() {
         let set = LineSet::new();
@@ -743,7 +751,9 @@ mod tests {
     }
 
     // Test: Register two successive waiters on a low line and then assert it.
-    // Expected: Only the latest waiter wakes, polling a high line is ready immediately, and repeated assertions do not re-wake a consumed waiter.
+    // Expected: Only the latest waiter wakes, polling a high line is ready
+    //           immediately, and repeated assertions do not re-wake a consumed
+    //           waiter.
     #[test]
     fn line_waiter_replacement_and_high_polling_have_exact_wake_semantics() {
         let target = TestLineInterruptTarget::new_arc();
@@ -799,8 +809,10 @@ mod tests {
         shared.push(replacement);
     }
 
-    // Test: Repeatedly replace an asserted sharer on a fully shared IRQ while a peer keeps it high.
-    // Expected: Removal never loses the peer's assertion; replacements start low and retain independent ownership.
+    // Test: Repeatedly replace an asserted sharer on a fully shared IRQ while a
+    //       peer keeps it high.
+    // Expected: Removal never loses the peer's assertion; replacements start
+    //           low and retain independent ownership.
     #[test]
     fn asserted_shared_irq_hot_unplug_preserves_peer_across_repeated_replacement() {
         let target = TestLineInterruptTarget::new_arc();

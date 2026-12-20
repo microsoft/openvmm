@@ -123,8 +123,10 @@ mod tests {
         }
     }
 
-    // Test: Replace a pending waiter and send two signals before consuming the event.
-    // Expected: Only the latest waiter wakes and the signals coalesce into one delivery.
+    // Test: Replace a pending waiter and send two signals before consuming the
+    //       event.
+    // Expected: Only the latest waiter wakes and the signals coalesce into one
+    //           delivery.
     #[test_with_tracing::test]
     fn waiter_replacement_coalesces_signals() {
         let e = SlimEvent::new();
@@ -148,8 +150,10 @@ mod tests {
         assert!(e.wait().now_or_never().is_none());
     }
 
-    // Test: Signal an event again after the same waiter consumes its first notification.
-    // Expected: Re-registration lets that waiter wake again, with each notification consumed once.
+    // Test: Signal an event again after the same waiter consumes its first
+    //       notification.
+    // Expected: Re-registration lets that waiter wake again, with each
+    //           notification consumed once.
     #[test_with_tracing::test]
     fn consumed_signal_can_wake_the_same_waiter_again() {
         let e = SlimEvent::new();
@@ -168,8 +172,11 @@ mod tests {
         assert!(e.wait().now_or_never().is_none());
     }
 
-    // Test: Signal a slim event repeatedly before and after consuming a stream item.
-    // Expected: Multiple outstanding signals coalesce into one item, each item consumes its signal, and future signals remain observable through either stream or wait APIs.
+    // Test: Signal a slim event repeatedly before and after consuming a stream
+    //       item.
+    // Expected: Multiple outstanding signals coalesce into one item, each item
+    //           consumes its signal, and future signals remain observable
+    //           through either stream or wait APIs.
     #[test_with_tracing::test]
     fn slim_event_stream_coalesces_signals_and_consumes_each_notification() {
         block_on(async {

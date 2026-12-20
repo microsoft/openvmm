@@ -217,8 +217,11 @@ mod tests {
         }
     }
 
-    // Test: Create a default teardown future for a stopped device and then drive it to completion.
-    // Expected: Construction retains ownership without releasing the device; completing teardown releases it exactly once without restarting/resetting it.
+    // Test: Create a default teardown future for a stopped device and then
+    //       drive it to completion.
+    // Expected: Construction retains ownership without releasing the device;
+    //           completing teardown releases it exactly once without
+    //           restarting/resetting it.
     #[test]
     fn default_teardown_releases_the_device_only_when_driven_to_completion() {
         let released = Arc::new(AtomicUsize::new(0));

@@ -157,8 +157,11 @@ mod tests {
     const NON_UTF8_BLOB: [u8; 4] = [0, 0xff, 0x81, 0];
     const OVERWRITE_BYTE: u8 = 0x55;
 
-    // Test: Persist non-UTF-8 bytes and an empty blob through a boxed ephemeral store.
-    // Expected: Initial restore is None, repeated restores preserve stored bytes without consuming them, and an empty blob replaces prior data as Some(vec![]).
+    // Test: Persist non-UTF-8 bytes and an empty blob through a boxed ephemeral
+    //       store.
+    // Expected: Initial restore is None, repeated restores preserve stored
+    //           bytes without consuming them, and an empty blob replaces prior
+    //           data as Some(vec![]).
     #[test]
     fn ephemeral_store_preserves_blob_identity_and_empty_overwrites() {
         block_on(async {

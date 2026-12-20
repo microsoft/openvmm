@@ -103,8 +103,10 @@ mod tests {
         }
     }
 
-    // Test: Clone a local-only shared object and send it through an in-process mesh channel.
-    // Expected: Cloning/conversion/channel delivery preserve Arc identity, not merely an equal copy of the value.
+    // Test: Clone a local-only shared object and send it through an in-process
+    //       mesh channel.
+    // Expected: Cloning/conversion/channel delivery preserve Arc identity, not
+    //           merely an equal copy of the value.
     #[test]
     fn local_mesh_delivery_preserves_shared_object_identity() {
         let value = Arc::new(SAMPLE_VALUE);
@@ -117,8 +119,10 @@ mod tests {
         assert!(Arc::ptr_eq(&value, &received.value.0));
     }
 
-    // Test: Serialize a local-only object or omit its field entirely before decoding the destination message.
-    // Expected: Both explicit and default field decoding reject the process-bound object with LocalOnlyError in the error chain.
+    // Test: Serialize a local-only object or omit its field entirely before
+    //       decoding the destination message.
+    // Expected: Both explicit and default field decoding reject the
+    //           process-bound object with LocalOnlyError in the error chain.
     #[test]
     fn serialized_and_missing_local_only_fields_fail_with_the_typed_boundary_error() {
         for serialized in [

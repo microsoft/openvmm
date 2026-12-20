@@ -987,8 +987,10 @@ mod tests {
         }
     }
 
-    // Test: Build default, custom-targeted, and current drivers through a recording backend.
-    // Expected: Names and scheduling hints reach the backend unchanged and current dispatch uses its own constructor.
+    // Test: Build default, custom-targeted, and current drivers through a
+    //       recording backend.
+    // Expected: Names and scheduling hints reach the backend unchanged and
+    //           current dispatch uses its own constructor.
     #[test]
     fn builder_policy_and_current_paths_forward_hints_to_the_backend() {
         let pool = DefaultPool::new();
@@ -1015,8 +1017,10 @@ mod tests {
         assert_eq!(recorded.lock().current, 1);
     }
 
-    // Test: Retarget and await readiness through a clone of a configured task driver.
-    // Expected: Readiness and retargeting reach the same backend as the original handle.
+    // Test: Retarget and await readiness through a clone of a configured task
+    //       driver.
+    // Expected: Readiness and retargeting reach the same backend as the
+    //           original handle.
     #[test]
     fn cloned_driver_controls_share_readiness_and_retargeting() {
         let mut pool = DefaultPool::new();
@@ -1042,8 +1046,11 @@ mod tests {
         pool.run_until(exercise_io(driver));
     }
 
-    // Test: Use a single-driver backend despite target/run-on-target hints, including its current-driver path.
-    // Expected: Tasks execute on the caller's pool, default readiness completes immediately, and retargeting does not move execution to another thread.
+    // Test: Use a single-driver backend despite target/run-on-target hints,
+    //       including its current-driver path.
+    // Expected: Tasks execute on the caller's pool, default readiness completes
+    //           immediately, and retargeting does not move execution to another
+    //           thread.
     #[test]
     fn single_driver_backend_keeps_tasks_on_the_supplied_executor() {
         let mut pool = DefaultPool::new();
@@ -1065,7 +1072,8 @@ mod tests {
         }
     }
 
-    // Test: Spawn through current() and a fixed handle outside a dedicated pool.
+    // Test: Spawn through current() and a fixed handle outside a dedicated
+    //       pool.
     // Expected: Both tasks run on the supplied fallback executor.
     #[test]
     fn current_and_fixed_drivers_use_the_default_pool_outside_a_dedicated_task() {
@@ -1085,7 +1093,8 @@ mod tests {
     }
 
     // Test: Spawn through current() inside a task targeted to a dedicated pool.
-    // Expected: The nested task runs on the active dedicated pool instead of the fallback executor.
+    // Expected: The nested task runs on the active dedicated pool instead of
+    //           the fallback executor.
     #[test]
     fn current_driver_uses_the_active_dedicated_pool() {
         let pool = DefaultPool::new();
@@ -1158,8 +1167,11 @@ mod tests {
         assert!(!driver.io_uring_probe(u8::MAX));
     }
 
-    // Test: Run timers, event waits, socket reads, and fd-readiness operations through each native task-driver dispatch path.
-    // Expected: Exact payloads and readiness reach the supplied executor, timers do not fire early, and current() also drives IO on the active dedicated thread.
+    // Test: Run timers, event waits, socket reads, and fd-readiness operations
+    //       through each native task-driver dispatch path.
+    // Expected: Exact payloads and readiness reach the supplied executor,
+    //           timers do not fire early, and current() also drives IO on the
+    //           active dedicated thread.
     #[cfg(unix)]
     #[test]
     fn io_forwarding_works_for_fixed_single_current_and_dedicated_dispatch() {

@@ -1381,8 +1381,10 @@ mod tests {
         poll_fn(|cx| access.poll_timeout(cx)).now_or_never()
     }
 
-    // Test: Compare VM times across zero and the 64-bit wrap boundary, and add a sub-2-tick duration.
-    // Expected: Ordering, min/max, subtraction, and addition use relative modular time, and sub-100ns remainders truncate.
+    // Test: Compare VM times across zero and the 64-bit wrap boundary, and add
+    //       a sub-2-tick duration.
+    // Expected: Ordering, min/max, subtraction, and addition use relative
+    //           modular time, and sub-100ns remainders truncate.
     #[test]
     fn modular_time_arithmetic_preserves_wrap_order_and_tick_resolution() {
         const SAMPLE_TICKS: u64 = 7;
@@ -1412,7 +1414,8 @@ mod tests {
     }
 
     // Test: Restore a stopped keeper shared by two time sources.
-    // Expected: Every source sees the restored time and the stopped clock has no host mapping.
+    // Expected: Every source sees the restored time and the stopped clock has
+    //           no host mapping.
     #[async_test]
     async fn keeper_restore_updates_all_stopped_sources(driver: DefaultDriver) {
         let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(INITIAL_GUEST_100NS));
@@ -1437,8 +1440,10 @@ mod tests {
         assert_eq!(second.now().as_100ns(), GUEST_START_100NS);
     }
 
-    // Test: Start and stop a keeper after restoring it while two time sources remain attached.
-    // Expected: Earlier guest times map to the resume point and stopped sources agree without a host mapping.
+    // Test: Start and stop a keeper after restoring it while two time sources
+    //       remain attached.
+    // Expected: Earlier guest times map to the resume point and stopped sources
+    //           agree without a host mapping.
     #[async_test]
     async fn keeper_host_mapping_tracks_resume_and_stop(driver: DefaultDriver) {
         let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(INITIAL_GUEST_100NS));
@@ -1469,8 +1474,11 @@ mod tests {
         assert!(second.host_time(second.now()).is_none());
     }
 
-    // Test: Sample a started clock with host timestamps before and after its recorded start, including a large backward jump.
-    // Expected: Earlier samples clamp to the start timestamp instead of underflowing VM time; later samples advance by complete 100-ns ticks.
+    // Test: Sample a started clock with host timestamps before and after its
+    //       recorded start, including a large backward jump.
+    // Expected: Earlier samples clamp to the start timestamp instead of
+    //           underflowing VM time; later samples advance by complete 100-ns
+    //           ticks.
     #[test]
     fn host_samples_before_start_clamp_without_wrapping_the_guest_clock() {
         let start = Timestamp::new(
@@ -1494,8 +1502,11 @@ mod tests {
         assert_eq!(later.os_time(), Instant::from_nanos(HOST_AFTER_START_NS));
     }
 
-    // Test: Register two stopped-clock waiters with different deadlines, then start the shared clock and await both.
-    // Expected: The timer rearms across pending deadlines, neither completion precedes its VM deadline, and both one-shot timeouts are consumed.
+    // Test: Register two stopped-clock waiters with different deadlines, then
+    //       start the shared clock and await both.
+    // Expected: The timer rearms across pending deadlines, neither completion
+    //           precedes its VM deadline, and both one-shot timeouts are
+    //           consumed.
     #[async_test]
     async fn running_clock_rearms_and_completes_each_registered_timeout(driver: DefaultDriver) {
         let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
@@ -1520,8 +1531,10 @@ mod tests {
         keeper.stop().await;
     }
 
-    // Test: Shorten but never extend an existing timeout, then cancel it while waiting.
-    // Expected: The earliest deadline wins and cancellation removes pending delivery.
+    // Test: Shorten but never extend an existing timeout, then cancel it while
+    //       waiting.
+    // Expected: The earliest deadline wins and cancellation removes pending
+    //           delivery.
     #[async_test]
     async fn timeout_shortening_and_cancellation_preserve_the_earliest_deadline(
         driver: DefaultDriver,
@@ -1544,7 +1557,8 @@ mod tests {
     }
 
     // Test: Request an already-due timeout on a stopped clock.
-    // Expected: Polling completes immediately with current guest time and consumes the timeout.
+    // Expected: Polling completes immediately with current guest time and
+    //           consumes the timeout.
     #[async_test]
     async fn already_due_timeout_completes_and_consumes_its_deadline(driver: DefaultDriver) {
         let base = VmTime::from_100ns(STOPPED_BASE_100NS);
@@ -1556,8 +1570,10 @@ mod tests {
         assert_eq!(access.get_timeout(), None);
     }
 
-    // Test: Start a periodic timer on a stopped clock and restore beyond several periods.
-    // Expected: One poll reports the current due time, catches up, and does not redeliver after cancellation.
+    // Test: Start a periodic timer on a stopped clock and restore beyond
+    //       several periods.
+    // Expected: One poll reports the current due time, catches up, and does not
+    //           redeliver after cancellation.
     #[async_test]
     async fn periodic_timer_catches_up_without_redelivery(driver: DefaultDriver) {
         let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(PERIODIC_START_100NS));
@@ -1577,8 +1593,10 @@ mod tests {
         assert_eq!(poll_periodic_once(&mut timer), None);
     }
 
-    // Test: Cancel and restart a periodic timer on a stopped clock, then restore around its new deadline.
-    // Expected: The restarted timer stays pending through its deadline and expires only after it.
+    // Test: Cancel and restart a periodic timer on a stopped clock, then
+    //       restore around its new deadline.
+    // Expected: The restarted timer stays pending through its deadline and
+    //           expires only after it.
     #[async_test]
     async fn periodic_timer_restart_waits_for_its_new_deadline(driver: DefaultDriver) {
         let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(PERIODIC_RESTORE_100NS));
@@ -1604,8 +1622,10 @@ mod tests {
         timer.cancel();
     }
 
-    // Test: Retain a time-source builder after its owning keeper has been dropped.
-    // Expected: Building a new source returns TimeKeeperIsGone rather than hanging or constructing a disconnected clock.
+    // Test: Retain a time-source builder after its owning keeper has been
+    //       dropped.
+    // Expected: Building a new source returns TimeKeeperIsGone rather than
+    //           hanging or constructing a disconnected clock.
     #[async_test]
     async fn building_after_keeper_drop_returns_the_public_lifetime_error(driver: DefaultDriver) {
         let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));

@@ -301,8 +301,11 @@ mod tests {
         TRIGGER_GROUP_OFFSET + group * TRIGGER_GROUP_STRIDE_BITS + bit_in_group
     }
 
-    // Test: Signal the first/last pending bit of every monitor group, surrounding reserved bits, and a dropped/reused registration.
-    // Expected: Only registered pending bits return their exact connection ID; armed/reserved/out-of-range bits do not signal; dropping a guard unregisters its ID.
+    // Test: Signal the first/last pending bit of every monitor group,
+    //       surrounding reserved bits, and a dropped/reused registration.
+    // Expected: Only registered pending bits return their exact connection ID;
+    //           armed/reserved/out-of-range bits do not signal; dropping a
+    //           guard unregisters its ID.
     #[test_with_tracing::test]
     fn direct_bit_signaling_respects_group_boundaries_and_registration_lifetime() {
         let monitor = MonitorPage::new();
@@ -329,8 +332,11 @@ mod tests {
         assert_eq!(got, Some(REUSED_CONN_ID));
     }
 
-    // Test: Read a configured monitor page and neighboring pages, and write to unused or overlong ranges within the page.
-    // Expected: Matching reads are zero-filled, nonmatching buffers stay untouched, and unused writes are handled without signaling a monitor.
+    // Test: Read a configured monitor page and neighboring pages, and write to
+    //       unused or overlong ranges within the page.
+    // Expected: Matching reads are zero-filled, nonmatching buffers stay
+    //           untouched, and unused writes are handled without signaling a
+    //           monitor.
     #[test_with_tracing::test]
     fn monitor_read_and_unused_write_ranges_preserve_handling_boundaries() {
         let monitor = MonitorPage::new();

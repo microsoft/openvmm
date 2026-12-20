@@ -451,8 +451,10 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
-    // Test: Signal a callback interrupt through its proxy, then drop the interrupt and proxy.
-    // Expected: Each signal delivers once and dropping the owners stops further deliveries.
+    // Test: Signal a callback interrupt through its proxy, then drop the
+    //       interrupt and proxy.
+    // Expected: Each signal delivers once and dropping the owners stops further
+    //           deliveries.
     #[async_test]
     async fn proxy_teardown_stops_deliveries_after_drop(driver: DefaultDriver) {
         let (delivered, mut deliveries) = mesh::channel();
@@ -472,8 +474,11 @@ mod tests {
         assert!(deliveries.recv().await.is_err());
     }
 
-    // Test: Serialize event-backed and callback-backed interrupts and decode a message with no interrupt event.
-    // Expected: Decoded event handles retain the original signal identity, while local callbacks and absent events cannot cross the serialized boundary.
+    // Test: Serialize event-backed and callback-backed interrupts and decode a
+    //       message with no interrupt event.
+    // Expected: Decoded event handles retain the original signal identity,
+    //           while local callbacks and absent events cannot cross the
+    //           serialized boundary.
     #[test_with_tracing::test]
     fn serialized_interrupts_preserve_event_identity_and_reject_missing_events() {
         let event = Event::new();

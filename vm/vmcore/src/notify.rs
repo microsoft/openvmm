@@ -115,8 +115,11 @@ mod tests {
     use pal_async::DefaultDriver;
     use pal_async::async_test;
 
-    // Test: Poll and await notifications backed by an OS event and by a slim event, then convert the pollable handle back.
-    // Expected: Cloned interrupts signal the same object before/after round-trip conversion, consumed signals do not repeat, and event availability reflects the backing type.
+    // Test: Poll and await notifications backed by an OS event and by a slim
+    //       event, then convert the pollable handle back.
+    // Expected: Cloned interrupts signal the same object before/after
+    //           round-trip conversion, consumed signals do not repeat, and
+    //           event availability reflects the backing type.
     #[async_test]
     async fn notification_backings_preserve_signal_identity_across_pollable_round_trips(
         driver: DefaultDriver,
