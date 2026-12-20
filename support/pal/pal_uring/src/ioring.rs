@@ -199,12 +199,24 @@ impl IoRing {
     ///   twice the size of the submission queue. Note that this is not strictly a limit on the maximum
     ///   number of outstanding I/Os, rather it's the maximum number of I/Os that the IoRing client
     ///   can allow to batch (either in the submission or completion paths).
+    ///
+    /// Returns `ErrorKind::Unsupported` if the kernel does not advertise the
+    /// required resource-tagging capability.
     pub fn new(size: u32) -> Result<(IoRing, IoCompletionRing), io::Error> {
         // `cancel_io` relies on the kernel consuming submission queue entries
         // only within `io_uring_enter`, with the lock that the syscall takes to
         // submit held. SQPOLL is disabled, and callers must not use SQE flags
         // that defer file lookup past submission.
         let ring = IoUring::builder().build(size)?;
+        // Use resource tagging as a cheap proxy for the 5.13-era submission
+        // behavior. The EBUSY guard below remains necessary for backports or
+        // kernels where submit still returns EBUSY on CQ overflow.
+        if !ring.params().is_feature_resource_tagging() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "io_uring resource-tagging capability is required",
+            ));
+        }
         let inner = Arc::new(RingInner {
             ring,
             state: Mutex::new(RingState {
@@ -633,7 +645,7 @@ impl IoRing {
         drop(guard);
 
         loop {
-            self.try_submit();
+            let submitted = self.try_submit();
             let mut state = self.inner.state.lock();
             if let Some(slot) = tracked_slot {
                 if state.tracked_positions[slot].is_none() {
@@ -645,13 +657,24 @@ impl IoRing {
                     wait_pos = Some(pos);
                 }
             }
-            if let Some(pos) = wait_pos {
+            let barrier_complete = if let Some(pos) = wait_pos {
                 // SAFETY: holding `state` excludes all other submission queue
                 // handles.
                 let unconsumed = unsafe { self.inner.ring.submission_shared() }.len() as u64;
-                if state.sq_tail - pos > unconsumed {
-                    break;
-                }
+                state.sq_tail - pos > unconsumed
+            } else {
+                false
+            };
+            if barrier_complete {
+                break;
+            }
+            if !submitted {
+                // Unwinding could close the descriptor before kernel lookup.
+                drop(state);
+                tracing::error!(
+                    "io_uring returned EBUSY while cancellation was waiting for SQ consumption"
+                );
+                std::process::abort();
             }
         }
     }
