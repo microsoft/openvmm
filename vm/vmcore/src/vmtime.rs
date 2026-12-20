@@ -1589,27 +1589,40 @@ mod tests {
     }
 
     // Test: Shorten but never extend an existing timeout, then cancel it while
-    //       waiting.
-    // Expected: The earliest deadline wins and cancellation removes pending
-    //           delivery.
+    //       waiting and advance the shared clock past the cancelled deadline.
+    // Expected: The earliest deadline wins and cancellation clears the waiter
+    //           in TimerState so its waker is never fired.
     #[async_test]
     async fn timeout_shortening_and_cancellation_preserve_the_earliest_deadline(
         driver: DefaultDriver,
     ) {
-        let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(STOPPED_BASE_100NS));
+        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(STOPPED_BASE_100NS));
         let source = keeper.builder().build(&driver).await.unwrap();
         let mut access = source.access("timeout");
         let initial = VmTime::from_100ns(INITIAL_DEADLINE_100NS);
         let earlier = VmTime::from_100ns(EARLIER_DEADLINE_100NS);
+        let later = VmTime::from_100ns(LATER_DEADLINE_100NS);
         access.set_timeout_if_before(initial);
-        access.set_timeout_if_before(VmTime::from_100ns(LATER_DEADLINE_100NS));
+        access.set_timeout_if_before(later);
         assert_eq!(access.get_timeout(), Some(initial));
         access.set_timeout_if_before(earlier);
         assert_eq!(access.get_timeout(), Some(earlier));
-        assert_eq!(poll_timeout_once(&mut access), None);
+        let (send, mut cancelled_wakes) = mesh::channel();
+        let waker = Waker::from(Arc::new(ChannelWake(send)));
+        assert_eq!(
+            access.poll_timeout(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        );
         access.cancel_timeout();
         access.cancel_timeout();
         assert_eq!(access.get_timeout(), None);
+
+        let mut control = source.access("control");
+        let (ctrl_waker, mut ctrl_wakes) = register_timeout_waiter(&mut control, later);
+        keeper.start().await;
+        await_timeout_wake(&driver, &mut ctrl_wakes, &mut control, &ctrl_waker, later).await;
+        assert!(cancelled_wakes.try_recv().is_err());
+        keeper.stop().await;
         assert_eq!(poll_timeout_once(&mut access), None);
     }
 
