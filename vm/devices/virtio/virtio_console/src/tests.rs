@@ -1104,7 +1104,8 @@ async fn rx_only_single_queue(driver: DefaultDriver) {
 
 const UNMAPPED_GPA: u64 = 0x1000_0000;
 const BOGUS_CONFIG_VALUE: u32 = 0xdead_beef;
-const TX_ERROR_SETTLE_DELAY: Duration = Duration::from_millis(20);
+const WORKER_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const WORKER_EXIT_MAX_POLLS: usize = 100;
 const RX_UNMAPPED_LEN: u32 = 64;
 const RX_ALIVE_BUF_LEN: u32 = 32;
 const SMALL_BUF_LEN: u32 = 16;
@@ -1157,10 +1158,31 @@ async fn unmapped_rx_buffer_completes_zero_and_keeps_console_alive(driver: Defau
     h.disable().await;
 }
 
+async fn wait_for_worker_exit(h: &mut TestHarness, driver: &DefaultDriver) {
+    let mut timer = PolledTimer::new(driver);
+    for _ in 0..WORKER_EXIT_MAX_POLLS {
+        let was_running = match futures::future::select(
+            pin!(h.device.worker.stop()),
+            pin!(timer.sleep(Duration::from_secs(5))),
+        )
+        .await
+        {
+            futures::future::Either::Left((running, _)) => running,
+            futures::future::Either::Right(_) => panic!("console worker stalled on stop"),
+        };
+        if !was_running {
+            return;
+        }
+        assert!(h.device.worker.start());
+        timer.sleep(WORKER_EXIT_POLL_INTERVAL).await;
+    }
+    panic!("console worker did not terminate after unmapped TX error");
+}
+
 // Test: Disconnect/reconnect with only receiveq active, then trigger a
 //       guest-memory TX error.
 // Expected: Disconnected RX-only worker reconnects cleanly; unmapped TX
-//           terminates loop without panic.
+//           terminates the worker before shutdown without completing TX.
 #[async_test]
 async fn disconnected_rx_only_reconnects_and_unmapped_tx_stops_cleanly(driver: DefaultDriver) {
     let mut h = TestHarness::new(&driver);
@@ -1176,7 +1198,9 @@ async fn disconnected_rx_only_reconnects_and_unmapped_tx_stops_cleanly(driver: D
     assert_eq!(&got, b"ok");
     h.enable_tx().await;
     h.post_raw_tx(0, UNMAPPED_GPA, SMALL_BUF_LEN);
-    PolledTimer::new(&driver).sleep(TX_ERROR_SETTLE_DELAY).await;
+    wait_for_worker_exit(&mut h, &driver).await;
+    assert_eq!(h.mem.read_plain::<u16>(TX_USED_ADDR + 2).unwrap(), 0);
+    assert!(h.handle.take_tx_data().is_empty());
     h.disable().await;
 }
 
