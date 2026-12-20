@@ -352,7 +352,8 @@ impl pal_async::io_uring::IoUringSubmit for IoInitiator {
 
     async unsafe fn submit(&self, sqe: squeue::Entry) -> io::Result<i32> {
         // SAFETY: the caller guarantees the SQE only references memory that is
-        // valid for the lifetime of the returned future.
+        // valid for the lifetime of the returned future and does not use
+        // forbidden flags.
         unsafe { self.issue_io((), |_| sqe).await.0 }
     }
 }

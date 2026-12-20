@@ -117,6 +117,11 @@ struct QueueEntry {
     iocb_idx: Option<usize>,
 }
 
+struct FlushResult {
+    has_sqes: bool,
+    has_more: bool,
+}
+
 /// An IO completion ring.
 pub struct IoCompletionRing {
     inner: Arc<RingInner>,
@@ -239,13 +244,17 @@ impl IoRing {
         Ok(())
     }
 
-    fn try_submit(&self) {
-        if let Err(e) = self.inner.ring.submit() {
-            if e.raw_os_error() == Some(libc::EBUSY) {
+    /// Submits queued SQEs to the kernel. Returns `false` if the completion
+    /// queue is full (`EBUSY`) and no further submissions can make progress
+    /// until completions are drained.
+    fn try_submit(&self) -> bool {
+        match while_eintr(|| self.inner.ring.submit()) {
+            Ok(_) => true,
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
                 tracing::trace!("completion queue is full");
-            } else {
-                panic!("iouring submit failed: {}", e);
+                false
             }
+            Err(e) => panic!("iouring submit failed: {}", e),
         }
     }
 
@@ -257,55 +266,68 @@ impl IoRing {
     }
 
     // Flushes as many entries as possible from the userspace queue to the
-    // submission queue and optionally queues a new entry.
-    fn flush_queue(&self, state: &mut RingState, new_entry: Option<QueueEntry>) -> bool {
+    // submission queue and optionally queues a new entry, preserving FIFO
+    // order.
+    fn flush_queue(&self, state: &mut RingState, new_entry: Option<QueueEntry>) -> FlushResult {
         assert_eq!(std::ptr::from_mut(state), self.inner.state.data_ptr());
         // SAFETY: Callers of submission_shared must ensure that no other
         // SubmissionQueue may exist at the time of the call. This is guaranteed
         // by holding the lock associated with `state`.
-        unsafe {
-            let mut ring = self.inner.ring.submission_shared();
-            if ring.is_full() {
-                tracing::trace!("submission queue is full");
-                drop(ring);
-                self.try_submit();
-                ring = self.inner.ring.submission_shared();
-            }
+        let mut ring = unsafe { self.inner.ring.submission_shared() };
 
-            while let Some(entry) = state.queue.front() {
-                if ring.push(&Self::sqe(entry)).is_err() {
-                    break;
-                }
-                let entry = state.queue.pop_front().unwrap();
+        while let Some(entry) = state.queue.front() {
+            // SAFETY: callers of `new_io`, `push`, and `cancel_io` guarantee
+            // that the SQE is valid.
+            if unsafe { ring.push(&Self::sqe(entry)) }.is_err() {
+                break;
+            }
+            let entry = state.queue.pop_front().unwrap();
+            state.pushed(&entry);
+        }
+
+        if let Some(entry) = new_entry {
+            // Preserve FIFO ordering: only push directly to the ring if all
+            // earlier queued entries have been flushed.
+            // SAFETY: callers of `new_io`, `push`, and `cancel_io` guarantee
+            // that the SQE is valid.
+            if !state.queue.is_empty() || unsafe { ring.push(&Self::sqe(&entry)) }.is_err() {
+                state.queue.push_back(entry);
+            } else {
                 state.pushed(&entry);
             }
+        }
 
-            if let Some(entry) = new_entry {
-                if ring.push(&Self::sqe(&entry)).is_err() {
-                    state.queue.push_back(entry);
-                } else {
-                    state.pushed(&entry);
-                }
-            }
+        FlushResult {
+            has_sqes: !ring.is_empty(),
+            has_more: !state.queue.is_empty(),
+        }
+    }
 
-            !ring.is_empty()
+    fn finish_submit(&self, mut res: FlushResult) {
+        while res.has_sqes && self.try_submit() && res.has_more {
+            res = self.flush_queue(&mut self.inner.state.lock(), None);
         }
     }
 
     /// Submits as many entries as possible.
     pub fn submit(&self) {
-        // Push entries from the userspace queue.
-        if self.flush_queue(&mut self.inner.state.lock(), None) {
-            self.try_submit();
-        }
+        let res = self.flush_queue(&mut self.inner.state.lock(), None);
+        self.finish_submit(res);
     }
 
     /// Submits as many entries as possible and waits for the next completion.
     pub fn submit_and_wait(&self) {
-        // Push entries from the userspace queue.
-        self.flush_queue(&mut self.inner.state.lock(), None);
+        // Push entries from the userspace queue, submitting intermediate
+        // batches if the queue exceeds SQ capacity so no entries are left
+        // stranded while waiting for a completion.
+        loop {
+            let res = self.flush_queue(&mut self.inner.state.lock(), None);
+            if !res.has_more || !res.has_sqes || !self.try_submit() {
+                break;
+            }
+        }
 
-        // Attempt to submit all entries
+        // Attempt to submit remaining entries and wait for a completion.
         while_eintr(|| self.inner.ring.submit_and_wait(1)).unwrap_or_else(|e| {
             assert_eq!(e.raw_os_error(), Some(libc::EBUSY));
             tracing::trace!("completion queue is full");
@@ -345,7 +367,7 @@ impl IoRing {
         submit: bool,
     ) -> usize {
         let iocb_idx;
-        {
+        let res = {
             let mut state = self.inner.state.lock();
             iocb_idx = state.iocbs.insert(Iocb {
                 state: IoState::Waiting(waker),
@@ -358,14 +380,15 @@ impl IoRing {
                 iocb_idx: Some(iocb_idx),
             };
             if submit {
-                self.flush_queue(&mut state, Some(entry));
+                Some(self.flush_queue(&mut state, Some(entry)))
             } else {
                 state.queue.push_back(entry);
+                None
             }
-        }
+        };
 
-        if submit {
-            self.try_submit();
+        if let Some(res) = res {
+            self.finish_submit(res);
         }
 
         iocb_idx
@@ -384,13 +407,17 @@ impl IoRing {
             sqe,
             iocb_idx: None,
         };
-        if submit {
-            self.flush_queue(&mut self.inner.state.lock(), Some(entry));
-        } else {
-            self.inner.state.lock().queue.push_back(entry);
-        }
-        if submit {
-            self.try_submit();
+        let res = {
+            let mut state = self.inner.state.lock();
+            if submit {
+                Some(self.flush_queue(&mut state, Some(entry)))
+            } else {
+                state.queue.push_back(entry);
+                None
+            }
+        };
+        if let Some(res) = res {
+            self.finish_submit(res);
         }
     }
 
@@ -528,26 +555,33 @@ impl IoRing {
             sqe: cancel,
             iocb_idx: None,
         };
-        if must_submit {
-            self.flush_queue(state, Some(cancel));
+        let res = if must_submit {
+            Some(self.flush_queue(state, Some(cancel)))
         } else {
             state.queue.push_back(cancel);
-        }
+            None
+        };
         drop(guard);
-        if must_submit {
+        if let Some(mut res) = res {
             if let Some(target_pos) = target_pos {
                 loop {
-                    self.try_submit();
-                    let state = self.inner.state.lock();
+                    let submitted = self.try_submit();
+                    let mut state = self.inner.state.lock();
                     // SAFETY: holding `state` excludes all other submission
                     // queue handles.
                     let unconsumed = unsafe { self.inner.ring.submission_shared() }.len() as u64;
-                    if state.sq_tail - target_pos > unconsumed {
+                    let target_consumed = state.sq_tail - target_pos > unconsumed;
+                    if res.has_more && submitted {
+                        res = self.flush_queue(&mut state, None);
+                        if target_consumed && !res.has_sqes {
+                            break;
+                        }
+                    } else if target_consumed {
                         break;
                     }
                 }
             } else {
-                self.try_submit();
+                self.finish_submit(res);
             }
         }
     }
@@ -835,18 +869,19 @@ mod tests {
         }
     }
 
-    fn reuse_fd(replacement: &Event, fd: RawFd) -> Option<OwnedFd> {
+    /// Atomically replaces `target`'s open file descriptor with a duplicate of
+    /// `replacement` while keeping the descriptor number allocated, avoiding
+    /// process-wide fd-table races with concurrent tests.
+    fn replace_fd(target: &Event, replacement: &Event) {
+        let target_fd = target.as_fd().as_raw_fd();
         let replacement_fd = replacement.as_fd().as_raw_fd();
-        if replacement_fd == fd {
-            None
-        } else {
-            // SAFETY: `fd` was closed before this call; dup2 installs a
-            // duplicate of the replacement eventfd at that exact descriptor.
-            let result = unsafe { libc::dup2(replacement_fd, fd) };
-            assert_eq!(result, fd);
-            // SAFETY: dup2 created this independently-owned descriptor.
-            Some(unsafe { OwnedFd::from_raw_fd(fd) })
-        }
+        assert_ne!(target_fd, replacement_fd);
+        // SAFETY: both `target_fd` and `replacement_fd` are live descriptors
+        // owned by this test. `dup3` atomically replaces `target_fd`'s open
+        // file description without releasing the descriptor number, so `target`
+        // continues to own and close `target_fd`.
+        let result = unsafe { libc::dup3(replacement_fd, target_fd, libc::O_CLOEXEC) };
+        assert_eq!(result, target_fd);
     }
 
     #[test]
@@ -864,12 +899,52 @@ mod tests {
     }
 
     #[test]
+    fn submit_and_wait_drains_deferred_queue_beyond_sq_capacity() {
+        let Some(mut ring) = WaitRing::new() else {
+            return;
+        };
+        let event = Event::new();
+        // Queue more deferred blocking reads than the SQ capacity (8), followed
+        // by a NOP. If `submit_and_wait` left the NOP stranded in the userspace
+        // queue, it would block forever waiting for the reads to complete.
+        let reads: Vec<_> = (0..10)
+            .map(|_| new_read(&ring.ring, &event, false))
+            .collect();
+        // SAFETY: NOP references no external memory.
+        let nop = unsafe {
+            ring.ring.new_io(
+                opcode::Nop::new().build(),
+                IoMemory::new(()),
+                Waker::noop().clone(),
+                false,
+            )
+        };
+
+        ring.ring.submit_and_wait();
+        ring.completions.process();
+        assert!(ring.ring.inner.state.lock().queue.is_empty());
+        let Poll::Ready((result, _)) = ring
+            .ring
+            .poll_io(&mut Context::from_waker(Waker::noop()), nop)
+        else {
+            panic!("trailing NOP did not complete");
+        };
+        assert_eq!(result, 0);
+
+        for index in reads {
+            ring.ring
+                .cancel_io(index, opcode::AsyncCancel::new(index as u64).build(), false);
+            ring.ring.drop_io(index);
+        }
+        ring.drain();
+    }
+
+    #[test]
     fn cancel_pushed_io_waits_until_its_fd_is_looked_up() {
         let Some(mut ring) = WaitRing::new() else {
             return;
         };
         let event = Event::new();
-        let original_fd = event.as_fd().as_raw_fd();
         let index = new_read(&ring.ring, &event, false);
 
         let target_pos = {
@@ -889,17 +964,15 @@ mod tests {
             assert!(state.sq_tail - target_pos > unconsumed);
         }
 
-        // Reuse the closed descriptor for a new eventfd. If the read had not
-        // looked up its fd by now, it could consume this event's signal.
-        drop(event);
+        // Reuse the descriptor for a new eventfd. If the read had not looked up
+        // its fd by now, it could consume this event's signal.
         let replacement = Event::new();
-        let reused_fd = reuse_fd(&replacement, original_fd);
+        replace_fd(&event, &replacement);
         replacement.signal();
 
         ring.ring.drop_io(index);
         ring.drain();
         assert!(replacement.try_wait());
-        drop(reused_fd);
     }
 
     #[test]
@@ -907,36 +980,81 @@ mod tests {
         let Some(mut ring) = WaitRing::new() else {
             return;
         };
-        let event = Event::new();
-        let original_fd = event.as_fd().as_raw_fd();
-        let index = new_read(&ring.ring, &event, false);
-        {
-            let mut state = ring.ring.inner.state.lock();
-            ring.ring.flush_queue(&mut state, None);
+
+        // Exercise both deterministic orderings (cancel before submit_and_wait
+        // and cancel after submit_and_wait has consumed the SQE) plus
+        // concurrent races.
+        for case in 0..18 {
+            let event = Event::new();
+            let index = new_read(&ring.ring, &event, false);
+            {
+                let mut state = ring.ring.inner.state.lock();
+                ring.ring.flush_queue(&mut state, None);
+            }
+
+            let submitter = IoRing {
+                inner: ring.ring.inner.clone(),
+            };
+            match case {
+                0 => {
+                    // Cancel first, then submit_and_wait sees the completion.
+                    ring.ring.cancel_io(
+                        index,
+                        opcode::AsyncCancel::new(index as u64).build(),
+                        true,
+                    );
+                    submitter.submit_and_wait();
+                }
+                1 => {
+                    // submit_and_wait consumes the read and blocks first, then
+                    // remote cancellation submits and wakes it.
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            submitter.submit_and_wait();
+                        });
+                        loop {
+                            let state = ring.ring.inner.state.lock();
+                            // SAFETY: holding `state` excludes all other
+                            // submission queue handles.
+                            let unconsumed =
+                                unsafe { ring.ring.inner.ring.submission_shared() }.len();
+                            drop(state);
+                            if unconsumed == 0 {
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                        ring.ring.cancel_io(
+                            index,
+                            opcode::AsyncCancel::new(index as u64).build(),
+                            true,
+                        );
+                    });
+                }
+                _ => {
+                    let barrier = Barrier::new(2);
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            submitter.submit_and_wait();
+                        });
+                        barrier.wait();
+                        ring.ring.cancel_io(
+                            index,
+                            opcode::AsyncCancel::new(index as u64).build(),
+                            true,
+                        );
+                    });
+                }
+            }
+
+            let replacement = Event::new();
+            replace_fd(&event, &replacement);
+            replacement.signal();
+            ring.ring.drop_io(index);
+            ring.drain();
+            assert!(replacement.try_wait());
         }
-
-        let barrier = Barrier::new(2);
-        let submitter = IoRing {
-            inner: ring.ring.inner.clone(),
-        };
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                barrier.wait();
-                submitter.submit_and_wait();
-            });
-            barrier.wait();
-            ring.ring
-                .cancel_io(index, opcode::AsyncCancel::new(index as u64).build(), false);
-        });
-
-        drop(event);
-        let replacement = Event::new();
-        let reused_fd = reuse_fd(&replacement, original_fd);
-        replacement.signal();
-        ring.ring.drop_io(index);
-        ring.drain();
-        assert!(replacement.try_wait());
-        drop(reused_fd);
     }
 
     #[test]

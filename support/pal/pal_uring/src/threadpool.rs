@@ -397,7 +397,9 @@ impl IoInitiator {
     ///
     /// The caller must guarantee that `f` returns a submission queue entry that
     /// only references memory of static lifetime or that is part of the
-    /// `io_mem` object passed to `f`.
+    /// `io_mem` object passed to `f`. The SQE must not use `IOSQE_ASYNC`,
+    /// `IOSQE_IO_DRAIN`, `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`, since these
+    /// can defer file lookup beyond `io_uring_enter`.
     ///
     /// # Aborts
     ///
@@ -472,9 +474,12 @@ impl IoInitiator {
 
     /// # Safety
     ///
-    /// The caller must guarantee that the given io_mem is compatible with the given sqe.
+    /// The caller must guarantee that the given `io_mem` is compatible with
+    /// `sqe`, and that `sqe` does not use `IOSQE_ASYNC`, `IOSQE_IO_DRAIN`,
+    /// `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`.
     unsafe fn submit_io(&self, sqe: squeue::Entry, io_mem: IoMemory, waker: Waker) -> usize {
-        // SAFETY: caller guarantees sqe and io_mem are compatible.
+        // SAFETY: caller guarantees `sqe` and `io_mem` are compatible and `sqe`
+        // does not use forbidden flags.
         unsafe {
             self.client
                 .worker
