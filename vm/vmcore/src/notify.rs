@@ -114,6 +114,7 @@ mod tests {
     use futures::FutureExt;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
+    use test_with_tracing::test;
 
     // Test: Poll and await notifications backed by an OS event and by a slim
     //       event, then convert the pollable handle back.

@@ -1050,6 +1050,11 @@ mod tests {
     use pal_async::timer::Instant;
     use pal_async::timer::PolledTimer;
     use std::future::poll_fn;
+    use std::sync::Arc;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Wake;
+    use std::task::Waker;
     use std::time::Duration;
     use test_with_tracing::test;
 
@@ -1359,7 +1364,8 @@ mod tests {
         HOST_START_NS + HOST_ADVANCE_TICKS * NS_PER_TICK + HOST_SUBTICK_REMAINDER_NS;
     const HOST_LARGE_BACKWARD_NS: u64 = 2_000_000_000;
     const EARLY_TIMEOUT_100NS: u64 = 100_000;
-    const LATE_TIMEOUT_100NS: u64 = 300_000;
+    const LATE_TIMEOUT_100NS: u64 = 400_000;
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
     const STOPPED_BASE_100NS: u64 = 1000;
     const EARLIER_DEADLINE_100NS: u64 = 1100;
     const INITIAL_DEADLINE_100NS: u64 = 1200;
@@ -1502,11 +1508,56 @@ mod tests {
         assert_eq!(later.os_time(), Instant::from_nanos(HOST_AFTER_START_NS));
     }
 
-    // Test: Register two stopped-clock waiters with different deadlines, then
-    //       start the shared clock and await both.
-    // Expected: The timer rearms across pending deadlines, neither completion
-    //           precedes its VM deadline, and both one-shot timeouts are
-    //           consumed.
+    struct ChannelWake(mesh::Sender<()>);
+
+    impl Wake for ChannelWake {
+        fn wake(self: Arc<Self>) {
+            self.0.send(());
+        }
+    }
+
+    fn register_timeout_waiter(
+        access: &mut VmTimeAccess,
+        deadline: VmTime,
+    ) -> (Waker, mesh::Receiver<()>) {
+        let (send, recv) = mesh::channel();
+        let waker = Waker::from(Arc::new(ChannelWake(send)));
+        access.set_timeout(deadline);
+        assert_eq!(
+            access.poll_timeout(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        );
+        (waker, recv)
+    }
+
+    async fn await_timeout_wake(
+        driver: &DefaultDriver,
+        wakes: &mut mesh::Receiver<()>,
+        access: &mut VmTimeAccess,
+        waker: &Waker,
+        deadline: VmTime,
+    ) {
+        let mut timer = PolledTimer::new(driver);
+        let mut timeout = timer.sleep(WAIT_TIMEOUT).fuse();
+        let now = loop {
+            futures::select! {
+                _ = timeout => panic!("timeout did not wake within {WAIT_TIMEOUT:?}"),
+                wake = wakes.recv().fuse() => wake.unwrap(),
+            }
+            if let Poll::Ready(now) = access.poll_timeout(&mut Context::from_waker(waker)) {
+                break now;
+            }
+        };
+        assert!(now.is_after(deadline));
+        assert_eq!(access.get_timeout(), None);
+    }
+
+    // Test: Register two stopped-clock waiters with distinct wakers and
+    //       different deadlines, then start the shared clock and await each
+    //       independently.
+    // Expected: Waking the early waiter rearms the keeper for the later
+    //           waiter without repolling it, neither expires early, and both
+    //           one-shot timeouts are consumed.
     #[async_test]
     async fn running_clock_rearms_and_completes_each_registered_timeout(driver: DefaultDriver) {
         let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
@@ -1515,19 +1566,25 @@ mod tests {
         let mut late = source.access("late");
         let early_deadline = VmTime::from_100ns(EARLY_TIMEOUT_100NS);
         let late_deadline = VmTime::from_100ns(LATE_TIMEOUT_100NS);
-        early.set_timeout(early_deadline);
-        late.set_timeout(late_deadline);
-        assert_eq!(poll_timeout_once(&mut early), None);
-        assert_eq!(poll_timeout_once(&mut late), None);
+        let (early_waker, mut early_wakes) = register_timeout_waiter(&mut early, early_deadline);
+        let (late_waker, mut late_wakes) = register_timeout_waiter(&mut late, late_deadline);
         keeper.start().await;
-        let (early_now, late_now) = futures::join!(
-            poll_fn(|cx| early.poll_timeout(cx)),
-            poll_fn(|cx| late.poll_timeout(cx)),
-        );
-        assert!(early_now.is_after(early_deadline));
-        assert!(late_now.is_after(late_deadline));
-        assert_eq!(early.get_timeout(), None);
-        assert_eq!(late.get_timeout(), None);
+        await_timeout_wake(
+            &driver,
+            &mut early_wakes,
+            &mut early,
+            &early_waker,
+            early_deadline,
+        )
+        .await;
+        await_timeout_wake(
+            &driver,
+            &mut late_wakes,
+            &mut late,
+            &late_waker,
+            late_deadline,
+        )
+        .await;
         keeper.stop().await;
     }
 

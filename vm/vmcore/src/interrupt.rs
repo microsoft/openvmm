@@ -288,6 +288,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use test_with_tracing::test;
 
     #[test]
     fn test_interrupt_event() {
@@ -479,7 +480,7 @@ mod tests {
     // Expected: Decoded event handles retain the original signal identity,
     //           while local callbacks and absent events cannot cross the
     //           serialized boundary.
-    #[test_with_tracing::test]
+    #[test]
     fn serialized_interrupts_preserve_event_identity_and_reject_missing_events() {
         let event = Event::new();
         let encoded = mesh::payload::SerializedMessage::<mesh::resource::Resource>::from_message(
