@@ -1055,7 +1055,8 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
     fn access_bitmap(&self) -> Option<BitmapInfo> {
         let region = &self.base.regions[self.region];
         region.bitmaps.map(|bitmaps| {
-            let offset = self.offset & self.base.region_def.region_mask;
+            let offset = (self.offset & self.base.region_def.region_mask)
+                + region.bitmap_page_offset as u64;
             let bit_offset = region.bitmap_start as u64 + offset / PAGE_SIZE64;
             let [read_bitmap, write_bitmap] = bitmaps.map(|SendPtrU8(ptr)| {
                 // The bitmap is big enough for the region by construction.
@@ -1077,7 +1078,7 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
         _allow_preemptive_locking: bool,
     ) -> Result<Option<GuestMemory>, GuestMemoryBackingError> {
         let address = self.adjust_range(offset, len)?;
-        Ok(Some(GuestMemory::new(
+        Ok(Some(GuestMemory::new_subrange(
             self.base.debug_name.clone(),
             GuestMemoryAccessRange {
                 base: self.base.clone(),
@@ -1185,7 +1186,7 @@ fn create_memory_subrange(
     _allow_preemptive_locking: bool,
 ) -> Result<GuestMemory, GuestMemoryBackingError> {
     let (_, _, region) = base.region(offset, len)?;
-    Ok(GuestMemory::new(
+    Ok(GuestMemory::new_subrange(
         base.debug_name.clone(),
         GuestMemoryAccessRange {
             base,
@@ -1391,6 +1392,8 @@ struct MemoryRegion {
     bitmaps: Option<[SendPtrU8; 2]>,
     #[cfg(feature = "bitmap")]
     bitmap_start: u8,
+    #[cfg(feature = "bitmap")]
+    bitmap_page_offset: u16,
     len: u64,
     base_iova: Option<u64>,
 }
@@ -1444,6 +1447,8 @@ impl MemoryRegion {
             bitmaps,
             #[cfg(feature = "bitmap")]
             bitmap_start,
+            #[cfg(feature = "bitmap")]
+            bitmap_page_offset: 0,
             len: imp.max_address(),
             base_iova: imp.base_iova(),
         }
@@ -1470,16 +1475,18 @@ impl MemoryRegion {
             return Ok(());
         } else if let Some(bitmaps) = &self.bitmaps {
             let SendPtrU8(bitmap) = bitmaps[access_type as usize];
-            let start = offset / PAGE_SIZE64;
-            let end = (offset + len - 1) / PAGE_SIZE64;
+            let adjusted_offset = offset + self.bitmap_page_offset as u64;
+            let start = adjusted_offset / PAGE_SIZE64;
+            let end = (adjusted_offset + len - 1) / PAGE_SIZE64;
             // FUTURE: consider optimizing this separately for multi-page and
             // single-page accesses.
             for gpn in start..=end {
                 let bit_offset = self.bitmap_start as u64 + gpn;
                 // SAFETY: the backing guarantees the bitmap has at least
-                // `bitmap_start + self.len / PAGE_SIZE` bits and is valid for
-                // atomic reads while it is alive, which the caller ensures.
-                // `gpn` is within the region since `offset + len` is.
+                // `bitmap_start + (bitmap_page_offset + self.len).div_ceil(PAGE_SIZE)`
+                // bits and is valid for atomic reads while it is alive, which
+                // the caller ensures. `gpn` is within the region since
+                // `offset + len` is.
                 let bit = unsafe {
                     (*bitmap
                         .as_ptr()
@@ -1490,7 +1497,7 @@ impl MemoryRegion {
                         & (1 << (bit_offset % 8))
                 };
                 if bit == 0 {
-                    return Err((gpn * PAGE_SIZE64).saturating_sub(offset));
+                    return Err((gpn * PAGE_SIZE64).saturating_sub(adjusted_offset));
                 }
             }
         }
@@ -1590,6 +1597,41 @@ impl GuestMemory {
                 },
                 regions,
                 allocated,
+                supports_kernel_lock,
+                supports_user_lock,
+            }),
+        }
+    }
+
+    fn new_subrange(debug_name: Arc<str>, imp: GuestMemoryAccessRange) -> Self {
+        #[cfg(feature = "bitmap")]
+        let bitmap_page_offset = {
+            let region = &imp.base.regions[imp.region];
+            (((imp.offset & imp.base.region_def.region_mask) + region.bitmap_page_offset as u64)
+                % PAGE_SIZE64) as u16
+        };
+        if imp.mapping().is_some() && !cfg!(miri) {
+            trycopy::initialize_try_copy();
+        }
+        #[cfg_attr(not(feature = "bitmap"), expect(unused_mut))]
+        let mut region = MemoryRegion::new(&imp);
+        #[cfg(feature = "bitmap")]
+        {
+            region.bitmap_page_offset = bitmap_page_offset;
+        }
+        let supports_kernel_lock = imp.supports_kernel_lock();
+        let supports_user_lock = imp.supports_user_lock();
+        Self {
+            inner: Arc::new(GuestMemoryInner {
+                imp,
+                debug_name,
+                region_def: RegionDefinition {
+                    invalid_mask: 1 << 63,
+                    region_mask: !0 >> 1,
+                    region_bits: 63,
+                },
+                regions: vec![region],
+                allocated: false,
                 supports_kernel_lock,
                 supports_user_lock,
             }),
@@ -4053,6 +4095,226 @@ mod tests {
             gm.lock_range(AccessType::Write, range, CountingRange(0))
                 .is_err()
         );
+    }
+
+    /// An unaligned `subrange` over a bitmap-protected `GuestMemory` must
+    /// enforce the bitmap bit of the actual underlying page, not the
+    /// shifted subrange-relative page index.
+    #[cfg(feature = "bitmap")]
+    #[test]
+    fn unaligned_subrange_enforces_bitmap_across_page_boundary() {
+        struct TwoPageBitmapMapping {
+            storage: Box<[u8; 2 * PAGE_SIZE]>,
+            bitmaps: Box<[std::sync::atomic::AtomicU8; 2]>,
+        }
+
+        // SAFETY: `storage` is a boxed 2-page buffer alive for the lifetime of
+        // `self`, and `bitmaps` covers both pages (2 bits in 1 byte).
+        unsafe impl GuestMemoryAccess for TwoPageBitmapMapping {
+            fn mapping(&self) -> Option<NonNull<u8>> {
+                NonNull::new(self.storage.as_ptr().cast_mut())
+            }
+
+            fn max_address(&self) -> u64 {
+                self.storage.len() as u64
+            }
+
+            fn access_bitmap(&self) -> Option<crate::BitmapInfo> {
+                let [read, write] = &*self.bitmaps;
+                Some(crate::BitmapInfo {
+                    read_bitmap: NonNull::new(read.as_ptr()).unwrap(),
+                    write_bitmap: NonNull::new(write.as_ptr()).unwrap(),
+                    bit_offset: 0,
+                })
+            }
+        }
+
+        let mut storage = Box::new([0u8; 2 * PAGE_SIZE]);
+        // Mark page 0 with 0xAA and protected page 1 with sentinel 0x55.
+        storage[..PAGE_SIZE].fill(0xAA);
+        storage[PAGE_SIZE..].fill(0x55);
+
+        // Bitmap bit 0 = 1 (page 0 R/W allowed), bit 1 = 0 (page 1 disallowed).
+        let gm = GuestMemory::new(
+            "two-page-bitmap",
+            TwoPageBitmapMapping {
+                storage,
+                bitmaps: Box::new([0b01.into(), 0b01.into()]),
+            },
+        );
+
+        // Sanity check: direct access to page 1 is denied.
+        assert!(gm.read_plain::<u64>(PAGE_SIZE64 + 0x100).is_err());
+
+        // Create an unaligned subrange starting at 0x800 of length 0x1000
+        // (covering base GPAs 0x800..0x1800, spanning page 0 and page 1).
+        let sub = gm.subrange(0x800, PAGE_SIZE64, false).unwrap();
+
+        // Subrange offset 0x000 maps to base GPA 0x800 (page 0 -> allowed).
+        assert_eq!(sub.read_plain::<u8>(0x000).unwrap(), 0xAA);
+
+        // Subrange offset 0x900 maps to base GPA 0x1100 (page 1 -> MUST BE DENIED!).
+        assert!(
+            sub.read_plain::<u64>(0x900).is_err(),
+            "unaligned subrange bypassed bitmap protection on page 1!"
+        );
+        assert!(
+            sub.write_plain(0x900, &0xdead_beefu32).is_err(),
+            "unaligned subrange bypassed write bitmap protection on page 1!"
+        );
+
+        // Access spanning across the base page boundary (subrange 0x7fc..0x804 =
+        // base 0xffc..0x1004) must also be denied.
+        assert!(
+            sub.read_plain::<u64>(0x7fc).is_err(),
+            "cross-page access via unaligned subrange bypassed bitmap protection!"
+        );
+
+        // Nested unaligned subrange must also preserve the cumulative page offset.
+        let nested = sub.subrange(0x100, 0x900, false).unwrap();
+        assert_eq!(nested.read_plain::<u8>(0x000).unwrap(), 0xAA);
+        assert!(
+            nested.read_plain::<u8>(0x700).is_err(),
+            "nested unaligned subrange bypassed bitmap protection on page 1!"
+        );
+    }
+
+    /// Exhaustive unaligned subrange bitmap stress test across offsets
+    /// `0, 1, 4095, 4096, 4097, 8191`, asymmetric read/write bitmaps,
+    /// multi-level nested subranges crossing page boundaries, `probe_gpns`,
+    /// `CachedRange`, zero-length access, and `u64::MAX` overflow.
+    #[cfg(feature = "bitmap")]
+    #[test]
+    fn unaligned_subrange_bitmap_exhaustive_edge_vectors() {
+        struct FourPageBitmapMapping {
+            storage: Box<[u8; 4 * PAGE_SIZE]>,
+            // read_bitmap, write_bitmap
+            bitmaps: Box<[std::sync::atomic::AtomicU8; 2]>,
+        }
+
+        // SAFETY: `storage` is 4 pages alive for `self`, `bitmaps` has 8 bits >= 4 pages.
+        unsafe impl GuestMemoryAccess for FourPageBitmapMapping {
+            fn mapping(&self) -> Option<NonNull<u8>> {
+                NonNull::new(self.storage.as_ptr().cast_mut())
+            }
+            fn max_address(&self) -> u64 {
+                self.storage.len() as u64
+            }
+            fn access_bitmap(&self) -> Option<crate::BitmapInfo> {
+                let [read, write] = &*self.bitmaps;
+                Some(crate::BitmapInfo {
+                    read_bitmap: NonNull::new(read.as_ptr()).unwrap(),
+                    write_bitmap: NonNull::new(write.as_ptr()).unwrap(),
+                    bit_offset: 0,
+                })
+            }
+        }
+
+        let mut storage = Box::new([0u8; 4 * PAGE_SIZE]);
+        for p in 0..4 {
+            storage[p * PAGE_SIZE..(p + 1) * PAGE_SIZE].fill(0x10 * (p as u8 + 1));
+        }
+        // Page 0: RW (bit 0 = R+W)
+        // Page 1: None (bit 1 = 0)
+        // Page 2: Read-Only (bit 2 = R only)
+        // Page 3: Write-Only (bit 3 = W only)
+        let gm = GuestMemory::new(
+            "four-page-bitmap",
+            FourPageBitmapMapping {
+                storage,
+                bitmaps: Box::new([0b0101.into(), 0b1001.into()]),
+            },
+        );
+
+        let total = 4 * PAGE_SIZE64;
+        for base_off in [0u64, 1, 4095, 4096, 4097, 8191] {
+            let sub = gm.subrange(base_off, total - base_off, false).unwrap();
+            // Zero-length read/write at offset 0 succeeds without faulting.
+            sub.read_at(0, &mut []).unwrap();
+            sub.write_at(0, &[]).unwrap();
+
+            // Check every underlying page boundary inside this subrange.
+            for target_base_gpa in [
+                0u64,
+                1,
+                4095,
+                4096,
+                4097,
+                8191,
+                8192,
+                12287,
+                12288,
+                16383,
+            ] {
+                if target_base_gpa < base_off {
+                    continue;
+                }
+                let rel = target_base_gpa - base_off;
+                let page = target_base_gpa / PAGE_SIZE64;
+                let expect_r = matches!(page, 0 | 2);
+                let expect_w = matches!(page, 0 | 3);
+
+                let r = sub.read_plain::<u8>(rel);
+                assert_eq!(
+                    r.is_ok(),
+                    expect_r,
+                    "read mismatch at base_off={base_off}, rel={rel}, page={page}"
+                );
+                if expect_r {
+                    assert_eq!(r.unwrap(), 0x10 * (page as u8 + 1));
+                }
+
+                let w = sub.write_plain(rel, &0x77u8);
+                assert_eq!(
+                    w.is_ok(),
+                    expect_w,
+                    "write mismatch at base_off={base_off}, rel={rel}, page={page}"
+                );
+                if expect_w {
+                    // Restore marker byte for subsequent iterations.
+                    sub.write_plain(rel, &(0x10 * (page as u8 + 1))).unwrap();
+                }
+
+                assert_eq!(sub.probe_gpa_readable(rel).is_ok(), expect_r);
+                assert_eq!(sub.probe_gpa_writable(rel).is_ok(), expect_w);
+            }
+        }
+
+        // Cross-page straddle across page 0 -> page 1 (base 4095..4097) via unaligned subrange.
+        let s1 = gm.subrange(1, 3 * PAGE_SIZE64, false).unwrap();
+        assert!(s1.read_plain::<u16>(4094).is_err());
+        assert!(s1.write_plain(4094, &0u16).is_err());
+
+        // Subrange-of-subrange crossing page 0 -> page 1 -> page 2:
+        // s1 starts at 1 (len 12288), s2 at 1 + 4095 = 4096 (page 1, len 8193),
+        // s3 at 4096 + 4095 = 8191 (page 1 -> next byte page 2, len 4096).
+        let s2 = s1.subrange(4095, 3 * PAGE_SIZE64 - 4095, false).unwrap();
+        assert!(s2.read_plain::<u8>(0).is_err()); // base 4096 = page 1 (denied)
+        assert_eq!(s2.read_plain::<u8>(4096).unwrap(), 0x30); // base 8192 = page 2 (RO)
+        assert!(s2.write_plain(4096, &0u8).is_err()); // page 2 is RO
+
+        let s3 = s2.subrange(4095, PAGE_SIZE64, false).unwrap(); // base 8191..12287
+        assert!(s3.read_plain::<u8>(0).is_err()); // base 8191 = page 1 (denied)
+        assert_eq!(s3.read_plain::<u8>(1).unwrap(), 0x30); // base 8192 = page 2 (RO)
+        assert!(s3.read_plain::<u16>(0).is_err()); // straddles page 1 -> page 2
+        assert!(s3.write_plain(1, &0u8).is_err()); // page 2 RO
+
+        // probe_gpns on unaligned subrange (s1 starts at base 1):
+        // gpn 0 -> base 1 (page 0, allowed); gpn 1 -> base 4097 (page 1, denied).
+        assert!(s1.probe_gpns(&[0]).is_ok());
+        assert!(s1.probe_gpns(&[1]).is_err());
+
+        // CachedRange on unaligned subrange respects bitmap.
+        let mut cached = s1.cache_range(4095, 4); // base 4096..4100 = page 1 (denied)
+        crate::cached::with_access(|scope| {
+            assert!(cached.access(scope).read_plain::<u32>(0).is_err());
+        });
+
+        // u64::MAX offset/length overflow rejected cleanly.
+        assert!(gm.subrange(u64::MAX, 1, false).is_err());
+        assert!(gm.subrange(1, u64::MAX, false).is_err());
+        assert!(s1.subrange(u64::MAX, 1, false).is_err());
+        assert!(s1.subrange(1, u64::MAX, false).is_err());
     }
 
     /// A backing whose locking support can be toggled, used to exercise
