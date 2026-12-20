@@ -106,6 +106,10 @@ pub trait Driver: 'static + Send + Sync {
     /// on the shared ring). The SQE's `user_data` is overwritten by the
     /// implementation.
     ///
+    /// As with [`crate::io_uring::IoUringSubmit::submit`], some opcodes can
+    /// defer or retry file lookup even without those flags. The caller must
+    /// keep their referenced descriptors open and unchanged until completion.
+    ///
     /// This can be hard to do safely; in particular, if this future can be
     /// leaked (via [`std::mem::forget`] or otherwise) then the caller must
     /// ensure that any referenced memory also leaks. The easiest way to do that
