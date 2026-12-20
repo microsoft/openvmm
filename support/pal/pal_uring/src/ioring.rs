@@ -87,13 +87,23 @@ struct RingState {
     // track the kernel's tail. A 64-bit count prevents a long-lived IO's
     // position from aliasing a newer entry's.
     sq_tail: u64,
+    // Tracks the assigned SQ position of queued entries (such as a `submit =
+    // true` cancel that overflowed into `queue`) until they are pushed into the
+    // submission ring.
+    tracked_positions: Slab<Option<u64>>,
 }
 
 impl RingState {
     /// Records that `entry` was pushed to the submission queue.
     fn pushed(&mut self, entry: &QueueEntry) {
-        if let Some(idx) = entry.iocb_idx {
-            self.iocbs[idx].submission = Submission::Pushed(self.sq_tail);
+        match entry.owner {
+            EntryOwner::None => {}
+            EntryOwner::Iocb(idx) => {
+                self.iocbs[idx].submission = Submission::Pushed(self.sq_tail);
+            }
+            EntryOwner::Tracked(slot) => {
+                self.tracked_positions[slot] = Some(self.sq_tail);
+            }
         }
         self.sq_tail += 1;
     }
@@ -112,9 +122,15 @@ impl AsFd for IoRing {
     }
 }
 
+enum EntryOwner {
+    None,
+    Iocb(usize),
+    Tracked(usize),
+}
+
 struct QueueEntry {
     sqe: squeue::Entry,
-    iocb_idx: Option<usize>,
+    owner: EntryOwner,
 }
 
 struct FlushResult {
@@ -195,6 +211,7 @@ impl IoRing {
                 iocbs: Slab::new(),
                 queue: VecDeque::with_capacity(size as usize),
                 sq_tail: 0,
+                tracked_positions: Slab::new(),
             }),
             pending_io_count: AtomicUsize::new(0),
         });
@@ -259,10 +276,11 @@ impl IoRing {
     }
 
     fn sqe(entry: &QueueEntry) -> squeue::Entry {
-        entry
-            .sqe
-            .clone()
-            .user_data(entry.iocb_idx.unwrap_or(!0) as u64)
+        let user_data = match entry.owner {
+            EntryOwner::Iocb(idx) => idx as u64,
+            EntryOwner::None | EntryOwner::Tracked(_) => !0,
+        };
+        entry.sqe.clone().user_data(user_data)
     }
 
     // Flushes as many entries as possible from the userspace queue to the
@@ -377,7 +395,7 @@ impl IoRing {
             self.inner.pending_io_count.fetch_add(1, Ordering::Relaxed);
             let entry = QueueEntry {
                 sqe,
-                iocb_idx: Some(iocb_idx),
+                owner: EntryOwner::Iocb(iocb_idx),
             };
             if submit {
                 Some(self.flush_queue(&mut state, Some(entry)))
@@ -405,7 +423,7 @@ impl IoRing {
     pub unsafe fn push(&self, sqe: squeue::Entry, submit: bool) {
         let entry = QueueEntry {
             sqe,
-            iocb_idx: None,
+            owner: EntryOwner::None,
         };
         let res = {
             let mut state = self.inner.state.lock();
@@ -497,16 +515,24 @@ impl IoRing {
     ///
     /// A request not yet pushed to the submission ring is removed from the
     /// userspace queue and completed as cancelled. For a request already in
-    /// the ring, the cancel SQE is queued after it. If the request has not
-    /// been consumed yet, this method submits until the kernel has passed it;
-    /// this makes any later fd-number reuse safe. The request itself may run
-    /// before the cancel takes effect.
+    /// the ring, the cancel SQE is queued after it. If `submit` is true, this
+    /// method submits until the kernel has consumed `cancel` (and therefore
+    /// also passed the target). If `submit` is false and the target has not
+    /// been consumed yet, this method submits until the kernel has passed the
+    /// target; this makes any later fd-number reuse safe. The request itself
+    /// may run before the cancel takes effect.
     ///
     /// If `submit` is false and the target has already been consumed, `cancel`
     /// may remain queued until the next call to [`Self::submit`] or
     /// [`Self::submit_and_wait`].
-    pub fn cancel_io(&self, idx: usize, cancel: squeue::Entry, submit: bool) {
-        let mut must_submit = submit;
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `cancel` is valid and does not reference any
+    /// external buffers. The SQE must not use `IOSQE_ASYNC`, `IOSQE_IO_DRAIN`,
+    /// `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`, since these can defer file
+    /// lookup beyond `io_uring_enter`.
+    pub unsafe fn cancel_io(&self, idx: usize, cancel: squeue::Entry, submit: bool) {
         let mut target_pos = None;
         let mut guard = self.inner.state.lock();
         let state = &mut *guard;
@@ -520,7 +546,7 @@ impl IoRing {
                 let pos = state
                     .queue
                     .iter()
-                    .position(|entry| entry.iocb_idx == Some(idx))
+                    .position(|entry| matches!(entry.owner, EntryOwner::Iocb(i) if i == idx))
                     .expect("queued io not in queue");
                 state.queue.remove(pos);
                 match std::mem::replace(&mut iocb.state, IoState::Completed(-libc::ECANCELED)) {
@@ -547,41 +573,71 @@ impl IoRing {
                     // kernel's submission lock. Wait until the published head
                     // passes this entry before allowing its fd to be closed.
                     target_pos = Some(pos);
-                    must_submit = true;
                 }
             }
         }
-        let cancel = QueueEntry {
-            sqe: cancel,
-            iocb_idx: None,
-        };
-        let res = if must_submit {
-            Some(self.flush_queue(state, Some(cancel)))
-        } else {
-            state.queue.push_back(cancel);
-            None
-        };
-        drop(guard);
-        if let Some(mut res) = res {
-            if let Some(target_pos) = target_pos {
-                loop {
-                    let submitted = self.try_submit();
-                    let mut state = self.inner.state.lock();
-                    // SAFETY: holding `state` excludes all other submission
-                    // queue handles.
-                    let unconsumed = unsafe { self.inner.ring.submission_shared() }.len() as u64;
-                    let target_consumed = state.sq_tail - target_pos > unconsumed;
-                    if res.has_more && submitted {
-                        res = self.flush_queue(&mut state, None);
-                        if target_consumed && !res.has_sqes {
-                            break;
-                        }
-                    } else if target_consumed {
-                        break;
-                    }
-                }
+
+        let mut wait_pos = None;
+        let mut tracked_slot = None;
+        if submit {
+            // Flush queued entries and push `cancel`, tracking its exact SQ
+            // position so we wait until the kernel consumes it (even across
+            // partial submits or SQ-capacity overflow). Since `cancel` is
+            // enqueued after the target in FIFO order, consuming `cancel` also
+            // guarantees the target has been consumed.
+            let res = self.flush_queue(
+                state,
+                Some(QueueEntry {
+                    sqe: cancel,
+                    owner: EntryOwner::None,
+                }),
+            );
+            if res.has_more {
+                let slot = state.tracked_positions.insert(None);
+                state.queue.back_mut().expect("queued cancel missing").owner =
+                    EntryOwner::Tracked(slot);
+                tracked_slot = Some(slot);
             } else {
-                self.finish_submit(res);
+                wait_pos = Some(state.sq_tail - 1);
+            }
+        } else if let Some(pos) = target_pos {
+            self.flush_queue(
+                state,
+                Some(QueueEntry {
+                    sqe: cancel,
+                    owner: EntryOwner::None,
+                }),
+            );
+            wait_pos = Some(pos);
+        } else {
+            state.queue.push_back(QueueEntry {
+                sqe: cancel,
+                owner: EntryOwner::None,
+            });
+            return;
+        }
+        drop(guard);
+
+        loop {
+            self.try_submit();
+            let mut state = self.inner.state.lock();
+            if let Some(slot) = tracked_slot {
+                if state.tracked_positions[slot].is_none() {
+                    self.flush_queue(&mut state, None);
+                }
+                if let Some(pos) = state.tracked_positions[slot] {
+                    state.tracked_positions.remove(slot);
+                    tracked_slot = None;
+                    wait_pos = Some(pos);
+                }
+            }
+            if let Some(pos) = wait_pos {
+                // SAFETY: holding `state` excludes all other submission queue
+                // handles.
+                let unconsumed = unsafe { self.inner.ring.submission_shared() }.len() as u64;
+                if state.sq_tail - pos > unconsumed {
+                    break;
+                }
             }
         }
     }
@@ -732,6 +788,7 @@ mod tests {
             let state = self.ring.inner.state.lock();
             assert!(state.iocbs.is_empty());
             assert!(state.queue.is_empty());
+            assert!(state.tracked_positions.is_empty());
             assert!(self.completions.is_empty());
             assert!(self.completions.results.is_empty());
         }
@@ -854,9 +911,20 @@ mod tests {
         unsafe { ring.new_io(sqe, IoMemory::new(buf), Waker::noop().clone(), submit) }
     }
 
+    fn cancel_async(ring: &IoRing, index: usize, submit: bool) {
+        // SAFETY: AsyncCancel references no external memory and uses no
+        // forbidden SQE flags.
+        unsafe {
+            ring.cancel_io(
+                index,
+                opcode::AsyncCancel::new(index as u64).build(),
+                submit,
+            );
+        }
+    }
+
     fn cancel(ring: &mut WaitRing, index: usize) -> i32 {
-        ring.ring
-            .cancel_io(index, opcode::AsyncCancel::new(index as u64).build(), false);
+        cancel_async(&ring.ring, index, false);
         loop {
             if let Poll::Ready((result, _)) = ring
                 .ring
@@ -932,10 +1000,101 @@ mod tests {
         assert_eq!(result, 0);
 
         for index in reads {
-            ring.ring
-                .cancel_io(index, opcode::AsyncCancel::new(index as u64).build(), false);
+            cancel_async(&ring.ring, index, false);
             ring.ring.drop_io(index);
         }
+        ring.drain();
+    }
+
+    #[test]
+    fn cancel_submit_retries_after_short_submit() {
+        let Some(mut ring) = WaitRing::new() else {
+            return;
+        };
+        let event = Event::new();
+        let index = new_read(&ring.ring, &event, true);
+
+        // First verify that an SQE with an invalid flag bit actually causes a
+        // short submit (1 of 2 SQEs consumed) on this kernel without
+        // `IORING_SETUP_SUBMIT_ALL`.
+        let failing_sqe = || {
+            opcode::Nop::new()
+                .build()
+                .flags(squeue::Flags::from_bits_retain(1 << 7))
+        };
+        // SAFETY: NOP references no external memory and uses no forbidden
+        // ordering/deferral flags; the undefined flag bit triggers EINVAL in
+        // `io_init_req` so `io_submit_sqes` stops after consuming it.
+        unsafe {
+            ring.ring.push(failing_sqe(), false);
+            ring.ring.push(opcode::Nop::new().build(), false);
+        }
+        {
+            let mut state = ring.ring.inner.state.lock();
+            ring.ring.flush_queue(&mut state, None);
+            // SAFETY: holding `state` excludes all other submission queue
+            // handles.
+            assert_eq!(unsafe { ring.ring.inner.ring.submission_shared() }.len(), 2);
+        }
+        assert_eq!(ring.ring.inner.ring.submit().unwrap(), 1);
+        ring.ring.submit();
+
+        // Now stage the same failing SQE ahead of `cancel_io(..., true)`. The
+        // first `io_uring_enter` stops after the failing SQE, leaving
+        // `AsyncCancel` in the SQ; `cancel_io` must retry until `AsyncCancel`
+        // is consumed.
+        // SAFETY: same as above.
+        unsafe {
+            ring.ring.push(failing_sqe(), false);
+        }
+        {
+            let mut state = ring.ring.inner.state.lock();
+            ring.ring.flush_queue(&mut state, None);
+        }
+
+        cancel_async(&ring.ring, index, true);
+        {
+            let state = ring.ring.inner.state.lock();
+            assert!(state.queue.is_empty());
+            assert!(state.tracked_positions.is_empty());
+            // SAFETY: holding `state` excludes all other submission queue
+            // handles.
+            assert_eq!(unsafe { ring.ring.inner.ring.submission_shared() }.len(), 0);
+        }
+
+        ring.ring.drop_io(index);
+        ring.drain();
+    }
+
+    #[test]
+    fn cancel_submit_drains_queued_entries_and_consumes_cancel() {
+        let Some(mut ring) = WaitRing::new() else {
+            return;
+        };
+        let event = Event::new();
+        let index = new_read(&ring.ring, &event, true);
+
+        // Queue more deferred entries than SQ capacity (8) so the cancel SQE
+        // overflows into `state.queue` and must be tracked until pushed and
+        // consumed.
+        for _ in 0..10 {
+            // SAFETY: NOP references no external memory.
+            unsafe {
+                ring.ring.push(opcode::Nop::new().build(), false);
+            }
+        }
+
+        cancel_async(&ring.ring, index, true);
+        {
+            let state = ring.ring.inner.state.lock();
+            assert!(state.queue.is_empty());
+            assert!(state.tracked_positions.is_empty());
+            // SAFETY: holding `state` excludes all other submission queue
+            // handles.
+            assert_eq!(unsafe { ring.ring.inner.ring.submission_shared() }.len(), 0);
+        }
+
+        ring.ring.drop_io(index);
         ring.drain();
     }
 
@@ -955,8 +1114,7 @@ mod tests {
                 Submission::Queued => panic!("read was not pushed"),
             }
         };
-        ring.ring
-            .cancel_io(index, opcode::AsyncCancel::new(index as u64).build(), false);
+        cancel_async(&ring.ring, index, false);
         {
             let state = ring.ring.inner.state.lock();
             // SAFETY: holding `state` excludes all other submission queue handles.
@@ -998,11 +1156,7 @@ mod tests {
             match case {
                 0 => {
                     // Cancel first, then submit_and_wait sees the completion.
-                    ring.ring.cancel_io(
-                        index,
-                        opcode::AsyncCancel::new(index as u64).build(),
-                        true,
-                    );
+                    cancel_async(&ring.ring, index, true);
                     submitter.submit_and_wait();
                 }
                 1 => {
@@ -1024,11 +1178,7 @@ mod tests {
                             }
                             std::thread::yield_now();
                         }
-                        ring.ring.cancel_io(
-                            index,
-                            opcode::AsyncCancel::new(index as u64).build(),
-                            true,
-                        );
+                        cancel_async(&ring.ring, index, true);
                     });
                 }
                 _ => {
@@ -1039,11 +1189,7 @@ mod tests {
                             submitter.submit_and_wait();
                         });
                         barrier.wait();
-                        ring.ring.cancel_io(
-                            index,
-                            opcode::AsyncCancel::new(index as u64).build(),
-                            true,
-                        );
+                        cancel_async(&ring.ring, index, true);
                     });
                 }
             }

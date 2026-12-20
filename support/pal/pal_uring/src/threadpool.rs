@@ -506,11 +506,20 @@ impl IoInitiator {
         self.client.worker.io_ring.drop_io(idx);
     }
 
-    fn cancel_io(&self, idx: usize, cancel: squeue::Entry) {
-        self.client
-            .worker
-            .io_ring
-            .cancel_io(idx, cancel, self.needs_submit());
+    /// # Safety
+    ///
+    /// The caller must ensure that `cancel` is valid, does not reference any
+    /// external buffers, and does not use `IOSQE_ASYNC`, `IOSQE_IO_DRAIN`,
+    /// `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`.
+    unsafe fn cancel_io(&self, idx: usize, cancel: squeue::Entry) {
+        // SAFETY: caller guarantees `cancel` is valid, references no external
+        // buffers, and uses no forbidden flags.
+        unsafe {
+            self.client
+                .worker
+                .io_ring
+                .cancel_io(idx, cancel, self.needs_submit());
+        }
     }
 }
 
@@ -557,7 +566,8 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
 
     /// Issues an async cancel operation for this IO.
     pub fn cancel(&self) {
-        // SAFETY: the AsyncCancel entry does not reference any external memory.
+        // SAFETY: the AsyncCancel entry does not reference any external memory
+        // and uses no forbidden SQE flags.
         unsafe {
             self.cancel_inner(|user_data| opcode::AsyncCancel::new(user_data).build());
         }
@@ -565,7 +575,8 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
 
     /// Issues a timeout remove operation for this IO.
     pub fn cancel_timeout(&self) {
-        // SAFETY: the TimeoutRemove entry does not reference any external memory.
+        // SAFETY: the TimeoutRemove entry does not reference any external
+        // memory and uses no forbidden SQE flags.
         unsafe {
             self.cancel_inner(|user_data| opcode::TimeoutRemove::new(user_data).build());
         }
@@ -573,7 +584,8 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
 
     /// Issues a poll remove operation for this IO.
     pub fn cancel_poll(&self) {
-        // SAFETY: the PollRemove entry does not reference any external memory.
+        // SAFETY: the PollRemove entry does not reference any external memory
+        // and uses no forbidden SQE flags.
         unsafe {
             self.cancel_inner(|user_data| opcode::PollRemove::new(user_data).build());
         }
@@ -581,12 +593,18 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
 
     /// # Safety
     ///
-    /// Caller must ensure that `f` produces a safe sqe entry.
+    /// Caller must ensure that `f` produces a valid SQE that does not reference
+    /// external buffers and does not use `IOSQE_ASYNC`, `IOSQE_IO_DRAIN`,
+    /// `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`.
     unsafe fn cancel_inner(&self, f: impl FnOnce(u64) -> squeue::Entry) {
         let user_data = self.user_data().unwrap();
-        self.initiator
-            .borrow()
-            .cancel_io(user_data as usize, f(user_data));
+        // SAFETY: caller guarantees `f` produces a valid cancel SQE with no
+        // external buffers or forbidden flags.
+        unsafe {
+            self.initiator
+                .borrow()
+                .cancel_io(user_data as usize, f(user_data));
+        }
     }
 
     /// Retrieves the IO memory.
