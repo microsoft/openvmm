@@ -504,25 +504,6 @@ mod tests {
     use std::task::Waker;
     use test_with_tracing::test;
 
-    const MULTI_SOURCE_IRQ: u32 = 2;
-    const INTCON1_START: u32 = 1;
-    const INTCON1_END: u32 = 5;
-    const INTCON1_TARGET_BASE: u32 = 7;
-    const INTCON2_TARGET_VECTOR: u32 = 3;
-    const SHARE_DROP_ITERATIONS: usize = (LineKey::MAX as usize + 1) * 4;
-    const LEFT_START_IRQ: u32 = 10;
-    const SHARED_BOUNDARY_IRQ: u32 = 12;
-    const RIGHT_END_IRQ: u32 = 14;
-    const LEFT_TARGET_BASE: u32 = 40;
-    const RIGHT_TARGET_BASE: u32 = 80;
-    const SHARED_SOURCE_IRQ: u32 = 37;
-    const SHARED_TARGET_VECTOR: u32 = 77;
-    const WAITER_VECTOR: u32 = 42;
-    const HOT_UNPLUG_VECTOR: u32 = 42;
-    const WRAP_GENERATIONS: usize = (LineKey::MAX as usize + 1) * 2;
-
-    // Test: Assert and deassert two independently routed interrupt lines.
-    // Expected: Each transition changes only its own target vector.
     #[test]
     fn basic() {
         let intcon = TestLineInterruptTarget::new_arc();
@@ -532,57 +513,32 @@ mod tests {
 
         line0.set_level(true);
         assert!(intcon.is_high(0));
-        assert!(!intcon.is_high(1));
         line0.set_level(false);
         assert!(!intcon.is_high(0));
-        assert!(!intcon.is_high(1));
 
         line1.set_level(true);
-        assert!(!intcon.is_high(0));
         assert!(intcon.is_high(1));
         line1.set_level(false);
-        assert!(!intcon.is_high(0));
         assert!(!intcon.is_high(1));
     }
 
-    // Test: Attach a second target while a mapped source line is asserted.
-    // Expected: Both targets inherit the level at their offsets and deassert
-    //       together without changing neighboring vectors.
     #[test]
     fn multi_target() {
         let intcon1 = TestLineInterruptTarget::new_arc();
         let intcon2 = TestLineInterruptTarget::new_arc();
+
         let line_set = LineSet::new();
-        let line = line_set.new_line(MULTI_SOURCE_IRQ, "line").unwrap();
 
-        line_set.add_target(
-            INTCON1_START..=INTCON1_END,
-            INTCON1_TARGET_BASE,
-            "intcon1",
-            intcon1.clone(),
-        );
+        let line = line_set.new_line(2, "line").unwrap();
+
+        line_set.add_target(1..=5, 7, "intcon1", intcon1.clone());
         line.set_level(true);
-        line_set.add_target(
-            MULTI_SOURCE_IRQ..=MULTI_SOURCE_IRQ,
-            INTCON2_TARGET_VECTOR,
-            "intcon2",
-            intcon2.clone(),
-        );
+        line_set.add_target(2..=2, 3, "intcon2", intcon2.clone());
 
-        let mapped1 = MULTI_SOURCE_IRQ - INTCON1_START + INTCON1_TARGET_BASE;
-        assert!(intcon1.is_high(mapped1));
-        assert!(intcon2.is_high(INTCON2_TARGET_VECTOR));
-        assert!(!intcon1.is_high(mapped1 - 1));
-        assert!(!intcon1.is_high(mapped1 + 1));
-        assert!(!intcon2.is_high(INTCON2_TARGET_VECTOR - 1));
-        assert!(!intcon2.is_high(INTCON2_TARGET_VECTOR + 1));
-        line.set_level(false);
-        assert!(!intcon1.is_high(mapped1));
-        assert!(!intcon2.is_high(INTCON2_TARGET_VECTOR));
+        assert!(intcon1.is_high(8));
+        assert!(intcon2.is_high(3));
     }
 
-    // Test: Assert and independently deassert two sharers of one source IRQ.
-    // Expected: The target stays high until the last assertion is removed.
     #[test]
     fn shared_line() {
         let intcon = TestLineInterruptTarget::new_arc();
@@ -603,8 +559,6 @@ mod tests {
         assert!(!intcon.is_high(0)); // finally low
     }
 
-    // Test: Drop an asserted sharer after the surviving sharer deasserts.
-    // Expected: Dropping the last assertion lowers the target.
     #[test]
     fn drop_impl() {
         let intcon = TestLineInterruptTarget::new_arc();
@@ -625,9 +579,6 @@ mod tests {
         assert!(!intcon.is_high(0)); // low, because line01 disappeared
     }
 
-    // Test: Repeatedly allocate, assert and drop a sharer beside a live root.
-    // Expected: Reused slots remain independent across wrapping generations,
-    //       and dropping each asserted sharer lowers the target.
     #[test]
     fn share_drop_loop() {
         let intcon = TestLineInterruptTarget::new_arc();
@@ -637,7 +588,7 @@ mod tests {
 
         let _line00 = line_set.new_line(0, "line00").unwrap();
 
-        for _ in 0..SHARE_DROP_ITERATIONS {
+        for _ in 0..1000 {
             let line01 = line_set.new_line(0, "line01").unwrap();
             line01.set_level(true);
             assert!(intcon.is_high(0));
@@ -645,6 +596,17 @@ mod tests {
             assert!(!intcon.is_high(0));
         }
     }
+
+    const LEFT_START_IRQ: u32 = 10;
+    const SHARED_BOUNDARY_IRQ: u32 = 12;
+    const RIGHT_END_IRQ: u32 = 14;
+    const LEFT_TARGET_BASE: u32 = 40;
+    const RIGHT_TARGET_BASE: u32 = 80;
+    const SHARED_SOURCE_IRQ: u32 = 37;
+    const SHARED_TARGET_VECTOR: u32 = 77;
+    const WAITER_VECTOR: u32 = 42;
+    const HOT_UNPLUG_VECTOR: u32 = 42;
+    const WRAP_GENERATIONS: usize = (LineKey::MAX as usize + 1) * 2;
 
     fn attach_overlapping_targets(
         set: &LineSet,

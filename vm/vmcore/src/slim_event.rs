@@ -103,19 +103,7 @@ mod tests {
     use std::task::Poll;
     use std::task::Wake;
     use std::task::Waker;
-    use test_with_tracing::test;
 
-    #[derive(Default)]
-    struct FlagWake(AtomicBool);
-
-    impl Wake for FlagWake {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
-    // Test: Poll a freshly created SlimEvent, signal it, and await completion.
-    // Expected: Initial non-blocking wait is Pending and awaiting after signal completes.
     #[test]
     fn test() {
         block_on(async {
@@ -126,9 +114,18 @@ mod tests {
         })
     }
 
+    #[derive(Default)]
+    struct FlagWake(AtomicBool);
+
+    impl Wake for FlagWake {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     // Test: Replace a pending waiter and send two signals before consuming the event.
     // Expected: Only the latest waiter wakes and the signals coalesce into one delivery.
-    #[test]
+    #[test_with_tracing::test]
     fn waiter_replacement_coalesces_signals() {
         let e = SlimEvent::new();
         let first = Arc::new(FlagWake::default());
@@ -153,7 +150,7 @@ mod tests {
 
     // Test: Signal an event again after the same waiter consumes its first notification.
     // Expected: Re-registration lets that waiter wake again, with each notification consumed once.
-    #[test]
+    #[test_with_tracing::test]
     fn consumed_signal_can_wake_the_same_waiter_again() {
         let e = SlimEvent::new();
         let waiter = Arc::new(FlagWake::default());
@@ -173,7 +170,7 @@ mod tests {
 
     // Test: Signal a slim event repeatedly before and after consuming a stream item.
     // Expected: Multiple outstanding signals coalesce into one item, each item consumes its signal, and future signals remain observable through either stream or wait APIs.
-    #[test]
+    #[test_with_tracing::test]
     fn slim_event_stream_coalesces_signals_and_consumes_each_notification() {
         block_on(async {
             let event = SlimEvent::new();

@@ -649,8 +649,9 @@ pub mod thread {
 
     #[cfg(test)]
     mod tests {
-        use super::super::VmTaskDriver;
-        use super::super::VmTaskDriverSource;
+        use super::BuildVmTaskDriver;
+        use super::CURRENT_DRIVER;
+        use super::ThreadDriver;
         use super::ThreadDriverBackend;
         use futures::task::ArcWake;
         use pal_async::DefaultPool;
@@ -662,11 +663,8 @@ pub mod thread {
         use std::sync::mpsc;
         use std::task::Context;
         use std::task::Poll;
-        use std::time::Duration;
-        use test_with_tracing::test;
 
         const POOL_NAME: &str = "test-vp-pool";
-        const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
         thread_local! {
             static EXIT_SIGNAL: RefCell<Option<SignalOnDrop>> = const { RefCell::new(None) };
@@ -683,66 +681,71 @@ pub mod thread {
 
         /// Builds a driver with its own dedicated pool thread, plus a receiver
         /// that fires when that thread exits.
-        fn dedicated_driver() -> (VmTaskDriver, VmTaskDriver, mpsc::Receiver<()>) {
+        fn dedicated_driver() -> (ThreadDriver, mpsc::Receiver<()>) {
             let default_pool = DefaultPool::new();
-            let source = VmTaskDriverSource::new(ThreadDriverBackend::new(default_pool.driver()));
-            let driver = source.builder().target_vp(0).build(POOL_NAME);
+            let backend = ThreadDriverBackend::new(default_pool.driver());
+            let driver = backend.build(POOL_NAME.into(), Some(0), false);
+            assert!(
+                driver.has_dedicated_thread,
+                "a target VP must get its own pool thread, else this test asserts nothing"
+            );
             // Park a sender in the pool thread's thread-local storage. Thread
             // locals are dropped when the thread exits, which happens only after
             // `run()` has returned and the pool has released its IO backend.
             let (send, exited) = mpsc::channel();
-            let (started, ready) = mpsc::channel();
             driver
+                .inner
                 .spawn("exit-signal", async move {
-                    assert_eq!(std::thread::current().name(), Some(POOL_NAME));
                     EXIT_SIGNAL.with(|slot| *slot.borrow_mut() = Some(SignalOnDrop(send)));
-                    started.send(()).unwrap();
                 })
                 .detach();
-            ready
-                .recv_timeout(PROBE_TIMEOUT)
-                .expect("dedicated thread did not start");
-            (driver, source.current(), exited)
+            (driver, exited)
         }
 
-        /// Requires the dedicated thread to exit within a bounded watchdog.
+        /// Blocks until the dedicated pool thread exits. If a regression keeps the
+        /// pool alive, this never returns and the test runner's timeout fails it.
         fn assert_thread_exits(exited: &mpsc::Receiver<()>) {
             exited
-                .recv_timeout(PROBE_TIMEOUT)
-                .expect("dedicated thread did not report exit");
+                .recv()
+                .expect("the exit signal was dropped without being sent");
         }
 
-        /// Observes where work spawned through the public current driver runs.
-        fn report_driver(driver: &VmTaskDriver, views: &mpsc::Sender<Option<String>>) {
-            let views = views.clone();
-            driver
-                .spawn("current-driver-probe", async move {
-                    let _ = views.send(std::thread::current().name().map(String::from));
+        /// What code running on the pool thread sees of `CURRENT_DRIVER`.
+        #[derive(Debug, PartialEq)]
+        struct DriverView {
+            thread: Option<String>,
+            lent: bool,
+            upgraded: bool,
+        }
+
+        /// Takes the same weak upgrade `CurrentThreadDriver::with_driver` makes,
+        /// so a failed upgrade here is exactly the case where `with_driver`
+        /// falls back to the default driver.
+        fn driver_view() -> DriverView {
+            CURRENT_DRIVER.with(|cell| {
+                cell.borrow(|weak| DriverView {
+                    thread: std::thread::current().name().map(String::from),
+                    lent: weak.is_some(),
+                    upgraded: weak.and_then(|w| w.upgrade()).is_some(),
                 })
-                .detach();
+            })
         }
 
-        /// Starts a current-driver dispatch probe during destruction.
-        struct ViewOnDrop {
-            driver: VmTaskDriver,
-            views: mpsc::Sender<Option<String>>,
-        }
+        /// Reports `driver_view()` when dropped.
+        struct ViewOnDrop(mpsc::Sender<DriverView>);
 
         impl Drop for ViewOnDrop {
             fn drop(&mut self) {
-                report_driver(&self.driver, &self.views);
+                let _ = self.0.send(driver_view());
             }
         }
 
-        /// Starts a current-driver dispatch probe during a completion wake.
-        struct ViewOnWake {
-            driver: VmTaskDriver,
-            views: mpsc::Sender<Option<String>>,
-        }
+        /// Reports `driver_view()` when woken.
+        struct ViewOnWake(mpsc::Sender<DriverView>);
 
         impl ArcWake for ViewOnWake {
             fn wake_by_ref(arc_self: &Arc<Self>) {
-                report_driver(&arc_self.driver, &arc_self.views);
+                let _ = arc_self.0.send(driver_view());
             }
         }
 
@@ -763,25 +766,34 @@ pub mod thread {
             }
         }
 
-        /// Requires nested current-driver work to run on the dedicated thread.
-        fn assert_dedicated_driver(views: &mpsc::Receiver<Option<String>>, path: &str) {
+        /// Asserts that the view was taken on the dedicated pool thread and
+        /// that the pool's driver was still reachable there.
+        fn assert_dedicated_driver(views: &mpsc::Receiver<DriverView>, path: &str) {
             let view = views
-                .recv_timeout(PROBE_TIMEOUT)
+                .recv()
                 .unwrap_or_else(|_| panic!("{path}: the probe was dropped without reporting"));
             assert_eq!(
-                view.as_deref(),
-                Some(POOL_NAME),
+                view,
+                DriverView {
+                    thread: Some(POOL_NAME.into()),
+                    lent: true,
+                    upgraded: true,
+                },
                 "{path}: the pool's driver must stay reachable while the task is \
                  torn down on its thread, else work started there falls back to \
                  the default driver"
             );
         }
 
-        // Test: Drop a device's driver after its dedicated thread starts.
-        // Expected: The thread exits instead of remaining alive after a guest reset.
+        /// Regression test for the guest-reset thread/fd leak, driving the
+        /// production path: `build` with a target VP spawns the dedicated pool
+        /// thread and lends that pool's own driver into `CURRENT_DRIVER` for the
+        /// whole of `run()`. That reference must be weak. While any strong driver
+        /// survives, `IoPool::run` cannot return, so the thread and its IO backend
+        /// fds are never reclaimed and every guest reset leaks another set.
         #[test]
         fn dedicated_pool_thread_exits_when_driver_dropped() {
-            let (driver, _current, exited) = dedicated_driver();
+            let (driver, exited) = dedicated_driver();
 
             // Drop the only strong driver the caller holds, as a device does when
             // the guest resets and its channel closes.
@@ -790,23 +802,21 @@ pub mod thread {
             assert_thread_exits(&exited);
         }
 
-        // Test: Spawn current-driver work from a completed future's destructor
-        //       after releasing the device's driver.
-        // Expected: Nested work runs on the dedicated thread, which then exits.
+        /// A completed task's future is dropped by `run` after it completes. Its
+        /// destructor runs on the pool thread and must still see the pool's driver,
+        /// even when the task held the last reference to the scheduler.
         #[test]
         fn driver_reachable_from_completed_future_destructor() {
-            let (driver, current, exited) = dedicated_driver();
+            let (driver, exited) = dedicated_driver();
             let (view_send, views) = mpsc::channel();
             let (go, go_recv) = mpsc::channel();
             driver
+                .inner
                 .spawn(
                     "probe",
                     CompleteOnSignal {
                         go: go_recv,
-                        _view: ViewOnDrop {
-                            driver: current,
-                            views: view_send,
-                        },
+                        _view: ViewOnDrop(view_send),
                     },
                 )
                 .detach();
@@ -817,18 +827,14 @@ pub mod thread {
             assert_thread_exits(&exited);
         }
 
-        // Test: Cancel a pending task whose destructor spawns current-driver work
-        //       after releasing the device's driver.
-        // Expected: Nested work runs on the dedicated thread, which then exits.
+        /// Dropping a pending task's handle cancels it, and `run` drops the
+        /// future on the pool thread.
         #[test]
         fn driver_reachable_from_cancelled_future_destructor() {
-            let (driver, current, exited) = dedicated_driver();
+            let (driver, exited) = dedicated_driver();
             let (view_send, views) = mpsc::channel();
-            let view = ViewOnDrop {
-                driver: current,
-                views: view_send,
-            };
-            let task = driver.spawn("probe", async move {
+            let view = ViewOnDrop(view_send);
+            let task = driver.inner.spawn("probe", async move {
                 let _view = view;
                 std::future::pending::<()>().await
             });
@@ -839,21 +845,18 @@ pub mod thread {
             assert_thread_exits(&exited);
         }
 
-        // Test: Spawn current-driver work while destroying a detached task's output
-        //       after releasing the device's driver.
-        // Expected: Nested work runs on the dedicated thread, which then exits.
+        /// The output of a detached task is dropped by `run` after the future
+        /// itself is gone.
         #[test]
         fn driver_reachable_from_detached_output_destructor() {
-            let (driver, current, exited) = dedicated_driver();
+            let (driver, exited) = dedicated_driver();
             let (view_send, views) = mpsc::channel();
             let (go, go_recv) = mpsc::channel::<()>();
             driver
+                .inner
                 .spawn("probe", async move {
                     go_recv.recv().unwrap();
-                    ViewOnDrop {
-                        driver: current,
-                        views: view_send,
-                    }
+                    ViewOnDrop(view_send)
                 })
                 .detach();
             drop(driver);
@@ -863,21 +866,17 @@ pub mod thread {
             assert_thread_exits(&exited);
         }
 
-        // Test: Spawn current-driver work from the completion waker of a task
-        //       after releasing the device's driver.
-        // Expected: Nested work runs on the dedicated thread, which then exits.
+        /// A task awaiting another task's handle is woken by `run` after the
+        /// awaited task's future is gone.
         #[test]
         fn driver_reachable_from_completion_wake() {
-            let (driver, current, exited) = dedicated_driver();
+            let (driver, exited) = dedicated_driver();
             let (view_send, views) = mpsc::channel();
             let (go, go_recv) = mpsc::channel::<()>();
-            let mut task = driver.spawn("probe", async move {
+            let mut task = driver.inner.spawn("probe", async move {
                 go_recv.recv().unwrap();
             });
-            let waker = futures::task::waker(Arc::new(ViewOnWake {
-                driver: current,
-                views: view_send,
-            }));
+            let waker = futures::task::waker(Arc::new(ViewOnWake(view_send)));
             assert!(
                 Pin::new(&mut task)
                     .poll(&mut Context::from_waker(&waker))
