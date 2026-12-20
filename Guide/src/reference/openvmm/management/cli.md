@@ -146,6 +146,7 @@ describes the source definitions.
   * `console=<default|com1|com2|none>`: Select the UEFI console.
   * `diagnostics=<default|info|full>`: Select the EFI diagnostics log level.
   * `default_boot_always_attempt`: Attempt the default boot path even if configured boot entries exist and fail.
+  * `enable_smbios38`: Request SMBIOS 3.8 from a firmware build that supports it. Off by default.
 
   With IGVM `personality=openhcl`, `--uefi` configures the UEFI firmware
   that OpenHCL loads into VTL0. All options except `firmware` and

@@ -1652,6 +1652,8 @@ pub struct UefiCli {
     pub diagnostics: Option<EfiDiagnosticsLogLevelCli>,
     #[kv(flag)]
     pub default_boot_always_attempt: bool,
+    #[kv(flag)]
+    pub enable_smbios38: bool,
 }
 
 /// Options for `--virtio-rtc`.
@@ -6481,18 +6483,19 @@ mod tests {
     #[test]
     fn test_uefi_options() {
         let options = Options::try_parse_from(["openvmm", "--uefi"]).unwrap();
-        assert!(options.effective_uefi().unwrap().is_some());
+        assert!(!options.effective_uefi().unwrap().unwrap().enable_smbios38);
 
         let options = Options::try_parse_from([
             "openvmm",
             "--uefi",
-            "firmware=foo/bar,debug,force_firmware_version,console=com1,diagnostics=full",
+            "firmware=foo/bar,debug,force_firmware_version,console=com1,diagnostics=full,enable_smbios38",
         ])
         .unwrap();
         let uefi = options.effective_uefi().unwrap().unwrap();
         assert_eq!(uefi.firmware, Some("foo/bar".into()));
         assert!(uefi.debug);
         assert!(uefi.force_firmware_version);
+        assert!(uefi.enable_smbios38);
         assert!(matches!(uefi.console, Some(UefiConsoleModeCli::Com1)));
         assert!(matches!(
             uefi.diagnostics,

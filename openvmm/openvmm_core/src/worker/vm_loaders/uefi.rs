@@ -56,6 +56,7 @@ pub struct UefiLoadSettings {
     pub serial: bool,
     pub uefi_console_mode: Option<UefiConsoleMode>,
     pub default_boot_always_attempt: bool,
+    pub enable_smbios38: bool,
     /// SMBIOS (DMI) configuration. The system UUID is delivered as the VM's
     /// `BiosGuid`, and any set Type 1 (System Information) overrides are emitted
     /// as config blobs so the firmware reports the configured identity. Type 0
@@ -213,42 +214,6 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         })
         .collect();
 
-    let flags = config::Flags::new()
-        .with_hibernate_enabled(settings.hibernation)
-        .with_serial_controllers_enabled(settings.serial)
-        .with_vpci_boot_enabled(settings.vpci_boot)
-        .with_debugger_enabled(settings.debugging)
-        .with_virtual_battery_enabled(settings.battery)
-        .with_disable_frontpage(!settings.frontpage)
-        .with_tpm_enabled(settings.tpm)
-        .with_measure_additional_pcrs(settings.tpm)
-        .with_tpm_locality_regs_enabled(settings.tpm)
-        .with_watchdog_enabled(settings.guest_watchdog)
-        // OpenVMM pre-sets the MTRRs; tell the firmware
-        .with_mtrrs_initialized_at_load(true)
-        // TODO: plumb all 4 kinds of memory protection modes through
-        .with_memory_protection(if settings.memory_protections {
-            config::MemoryProtection::Default
-        } else {
-            config::MemoryProtection::Disabled
-        })
-        .with_console(
-            match settings
-                .uefi_console_mode
-                .unwrap_or(UefiConsoleMode::Default)
-            {
-                UefiConsoleMode::Default => config::ConsolePort::Default,
-                UefiConsoleMode::Com1 => config::ConsolePort::Com1,
-                UefiConsoleMode::Com2 => config::ConsolePort::Com2,
-                UefiConsoleMode::None => config::ConsolePort::None,
-            },
-        )
-        .with_default_boot_always_attempt(settings.default_boot_always_attempt)
-        .with_vmbus_disabled(!settings.vmbus)
-        .with_pci_resources_pre_assigned(true)
-        .with_force_dma_bounce_enabled(settings.force_dma_bounce)
-        .with_disable_sha1_pcr(settings.disable_sha1_pcr);
-
     let mut cfg = config::Blob::new();
     cfg.add(&config::BiosInformation {
         bios_size_pages: (IMAGE_SIZE / HV_PAGE_SIZE) as u32,
@@ -276,7 +241,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
             1
         },
     })
-    .add(&flags);
+    .add(&firmware_flags(settings));
 
     // Emit the SMBIOS configuration: the system UUID (as the VM's `BiosGuid`)
     // plus any overridden Type 1 strings. Rejects overrides the firmware can't
@@ -343,6 +308,45 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     .map_err(Error::Loader)?;
 
     Ok(loader.initial_regs())
+}
+
+fn firmware_flags(settings: &UefiLoadSettings) -> config::Flags {
+    config::Flags::new()
+        .with_hibernate_enabled(settings.hibernation)
+        .with_serial_controllers_enabled(settings.serial)
+        .with_vpci_boot_enabled(settings.vpci_boot)
+        .with_debugger_enabled(settings.debugging)
+        .with_virtual_battery_enabled(settings.battery)
+        .with_disable_frontpage(!settings.frontpage)
+        .with_tpm_enabled(settings.tpm)
+        .with_measure_additional_pcrs(settings.tpm)
+        .with_tpm_locality_regs_enabled(settings.tpm)
+        .with_watchdog_enabled(settings.guest_watchdog)
+        // OpenVMM pre-sets the MTRRs; tell the firmware
+        .with_mtrrs_initialized_at_load(true)
+        // TODO: plumb all 4 kinds of memory protection modes through
+        .with_memory_protection(if settings.memory_protections {
+            config::MemoryProtection::Default
+        } else {
+            config::MemoryProtection::Disabled
+        })
+        .with_console(
+            match settings
+                .uefi_console_mode
+                .unwrap_or(UefiConsoleMode::Default)
+            {
+                UefiConsoleMode::Default => config::ConsolePort::Default,
+                UefiConsoleMode::Com1 => config::ConsolePort::Com1,
+                UefiConsoleMode::Com2 => config::ConsolePort::Com2,
+                UefiConsoleMode::None => config::ConsolePort::None,
+            },
+        )
+        .with_default_boot_always_attempt(settings.default_boot_always_attempt)
+        .with_smbios38(settings.enable_smbios38)
+        .with_vmbus_disabled(!settings.vmbus)
+        .with_pci_resources_pre_assigned(true)
+        .with_force_dma_bounce_enabled(settings.force_dma_bounce)
+        .with_disable_sha1_pcr(settings.disable_sha1_pcr)
 }
 
 /// Adds the SMBIOS configuration to the UEFI config blob, failing closed on any
@@ -475,6 +479,34 @@ mod tests {
 
         image.extend_from_slice(&fv);
         image
+    }
+
+    #[test]
+    fn forwards_smbios38_to_uefi_firmware() {
+        let mut settings = UefiLoadSettings {
+            debugging: false,
+            battery: false,
+            hibernation: false,
+            memory_protections: false,
+            frontpage: true,
+            tpm: false,
+            guest_watchdog: false,
+            vpci_boot: false,
+            serial: false,
+            uefi_console_mode: None,
+            default_boot_always_attempt: false,
+            enable_smbios38: false,
+            smbios: SmbiosConfig::default(),
+            vmbus: true,
+            force_dma_bounce: false,
+            hv: true,
+            disable_sha1_pcr: false,
+            force_firmware_version: false,
+        };
+
+        assert!(!firmware_flags(&settings).smbios38());
+        settings.enable_smbios38 = true;
+        assert!(firmware_flags(&settings).smbios38());
     }
 
     #[test]

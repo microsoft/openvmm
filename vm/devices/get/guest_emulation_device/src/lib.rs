@@ -196,6 +196,8 @@ pub enum GuestFirmwareConfig {
         console_mode: UefiConsoleMode,
         /// Perform a default boot even if boot entries exist and fail
         default_boot_always_attempt: bool,
+        /// Request SMBIOS 3.8 from UEFI firmware.
+        enable_smbios38: bool,
     },
     Pcat {
         #[inspect(with = "|x| inspect::iter_by_index(x).map_value(inspect::AsDebug)")]
@@ -1387,6 +1389,7 @@ impl<T: RingMem + Unpin> GedChannel<T> {
             pcat_boot_device_order,
             uefi_console_mode,
             default_boot_always_attempt,
+            enable_smbios38,
             enable_memory_protections,
         ) = match state.config.firmware {
             GuestFirmwareConfig::Uefi {
@@ -1396,6 +1399,7 @@ impl<T: RingMem + Unpin> GedChannel<T> {
                 disable_frontpage: v_disable_frontpage,
                 console_mode,
                 default_boot_always_attempt: v_default_boot_always_attempt,
+                enable_smbios38,
             } => (
                 enable_vpci_boot,
                 firmware_debug,
@@ -1404,6 +1408,7 @@ impl<T: RingMem + Unpin> GedChannel<T> {
                 None,
                 Some(console_mode),
                 v_default_boot_always_attempt,
+                enable_smbios38,
                 enable_memory_protections,
             ),
             GuestFirmwareConfig::Pcat { boot_order } => (
@@ -1413,6 +1418,7 @@ impl<T: RingMem + Unpin> GedChannel<T> {
                 true,
                 Some(boot_order),
                 None,
+                false,
                 false,
                 false,
             ),
@@ -1470,6 +1476,7 @@ impl<T: RingMem + Unpin> GedChannel<T> {
                     media_present_enabled_by_default: false,
                     memory_protection_mode: enable_memory_protections.into(),
                     default_boot_always_attempt,
+                    enable_smbios38,
                     vpci_boot_enabled,
                     vpci_instance_filter: None,
                     num_lock_enabled: false,

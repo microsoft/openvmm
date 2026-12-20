@@ -678,6 +678,7 @@ pub fn write_uefi_config(
             UefiConsoleMode::None => config::ConsolePort::None,
         });
         flags.set_tpm_enabled(platform_config.general.tpm_enabled);
+        flags.set_smbios38(platform_config.general.enable_smbios38);
         flags.set_virtual_battery_enabled(platform_config.general.battery_enabled);
         flags.set_proc_idle_enabled(platform_config.general.processor_idle_enabled);
         flags.set_serial_controllers_enabled(

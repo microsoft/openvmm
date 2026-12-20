@@ -1281,6 +1281,7 @@ impl VmService {
                         enable_battery: false,
                         enable_vpci_boot: false,
                         default_boot_always_attempt: false,
+                        enable_smbios38: false,
                         force_dma_bounce: false,
                         hibernation_enabled: true,
                         force_firmware_version: false,

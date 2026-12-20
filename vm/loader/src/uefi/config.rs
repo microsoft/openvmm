@@ -337,8 +337,11 @@ pub struct Flags {
     pub pci_resources_pre_assigned: bool,
     pub force_dma_bounce_enabled: bool,
     pub ipmi_enabled: bool,
+    pub tpm_large_buffers_enabled: bool,
+    pub hv_disabled: bool,
+    pub smbios38: bool,
 
-    #[bits(30)]
+    #[bits(27)]
     _reserved: u64,
 }
 
@@ -454,6 +457,19 @@ pub struct PcieBarApertureEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_match_firmware_abi() {
+        assert_eq!(Flags::new().into_bits(), 0);
+        assert_eq!(
+            Flags::new()
+                .with_tpm_large_buffers_enabled(true)
+                .into_bits(),
+            1 << 34
+        );
+        assert_eq!(Flags::new().with_hv_disabled(true).into_bits(), 1 << 35);
+        assert_eq!(Flags::new().with_smbios38(true).into_bits(), 1 << 36);
+    }
 
     fn read<T>(bytes: &[u8]) -> T
     where

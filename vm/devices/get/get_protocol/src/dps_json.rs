@@ -205,6 +205,8 @@ pub struct HclDevicePlatformSettingsV2Static {
     pub memory_protection_mode: u8,
     #[serde(default)]
     pub default_boot_always_attempt: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enable_smbios38: bool,
 
     // UEFI info
     pub vpci_boot_enabled: bool,
@@ -305,6 +307,23 @@ pub struct HclDevicePlatformSettingsV2DynamicSmbios {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn smbios38_is_opt_in() {
+        let mut json = serde_json::to_value(HclDevicePlatformSettingsV2Static::default()).unwrap();
+        assert!(json.get("EnableSmbios38").is_none());
+        let legacy: HclDevicePlatformSettingsV2Static =
+            serde_json::from_value(json.clone()).unwrap();
+        assert!(!legacy.enable_smbios38);
+
+        json["EnableSmbios38"] = true.into();
+        let enabled: HclDevicePlatformSettingsV2Static = serde_json::from_value(json).unwrap();
+        assert!(enabled.enable_smbios38);
+        assert_eq!(
+            serde_json::to_value(enabled).unwrap()["EnableSmbios38"],
+            true
+        );
+    }
 
     #[test]
     fn smoke_test_sample() {

@@ -1428,6 +1428,7 @@ async fn vm_config_from_command_line(
             console: _,
             diagnostics: _,
             default_boot_always_attempt: _,
+            enable_smbios38: _,
         } = uefi_options;
 
         anyhow::ensure!(
@@ -1503,6 +1504,7 @@ async fn vm_config_from_command_line(
             console,
             diagnostics: _,
             default_boot_always_attempt,
+            enable_smbios38,
         } = uefi_options;
 
         if opt.no_hv && cfg!(guest_arch = "x86_64") {
@@ -1538,6 +1540,7 @@ async fn vm_config_from_command_line(
                 UefiConsoleModeCli::None => UefiConsoleMode::None,
             }),
             default_boot_always_attempt: *default_boot_always_attempt,
+            enable_smbios38: *enable_smbios38,
             smbios,
             enable_vmbus: !opt.no_vmbus,
             force_dma_bounce: *force_dma_bounce,
@@ -1695,6 +1698,7 @@ async fn vm_config_from_command_line(
                                 UefiConsoleModeCli::None => UefiConsoleMode::None,
                             },
                             default_boot_always_attempt: uefi_options.default_boot_always_attempt,
+                            enable_smbios38: uefi_options.enable_smbios38,
                         }
                     },
                     com1: with_vmbus_com1_serial,

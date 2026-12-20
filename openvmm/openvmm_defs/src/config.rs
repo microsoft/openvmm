@@ -166,6 +166,7 @@ pub enum LoadMode {
         enable_vpci_boot: bool,
         uefi_console_mode: Option<UefiConsoleMode>,
         default_boot_always_attempt: bool,
+        enable_smbios38: bool,
         // Boxed to keep the `Uefi` variant from dominating `LoadMode`'s size.
         // The VM's BIOS GUID is sourced from `smbios.system.uuid`, so UEFI and
         // Linux direct boot share a single UUID origin.

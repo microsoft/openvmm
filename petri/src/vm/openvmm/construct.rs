@@ -1048,6 +1048,7 @@ impl PetriVmConfigSetupCore<'_> {
                     enable_vpci_boot: *enable_vpci_boot,
                     uefi_console_mode: Some(openvmm_defs::config::UefiConsoleMode::Com1),
                     default_boot_always_attempt: *default_boot_always_attempt,
+                    enable_smbios38: false,
                     smbios: Box::new(openvmm_defs::config::SmbiosConfig {
                         system: openvmm_defs::config::SmbiosSystemOverrides {
                             uuid: Guid::new_random(),
@@ -1246,6 +1247,7 @@ impl PetriVmConfigSetupCore<'_> {
         // Save the GED handle to add later after configuration is complete.
         let ged = get_resources::ged::GuestEmulationDeviceHandle {
             firmware: get_resources::ged::GuestFirmwareConfig::Uefi {
+                enable_smbios38: false,
                 firmware_debug: false,
                 enable_memory_protections: false,
                 disable_frontpage: *disable_frontpage,
