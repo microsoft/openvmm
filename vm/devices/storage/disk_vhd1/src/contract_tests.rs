@@ -14,7 +14,12 @@ use test_with_tracing::test;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
 
-const FOOTER_LEN: usize = VhdFooter::LEN as usize;
+const FOOTER_LEN: usize = 512;
+const VHD_SPEC_COOKIE: &[u8; 8] = b"conectix";
+const VHD_SPEC_FEATURES: u32 = 0x0000_0002;
+const VHD_SPEC_VERSION: u32 = 0x0001_0000;
+const VHD_SPEC_FIXED_DATA_OFFSET: u64 = u64::MAX;
+const VHD_SPEC_DISK_TYPE_FIXED: u32 = 2;
 const TEST_SECTOR_LEN: usize = DEFAULT_SECTOR_SIZE as usize;
 const TEST_PAYLOAD_LEN: usize = TEST_SECTOR_LEN * 2;
 const GUEST_MEM_LEN: usize = 4096;
@@ -64,14 +69,13 @@ fn write_footer_checksum(footer: &mut [u8; FOOTER_LEN]) {
 
 fn encode_fixed_footer(disk_size: u64, uuid: [u8; 16]) -> [u8; FOOTER_LEN] {
     let mut bytes = [0u8; FOOTER_LEN];
-    bytes[FOOTER_COOKIE_RANGE].copy_from_slice(VhdFooter::COOKIE_MAGIC.as_bytes());
-    bytes[FOOTER_FEATURES_RANGE].copy_from_slice(&VhdFooter::FEATURE_MASK.to_be_bytes());
-    bytes[FOOTER_VERSION_RANGE]
-        .copy_from_slice(&VhdFooter::FILE_FORMAT_VERSION_MAGIC.to_be_bytes());
-    bytes[FOOTER_DATA_OFFSET_RANGE].copy_from_slice(&VhdFooter::FIXED_DATA_OFFSET.to_be_bytes());
+    bytes[FOOTER_COOKIE_RANGE].copy_from_slice(VHD_SPEC_COOKIE);
+    bytes[FOOTER_FEATURES_RANGE].copy_from_slice(&VHD_SPEC_FEATURES.to_be_bytes());
+    bytes[FOOTER_VERSION_RANGE].copy_from_slice(&VHD_SPEC_VERSION.to_be_bytes());
+    bytes[FOOTER_DATA_OFFSET_RANGE].copy_from_slice(&VHD_SPEC_FIXED_DATA_OFFSET.to_be_bytes());
     bytes[FOOTER_ORIGINAL_SIZE_RANGE].copy_from_slice(&disk_size.to_be_bytes());
     bytes[FOOTER_CURRENT_SIZE_RANGE].copy_from_slice(&disk_size.to_be_bytes());
-    bytes[FOOTER_DISK_TYPE_RANGE].copy_from_slice(&VhdFooter::DISK_TYPE_FIXED.to_be_bytes());
+    bytes[FOOTER_DISK_TYPE_RANGE].copy_from_slice(&VHD_SPEC_DISK_TYPE_FIXED.to_be_bytes());
     bytes[FOOTER_UUID_RANGE].copy_from_slice(&uuid);
     write_footer_checksum(&mut bytes);
     bytes
@@ -106,27 +110,24 @@ fn read_all(file: &mut File) -> Vec<u8> {
 
 fn assert_fixed_footer(footer: &[u8], expected_size: u64) {
     let size_bytes = expected_size.to_be_bytes();
-    assert_eq!(
-        &footer[FOOTER_COOKIE_RANGE],
-        VhdFooter::COOKIE_MAGIC.as_bytes()
-    );
+    assert_eq!(&footer[FOOTER_COOKIE_RANGE], VHD_SPEC_COOKIE);
     assert_eq!(
         &footer[FOOTER_FEATURES_RANGE],
-        &VhdFooter::FEATURE_MASK.to_be_bytes()
+        &VHD_SPEC_FEATURES.to_be_bytes()
     );
     assert_eq!(
         &footer[FOOTER_VERSION_RANGE],
-        &VhdFooter::FILE_FORMAT_VERSION_MAGIC.to_be_bytes()
+        &VHD_SPEC_VERSION.to_be_bytes()
     );
     assert_eq!(
         &footer[FOOTER_DATA_OFFSET_RANGE],
-        &VhdFooter::FIXED_DATA_OFFSET.to_be_bytes()
+        &VHD_SPEC_FIXED_DATA_OFFSET.to_be_bytes()
     );
     assert_eq!(&footer[FOOTER_ORIGINAL_SIZE_RANGE], &size_bytes);
     assert_eq!(&footer[FOOTER_CURRENT_SIZE_RANGE], &size_bytes);
     assert_eq!(
         &footer[FOOTER_DISK_TYPE_RANGE],
-        &VhdFooter::DISK_TYPE_FIXED.to_be_bytes()
+        &VHD_SPEC_DISK_TYPE_FIXED.to_be_bytes()
     );
     let mut expected = [0u8; FOOTER_LEN];
     expected.copy_from_slice(footer);
@@ -246,6 +247,7 @@ fn malformed_fixed_footers_are_rejected() {
         }
         let mut file = create_rw_file(&path);
         write_vhd_image(&mut file, INITIAL_SECTOR_BYTE, TEST_PAYLOAD_LEN, &bytes);
+        let before = std::fs::read(&path).unwrap();
         let error = Vhd1Disk::open_fixed(file, false).unwrap_err();
         assert!(matches!(
             (kind, error),
@@ -255,6 +257,7 @@ fn malformed_fixed_footers_are_rejected() {
                 | (FooterViolation::DiskSize, OpenError::InvalidDiskSize(_))
                 | (FooterViolation::Checksum, OpenError::InvalidFooterChecksum)
         ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
 
@@ -269,10 +272,12 @@ fn invalid_file_sizes_and_unaligned_conversion_are_rejected() {
     for length in UNALIGNED_FILE_SIZES {
         let file = create_rw_file(&path);
         file.set_len(length).unwrap();
+        let before = std::fs::read(&path).unwrap();
         assert!(matches!(
             Vhd1Disk::open_fixed(file, false),
             Err(OpenError::InvalidFileSize(size)) if size == length
         ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
     let file = create_rw_file(&path);
     file.set_len(UNALIGNED_MAKE_FIXED_LEN).unwrap();
