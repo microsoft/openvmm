@@ -1328,17 +1328,42 @@ mod tests {
         }
     }
 
+    fn add_valid_openhcl_base<'a>(
+        mut root: Builder<'a, fdt::builder::Nest<()>>,
+        iso: &str,
+        mode: &str,
+        extra: impl FnOnce(
+            Builder<'a, fdt::builder::Nest<fdt::builder::Nest<()>>>,
+        )
+            -> anyhow::Result<Builder<'a, fdt::builder::Nest<fdt::builder::Nest<()>>>>,
+    ) -> anyhow::Result<Builder<'a, fdt::builder::Nest<()>>> {
+        let p_iso = root.add_string("isolation-type")?;
+        let p_mode = root.add_string("memory-allocation-mode")?;
+        let p_reg = root.add_string("reg")?;
+        let p_numa = root.add_string("numa-node-id")?;
+        let p_usage = root.add_string("openhcl,memory-type")?;
+        let p_igvm = root.add_string(IGVM_DT_IGVM_TYPE_PROPERTY)?;
+        let oh = root
+            .start_node("openhcl")?
+            .add_str(p_iso, iso)?
+            .add_str(p_mode, mode)?
+            .start_node("memory@50000")?
+            .add_u64_array(p_reg, &[PERSISTED_HEADER_BASE, PAGE_SIZE])?
+            .add_u32(p_numa, 0)?
+            .add_u32(p_usage, MemoryVtlType::VTL2_PERSISTED_STATE_HEADER.0)?
+            .add_u32(p_igvm, MemoryMapEntryType::VTL2_PROTECTABLE.0 as u32)?
+            .end_node()?
+            .start_node("memory@51000")?
+            .add_u64_array(p_reg, &[PERSISTED_PROTOBUF_BASE, PAGE_SIZE])?
+            .add_u32(p_numa, 0)?
+            .add_u32(p_usage, MemoryVtlType::VTL2_PERSISTED_STATE_PROTOBUF.0)?
+            .add_u32(p_igvm, MemoryMapEntryType::VTL2_PROTECTABLE.0 as u32)?
+            .end_node()?;
+        Ok(extra(oh)?.end_node()?)
+    }
+
     fn build_openhcl_modes_dt(iso: &str, mode: &str) -> Vec<u8> {
-        build_custom_dt(|mut root| {
-            let p_iso = root.add_string("isolation-type")?;
-            let p_mode = root.add_string("memory-allocation-mode")?;
-            root = root
-                .start_node("openhcl")?
-                .add_str(p_iso, iso)?
-                .add_str(p_mode, mode)?
-                .end_node()?;
-            Ok(root)
-        })
+        build_custom_dt(|root| add_valid_openhcl_base(root, iso, mode, Ok))
     }
 
     fn build_bad_memory_node_dt(
@@ -1349,23 +1374,24 @@ mod tests {
     ) -> Vec<u8> {
         build_custom_dt(|mut root| {
             let p_reg = root.add_string("reg")?;
+            let p_numa = root.add_string("numa-node-id")?;
             let p_usage = root.add_string("openhcl,memory-type")?;
             if !in_openhcl {
                 root = root
                     .start_node(node_name)?
                     .add_u64_array(p_reg, reg)?
+                    .add_u32(p_numa, 0)?
                     .end_node()?;
+                add_valid_openhcl_base(root, "none", "host", Ok)
             } else {
-                let mut oh = root
-                    .start_node("openhcl")?
-                    .start_node(node_name)?
-                    .add_u64_array(p_reg, reg)?;
-                if let Some(u) = usage {
-                    oh = oh.add_u32(p_usage, u)?;
-                }
-                root = oh.end_node()?.end_node()?;
+                add_valid_openhcl_base(root, "none", "host", |oh| {
+                    let mut bad = oh.start_node(node_name)?.add_u64_array(p_reg, reg)?;
+                    if let Some(u) = usage {
+                        bad = bad.add_u32(p_usage, u)?;
+                    }
+                    Ok(bad.end_node()?)
+                })
             }
-            Ok(root)
         })
     }
 
@@ -1435,52 +1461,89 @@ mod tests {
     // Test: Reject invalid isolation/allocation strings and missing or
     //   duplicate required VTL2 ranges.
     // Expected: Parser rejects every invalid openhcl property or range
-    //   cardinality violation.
+    //   cardinality violation with the expected error.
     #[test]
     fn invalid_openhcl_modes_and_vtl2_range_cardinality_are_rejected() {
-        for (iso, mode) in [("bogus", "host"), ("none", "bogus")] {
-            assert!(ParsedBootDtInfo::new_from_raw(&build_openhcl_modes_dt(iso, mode)).is_err());
+        ParsedBootDtInfo::new_from_raw(&build_openhcl_modes_dt("none", "host")).unwrap();
+        for (iso, mode, expected_err) in [
+            ("bogus", "host", "invalid isolation-type bogus"),
+            ("none", "bogus", "invalid memory-allocation-mode bogus"),
+        ] {
+            let err =
+                ParsedBootDtInfo::new_from_raw(&build_openhcl_modes_dt(iso, mode)).unwrap_err();
+            assert!(err.to_string().contains(expected_err), "{err}");
         }
         let mut missing_pb = minimal_boot_info(IsolationType::None, MemoryAllocationMode::Host);
         missing_pb.partition_memory_map.pop();
-        assert!(ParsedBootDtInfo::new_from_raw(&build_dt(&missing_pb).unwrap()).is_err());
-        for usage in [
-            MemoryVtlType::VTL2_RESERVED,
-            MemoryVtlType::VTL2_PERSISTED_STATE_HEADER,
-            MemoryVtlType::VTL2_PERSISTED_STATE_PROTOBUF,
+        let err = ParsedBootDtInfo::new_from_raw(&build_dt(&missing_pb).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("persisted protobuf"), "{err}");
+        for (usage, extra_count, expected_err) in [
+            (
+                MemoryVtlType::VTL2_RESERVED,
+                2,
+                "multiple VTL2 reserved ranges",
+            ),
+            (
+                MemoryVtlType::VTL2_PERSISTED_STATE_HEADER,
+                1,
+                "multiple VTL2 persisted header ranges",
+            ),
+            (
+                MemoryVtlType::VTL2_PERSISTED_STATE_PROTOBUF,
+                1,
+                "multiple VTL2 persisted protobuf region ranges",
+            ),
         ] {
             let mut dup = minimal_boot_info(IsolationType::None, MemoryAllocationMode::Host);
             push_memory_range(&mut dup, DUP_RANGE_BASE_A, usage);
-            push_memory_range(&mut dup, DUP_RANGE_BASE_B, usage);
-            assert!(ParsedBootDtInfo::new_from_raw(&build_dt(&dup).unwrap()).is_err());
+            if extra_count == 2 {
+                push_memory_range(&mut dup, DUP_RANGE_BASE_B, usage);
+            }
+            let err = ParsedBootDtInfo::new_from_raw(&build_dt(&dup).unwrap()).unwrap_err();
+            assert!(err.to_string().contains(expected_err), "{err}");
         }
     }
 
     // Test: Reject malformed reg lengths on memory/MMIO/accepted-memory nodes
     //   and invalid MMIO usage.
-    // Expected: Each malformed node fails parsing instead of yielding a
-    //   truncated or misclassified range.
+    // Expected: Each malformed node fails with its specific node error rather
+    //   than an unrelated missing-property failure.
     #[test]
     fn malformed_memory_mmio_and_accepted_nodes_are_rejected() {
-        let bad_cases: [(bool, &str, Option<u32>, &[u64]); 4] = [
-            (false, "memory@0", None, &[PAGE_SIZE]),
+        let bad_cases: [(bool, &str, Option<u32>, &[u64], &str); 4] = [
+            (
+                false,
+                "memory@0",
+                None,
+                &[PAGE_SIZE],
+                "memory node memory@0 does not have 2 u64s",
+            ),
             (
                 true,
                 "memory@1000",
                 Some(MemoryVtlType::VTL0_MMIO.0),
                 &[PAGE_SIZE],
+                "mmio node memory@1000 does not have 2 u64s",
             ),
             (
                 true,
                 "memory@2000",
                 Some(INVALID_MMIO_USAGE),
                 &[2 * PAGE_SIZE, PAGE_SIZE],
+                "invalid vtl_usage",
             ),
-            (true, "accepted-memory@3000", None, &[3 * PAGE_SIZE]),
+            (
+                true,
+                "accepted-memory@3000",
+                None,
+                &[3 * PAGE_SIZE],
+                "accepted memory node accepted-memory@3000 does not have 2 u64s",
+            ),
         ];
-        for (in_openhcl, name, usage, reg) in bad_cases {
+        for (in_openhcl, name, usage, reg, expected_err) in bad_cases {
             let dt = build_bad_memory_node_dt(in_openhcl, name, usage, reg);
-            assert!(ParsedBootDtInfo::new_from_raw(&dt).is_err(), "{name}");
+            let err = ParsedBootDtInfo::new_from_raw(&dt).unwrap_err();
+            assert!(err.to_string().contains(expected_err), "{name}: {err}");
         }
     }
 
