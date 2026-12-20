@@ -3711,6 +3711,8 @@ version = "0.0.0"
 dependencies = [
  "fs-err",
  "guid",
+ "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
 ]
 

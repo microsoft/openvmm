@@ -242,3 +242,160 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use guid::guid;
+    use test_with_tracing::test;
+
+    const SENTINEL_BYTE: u8 = 0xa5;
+    const REPLY_BUF_LEN: usize = 64;
+    const REPLY_OFFSET: usize = 3;
+    const RELAY_BASE_NAME: &str = "relay";
+    const TEST_PORT: u32 = 0x123;
+    const TEST_PORT_GUID: Guid = guid!("00000123-facb-11e6-bd58-64006a7986d3");
+    const CUSTOM_SERVICE_GUID: Guid = guid!("01234567-89ab-cdef-0123-456789abcdef");
+    const INVALID_UTF8_REQUEST: &[u8] = b"CONNECT \xff";
+    const MISSING_PREFIX_REQUESTS: &[&[u8]] =
+        &[b"", b"CONNEC", b"CONNECT", b"OTHER 7", b"CONNECT\t7"];
+    const INVALID_FORMAT_REQUESTS: &[&str] = &[
+        "CONNECT ",
+        "CONNECT -1",
+        "CONNECT 4294967296",
+        "CONNECT 12x",
+        "CONNECT not-a-guid",
+        "CONNECT 7 8",
+    ];
+    const NEAR_TEMPLATE_GUIDS: &[Guid] = &[
+        guid!("00000123-facc-11e6-bd58-64006a7986d3"),
+        guid!("00000123-facb-11e7-bd58-64006a7986d3"),
+        guid!("00000123-facb-11e6-bd59-64006a7986d3"),
+        guid!("00000123-facb-11e6-bd58-64006a7986d2"),
+    ];
+
+    fn assert_ok_response_bounds(parsed: VsockPortOrId, expected: &str) {
+        let mut output = [SENTINEL_BYTE; REPLY_BUF_LEN];
+        let end = REPLY_OFFSET + expected.len();
+        let len = parsed.write_ok_response(&mut output[REPLY_OFFSET..end]);
+        assert_eq!(len, expected.len());
+        assert_eq!(
+            &output[REPLY_OFFSET..REPLY_OFFSET + len],
+            expected.as_bytes()
+        );
+        assert!(
+            output[..REPLY_OFFSET]
+                .iter()
+                .chain(&output[REPLY_OFFSET + len..])
+                .all(|byte| *byte == SENTINEL_BYTE)
+        );
+    }
+
+    // Test: Parse boundary ports and GUID requests, then write bounded replies.
+    // Expected: The request's numeric/GUID form survives the handshake, with
+    //           canonical reply bytes and no writes outside the response slice.
+    #[test]
+    fn handshake_preserves_address_form_and_reply_bounds() {
+        for (request, expected, port) in [
+            ("CoNnEcT 0", "OK 0\n", Some(0)),
+            ("CONNECT 4294967295", "OK 4294967295\n", Some(u32::MAX)),
+            (
+                "CONNECT ffffffff-facb-11e6-bd58-64006a7986d3",
+                "OK ffffffff-facb-11e6-bd58-64006a7986d3\n",
+                Some(u32::MAX),
+            ),
+            (
+                "CONNECT 12345678-9abc-def0-1234-56789abcdef0",
+                "OK 12345678-9abc-def0-1234-56789abcdef0\n",
+                None,
+            ),
+        ] {
+            let parsed = VsockPortOrId::parse_connect_request(request.as_bytes()).unwrap();
+            assert_eq!(parsed.port(), port);
+            assert_eq!(parsed.get_ok_response(), expected);
+            assert_ok_response_bounds(parsed, expected);
+        }
+    }
+
+    fn relay_path(dir: &Path, base_name: &str, suffix: impl std::fmt::Display) -> PathBuf {
+        dir.join(format!("{base_name}_{suffix}"))
+    }
+
+    // Test: Select host listener paths with both numeric and GUID candidates.
+    // Expected: Embedded ports prefer the numeric listener, fall back to the
+    //           full ID, and report the missing candidate when neither exists.
+    #[test]
+    fn listener_selection_preserves_port_priority_and_guid_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join(RELAY_BASE_NAME);
+        let port_path = relay_path(dir.path(), RELAY_BASE_NAME, TEST_PORT);
+        let guid_path = relay_path(dir.path(), RELAY_BASE_NAME, TEST_PORT_GUID);
+        std::fs::write(&guid_path, []).unwrap();
+        for request in [
+            VsockPortOrId::Port(TEST_PORT),
+            VsockPortOrId::Id(TEST_PORT_GUID),
+        ] {
+            assert_eq!(request.host_uds_path(&base).unwrap(), guid_path);
+            std::fs::write(&port_path, []).unwrap();
+            assert_eq!(request.host_uds_path(&base).unwrap(), port_path);
+            std::fs::remove_file(&port_path).unwrap();
+        }
+        std::fs::remove_file(&guid_path).unwrap();
+        assert!(matches!(
+            VsockPortOrId::Port(TEST_PORT).host_uds_path(&base),
+            Err(UdsPathError::NoListener(path)) if path == guid_path
+        ));
+        let custom_path = relay_path(dir.path(), RELAY_BASE_NAME, CUSTOM_SERVICE_GUID);
+        std::fs::write(&custom_path, []).unwrap();
+        std::fs::write(&port_path, []).unwrap();
+        let custom = VsockPortOrId::Id(CUSTOM_SERVICE_GUID);
+        assert_eq!(custom.host_uds_path(&base).unwrap(), custom_path);
+    }
+
+    // Test: Resolve GUIDs that differ by one field from the vsock template.
+    // Expected: Near-template IDs never alias the numeric port listener, and
+    //           missing IDs report their own full-GUID listener path.
+    #[test]
+    fn near_template_service_ids_do_not_alias_numeric_listeners() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join(RELAY_BASE_NAME);
+        std::fs::write(relay_path(dir.path(), RELAY_BASE_NAME, TEST_PORT), []).unwrap();
+
+        for &id in NEAR_TEMPLATE_GUIDS {
+            let request = VsockPortOrId::Id(id);
+            let path = relay_path(dir.path(), RELAY_BASE_NAME, id);
+            assert_eq!(request.port(), None);
+            assert!(matches!(
+                request.host_uds_path(&base),
+                Err(UdsPathError::NoListener(missing)) if missing == path
+            ));
+
+            std::fs::write(&path, []).unwrap();
+            assert_eq!(request.host_uds_path(&base).unwrap(), path);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    // Test: Reject missing prefixes, malformed addresses, and invalid UTF-8.
+    // Expected: Protocol errors preserve their typed category rather than
+    //           accepting truncated, overflowing, or non-address payloads.
+    #[test]
+    fn malformed_handshakes_return_typed_errors() {
+        for &request in MISSING_PREFIX_REQUESTS {
+            assert!(matches!(
+                VsockPortOrId::parse_connect_request(request),
+                Err(ParseError::MissingPrefix)
+            ));
+        }
+        for &request in INVALID_FORMAT_REQUESTS {
+            assert!(matches!(
+                VsockPortOrId::parse_connect_request(request.as_bytes()),
+                Err(ParseError::InvalidFormat(_))
+            ));
+        }
+        assert!(matches!(
+            VsockPortOrId::parse_connect_request(INVALID_UTF8_REQUEST),
+            Err(ParseError::InvalidString(_))
+        ));
+    }
+}
