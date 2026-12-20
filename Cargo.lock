@@ -7444,10 +7444,10 @@ dependencies = [
  "chipset_device",
  "device_emulators",
  "inspect",
- "pal_async",
  "pci_core",
  "pci_resources",
  "vmcore",
+ "zerocopy",
 ]
 
 [[package]]

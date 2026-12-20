@@ -12,8 +12,8 @@ device_emulators.workspace = true
 inspect.workspace = true
 pci_core.workspace = true
 pci_resources.workspace = true
-pal_async.workspace = true
 vmcore.workspace = true
+zerocopy.workspace = true
 
 [lints]
 workspace = true
