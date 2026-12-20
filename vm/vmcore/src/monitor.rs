@@ -8,7 +8,6 @@
 use hvdef::HV_PAGE_SIZE;
 use hvdef::HvMonitorPage;
 use hvdef::HvMonitorPageSmall;
-use hvdef::HvMonitorTriggerGroup;
 use inspect::Inspect;
 use std::mem::offset_of;
 use std::sync::Arc;
@@ -22,9 +21,6 @@ use zerocopy::IntoBytes;
 const MAX_MONITORS: usize = 128;
 const INVALID_MONITOR_GPA: u64 = u64::MAX;
 const INVALID_CONNECTION_ID: u32 = !0;
-const TRIGGER_GROUP_OFFSET: u32 = offset_of!(HvMonitorPage, trigger_group) as u32 * 8;
-const TRIGGER_GROUP_STRIDE_BITS: u32 = size_of::<HvMonitorTriggerGroup>() as u32 * 8;
-const TRIGGER_GROUP_COUNT: u32 = MAX_MONITORS as u32 / u32::BITS;
 
 /// The ID used for signaling a monitored interrupt.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -141,13 +137,14 @@ impl MonitorPage {
     /// Sets one bit within the monitor page, returning the connection ID to
     /// signal.
     pub fn write_bit(&self, page_bit: u32) -> Option<u32> {
+        const TRIGGER_GROUP_OFFSET: u32 = offset_of!(HvMonitorPage, trigger_group) as u32 * 8;
         let trigger_bit = page_bit.checked_sub(TRIGGER_GROUP_OFFSET)?;
-        let group = trigger_bit / TRIGGER_GROUP_STRIDE_BITS;
-        let trigger = trigger_bit % TRIGGER_GROUP_STRIDE_BITS;
-        if group >= TRIGGER_GROUP_COUNT || trigger >= u32::BITS {
+        let group = trigger_bit / 64;
+        let trigger = trigger_bit % 64;
+        if group >= 4 || trigger >= 32 {
             return None;
         }
-        let monitor_id = group * u32::BITS + trigger;
+        let monitor_id = group * 32 + trigger;
         if let Some(connection_id) = self.monitors.get(MonitorId(monitor_id as u8)) {
             Some(connection_id)
         } else {
@@ -281,6 +278,9 @@ mod tests {
         assert_eq!(triggered, vec![49]);
     }
 
+    const TRIGGER_GROUP_OFFSET: u32 = offset_of!(HvMonitorPage, trigger_group) as u32 * 8;
+    const TRIGGER_GROUP_STRIDE_BITS: u32 = size_of::<hvdef::HvMonitorTriggerGroup>() as u32 * 8;
+    const TRIGGER_GROUP_COUNT: u32 = MAX_MONITORS as u32 / u32::BITS;
     const MONITOR_GPA: u64 = HV_PAGE_SIZE * 2;
     const UNTOUCHED_BYTE: u8 = 0xa5;
     const UNUSED_WRITE_BYTE: u8 = 0xff;
