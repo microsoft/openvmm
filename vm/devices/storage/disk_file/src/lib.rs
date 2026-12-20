@@ -581,3 +581,269 @@ mod tests {
         assert_eq!(actual, [0x42; SECTOR_SIZE]);
     }
 }
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use disk_backend::Disk;
+    use guestmem::GuestMemory;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use scsi_buffers::OwnedRequestBuffers;
+    use std::io::Read;
+    use std::io::Seek;
+    use std::io::SeekFrom;
+    use std::io::Write;
+    use std::path::Path;
+    use test_with_tracing::test;
+    use vmcore::vm_task::SingleDriverBackend;
+    use vmcore::vm_task::VmTaskDriverSource;
+
+    const SECTOR_512: usize = 512;
+    const TWO_SECTORS_512: usize = SECTOR_512 * 2;
+    const SECTOR_4K: usize = 4096;
+    const META_DISK_SIZE: u64 = 0x4000;
+    const META_FILE_SIZE: usize = 0x4200;
+    const GUEST_MEM_3_PAGES: usize = SECTOR_4K * 3;
+    const INACCESSIBLE_GPA: u64 = 0x2000;
+
+    const INITIAL_4K_BYTE: u8 = 0x6d;
+    const WRITE_PAGE2_BYTE: u8 = 0x19;
+    const WRITE_PAGE0_BYTE: u8 = 0xb3;
+    const SCRATCH_4K_BYTE: u8 = 0x88;
+    const RO_FILL_BYTE: u8 = 0x93;
+    const ERR_FILL_BYTE: u8 = 0x32;
+    const GROW_INITIAL_BYTE: u8 = 0x51;
+    const GROW_APPENDED_BYTE: u8 = 0xa7;
+    const GROW_SCRATCH_BYTE: u8 = 0x6c;
+
+    fn open_rw_file(path: &Path) -> fs::File {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap()
+    }
+
+    fn read_entire_file(file: &mut fs::File) -> Vec<u8> {
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn create_metadata_disk(
+        dir: &Path,
+        fill_byte: u8,
+        file_size: usize,
+        disk_size: u64,
+        sector_size: u32,
+    ) -> (FileDisk, Vec<u8>) {
+        let mut file = tempfile::tempfile_in(dir).unwrap();
+        let initial = vec![fill_byte; file_size];
+        file.write_all(&initial).unwrap();
+        let disk = FileDisk::with_metadata(
+            file,
+            Metadata {
+                disk_size,
+                sector_size,
+                physical_sector_size: sector_size,
+                read_only: false,
+            },
+        );
+        (disk, initial)
+    }
+
+    fn resolve_file_disk(driver: DefaultDriver, file: fs::File, read_only: bool) -> Disk {
+        let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+        FileDiskResolver
+            .resolve(
+                FileDiskHandle(file),
+                ResolveDiskParameters {
+                    read_only,
+                    driver_source: &source,
+                },
+            )
+            .unwrap()
+            .0
+    }
+
+    async fn read_linear_sector(
+        disk: &Disk,
+        memory: &GuestMemory,
+        sector: u64,
+        len: usize,
+    ) -> Vec<u8> {
+        let bufs = OwnedRequestBuffers::linear(0, len, true);
+        disk.read_vectored(&bufs.buffer(memory), sector)
+            .await
+            .unwrap();
+        let mut bytes = vec![0u8; len];
+        memory.read_at(0, &mut bytes).unwrap();
+        bytes
+    }
+
+    fn read_guest_bytes(mem: &GuestMemory, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        mem.read_at(0, &mut out).unwrap();
+        out
+    }
+
+    fn append_file_bytes(file: &mut fs::File, data: &[u8]) {
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(data).unwrap();
+    }
+
+    fn repeat_pages(page_bytes: &[u8], page_len: usize) -> Vec<u8> {
+        page_bytes
+            .iter()
+            .flat_map(|&byte| std::iter::repeat_n(byte, page_len))
+            .collect()
+    }
+
+    fn open_disk_with_clone(path: &Path, initial: &[u8]) -> (FileDisk, fs::File) {
+        fs::write(path, initial).unwrap();
+        let file = open_rw_file(path);
+        let cloned = file.try_clone().unwrap();
+        (FileDisk::open(file, false).unwrap(), cloned)
+    }
+
+    // Test: Scatter/gather two 4K sectors inside a metadata-bounded file.
+    // Expected: Sector scaling, page order, sync, and no-op unmap preserve
+    //           exact file data, adjacent sectors, and the excluded footer.
+    #[async_test]
+    async fn scatter_gather_respects_metadata_and_preserves_footer() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let (disk, mut expected) = create_metadata_disk(
+            dir.path(),
+            INITIAL_4K_BYTE,
+            META_FILE_SIZE,
+            META_DISK_SIZE,
+            SECTOR_4K as u32,
+        );
+        let mem = GuestMemory::allocate(GUEST_MEM_3_PAGES);
+        let init_mem = repeat_pages(&[WRITE_PAGE0_BYTE, 0, WRITE_PAGE2_BYTE], SECTOR_4K);
+        mem.write_at(0, &init_mem).unwrap();
+        let bufs = OwnedRequestBuffers::new(&[2, 0]);
+        disk.write_vectored(&bufs.buffer(&mem), 1, true)
+            .await
+            .unwrap();
+        disk.sync_cache().await.unwrap();
+        disk.unmap(1, 2, false).await.unwrap();
+
+        mem.fill_at(0, SCRATCH_4K_BYTE, GUEST_MEM_3_PAGES).unwrap();
+        disk.read_vectored(&bufs.buffer(&mem), 1).await.unwrap();
+        let expected_mem = repeat_pages(
+            &[WRITE_PAGE0_BYTE, SCRATCH_4K_BYTE, WRITE_PAGE2_BYTE],
+            SECTOR_4K,
+        );
+        assert_eq!(read_guest_bytes(&mem, GUEST_MEM_3_PAGES), expected_mem);
+        expected[SECTOR_4K..SECTOR_4K * 2].fill(WRITE_PAGE2_BYTE);
+        expected[SECTOR_4K * 2..SECTOR_4K * 3].fill(WRITE_PAGE0_BYTE);
+        assert_eq!(read_entire_file(&mut disk.into_inner()), expected);
+    }
+
+    // Test: Read and write at the sector index covering an excluded footer.
+    // Expected: Both requests fail with DiskError::IllegalBlock and leave the
+    //           underlying file bytes unchanged.
+    #[async_test]
+    async fn metadata_bounds_reject_footer_sector_io() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let (disk, initial) = create_metadata_disk(
+            dir.path(),
+            INITIAL_4K_BYTE,
+            META_FILE_SIZE,
+            META_DISK_SIZE,
+            SECTOR_4K as u32,
+        );
+        let mem = GuestMemory::allocate(SECTOR_4K);
+        let req = OwnedRequestBuffers::linear(0, SECTOR_4K, false);
+        let footer_sector = META_DISK_SIZE / SECTOR_4K as u64;
+        assert!(matches!(
+            disk.write_vectored(&req.buffer(&mem), footer_sector, false)
+                .await,
+            Err(DiskError::IllegalBlock)
+        ));
+        assert!(matches!(
+            disk.read_vectored(&req.buffer(&mem), footer_sector).await,
+            Err(DiskError::IllegalBlock)
+        ));
+        assert_eq!(read_entire_file(&mut disk.into_inner()), initial);
+    }
+
+    // Test: Resolve a read-only file resource and issue reads and discard.
+    // Expected: File bytes stay readable while the resolved read-only policy
+    //           rejects discard without altering the underlying file.
+    #[async_test]
+    async fn resolver_preserves_read_only_policy(driver: DefaultDriver) {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let mut file = tempfile::tempfile_in(dir.path()).unwrap();
+        file.write_all(&[RO_FILL_BYTE; TWO_SECTORS_512]).unwrap();
+        let disk = resolve_file_disk(driver, file, true);
+        let mem = GuestMemory::allocate(SECTOR_512);
+        assert_eq!(
+            read_linear_sector(&disk, &mem, 1, SECTOR_512).await,
+            [RO_FILL_BYTE; SECTOR_512]
+        );
+        assert!(matches!(
+            disk.unmap(0, 1, false).await,
+            Err(DiskError::ReadOnly)
+        ));
+        assert_eq!(
+            read_linear_sector(&disk, &mem, 0, SECTOR_512).await,
+            [RO_FILL_BYTE; SECTOR_512]
+        );
+    }
+
+    // Test: Write through an OS read-only handle and an inaccessible guest
+    //       buffer.
+    // Expected: Both failures propagate instead of reporting success, and
+    //           neither modifies the backing file.
+    #[async_test]
+    async fn backing_and_guest_access_errors_propagate() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = dir.path().join("disk");
+        fs::write(&path, [ERR_FILL_BYTE; TWO_SECTORS_512]).unwrap();
+        let ro_disk = FileDisk::open(fs::File::open(&path).unwrap(), false).unwrap();
+        let mem = GuestMemory::allocate(SECTOR_512);
+        let bufs = OwnedRequestBuffers::linear(0, SECTOR_512, false);
+        assert!(matches!(
+            ro_disk.write(&bufs.buffer(&mem), 0, false).await,
+            Err(DiskError::Io(_))
+        ));
+
+        let rw_disk = FileDisk::open(open_rw_file(&path), false).unwrap();
+        let bad = OwnedRequestBuffers::linear(INACCESSIBLE_GPA, SECTOR_512, false);
+        assert!(rw_disk.write(&bad.buffer(&mem), 0, false).await.is_err());
+        assert!(rw_disk.read(&bad.buffer(&mem), 0).await.is_err());
+        assert_eq!(fs::read(path).unwrap(), [ERR_FILL_BYTE; TWO_SECTORS_512]);
+    }
+
+    // Test: Grow a regular file after opening its disk view.
+    // Expected: The original virtual size remains authoritative for reads and
+    //           writes, while valid sectors and appended file bytes survive.
+    #[async_test]
+    async fn open_size_snapshot_rejects_later_file_growth() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = dir.path().join("disk");
+        let initial = [GROW_INITIAL_BYTE; TWO_SECTORS_512];
+        let appended = [GROW_APPENDED_BYTE; SECTOR_512];
+        let (disk, mut external) = open_disk_with_clone(&path, &initial);
+        append_file_bytes(&mut external, &appended);
+
+        let mem = GuestMemory::allocate(SECTOR_512);
+        let scratch = [GROW_SCRATCH_BYTE; SECTOR_512];
+        mem.write_at(0, &scratch).unwrap();
+        let read = OwnedRequestBuffers::linear(0, SECTOR_512, true);
+        let write = OwnedRequestBuffers::linear(0, SECTOR_512, false);
+        let rd_err = disk.read(&read.buffer(&mem), 2).await.unwrap_err();
+        let wr_err = disk.write(&write.buffer(&mem), 2, false).await.unwrap_err();
+        assert!(matches!(rd_err, DiskError::IllegalBlock));
+        assert!(matches!(wr_err, DiskError::IllegalBlock));
+        assert_eq!(read_guest_bytes(&mem, SECTOR_512), scratch);
+        disk.read(&read.buffer(&mem), 1).await.unwrap();
+        assert_eq!(read_guest_bytes(&mem, SECTOR_512), initial[..SECTOR_512]);
+        let expected_file = [initial.as_slice(), &appended].concat();
+        assert_eq!(fs::read(&path).unwrap(), expected_file);
+    }
+}
