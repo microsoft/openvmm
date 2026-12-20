@@ -249,7 +249,11 @@ mod save_restore {
 #[cfg(test)]
 mod tests {
     use super::GuestWatchdogServices;
+    use super::WatchdogPort;
     use super::WatchdogRegister;
+    use chipset_device::ChipsetDevice;
+    use chipset_device::io::IoError;
+    use chipset_device::io::IoResult;
     use chipset_device::pio::ControlPortIoIntercept;
     use chipset_device::pio::PortIoIntercept;
     use chipset_device::poll_device::PollDevice;
@@ -450,5 +454,204 @@ mod tests {
         restored.poll_device(&mut Context::from_waker(Waker::noop()));
         assert_eq!(completed.load(Ordering::SeqCst), 2);
         restored.stop().await;
+    }
+
+    const TEST_BASE_PORT: u16 = 0x1000;
+    const ADDRESS_PORT: u16 = TEST_BASE_PORT + WatchdogPort::ADDRESS.0;
+    const DATA_PORT: u16 = TEST_BASE_PORT + WatchdogPort::DATA.0;
+    const SENTINEL_BYTE: u8 = 0xa5;
+    const INVALID_ACCESS_SIZES: &[usize] = &[0, 1, 2, 3, 5, 8];
+    const UNMAPPED_PORTS: &[u16] = &[
+        0x0fff, 0x1001, 0x1002, 0x1003, 0x1005, 0x1006, 0x1007, 0x1008,
+    ];
+    const INITIAL_COUNT: u32 = 17;
+    const UPDATED_COUNT: u32 = 23;
+    const SAVED_COUNT: u32 = 19;
+    const OVERWRITTEN_COUNT: u32 = 70;
+    const REJECTED_WRITE_VALUE: u32 = 99;
+    const RESOLUTION_ONE_SEC: u32 = 1;
+    const UNSUPPORTED_CONFIG_BITS: u32 = 0x8000_0003;
+    const ENABLE_AND_STOP_BITS: u32 = 0b11;
+    const TIMEOUT_SECS: u32 = 3;
+    const REJECTED_WRITE_CASES: &[(WatchdogRegister, u32, u32)] = &[
+        (
+            WatchdogRegister::WATCHDOG_RESOLUTION,
+            REJECTED_WRITE_VALUE,
+            RESOLUTION_ONE_SEC,
+        ),
+        (
+            WatchdogRegister::WATCHDOG_CONFIG,
+            UNSUPPORTED_CONFIG_BITS,
+            0,
+        ),
+        (WatchdogRegister(u32::MAX), REJECTED_WRITE_VALUE, u32::MAX),
+    ];
+
+    async fn new_gated_device(
+        driver: &DefaultDriver,
+    ) -> (
+        GuestWatchdogServices,
+        VmTimeKeeper,
+        mesh::Sender<()>,
+        Arc<AtomicUsize>,
+    ) {
+        let (permit, receiver) = mesh::channel();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let platform = Box::new(GatedPlatform {
+            permit: receiver,
+            completed: completed.clone(),
+        });
+        let (device, keeper) = new_device(driver, platform, false).await;
+        (device, keeper, permit, completed)
+    }
+
+    fn read_port_u32(device: &mut GuestWatchdogServices, port: u16) -> u32 {
+        let mut data = [0; 4];
+        device.io_read(port, &mut data).unwrap();
+        u32::from_ne_bytes(data)
+    }
+
+    fn assert_port_rejected(
+        device: &mut GuestWatchdogServices,
+        port: u16,
+        size: usize,
+        expected: IoError,
+    ) {
+        let mut data = vec![SENTINEL_BYTE; size];
+        let want = std::mem::discriminant(&expected);
+        assert!(matches!(
+            device.io_read(port, &mut data),
+            IoResult::Err(err) if std::mem::discriminant(&err) == want
+        ));
+        assert_eq!(data, vec![SENTINEL_BYTE; size]);
+        assert!(matches!(
+            device.io_write(port, &data),
+            IoResult::Err(err) if std::mem::discriminant(&err) == want
+        ));
+    }
+
+    fn write_pio_reg(
+        pio: &mut dyn PortIoIntercept,
+        addr_port: u16,
+        data_port: u16,
+        reg: WatchdogRegister,
+        value: u32,
+    ) {
+        pio.io_write(addr_port, &reg.0.to_ne_bytes()).unwrap();
+        pio.io_write(data_port, &value.to_ne_bytes()).unwrap();
+    }
+
+    fn poll_chipset(device: &mut GuestWatchdogServices) {
+        device
+            .supports_poll_device()
+            .unwrap()
+            .poll_device(&mut Context::from_waker(Waker::noop()));
+    }
+
+    // Test: Access watchdog ports with unsupported widths and unmapped offsets.
+    // Expected: Reads leave buffers unchanged and rejected writes preserve the
+    //           selected register and its countdown.
+    #[async_test]
+    async fn invalid_port_accesses_preserve_guest_state(driver: DefaultDriver) {
+        let (mut device, _keeper, _permit, _completed) = new_gated_device(&driver).await;
+        write_register(&mut device, WatchdogRegister::WATCHDOG_COUNT, INITIAL_COUNT);
+        for &size in INVALID_ACCESS_SIZES {
+            for port in [ADDRESS_PORT, DATA_PORT] {
+                assert_port_rejected(&mut device, port, size, IoError::InvalidAccessSize);
+            }
+        }
+        for &port in UNMAPPED_PORTS {
+            assert_port_rejected(&mut device, port, 4, IoError::InvalidRegister);
+        }
+        assert_eq!(
+            read_port_u32(&mut device, ADDRESS_PORT),
+            WatchdogRegister::WATCHDOG_COUNT.0
+        );
+        assert_eq!(
+            read_register(&mut device, WatchdogRegister::WATCHDOG_COUNT),
+            INITIAL_COUNT
+        );
+    }
+
+    // Test: Write read-only resolution, unsupported config bits, and an unknown
+    //       watchdog selector before accessing valid registers again.
+    // Expected: Invalid operations do not change valid register values; unknown
+    //           reads return the protocol's all-ones sentinel.
+    #[async_test]
+    async fn rejected_register_writes_leave_valid_registers_usable(driver: DefaultDriver) {
+        let (mut device, _keeper, _permit, _completed) = new_gated_device(&driver).await;
+        write_register(&mut device, WatchdogRegister::WATCHDOG_COUNT, INITIAL_COUNT);
+        for &(reg, value, expected) in REJECTED_WRITE_CASES {
+            write_register(&mut device, reg, value);
+            assert_eq!(read_register(&mut device, reg), expected);
+        }
+        assert_eq!(
+            read_register(&mut device, WatchdogRegister::WATCHDOG_COUNT),
+            INITIAL_COUNT
+        );
+        write_register(&mut device, WatchdogRegister::WATCHDOG_COUNT, UPDATED_COUNT);
+        assert_eq!(
+            read_register(&mut device, WatchdogRegister::WATCHDOG_COUNT),
+            UPDATED_COUNT
+        );
+    }
+
+    // Test: Save a selected countdown, overwrite it, reset, and restore state.
+    // Expected: Reset clears the selector, while restore recovers both the
+    //           selected address and the saved countdown via guest port reads.
+    #[async_test]
+    async fn reset_and_restore_preserve_the_saved_register_selection(driver: DefaultDriver) {
+        let (mut device, _keeper, _permit, _completed) = new_gated_device(&driver).await;
+        write_register(&mut device, WatchdogRegister::WATCHDOG_COUNT, SAVED_COUNT);
+        let saved = device.save().unwrap();
+        write_register(
+            &mut device,
+            WatchdogRegister::WATCHDOG_COUNT,
+            OVERWRITTEN_COUNT,
+        );
+        read_register(&mut device, WatchdogRegister::WATCHDOG_RESOLUTION);
+        device.reset().await;
+        assert_eq!(read_port_u32(&mut device, ADDRESS_PORT), 0);
+
+        device.restore(saved).unwrap();
+        assert_eq!(
+            read_port_u32(&mut device, ADDRESS_PORT),
+            WatchdogRegister::WATCHDOG_COUNT.0
+        );
+        assert_eq!(read_port_u32(&mut device, DATA_PORT), SAVED_COUNT);
+    }
+
+    // Test: Arm the watchdog through its advertised chipset port interface and
+    //       dispatch its deadline through the advertised polling interface.
+    // Expected: The platform timeout action runs once after, and not before,
+    //           the guest-programmed deadline.
+    #[async_test]
+    async fn chipset_interfaces_deliver_the_guest_programmed_timeout(driver: DefaultDriver) {
+        let (mut device, mut keeper, permit, completed) = new_gated_device(&driver).await;
+        let pio = device.supports_pio().unwrap();
+        write_pio_reg(
+            pio,
+            ADDRESS_PORT,
+            DATA_PORT,
+            WatchdogRegister::WATCHDOG_COUNT,
+            TIMEOUT_SECS,
+        );
+        write_pio_reg(
+            pio,
+            ADDRESS_PORT,
+            DATA_PORT,
+            WatchdogRegister::WATCHDOG_CONFIG,
+            ENABLE_AND_STOP_BITS,
+        );
+        permit.send(());
+        advance_to(&mut keeper, 2).await;
+        poll_chipset(&mut device);
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+        advance_to(&mut keeper, 4).await;
+        poll_chipset(&mut device);
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+        advance_to(&mut keeper, 10).await;
+        poll_chipset(&mut device);
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
     }
 }
