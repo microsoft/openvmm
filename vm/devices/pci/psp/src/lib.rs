@@ -36,11 +36,24 @@ use zerocopy::FromBytes;
 use zerocopy::little_endian::U32;
 
 mod spec;
-use spec::*;
+use spec::BAR;
+use spec::BAR_SIZE;
+use spec::CommandAddress;
+use spec::CommandFlags;
+use spec::CommandId;
+use spec::CommandResponse;
+use spec::CommandStatus;
+use spec::Features;
+use spec::InterruptBits;
+use spec::RegisterOffset;
+use spec::RingControl;
+use spec::RingTail;
 
 // Security reporting is valid; hardware fuses, debug locks and protection
 // mechanisms are all absent from this functional software device.
-const FEATURES: u32 = 1 | (1 << 7);
+const FEATURES: Features = Features::new()
+    .with_sev(true)
+    .with_security_reporting_valid(true);
 
 /// Register state after the backend has published ring completion memory.
 pub struct RingProgress {
@@ -83,11 +96,12 @@ pub trait CommandBackend: Send {
 
 #[derive(inspect::Inspect)]
 struct Mailbox {
-    address: u64,
+    address: CommandAddress,
+    // CmdResp and RBCtl alias this register.
     #[inspect(hex)]
-    response: u32,
-    interrupt_enable: u32,
-    interrupt_status: u32,
+    command_register: u32,
+    interrupt_enable: InterruptBits,
+    interrupt_status: InterruptBits,
     pending: Option<Command>,
     ring: bool,
     ring_pending: bool,
@@ -96,10 +110,10 @@ struct Mailbox {
 impl Default for Mailbox {
     fn default() -> Self {
         Self {
-            address: 0,
-            response: RESPONSE,
-            interrupt_enable: 0,
-            interrupt_status: 0,
+            address: CommandAddress::new(),
+            command_register: CommandResponse::new().with_response(true).into_bits(),
+            interrupt_enable: InterruptBits::new(),
+            interrupt_status: InterruptBits::new(),
             pending: None,
             ring: false,
             ring_pending: false,
@@ -109,10 +123,10 @@ impl Default for Mailbox {
 
 #[derive(inspect::Inspect)]
 struct Command {
-    id: u32,
+    id: CommandId,
     address: u64,
     ioc: bool,
-    status: Option<u16>,
+    status: Option<CommandStatus>,
 }
 
 enum WriteAction {
@@ -122,54 +136,61 @@ enum WriteAction {
 }
 
 impl Mailbox {
-    fn read(&self, offset: u64) -> u32 {
+    fn read(&self, offset: RegisterOffset) -> u32 {
         match offset {
-            CMD_RESP => self.response,
-            CMD_ADDR_LO => self.address as u32,
-            CMD_ADDR_HI => (self.address >> 32) as u32,
-            FEATURE => FEATURES,
-            INT_ENABLE => self.interrupt_enable,
-            INT_STATUS => self.interrupt_status,
+            RegisterOffset::CMD_RESP => self.command_register,
+            RegisterOffset::CMD_ADDR_LO => self.address.low(),
+            RegisterOffset::CMD_ADDR_HI => self.address.high(),
+            RegisterOffset::FEATURE => FEATURES.into_bits(),
+            RegisterOffset::INT_ENABLE => self.interrupt_enable.into_bits(),
+            RegisterOffset::INT_STATUS => self.interrupt_status.into_bits(),
             _ => u32::MAX,
         }
     }
 
-    fn write(&mut self, offset: u64, value: u32) -> WriteAction {
+    fn write(&mut self, offset: RegisterOffset, value: u32) -> WriteAction {
         match offset {
-            CMD_ADDR_LO if !self.ring => {
-                self.address = (self.address & !u64::from(u32::MAX)) | u64::from(value)
-            }
-            CMD_ADDR_HI => {
+            RegisterOffset::CMD_ADDR_LO if !self.ring => self.address.set_low(value),
+            RegisterOffset::CMD_ADDR_HI => {
                 // Publishing a tail does not restart an idle firmware queue.
                 let value = if self.ring {
-                    value & RING_TAIL_MASK
+                    RingTail::from_bits(value).clear_reserved().into_bits()
                 } else {
                     value
                 };
-                self.address = (self.address & u64::from(u32::MAX)) | (u64::from(value) << 32);
+                self.address.set_high(value);
             }
-            INT_ENABLE => {
-                let previous = self.interrupt_enable;
-                self.interrupt_enable = value & COMPLETE;
-                if previous == 0 && self.interrupt_enable & self.interrupt_status != 0 {
+            RegisterOffset::INT_ENABLE => {
+                let was_enabled = self.interrupt_enable.complete();
+                self.interrupt_enable
+                    .set_complete(InterruptBits::from_bits(value).complete());
+                if !was_enabled
+                    && self.interrupt_enable.complete()
+                    && self.interrupt_status.complete()
+                {
                     return WriteAction::Interrupt;
                 }
             }
-            INT_STATUS => self.interrupt_status &= !value,
-            CMD_RESP if self.ring => {
-                self.response = value & RING_CONTROL_MASK;
+            RegisterOffset::INT_STATUS => {
+                if InterruptBits::from_bits(value).complete() {
+                    self.interrupt_status.set_complete(false);
+                }
+            }
+            RegisterOffset::CMD_RESP if self.ring => {
+                self.command_register = RingControl::from_bits(value).clear_reserved().into_bits();
                 self.ring_pending = true;
                 return WriteAction::Poll;
             }
-            CMD_RESP
-                if value & (RESPONSE | RESERVED_COMMAND_BIT) == 0 && self.pending.is_none() =>
-            {
-                let command = (value >> 16) & COMMAND_ID_MASK;
-                self.response = value;
+            RegisterOffset::CMD_RESP if self.pending.is_none() => {
+                let command = CommandResponse::from_bits(value);
+                if command.response() || command.reserved_bit_26() {
+                    return WriteAction::None;
+                }
+                self.command_register = value;
                 self.pending = Some(Command {
-                    id: command,
-                    address: self.address,
-                    ioc: value & IOC != 0,
+                    id: command.command_id(),
+                    address: self.address.into_bits(),
+                    ioc: CommandFlags::from_bits(command.payload()).interrupt_on_completion(),
                     status: None,
                 });
                 return WriteAction::Poll;
@@ -196,23 +217,29 @@ impl Mailbox {
         let status = match command.status {
             Some(status) => status,
             None => {
-                let Poll::Ready(status) = backend.poll_execute(cx, command.id, command.address)
+                let Poll::Ready(status) =
+                    backend.poll_execute(cx, u32::from(command.id.0), command.address)
                 else {
                     return false;
                 };
+                let status = CommandStatus(status);
                 command.status = Some(status);
                 status
             }
         };
-        let response = RESPONSE | (command.id << 16) | u32::from(status);
+        let response = CommandResponse::new()
+            .with_command_id(command.id)
+            .with_response(true)
+            .with_payload(status.0)
+            .into_bits();
         let ioc = command.ioc;
         let mut interrupt = ioc;
-        if command.id == RING_BUFFER && status == 0 {
+        if command.id == CommandId::RING_BUFFER && status == CommandStatus::SUCCESS {
             let Poll::Ready(progress) = backend.poll_ring(cx, response, 0) else {
                 return false;
             };
-            self.response = progress.control;
-            self.address = u64::from(progress.head);
+            self.command_register = progress.control;
+            self.address = CommandAddress::new().with_low(progress.head);
             self.ring = progress.in_ring_mode;
             self.ring_pending = progress.pending;
             if progress.pending {
@@ -220,32 +247,32 @@ impl Mailbox {
             }
             interrupt |= progress.interrupt;
         } else {
-            self.response = response;
+            self.command_register = response;
         }
         self.pending = None;
         if interrupt {
-            self.interrupt_status |= COMPLETE;
+            self.interrupt_status.set_complete(true);
         }
-        interrupt && self.interrupt_enable & COMPLETE != 0
+        interrupt && self.interrupt_enable.complete()
     }
 
     fn poll_ring(&mut self, cx: &mut Context<'_>, backend: &mut dyn CommandBackend) -> bool {
         let Poll::Ready(progress) =
-            backend.poll_ring(cx, self.response, (self.address >> 32) as u32)
+            backend.poll_ring(cx, self.command_register, self.address.high())
         else {
             return false;
         };
-        self.response = progress.control;
-        self.address = (self.address & !u64::from(u32::MAX)) | u64::from(progress.head);
+        self.command_register = progress.control;
+        self.address.set_low(progress.head);
         self.ring = progress.in_ring_mode;
         self.ring_pending = progress.pending;
         if progress.pending {
             cx.waker().wake_by_ref();
         }
         if progress.interrupt {
-            self.interrupt_status |= COMPLETE;
+            self.interrupt_status.set_complete(true);
         }
-        progress.interrupt && self.interrupt_enable & COMPLETE != 0
+        progress.interrupt && self.interrupt_enable.complete()
     }
 }
 
@@ -339,9 +366,9 @@ impl PciConfigSpace for Psp {
 impl MmioIntercept for Psp {
     fn mmio_read(&mut self, addr: u64, data: &mut [u8]) -> IoResult {
         match self.config.find_bar(addr) {
-            Some((BAR, offset)) => {
-                read_as_u32_chunks(offset, data, |offset| self.mailbox.read(offset).to_le())
-            }
+            Some((BAR, offset)) => read_as_u32_chunks(offset, data, |offset| {
+                self.mailbox.read(RegisterOffset(offset)).to_le()
+            }),
             _ => return IoResult::Err(IoError::InvalidRegister),
         }
         IoResult::Ok
@@ -356,7 +383,7 @@ impl MmioIntercept for Psp {
                 let Ok(value) = U32::read_from_bytes(data) else {
                     return IoResult::Err(IoError::InvalidAccessSize);
                 };
-                match self.mailbox.write(offset, value.get()) {
+                match self.mailbox.write(RegisterOffset(offset), value.get()) {
                     WriteAction::None => {}
                     WriteAction::Interrupt => self.interrupt.deliver(),
                     WriteAction::Poll => {
@@ -405,11 +432,17 @@ impl SaveRestore for Psp {
 
 #[cfg(test)]
 mod tests {
+    use super::RegisterOffset as Reg;
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::task::Wake;
+
+    // Keep literal wire values here so the tests also check the encodings.
+    const RESPONSE: u32 = 0x8000_0000;
+    const IOC: u32 = 0x0000_0001;
+    const COMPLETE: u32 = 0x0000_0002;
 
     #[derive(Default)]
     struct WakeCount(AtomicUsize);
@@ -423,7 +456,7 @@ mod tests {
     impl Mailbox {
         fn write_and_poll(
             &mut self,
-            offset: u64,
+            offset: RegisterOffset,
             value: u32,
             backend: &mut dyn CommandBackend,
         ) -> bool {
@@ -482,20 +515,20 @@ mod tests {
         let wakes = Arc::new(WakeCount::default());
         let waker = Waker::from(wakes.clone());
         let mut cx = Context::from_waker(&waker);
-        mailbox.write(INT_ENABLE, COMPLETE);
-        mailbox.write(CMD_ADDR_LO, 0x1234);
+        mailbox.write(Reg::INT_ENABLE, COMPLETE);
+        mailbox.write(Reg::CMD_ADDR_LO, 0x1234);
         assert!(matches!(
-            mailbox.write(CMD_RESP, (0xa1 << 16) | IOC),
+            mailbox.write(Reg::CMD_RESP, (0xa1 << 16) | IOC),
             WriteAction::Poll
         ));
         assert!(backend.calls.is_empty());
         assert!(!mailbox.poll(&mut cx, &mut backend));
         assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
-        assert_eq!(mailbox.read(CMD_RESP) & RESPONSE, 0);
-        assert_eq!(mailbox.read(INT_STATUS), 0);
-        mailbox.write(CMD_ADDR_LO, 0x5678);
+        assert_eq!(mailbox.read(Reg::CMD_RESP) & RESPONSE, 0);
+        assert_eq!(mailbox.read(Reg::INT_STATUS), 0);
+        mailbox.write(Reg::CMD_ADDR_LO, 0x5678);
         assert!(matches!(
-            mailbox.write(CMD_RESP, 0xa2 << 16),
+            mailbox.write(Reg::CMD_RESP, 0xa2 << 16),
             WriteAction::None
         ));
         backend.ready = true;
@@ -503,8 +536,8 @@ mod tests {
         assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
         assert!(mailbox.poll(&mut cx, &mut backend));
         assert_eq!(backend.calls, [(0xa1, 0x1234); 2]);
-        assert_eq!(mailbox.read(CMD_RESP), RESPONSE | (0xa1 << 16));
-        assert_eq!(mailbox.read(INT_STATUS), COMPLETE);
+        assert_eq!(mailbox.read(Reg::CMD_RESP), RESPONSE | (0xa1 << 16));
+        assert_eq!(mailbox.read(Reg::INT_STATUS), COMPLETE);
         assert!(!mailbox.poll(&mut cx, &mut backend));
         assert_eq!(backend.calls.len(), 2);
     }
@@ -563,79 +596,80 @@ mod tests {
             polls: 0,
         };
         let mut mailbox = Mailbox::default();
-        mailbox.write_and_poll(CMD_ADDR_LO, 0x1234, &mut backend);
-        assert!(!mailbox.write_and_poll(CMD_RESP, RING_BUFFER << 16, &mut backend));
-        assert_eq!(mailbox.read(CMD_RESP) & RESPONSE, 0);
+        mailbox.write_and_poll(Reg::CMD_ADDR_LO, 0x1234, &mut backend);
+        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, 0x000f_0000, &mut backend));
+        assert_eq!(mailbox.read(Reg::CMD_RESP) & RESPONSE, 0);
         assert!(mailbox.pending.is_some());
         backend.ready = true;
         assert!(!mailbox.poll(&mut Context::from_waker(Waker::noop()), &mut backend));
-        assert_eq!(backend.commands, [(RING_BUFFER, 0x1234)]);
-        assert_eq!(mailbox.read(CMD_ADDR_LO), (1 << 11) | (1 << 27));
-        assert_eq!(mailbox.read(CMD_ADDR_HI), 0);
+        assert_eq!(backend.commands, [(0x000f, 0x1234)]);
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO), (1 << 11) | (1 << 27));
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_HI), 0);
         assert!(mailbox.pending.is_none() && !mailbox.ring_pending);
-        assert!(!mailbox.write_and_poll(CMD_RESP, 0xc0000000, &mut backend));
-        mailbox.write_and_poll(CMD_ADDR_LO, u32::MAX, &mut backend);
-        assert_eq!(mailbox.read(CMD_ADDR_LO), (1 << 11) | (1 << 27));
-        assert!(!mailbox.write_and_poll(CMD_ADDR_HI, 0xff000002, &mut backend));
+        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, 0xd000_0404, &mut backend));
+        assert_eq!(mailbox.read(Reg::CMD_RESP), 0xc000_0000);
+        mailbox.write_and_poll(Reg::CMD_ADDR_LO, u32::MAX, &mut backend);
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO), (1 << 11) | (1 << 27));
+        assert!(!mailbox.write_and_poll(Reg::CMD_ADDR_HI, 0xff000002, &mut backend));
         assert!(!backend.completion_published);
-        assert_eq!(mailbox.read(CMD_ADDR_LO), (1 << 11) | (1 << 27));
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO), (1 << 11) | (1 << 27));
         let wakes = Arc::new(WakeCount::default());
         let waker = Waker::from(wakes.clone());
         let mut cx = Context::from_waker(&waker);
         assert!(matches!(
-            mailbox.write(CMD_RESP, 0xc0000000),
+            mailbox.write(Reg::CMD_RESP, 0xc0000000),
             WriteAction::Poll
         ));
         assert!(!mailbox.poll(&mut cx, &mut backend));
         assert!(backend.completion_published);
-        assert_eq!(mailbox.read(CMD_ADDR_LO) & 0xff, 1);
-        assert_eq!(mailbox.read(CMD_ADDR_HI), 2);
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 1);
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_HI), 2);
         assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
         assert!(!mailbox.poll(&mut cx, &mut backend));
-        assert_eq!(mailbox.read(CMD_ADDR_LO) & 0xff, 2);
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 2);
         assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-        assert_eq!(mailbox.read(INT_STATUS), COMPLETE);
-        assert!(mailbox.write_and_poll(INT_ENABLE, COMPLETE, &mut backend));
+        assert_eq!(mailbox.read(Reg::INT_STATUS), COMPLETE);
+        assert!(mailbox.write_and_poll(Reg::INT_ENABLE, COMPLETE, &mut backend));
         let polls = backend.polls;
-        assert!(!mailbox.write_and_poll(INT_STATUS, COMPLETE, &mut backend));
+        assert!(!mailbox.write_and_poll(Reg::INT_STATUS, COMPLETE, &mut backend));
         assert_eq!(backend.polls, polls);
-        assert_eq!(mailbox.read(INT_STATUS), 0);
-        assert!(!mailbox.write_and_poll(CMD_RESP, RESPONSE, &mut backend));
+        assert_eq!(mailbox.read(Reg::INT_STATUS), 0);
+        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, RESPONSE, &mut backend));
         assert!(!mailbox.ring);
-        mailbox.write_and_poll(CMD_ADDR_LO, 0x5678, &mut backend);
-        assert_eq!(mailbox.read(CMD_ADDR_LO), 0x5678);
+        mailbox.write_and_poll(Reg::CMD_ADDR_LO, 0x5678, &mut backend);
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO), 0x5678);
     }
 
     #[test]
     fn reserved_command_bit_does_not_dispatch_or_alias() {
         let mut mailbox = Mailbox::default();
         let mut backend = Backend::default();
-        mailbox.write_and_poll(INT_ENABLE, COMPLETE, &mut backend);
+        mailbox.write_and_poll(Reg::INT_ENABLE, COMPLETE, &mut backend);
 
-        assert!(!mailbox.write_and_poll(CMD_RESP, (0x7ff << 16) | IOC, &mut backend));
+        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, (0x7ff << 16) | IOC, &mut backend));
         assert!(backend.0.is_empty());
-        assert_eq!(mailbox.read(CMD_RESP), RESPONSE);
-        assert_eq!(mailbox.read(INT_STATUS), 0);
+        assert_eq!(mailbox.read(Reg::CMD_RESP), RESPONSE);
+        assert_eq!(mailbox.read(Reg::INT_STATUS), 0);
 
-        assert!(mailbox.write_and_poll(CMD_RESP, (0x3ff << 16) | IOC, &mut backend));
+        assert!(mailbox.write_and_poll(Reg::CMD_RESP, (0x3ff << 16) | IOC, &mut backend));
         assert_eq!(backend.0, [(0x3ff, 0)]);
-        assert_eq!(mailbox.read(CMD_RESP), RESPONSE | (0x3ff << 16) | 0x1a);
+        assert_eq!(mailbox.read(Reg::CMD_RESP), RESPONSE | (0x3ff << 16) | 0x1a);
     }
 
     #[test]
     fn dispatches_command_before_reporting_completion() {
         let mut mailbox = Mailbox::default();
         let mut backend = Backend::default();
-        assert!(!mailbox.write_and_poll(INT_ENABLE, u32::MAX, &mut backend));
-        assert!(!mailbox.write_and_poll(CMD_ADDR_LO, 0x1234, &mut backend));
-        assert!(!mailbox.write_and_poll(CMD_ADDR_HI, 0x5678, &mut backend));
-        assert!(mailbox.write_and_poll(CMD_RESP, (0xa1 << 16) | IOC, &mut backend));
+        assert!(!mailbox.write_and_poll(Reg::INT_ENABLE, u32::MAX, &mut backend));
+        assert!(!mailbox.write_and_poll(Reg::CMD_ADDR_LO, 0x1234, &mut backend));
+        assert!(!mailbox.write_and_poll(Reg::CMD_ADDR_HI, 0x5678, &mut backend));
+        assert!(mailbox.write_and_poll(Reg::CMD_RESP, (0xa1 << 16) | IOC, &mut backend));
         assert_eq!(backend.0, [(0xa1, 0x5678_0000_1234)]);
-        assert_eq!(mailbox.read(CMD_RESP), RESPONSE | (0xa1 << 16) | 0x1a);
-        assert_eq!(mailbox.read(INT_STATUS), COMPLETE);
-        assert!(!mailbox.write_and_poll(CMD_RESP, RESPONSE | IOC, &mut backend));
+        assert_eq!(mailbox.read(Reg::CMD_RESP), RESPONSE | (0xa1 << 16) | 0x1a);
+        assert_eq!(mailbox.read(Reg::INT_STATUS), COMPLETE);
+        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, RESPONSE | IOC, &mut backend));
         assert_eq!(backend.0.len(), 1);
-        assert!(!mailbox.write_and_poll(INT_STATUS, COMPLETE, &mut backend));
-        assert_eq!(mailbox.read(INT_STATUS), 0);
+        assert!(!mailbox.write_and_poll(Reg::INT_STATUS, COMPLETE, &mut backend));
+        assert_eq!(mailbox.read(Reg::INT_STATUS), 0);
     }
 }

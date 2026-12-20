@@ -7441,9 +7441,11 @@ dependencies = [
 name = "psp"
 version = "0.0.0"
 dependencies = [
+ "bitfield-struct 0.11.0",
  "chipset_device",
  "device_emulators",
  "inspect",
+ "open_enum",
  "pci_core",
  "pci_resources",
  "vmcore",
