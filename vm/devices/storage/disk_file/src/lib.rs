@@ -813,9 +813,16 @@ mod contract_tests {
         ));
 
         let rw_disk = FileDisk::open(open_rw_file(&path), false).unwrap();
-        let bad = OwnedRequestBuffers::linear(INACCESSIBLE_GPA, SECTOR_512, false);
-        assert!(rw_disk.write(&bad.buffer(&mem), 0, false).await.is_err());
-        assert!(rw_disk.read(&bad.buffer(&mem), 0).await.is_err());
+        let bad_write = OwnedRequestBuffers::linear(INACCESSIBLE_GPA, SECTOR_512, false);
+        let bad_read = OwnedRequestBuffers::linear(INACCESSIBLE_GPA, SECTOR_512, true);
+        assert!(matches!(
+            rw_disk.write(&bad_write.buffer(&mem), 0, false).await,
+            Err(DiskError::MemoryAccess(guestmem::AccessError::Memory(_)))
+        ));
+        assert!(matches!(
+            rw_disk.read(&bad_read.buffer(&mem), 0).await,
+            Err(DiskError::MemoryAccess(guestmem::AccessError::Memory(_)))
+        ));
         assert_eq!(fs::read(path).unwrap(), [ERR_FILL_BYTE; TWO_SECTORS_512]);
     }
 
