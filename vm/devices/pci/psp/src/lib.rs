@@ -35,6 +35,8 @@ use vmcore::save_restore::SavedStateNotSupported;
 use zerocopy::FromBytes;
 use zerocopy::little_endian::U32;
 
+pub mod resolver;
+pub mod resources;
 mod spec;
 use spec::BAR;
 use spec::BAR_SIZE;
@@ -288,8 +290,7 @@ struct Psp {
     waker: Option<Waker>,
 }
 
-/// Attach a PSP using the caller's command backend.
-pub fn new_device(
+fn new_device(
     input: ResolvePciDeviceHandleParams<'_>,
     backend: Box<dyn CommandBackend>,
 ) -> ResolvedPciDevice {
