@@ -278,10 +278,16 @@ impl<S: VmmNvramStorage> NvramSpecServices<S> {
     /// Nvram behavior changes after the guest signals that ExitBootServices has
     /// been called (e.g: hiding variables that are only accessible at
     /// boot-time).
-    pub fn exit_boot_services(&mut self) {
-        assert!(self.runtime_state.is_boot());
+    ///
+    /// Returns `true` if the transition from `Boot` to `Runtime` occurred, or
+    /// `false` if NVRAM was not in `Boot` state.
+    pub fn exit_boot_services(&mut self) -> bool {
+        if !self.runtime_state.is_boot() {
+            return false;
+        }
         tracing::trace!("NVRAM has entered runtime mode");
         self.runtime_state = RuntimeState::Runtime;
+        true
     }
 
     /// Called when the VM resets to return to the preboot state.
@@ -1070,9 +1076,18 @@ impl<S: VmmNvramStorage> NvramSpecServices<S> {
                     if attr.time_based_authenticated_write_access() {
                         use signature_list::SignatureDataPayload;
 
-                        let existing_signatures = ParseSignatureLists::new(&existing_data)
+                        let existing_signatures = match ParseSignatureLists::new(&existing_data)
                             .collect_signature_set()
-                            .expect("existing var must contain valid list of EFI_SIGNATURE_LIST");
+                        {
+                            Ok(sigs) => sigs,
+                            Err(e) => {
+                                return NvramResult(
+                                    (),
+                                    EfiStatus::INVALID_PARAMETER,
+                                    Some(NvramError::SignatureList(e)),
+                                );
+                            }
+                        };
 
                         // NOTE: the Hyper-V implementation filter signature lists in-place. While
                         // that *would* be more efficient, it also makes the code a _lot_ harder to

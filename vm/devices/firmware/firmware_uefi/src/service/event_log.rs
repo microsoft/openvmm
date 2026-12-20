@@ -86,14 +86,18 @@ impl EventLogServices {
                 .map_err(|_| EventLogError::ConvertBytes)?
                 .0; // TODO: zerocopy: map_err (https://github.com/microsoft/openvmm/issues/759)
 
+            if (desc.header_size as usize) < size_of::<EfiEventDescriptor>() {
+                return Err(EventLogError::EventSize);
+            }
+            let total_size = (desc.header_size as usize)
+                .checked_add(desc.data_size as usize)
+                .ok_or(EventLogError::EventSize)?;
             let data = event_data
-                .get(desc.header_size as usize..)
-                .ok_or(EventLogError::EventSize)?
-                .get(..desc.data_size as usize)
+                .get(desc.header_size as usize..total_size)
                 .ok_or(EventLogError::EventSize)?;
 
             // Advance to the next event.
-            event_data = &event_data[(desc.header_size + desc.data_size) as usize..];
+            event_data = &event_data[total_size..];
 
             match desc.event_id {
                 uefi_specs::hyperv::boot_bios_log::BOOT_DEVICE_EVENT_ID => {

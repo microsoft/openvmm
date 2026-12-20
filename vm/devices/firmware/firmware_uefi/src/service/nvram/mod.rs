@@ -1600,15 +1600,20 @@ impl NvramServices {
                 use uefi_specs::hyperv::nvram::NvramSignalRuntimeCommand;
                 let command: NvramSignalRuntimeCommand = gm.read_plain(command_addr)?;
 
-                if !command.flags.vsm_aware() {
-                    if let Some(vsm) = &self.vsm_config {
-                        tracelimit::info_ratelimited!("Revoking guest vsm");
-                        vsm.revoke_guest_vsm()
+                if !self.services.exit_boot_services() {
+                    tracelimit::warn_ratelimited!(
+                        "SIGNAL_RUNTIME received when NVRAM is not in boot state"
+                    );
+                    (EfiStatus::ACCESS_DENIED, None)
+                } else {
+                    if !command.flags.vsm_aware() {
+                        if let Some(vsm) = &self.vsm_config {
+                            tracelimit::info_ratelimited!("Revoking guest vsm");
+                            vsm.revoke_guest_vsm()
+                        }
                     }
+                    (EfiStatus::SUCCESS, None)
                 }
-                self.services.exit_boot_services();
-
-                (EfiStatus::SUCCESS, None)
             }
             NvramCommand::DEBUG_STRING => {
                 let command: uefi_specs::hyperv::nvram::NvramDebugStringCommand =
