@@ -382,6 +382,7 @@ impl<T: DeviceBacking> ManaEndpoint<T> {
             tx_max: tx_max as usize,
             force_tx_header_bounce: false,
             rx_buffer_segments: Vec::new(),
+            rx_sges: Vec::new(),
             stats: QueueStats::default(),
             #[cfg(test)]
             test_configuration: self.test_configuration,
@@ -620,6 +621,8 @@ pub struct ManaQueue<T: DeviceBacking> {
 
     /// Scratch buffer for push_guest_addresses calls, reused across push_rqe invocations.
     rx_buffer_segments: Vec<RxBufferSegment>,
+    /// Scratch buffer for validated RX SGEs, reused across push_rqe invocations.
+    rx_sges: Vec<Sge>,
 
     stats: QueueStats,
 
@@ -695,8 +698,62 @@ impl<T: DeviceBacking> InspectMut for ManaQueue<T> {
 /// RWQEs cannot be larger than 256 bytes.
 pub const MAX_RWQE_SIZE: u32 = 256;
 
+/// Maximum number of SGEs that fit in a single RWQE (`WqeHeader` + SGEs <= `MAX_RWQE_SIZE`).
+const MAX_RWQE_SGE_COUNT: usize =
+    (MAX_RWQE_SIZE as usize - size_of::<WqeHeader>()) / size_of::<Sge>();
+
 /// SWQEs cannot be larger than 512 bytes.
 pub const MAX_SWQE_SIZE: u32 = 512;
+
+/// Validates that every guest page in `[gpa, gpa + len)` is accessible in
+/// `guest_memory` (readable for TX, writable for RX) and maps to a contiguous
+/// device IOVA range, returning the starting IOVA on success.
+///
+/// `GuestMemory::iova` only checks that the single starting byte falls inside a
+/// region with a `base_iova`; it does not verify that pages are mapped (e.g.
+/// excluding unmapped VTL2 private RAM holes on platforms without a VTL0 alias
+/// map), does not enforce access/visibility bitmaps, and does not check the
+/// full `gpa..gpa + len` span. Probing every page in the segment prevents
+/// untrusted VTL0 guests from causing the physical MANA NIC to DMA outside
+/// VTL0-accessible memory or panicking on missing IOVAs.
+fn resolve_direct_dma_iova(
+    guest_memory: &GuestMemory,
+    gpa: u64,
+    len: u32,
+    write: bool,
+) -> Option<u64> {
+    if len == 0 {
+        return None;
+    }
+    let end_gpa = gpa.checked_add(u64::from(len))?;
+    let base_iova = guest_memory.iova(gpa)?;
+    let start_gpn = gpa / PAGE_SIZE64;
+    let end_gpn = (end_gpa - 1) / PAGE_SIZE64;
+    let start_page_iova = base_iova.checked_sub(gpa % PAGE_SIZE64)?;
+
+    for gpn in start_gpn..=end_gpn {
+        let page_gpa = gpn.checked_mul(PAGE_SIZE64)?;
+        let probe_gpa = page_gpa.max(gpa);
+        if write {
+            guest_memory.probe_gpa_writable(probe_gpa).ok()?;
+        } else {
+            guest_memory.probe_gpa_readable(probe_gpa).ok()?;
+        }
+        let page_iova = guest_memory.iova(page_gpa)?;
+        let expected_iova =
+            start_page_iova.checked_add((gpn - start_gpn).checked_mul(PAGE_SIZE64)?)?;
+        if page_iova != expected_iova {
+            return None;
+        }
+    }
+    if write {
+        guest_memory.probe_gpa_writable(end_gpa - 1).ok()?;
+    } else {
+        guest_memory.probe_gpa_readable(end_gpa - 1).ok()?;
+    }
+
+    Some(base_iova)
+}
 
 impl<T: DeviceBacking> ManaQueue<T> {
     fn push_rqe(&mut self, pool: &mut dyn BufferAccess) -> bool {
@@ -708,6 +765,13 @@ impl<T: DeviceBacking> ManaQueue<T> {
         if let Some(id) = self.avail_rx.pop_front() {
             let rx = if let Some(bounce) = &mut self.rx_bounce_buffer {
                 let size = pool.capacity(id);
+                if size > PAGE_SIZE32 {
+                    tracelimit::error_ratelimited!(
+                        size,
+                        max = PAGE_SIZE32,
+                        "RX buffer capacity exceeds bounce buffer page size"
+                    );
+                }
                 let mut pool_tx = bounce.start_allocation();
                 let Ok(buffer) = pool_tx.allocate(size) else {
                     self.avail_rx.push_front(id);
@@ -729,15 +793,41 @@ impl<T: DeviceBacking> ManaQueue<T> {
                 }
             } else {
                 self.rx_buffer_segments.clear();
+                self.rx_sges.clear();
                 pool.push_guest_addresses(id, &mut self.rx_buffer_segments);
+                if self.rx_buffer_segments.is_empty()
+                    || self.rx_buffer_segments.len() > MAX_RWQE_SGE_COUNT
+                {
+                    tracelimit::error_ratelimited!(
+                        sge_count = self.rx_buffer_segments.len(),
+                        max = MAX_RWQE_SGE_COUNT,
+                        "invalid RX scatter/gather segment count"
+                    );
+                    self.stats.rx_errors.increment();
+                    return false;
+                }
                 let gm = pool.guest_memory();
-                let sgl = self.rx_buffer_segments.iter().map(|seg| Sge {
-                    address: gm.iova(seg.gpa).unwrap(),
-                    mem_key: self.mem_key,
-                    size: seg.len,
-                });
+                for seg in &self.rx_buffer_segments {
+                    let Some(address) = resolve_direct_dma_iova(gm, seg.gpa, seg.len, true) else {
+                        tracelimit::error_ratelimited!(
+                            gpa = seg.gpa,
+                            len = seg.len,
+                            "invalid guest RX segment DMA address"
+                        );
+                        self.stats.rx_errors.increment();
+                        return false;
+                    };
+                    self.rx_sges.push(Sge {
+                        address,
+                        mem_key: self.mem_key,
+                        size: seg.len,
+                    });
+                }
 
-                let wqe_len = self.rx_wq.push((), sgl).expect("rq should not be full");
+                let wqe_len = self
+                    .rx_wq
+                    .push((), self.rx_sges.iter().copied())
+                    .expect("rq should not be full");
 
                 assert!(wqe_len <= MAX_RWQE_SIZE, "too many scatter/gather entries");
                 PostedRx {
@@ -1282,6 +1372,14 @@ impl<T: DeviceBacking> ManaQueue<T> {
             let mut next = buf.as_slice();
             for seg in segments {
                 let len = seg.len as usize;
+                if len > next.len() {
+                    tracelimit::error_ratelimited!(
+                        seg_len = len,
+                        remaining = next.len(),
+                        "TX segment length exceeds bounce buffer allocation"
+                    );
+                    return Ok(None);
+                }
                 guest_memory.read_to_atomic(seg.gpa, &next[..len])?;
                 next = &next[len..];
             }
@@ -1356,9 +1454,29 @@ impl<T: DeviceBacking> ManaQueue<T> {
                         let ContiguousBufferInUse { gpa, .. } = copy.reserve();
                         (gpa, used_segments, used_segments_len)
                     } else if header_len < head.len {
-                        (guest_memory.iova(head.gpa).unwrap(), 0, 0)
+                        let Some(iova) =
+                            resolve_direct_dma_iova(guest_memory, head.gpa, header_len, false)
+                        else {
+                            tracelimit::error_ratelimited!(
+                                gpa = head.gpa,
+                                len = header_len,
+                                "invalid guest TX LSO header DMA address"
+                            );
+                            return Ok(None);
+                        };
+                        (iova, 0, 0)
                     } else {
-                        (guest_memory.iova(head.gpa).unwrap(), 1, header_len)
+                        let Some(iova) =
+                            resolve_direct_dma_iova(guest_memory, head.gpa, header_len, false)
+                        else {
+                            tracelimit::error_ratelimited!(
+                                gpa = head.gpa,
+                                len = header_len,
+                                "invalid guest TX LSO header DMA address"
+                            );
+                            return Ok(None);
+                        };
+                        (iova, 1, header_len)
                     };
 
                 // Drop the LSO packet if it only has a header segment.
@@ -1393,21 +1511,68 @@ impl<T: DeviceBacking> ManaQueue<T> {
             if segment_count <= hardware_segment_limit {
                 let mut segment_offset = segment_offset;
                 for tail in segments {
+                    let Some(gpa) = tail.gpa.checked_add(u64::from(segment_offset)) else {
+                        tracelimit::error_ratelimited!(
+                            gpa = tail.gpa,
+                            segment_offset,
+                            "guest TX segment GPA overflow"
+                        );
+                        return Ok(None);
+                    };
+                    let Some(len) = tail.len.checked_sub(segment_offset) else {
+                        tracelimit::error_ratelimited!(
+                            len = tail.len,
+                            segment_offset,
+                            "guest TX segment length underflow"
+                        );
+                        return Ok(None);
+                    };
+                    let Some(address) = resolve_direct_dma_iova(guest_memory, gpa, len, false)
+                    else {
+                        tracelimit::error_ratelimited!(
+                            gpa,
+                            len,
+                            "invalid guest TX segment DMA address"
+                        );
+                        return Ok(None);
+                    };
                     builder.push_sge(Sge {
-                        address: guest_memory
-                            .iova(tail.gpa.wrapping_add(segment_offset.into()))
-                            .unwrap(),
+                        address,
                         mem_key: self.mem_key,
-                        size: tail.len.wrapping_sub(segment_offset),
+                        size: len,
                     });
                     segment_offset = 0;
                 }
             } else {
-                let gpa0 = segments[0].gpa.wrapping_add(segment_offset.into());
+                let Some(gpa0) = segments[0].gpa.checked_add(u64::from(segment_offset)) else {
+                    tracelimit::error_ratelimited!(
+                        gpa = segments[0].gpa,
+                        segment_offset,
+                        "guest TX segment GPA overflow"
+                    );
+                    return Ok(None);
+                };
+                let Some(len0) = segments[0].len.checked_sub(segment_offset) else {
+                    tracelimit::error_ratelimited!(
+                        len = segments[0].len,
+                        segment_offset,
+                        "guest TX segment length underflow"
+                    );
+                    return Ok(None);
+                };
+                let Some(address0) = resolve_direct_dma_iova(guest_memory, gpa0, len0, false)
+                else {
+                    tracelimit::error_ratelimited!(
+                        gpa = gpa0,
+                        len = len0,
+                        "invalid guest TX segment DMA address"
+                    );
+                    return Ok(None);
+                };
                 let mut sge = Sge {
-                    address: guest_memory.iova(gpa0).unwrap(),
+                    address: address0,
                     mem_key: self.mem_key,
-                    size: segments[0].len.wrapping_sub(segment_offset),
+                    size: len0,
                 };
 
                 let mut last_segment_bounced = false;
@@ -1464,8 +1629,18 @@ impl<T: DeviceBacking> ManaQueue<T> {
                         return Ok(None);
                     }
 
+                    let Some(address) =
+                        resolve_direct_dma_iova(guest_memory, tail.gpa, tail.len, false)
+                    else {
+                        tracelimit::error_ratelimited!(
+                            gpa = tail.gpa,
+                            len = tail.len,
+                            "invalid guest TX segment DMA address"
+                        );
+                        return Ok(None);
+                    };
                     sge = Sge {
-                        address: guest_memory.iova(tail.gpa).unwrap(),
+                        address,
                         mem_key: self.mem_key,
                         size: tail.len,
                     };
@@ -1549,7 +1724,10 @@ impl<'a> ContiguousBufferManagerTransaction<'a> {
 
     /// Allocates from next section of available ring buffer.
     pub fn allocate<'b>(&'b mut self, len: u32) -> Result<ContiguousBuffer<'b, 'a>, OutOfMemory> {
-        assert!(len < PAGE_SIZE32);
+        if len > PAGE_SIZE32 {
+            self.parent.failed_allocations += 1;
+            return Err(OutOfMemory);
+        }
         let mut len_with_padding = len;
         let mut allocated_offset = self.head;
         let bytes_remaining_on_page = PAGE_SIZE32 - (self.head & (PAGE_SIZE32 - 1));
@@ -1687,5 +1865,139 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn cbm_allocate_rejects_oversized_without_panicking() -> Result<()> {
+        let dtm = DeviceTestMemory::new(16, false, "test");
+        let mut cbm = ContiguousBufferManager::new(dtm.dma_client(), 4)?;
+        let mut tx = cbm.start_allocation();
+        assert!(tx.allocate(PAGE_SIZE32 + 1).is_err());
+        assert!(tx.allocate(9216).is_err());
+        assert!(tx.allocate(PAGE_SIZE32).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_dma_iova_rejects_unmapped_holes_and_overflow() {
+        use guestmem::GuestMemoryAccess;
+        use guestmem::GuestMemoryBackingError;
+        use std::ptr::NonNull;
+
+        // Simulates OpenHCL non-alias-map VTL0 GuestMemory where VTL2 private
+        // RAM occupies an unmapped hole (page 1) between VTL0 RAM pages 0 and 2
+        // within a single address space (`base_iova = Some(0)`).
+        struct HoledMemory {
+            pages: Box<[[u8; PAGE_SIZE64 as usize]; 3]>,
+        }
+
+        // SAFETY: `pages` lives for the lifetime of `self`; fallback is used
+        // so page 1 fails read/write probes just like an unmapped SparseMapping
+        // hole on ARM64 / non-alias-map x86_64 OpenHCL.
+        unsafe impl GuestMemoryAccess for HoledMemory {
+            fn mapping(&self) -> Option<NonNull<u8>> {
+                None
+            }
+
+            fn max_address(&self) -> u64 {
+                3 * PAGE_SIZE64
+            }
+
+            fn base_iova(&self) -> Option<u64> {
+                Some(0)
+            }
+
+            unsafe fn read_fallback(
+                &self,
+                addr: u64,
+                dest: *mut u8,
+                len: usize,
+            ) -> Result<(), GuestMemoryBackingError> {
+                let page = addr / PAGE_SIZE64;
+                let end_page = (addr + len as u64 - 1) / PAGE_SIZE64;
+                if page == 1 || end_page == 1 || end_page >= 3 {
+                    return Err(GuestMemoryBackingError::other(
+                        addr,
+                        std::io::Error::other("unmapped VTL2 hole"),
+                    ));
+                }
+                let src = &self.pages[page as usize][(addr % PAGE_SIZE64) as usize..];
+                // SAFETY: caller guarantees `dest` is valid for `len` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dest, len) };
+                Ok(())
+            }
+
+            unsafe fn write_fallback(
+                &self,
+                addr: u64,
+                _src: *const u8,
+                len: usize,
+            ) -> Result<(), GuestMemoryBackingError> {
+                let page = addr / PAGE_SIZE64;
+                let end_page = (addr + len as u64 - 1) / PAGE_SIZE64;
+                if page == 1 || end_page == 1 || end_page >= 3 {
+                    return Err(GuestMemoryBackingError::other(
+                        addr,
+                        std::io::Error::other("unmapped VTL2 hole"),
+                    ));
+                }
+                Ok(())
+            }
+
+            fn compare_exchange_fallback(
+                &self,
+                addr: u64,
+                _current: &mut [u8],
+                _new: &[u8],
+            ) -> Result<bool, GuestMemoryBackingError> {
+                let page = addr / PAGE_SIZE64;
+                if page == 1 || page >= 3 {
+                    return Err(GuestMemoryBackingError::other(
+                        addr,
+                        std::io::Error::other("unmapped VTL2 hole"),
+                    ));
+                }
+                Ok(true)
+            }
+        }
+
+        let gm = GuestMemory::new(
+            "holed",
+            HoledMemory {
+                pages: Box::new([[0u8; PAGE_SIZE64 as usize]; 3]),
+            },
+        );
+
+        // GuestMemory::iova alone returns Some(0x1000) for the unmapped VTL2 hole!
+        assert_eq!(gm.iova(PAGE_SIZE64), Some(PAGE_SIZE64));
+
+        // resolve_direct_dma_iova accepts valid VTL0 pages 0 and 2.
+        assert_eq!(resolve_direct_dma_iova(&gm, 0, 128, false), Some(0));
+        assert_eq!(
+            resolve_direct_dma_iova(&gm, 2 * PAGE_SIZE64, 128, true),
+            Some(2 * PAGE_SIZE64)
+        );
+
+        // Rejects the unmapped hole at page 1 (both TX and RX).
+        assert_eq!(resolve_direct_dma_iova(&gm, PAGE_SIZE64, 64, false), None);
+        assert_eq!(resolve_direct_dma_iova(&gm, PAGE_SIZE64, 64, true), None);
+
+        // Rejects multi-page coalesced segments crossing into the hole or past max_address.
+        assert_eq!(
+            resolve_direct_dma_iova(&gm, 0, PAGE_SIZE32 + 64, false),
+            None
+        );
+        assert_eq!(
+            resolve_direct_dma_iova(&gm, 2 * PAGE_SIZE64, PAGE_SIZE32 + 64, false),
+            None
+        );
+
+        // Rejects GPA overflow, out-of-range GPA, and zero-length segment.
+        assert_eq!(resolve_direct_dma_iova(&gm, u64::MAX - 8, 16, false), None);
+        assert_eq!(
+            resolve_direct_dma_iova(&gm, 3 * PAGE_SIZE64, 64, false),
+            None
+        );
+        assert_eq!(resolve_direct_dma_iova(&gm, 0, 0, false), None);
     }
 }
