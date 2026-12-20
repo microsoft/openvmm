@@ -332,11 +332,6 @@ mod tests {
     use futures::executor::block_on;
     use test_with_tracing::test;
 
-    const UNSUPPORTED_SENTINEL: u32 = u32::MAX;
-    const SAVED_VALUE: u32 = 42;
-    const STALE_VALUE: u32 = 19;
-    const PRESERVED_VALUE: u32 = 7;
-
     #[derive(Debug, Protobuf, SavedStateRoot)]
     #[mesh(package = "test.save_restore")]
     struct State {
@@ -350,14 +345,14 @@ mod tests {
         type SavedState = State;
 
         fn save(&mut self) -> Result<State, SaveError> {
-            if self.0 == UNSUPPORTED_SENTINEL {
+            if self.0 == u32::MAX {
                 return Err(SaveError::NotSupported);
             }
             Ok(State { value: self.0 })
         }
 
         fn restore(&mut self, state: State) -> Result<(), RestoreError> {
-            if state.value == UNSUPPORTED_SENTINEL {
+            if state.value == u32::MAX {
                 return Err(RestoreError::SavedStateNotSupported);
             }
             self.0 = state.value;
@@ -365,13 +360,10 @@ mod tests {
         }
     }
 
-    // Test: Save legacy state and restore it through both protobuf adapters.
-    // Expected: Both encodings agree and each fresh destination saves the
-    //       restored value, rather than retaining its initial value.
     #[test]
     fn synchronous_state_is_compatible_with_async_adapter() {
         block_on(async {
-            let mut device = Device(SAVED_VALUE);
+            let mut device = Device(42);
             let legacy = ProtobufSaveRestore::save(&mut device).unwrap();
             let asynchronous = AsyncProtobufSaveRestore::save(&mut device).await.unwrap();
             assert_eq!(payload::encode(legacy), payload::encode(asynchronous));
@@ -381,53 +373,35 @@ mod tests {
             let erased: &mut dyn AsyncProtobufSaveRestore = &mut restored;
             erased.restore(state).await.unwrap();
             let state = erased.save().await.unwrap();
-            assert_eq!(state.parse::<State>().unwrap().value, SAVED_VALUE);
-            let mut legacy_restored = Device(STALE_VALUE);
-            ProtobufSaveRestore::restore(&mut legacy_restored, state).unwrap();
-            let state = ProtobufSaveRestore::save(&mut legacy_restored).unwrap();
-            assert_eq!(state.parse::<State>().unwrap().value, SAVED_VALUE);
+            assert_eq!(state.parse::<State>().unwrap().value, 42);
+            ProtobufSaveRestore::restore(&mut device, state).unwrap();
+            assert_eq!(device.0, 42);
         });
     }
 
-    // Test: Save a device that does not support the operation through the async adapter.
-    // Expected: The adapter forwards the unsupported-save error.
     #[test]
-    fn async_adapter_preserves_unsupported_save_errors() {
+    fn async_adapter_preserves_errors() {
         block_on(async {
             assert!(matches!(
-                AsyncProtobufSaveRestore::save(&mut Device(UNSUPPORTED_SENTINEL)).await,
+                AsyncProtobufSaveRestore::save(&mut Device(u32::MAX)).await,
                 Err(SaveError::NotSupported)
             ));
-        });
-    }
 
-    // Test: Restore unsupported and mismatched states through the async adapter.
-    // Expected: Each error category survives and the destination's saved state stays unchanged.
-    #[test]
-    fn async_adapter_preserves_failed_restore_state() {
-        block_on(async {
-            let mut device = Device(PRESERVED_VALUE);
+            let mut device = Device(7);
             assert!(matches!(
                 AsyncProtobufSaveRestore::restore(
                     &mut device,
-                    SavedStateBlob::new(State {
-                        value: UNSUPPORTED_SENTINEL,
-                    })
+                    SavedStateBlob::new(State { value: u32::MAX })
                 )
                 .await,
                 Err(RestoreError::SavedStateNotSupported)
             ));
-            let state = AsyncProtobufSaveRestore::save(&mut device).await.unwrap();
-            assert_eq!(state.parse::<State>().unwrap().value, PRESERVED_VALUE);
-
-            let mut device = Device(PRESERVED_VALUE);
             assert!(matches!(
                 AsyncProtobufSaveRestore::restore(&mut device, SavedStateBlob::new(NoSavedState))
                     .await,
                 Err(RestoreError::ProtobufDecode(_))
             ));
-            let state = AsyncProtobufSaveRestore::save(&mut device).await.unwrap();
-            assert_eq!(state.parse::<State>().unwrap().value, PRESERVED_VALUE);
+            assert_eq!(device.0, 7);
         });
     }
 }

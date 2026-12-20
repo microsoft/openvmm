@@ -114,6 +114,18 @@ mod tests {
         }
     }
 
+    // Test: Poll a freshly created SlimEvent, signal it, and await completion.
+    // Expected: Initial non-blocking wait is Pending and awaiting after signal completes.
+    #[test]
+    fn test() {
+        block_on(async {
+            let e = SlimEvent::new();
+            assert!(e.wait().now_or_never().is_none());
+            e.signal();
+            e.wait().await;
+        })
+    }
+
     // Test: Replace a pending waiter and send two signals before consuming the event.
     // Expected: Only the latest waiter wakes and the signals coalesce into one delivery.
     #[test]

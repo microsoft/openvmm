@@ -334,6 +334,32 @@ mod tests {
         assert!(!event.try_wait());
     }
 
+    // Test: Query the backing event of an event-backed interrupt.
+    // Expected: An event-backed interrupt exposes Some(&Event).
+    #[test]
+    fn test_event_backed_has_event() {
+        let event = Event::new();
+        let interrupt = Interrupt::from_event(event.clone());
+        assert!(interrupt.event().is_some());
+    }
+
+    // Test: Query the backing event of a callback-backed interrupt.
+    // Expected: A callback-backed interrupt returns None.
+    #[test]
+    fn test_fn_backed_has_no_event() {
+        let interrupt = Interrupt::from_fn(|| {});
+        assert!(interrupt.event().is_none());
+    }
+
+    // Test: Query the backing event of a null interrupt.
+    // Expected: A null interrupt lazily provides Some(&Event) for APIs requiring an event.
+    #[test]
+    fn test_null_has_event() {
+        let interrupt = Interrupt::null();
+        // Null interrupts lazily provide an event for APIs that require one.
+        assert!(interrupt.event().is_some());
+    }
+
     // Test: Request a null interrupt's event repeatedly and through a clone.
     // Expected: Each request shares one signal identity, not separate events.
     #[test]
@@ -416,6 +442,19 @@ mod tests {
         let event = interrupt.event().unwrap();
         interrupt.deliver();
         assert!(!event.try_wait());
+    }
+
+    // Test: Round-trip an event-backed interrupt through mesh serialization.
+    // Expected: The decoded interrupt remains event-backed and can be delivered.
+    #[test]
+    fn test_mesh_round_trip_event_backed() {
+        let event = Event::new();
+        let interrupt = Interrupt::from_event(event);
+        let msg = SerializedMessage::from_message(interrupt);
+        let decoded: Interrupt = msg.into_message().unwrap();
+        // The decoded interrupt should be event-backed.
+        assert!(decoded.event().is_some());
+        decoded.deliver();
     }
 
     // Test: Obtain an OS event for an event-backed interrupt.
