@@ -125,14 +125,12 @@ fn validate_response(header: get_protocol::HeaderHostResponse) -> Result<(), Fat
 fn read_host_response_validated<T: FromBytes + Immutable + KnownLayout>(
     buf: &[u8],
 ) -> Result<T, FatalError> {
-    let response = T::read_from_bytes(buf).map_err(|_| FatalError::MessageSizeHostResponse {
+    let (header, _) = get_protocol::HeaderHostResponse::read_from_prefix(buf)
+        .map_err(|_| FatalError::MessageSizeHeader(buf.len()))?;
+    T::read_from_bytes(buf).map_err(|_| FatalError::MessageSizeHostResponse {
         len: buf.len(),
-        response: get_protocol::HeaderHostResponse::read_from_bytes(buf)
-            .unwrap()
-            .message_id(),
-    })?;
-
-    Ok(response)
+        response: header.message_id(),
+    })
 }
 
 /// Parse the GuestNotification message sent from the host in `buf`.
@@ -690,9 +688,8 @@ impl HostRequestPipeAccess {
         id: HostRequests,
     ) -> Result<T, FatalError> {
         let response = self.recv_response().await;
-        let header = get_protocol::HeaderHostRequest::read_from_prefix(response.as_bytes())
-            .unwrap()
-            .0; // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
+        let (header, _) = get_protocol::HeaderHostResponse::read_from_prefix(response.as_bytes())
+            .map_err(|_| FatalError::MessageSizeHeader(response.len()))?;
         if id != header.message_id() {
             return Err(FatalError::ResponseHeaderMismatchId(
                 header.message_id(),
@@ -1741,9 +1738,8 @@ async fn request_device_platform_settings_v2(
     let mut result = Vec::new();
     loop {
         let buf = access.recv_response().await;
-        let header = get_protocol::HeaderHostResponse::read_from_prefix(buf.as_slice())
-            .unwrap()
-            .0; // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
+        let (header, _) = get_protocol::HeaderHostResponse::read_from_prefix(buf.as_slice())
+            .map_err(|_| FatalError::MessageSizeHeader(buf.len()))?;
 
         // Protocol wart: request is sent as a
         // `HostRequests::DEVICE_PLATFORM_SETTINGS_V2`, but the host will send
@@ -2117,4 +2113,74 @@ fn prepare_igvm_attest_request(
         report_max,
         report.len() as u32,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FatalError;
+    use super::HostRequestPipeAccess;
+    use super::read_host_response_validated;
+    use get_protocol::HostRequests;
+    use pal_async::async_test;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+    use test_with_tracing::test;
+    use zerocopy::IntoBytes;
+
+    // Test: Parse truncated (< header), partial, and oversized host responses.
+    // Expected: Each wrong-sized buffer returns a FatalError without panicking.
+    #[test]
+    fn read_host_response_validated_rejects_wrong_sizes() {
+        let valid = get_protocol::TimeResponse::new(0, 123, 0, false);
+        let bytes = valid.as_bytes();
+
+        let err =
+            read_host_response_validated::<get_protocol::TimeResponse>(&bytes[..2]).unwrap_err();
+        assert!(matches!(err, FatalError::MessageSizeHeader(2)), "{err:?}");
+
+        let err =
+            read_host_response_validated::<get_protocol::TimeResponse>(&bytes[..5]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FatalError::MessageSizeHostResponse {
+                    len: 5,
+                    response: HostRequests::TIME,
+                }
+            ),
+            "{err:?}"
+        );
+
+        let oversized = [bytes, &[0u8; 4]].concat();
+        let expected_len = oversized.len();
+        let err =
+            read_host_response_validated::<get_protocol::TimeResponse>(&oversized).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FatalError::MessageSizeHostResponse {
+                    len,
+                    response: HostRequests::TIME,
+                } if len == expected_len
+            ),
+            "{err:?}"
+        );
+    }
+
+    // Test: Receive a fixed-size response shorter than the protocol header.
+    // Expected: recv_response_fixed_size returns MessageSizeHeader, not panic.
+    #[async_test]
+    async fn recv_response_fixed_size_rejects_truncated_header() {
+        let (resp_send, resp_recv) = mesh::channel();
+        let (req_send, _req_recv) = mesh::channel();
+        let recv_mutex = Arc::new(Mutex::new(Some(resp_recv)));
+        let mut access = HostRequestPipeAccess::new(recv_mutex, req_send);
+
+        resp_send.send(vec![0u8; 2]);
+        let err = access
+            .recv_response_fixed_size::<get_protocol::TimeResponse>(HostRequests::TIME)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FatalError::MessageSizeHeader(2)), "{err:?}");
+    }
 }

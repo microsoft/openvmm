@@ -754,6 +754,70 @@ mod tests {
         ));
     }
 
+    // Test: Receive truncated (< header, partial) and oversized TimeResponses.
+    // Expected: The worker returns FatalError for each case without panicking.
+    #[async_test]
+    async fn host_send_wrong_size_fixed_response(driver: DefaultDriver) {
+        let valid = get_protocol::TimeResponse::new(0, 1, 2, false);
+        let bytes = valid.as_bytes();
+        let oversized = [bytes, &[0u8; 4]].concat();
+
+        let cases = [bytes[..2].to_vec(), bytes[..5].to_vec(), oversized];
+
+        for payload in cases {
+            let expected_len = payload.len();
+            let (mut host_vmbus, guest_vmbus) = vmbus_async::pipe::connected_message_pipes(
+                get_protocol::MAX_MESSAGE_SIZE + vmbus_ring::PAGE_SIZE,
+            );
+
+            let host_task = driver.spawn("host task", async move {
+                let mut version_req = get_protocol::VersionRequest::new_zeroed();
+                let len = host_vmbus.recv(version_req.as_mut_bytes()).await.unwrap();
+                assert_eq!(len, version_req.as_bytes().len());
+                host_vmbus
+                    .send(get_protocol::VersionResponse::new(true).as_bytes())
+                    .await
+                    .unwrap();
+
+                let mut time_req = get_protocol::TimeRequest::new_zeroed();
+                let len = host_vmbus.recv(time_req.as_mut_bytes()).await.unwrap();
+                assert_eq!(len, time_req.as_bytes().len());
+                host_vmbus.send(&payload).await.unwrap();
+            });
+
+            let (worker, guest_task) =
+                GuestEmulationTransportWorker::with_pipe(&driver, guest_vmbus)
+                    .await
+                    .unwrap();
+            let client = worker.new_client();
+
+            let _pending = driver.spawn("time_req", async move {
+                let _ = client.host_time().await;
+            });
+
+            let err = guest_task.await.unwrap_err().0;
+            host_task.await;
+
+            if expected_len < size_of::<get_protocol::HeaderRaw>() {
+                assert!(
+                    matches!(err, FatalError::MessageSizeHeader(len) if len == expected_len),
+                    "{err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        err,
+                        FatalError::MessageSizeHostResponse {
+                            len,
+                            response: get_protocol::HostRequests::TIME,
+                        } if len == expected_len
+                    ),
+                    "{err:?}"
+                );
+            }
+        }
+    }
+
     #[async_test]
     async fn test_send_halt_reason(driver: DefaultDriver) {
         let power_off_check =
