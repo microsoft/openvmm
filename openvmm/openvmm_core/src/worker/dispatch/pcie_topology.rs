@@ -74,6 +74,24 @@ pub(super) fn acpi_hotplug_port_count(
         .try_into()?)
 }
 
+/// Refuses an attention button on a switch downstream port.
+///
+/// Runtime hot-add and hot-remove reach root ports only, so nothing could press it. The
+/// command line and ttrpc parsers refuse it too; this covers a caller that builds the
+/// config directly.
+pub(super) fn validate_switch_attention_buttons(
+    switches: &[PcieSwitchConfig],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !switches
+            .iter()
+            .flat_map(|s| &s.ports)
+            .any(|p| p.hotplug == Some(PcieHotplugMode::NativeAttentionButton)),
+        "the PCIe attention button is only supported on root ports"
+    );
+    Ok(())
+}
+
 /// Validates that the configured PCIe root complexes form a consistent
 /// topology: each bus range is well-formed (`start_bus <= end_bus`) and no two
 /// root complexes on the same PCI segment have overlapping bus ranges.
@@ -200,6 +218,22 @@ mod tests {
             ports: vec![acpi_port("downstream0")],
         }];
         assert!(acpi_hotplug_port_count(&[rc("rc0", 0, 0, 4)], &switches).is_err());
+    }
+
+    #[test]
+    fn rejects_attention_button_switch_ports() {
+        let switches = [PcieSwitchConfig {
+            name: "switch0".into(),
+            parent_port: "rp0".into(),
+            ports: vec![PciePortConfig {
+                hotplug: Some(PcieHotplugMode::NativeAttentionButton),
+                ..acpi_port("downstream0")
+            }],
+        }];
+        assert!(validate_switch_attention_buttons(&switches).is_err());
+        let mut native = switches;
+        native[0].ports[0].hotplug = Some(PcieHotplugMode::Native);
+        validate_switch_attention_buttons(&native).unwrap();
     }
 
     #[test]

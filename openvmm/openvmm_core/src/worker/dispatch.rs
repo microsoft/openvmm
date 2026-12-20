@@ -1139,6 +1139,7 @@ impl InitializedVm {
         H: virt::Hypervisor<Partition = P>,
         P: 'static + HvlitePartition,
     {
+        pcie_topology::validate_switch_attention_buttons(&cfg.pcie_switches)?;
         let acpi_hotplug_port_count =
             pcie_topology::acpi_hotplug_port_count(&cfg.pcie_root_complexes, &cfg.pcie_switches)?;
         let ram_plan =

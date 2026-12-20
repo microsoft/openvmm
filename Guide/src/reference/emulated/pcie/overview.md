@@ -77,16 +77,17 @@ the device attached. The wait does not hold up the VM: other requests and
 state transitions run meanwhile, except a save, which is refused while a
 request is pending.
 
-Whether a request presses the button follows what the guest shows in Slot
-Control and Slot Status. A request that finds an earlier press still
-outstanding (unread, or the power indicator blinking) waits without
-pressing, since a second press inside the guest's five-second window
-cancels the removal. It presses again when the guest acknowledged the
-earlier press and left the indicator alone: the guest dropped that press
-(Linux ignores one while it is still powering the slot on or off). A
-request with no earlier press is refused while the power indicator blinks,
-because the guest is busy with the slot, for example powering on a card
-just hot-added into it.
+While the guest has the slot powered off (Power Controller Control set),
+the device answers no configuration request and its memory decoding and
+MSI/MSI-X are off, until the guest powers the slot on again. That starts
+with the power-off write, before the power indicator is off, so for that
+moment the device is still attached but already off the bus.
+
+A request is refused while the power indicator blinks, because the guest
+is busy with the slot, for example powering on a card just hot-added into
+it; a press then would cancel what the guest is doing. A slot the guest
+never powered on is detached at once, without a press. A press the guest
+ignores leaves the request waiting; a surprise removal ends it.
 
 Hot-adding into such a port also presses the button, because a powered-off
 slot has no link for the guest to notice.

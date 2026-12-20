@@ -6354,6 +6354,57 @@ async fn pci_restore_reinstalls_doorbells(driver: DefaultDriver) {
 }
 
 #[async_test]
+async fn pci_doorbells_follow_memory_decoding(driver: DefaultDriver) {
+    const QUEUE_COUNT: u16 = 2;
+    // What `setup_pci_device` programs BAR0 to.
+    const BAR0_BASE: u64 = 0x10000000000;
+    // The test device has 12 bytes of device config after the first 64 bytes.
+    let notify_address: u64 = BAR0_BASE + 76;
+
+    let test_mem = VirtioTestMemoryAccess::new();
+    let guest = VirtioTestGuest::new_split(&driver, &test_mem, QUEUE_COUNT, 4, true);
+    let mut dev = VirtioPciTestDevice::new(&driver, QUEUE_COUNT, &test_mem, None);
+    guest
+        .setup_pci_device(&mut dev, guest.queue_features())
+        .await;
+    let expected: Vec<DoorbellSpec> = (0..QUEUE_COUNT)
+        .map(|i| DoorbellSpec {
+            address: notify_address + u64::from(i) * 4,
+            value: None,
+            length: None,
+        })
+        .collect();
+    assert_eq!(test_mem.installed_doorbells(), expected);
+
+    let write_command = |dev: &mut VirtioPciTestDevice, mmio: bool| {
+        dev.pci_device
+            .pci_cfg_write(
+                0x4,
+                ByteEnabledDwordWrite::new(
+                    cfg_space::Command::new()
+                        .with_mmio_enabled(mmio)
+                        .into_bits() as u32,
+                    PciConfigByteEnable::LOW_WORD,
+                ),
+            )
+            .unwrap();
+    };
+    write_command(&mut dev, false);
+    assert!(
+        test_mem.installed_doorbells().is_empty(),
+        "with memory decoding off no doorbell may still kick a queue"
+    );
+    write_command(&mut dev, true);
+    assert_eq!(
+        test_mem.installed_doorbells(),
+        expected,
+        "turning memory decoding back on reinstalls every queue's doorbell"
+    );
+
+    dev.pci_device.stop().await;
+}
+
+#[async_test]
 async fn mmio_restore_reinstalls_doorbells(driver: DefaultDriver) {
     use vmcore::save_restore::AsyncSaveRestore;
 
