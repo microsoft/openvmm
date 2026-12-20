@@ -1102,11 +1102,11 @@ flags:
     #[clap(long)]
     pub hypervisor: Option<String>,
 
-    /// expose hardware virtualization (VMX/SVM) to the guest so it can run its
+    /// expose hardware virtualization to the guest so it can run its
     /// own hypervisor.
     ///
-    /// Only supported on x86_64, and only by backends that support nested
-    /// virtualization (currently WHP, KVM, and MSHV). Requires host support.
+    /// Supported by WHP, KVM, and MSHV on x86_64 and by MSHV on ARM64.
+    /// Requires host support. ARM64 UEFI guests require VBSA-aware firmware.
     #[clap(long)]
     pub nested_virt: bool,
 

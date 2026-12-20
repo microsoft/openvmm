@@ -80,6 +80,9 @@ pub enum Error {
     Finalize(#[source] vtl0_config::Error),
     #[error("invalid acpi table: too short")]
     InvalidAcpiTableLength,
+    #[cfg(guest_arch = "aarch64")]
+    #[error("invalid ARM64 MADT")]
+    InvalidMadt(#[source] acpi_spec::madt::ParserError),
     #[error("duplicate ACPI override {0:?}")]
     DuplicateAcpiTable([u8; 4]),
     #[error("parsing IGVM SLIT")]
@@ -509,6 +512,8 @@ pub fn write_uefi_config(
     chipset_mmio: &ChipsetMmioRanges,
 ) -> Result<(), Error> {
     use guest_emulation_transport::api::platform_settings::UefiConsoleMode;
+    #[cfg(guest_arch = "aarch64")]
+    use vm_topology::processor::aarch64::Arm64InterruptProfile;
 
     // The bios config consists of information that comes from a few different sources...
     let mut cfg = config::Blob::new();
@@ -524,6 +529,8 @@ pub fn write_uefi_config(
     let mut get_provided_srat = false;
     let mut get_provided_slit = false;
     let mut get_provided_pptt = false;
+    #[cfg(guest_arch = "aarch64")]
+    let mut interrupt_profile = processor_topology.arm64_interrupt_profile();
 
     let _ = chipset_capabilities;
 
@@ -542,6 +549,23 @@ pub fn write_uefi_config(
             };
             if duplicate {
                 return Err(Error::DuplicateAcpiTable(header.signature));
+            }
+            #[cfg(guest_arch = "aarch64")]
+            if &header.signature == b"APIC" {
+                use acpi_spec::madt::MadtEntry;
+                use acpi_spec::madt::MadtParser;
+
+                let vbsa = Arm64InterruptProfile::Vbsa;
+                let madt = MadtParser::new(table).map_err(Error::InvalidMadt)?;
+                for entry in madt.entries() {
+                    if let MadtEntry::Gicc(gicc) = entry.map_err(Error::InvalidMadt)?
+                        && gicc.vgic_maintenance_interrupt.get()
+                            == u32::from(vbsa.gic_maintenance())
+                    {
+                        interrupt_profile = vbsa;
+                        break;
+                    }
+                }
             }
             cfg.add_raw(config::BlobStructureType::AcpiTable, table);
         }
@@ -823,6 +847,12 @@ pub fn write_uefi_config(
             gic_distributor_base: processor_topology.gic_distributor_base(),
             gic_redistributors_base: redistributors_base,
         });
+        if let Some(interrupts) = config::Arm64Interrupts::for_profile(
+            interrupt_profile,
+            processor_topology.virt_timer_ppi(),
+        ) {
+            cfg.add(&interrupts);
+        }
     }
 
     // Finally, with the bios config constructed, we can inject it into guest memory

@@ -448,6 +448,9 @@ open_enum! {
         TdMigrationMaxStreamCount            = 0x00050033,
         TdMigrationNumMemScanContext         = 0x00050034,
         TdMigrationMaxMemScanRanges          = 0x00050035,
+        GicPpiMaintenanceInterrupt           = 0x0005003C,
+        GicPpiOverflowInterruptFromCnthv     = 0x0005003D,
+        GicPpiOverflowInterruptFromCnthp     = 0x0005003E,
 
         // Compatibility properties
         ProcessorVendor                      = 0x00060000,

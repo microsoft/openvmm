@@ -356,6 +356,11 @@ pub fn build_pcie_acpi_tables_with_hotplug(
 pub trait AcpiTopology: ArchTopology + Inspect + Sized {
     fn extend_srat(topology: &ProcessorTopology<Self>, srat: &mut Vec<u8>);
     fn extend_madt(topology: &ProcessorTopology<Self>, madt: &mut Vec<u8>);
+    fn arm64_interrupt_profile(
+        _topology: &ProcessorTopology<Self>,
+    ) -> vm_topology::processor::aarch64::Arm64InterruptProfile {
+        Default::default()
+    }
     fn needs_iort(_topology: &ProcessorTopology<Self>) -> bool {
         false
     }
@@ -427,6 +432,12 @@ impl AcpiTopology for X86Topology {
 }
 
 impl AcpiTopology for Aarch64Topology {
+    fn arm64_interrupt_profile(
+        topology: &ProcessorTopology<Self>,
+    ) -> vm_topology::processor::aarch64::Arm64InterruptProfile {
+        topology.arm64_interrupt_profile()
+    }
+
     fn extend_srat(topology: &ProcessorTopology<Self>, srat: &mut Vec<u8>) {
         for vp in topology.vps_arch() {
             srat.extend_from_slice(
@@ -455,6 +466,8 @@ impl AcpiTopology for Aarch64Topology {
             let mpidr = u64::from(vp.mpidr) & u64::from(aarch64defs::MpidrEl1::AFFINITY_MASK);
 
             let mut gicc = acpi_spec::madt::MadtGicc::new(uid, mpidr);
+            gicc.vgic_maintenance_interrupt =
+                u32::from(topology.arm64_interrupt_profile().gic_maintenance()).into();
 
             if let Some(gicr) = vp.gicr {
                 gicc.gicr_base_address = gicr.into();
@@ -1514,22 +1527,28 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
     }
 
     fn with_gtdt<R>(&self, f: impl FnOnce(&acpi::builder::Table<'_>) -> R) -> R {
+        use acpi_spec::gtdt::GTDT_TIMER_ACTIVE_LOW;
+        use vm_topology::processor::aarch64::Arm64InterruptProfile;
+
         let virt_timer_ppi = if let AcpiArchConfig::Aarch64 { virt_timer_ppi, .. } = self.arch {
             virt_timer_ppi
         } else {
             0
         };
-        (f)(&acpi::builder::Table::new(
-            3,
-            None,
-            &acpi_spec::gtdt::Gtdt {
-                cnt_control_base: 0xFFFF_FFFF_FFFF_FFFF,
-                virtual_el1_timer_gsiv: virt_timer_ppi,
-                virtual_el1_timer_flags: acpi_spec::gtdt::GTDT_TIMER_ACTIVE_LOW,
-                cnt_read_base: 0xFFFF_FFFF_FFFF_FFFF,
-                ..Default::default()
-            },
-        ))
+        let profile = T::arm64_interrupt_profile(self.processor_topology);
+        let mut gtdt = acpi_spec::gtdt::Gtdt {
+            cnt_control_base: u64::MAX,
+            virtual_el1_timer_gsiv: virt_timer_ppi,
+            virtual_el1_timer_flags: GTDT_TIMER_ACTIVE_LOW,
+            cnt_read_base: u64::MAX,
+            ..Default::default()
+        };
+        if profile == Arm64InterruptProfile::Vbsa {
+            gtdt.non_secure_el1_timer_gsiv = u32::from(profile.cntp());
+            gtdt.el2_timer_gsiv = u32::from(profile.cnthp());
+            gtdt.virtual_el2_timer_gsiv = u32::from(profile.cnthv());
+        }
+        (f)(&acpi::builder::Table::new(3, None, &gtdt))
     }
 
     pub fn build_gtdt(&self) -> Vec<u8> {
@@ -1948,6 +1967,10 @@ mod test {
     }
 
     fn new_aarch64_its_topology() -> ProcessorTopology<Aarch64Topology> {
+        new_aarch64_its_topology_builder().build(2).unwrap()
+    }
+
+    fn new_aarch64_its_topology_builder() -> TopologyBuilder<Aarch64Topology> {
         use vm_topology::processor::aarch64::Aarch64PlatformConfig;
         use vm_topology::processor::aarch64::GicItsInfo;
         use vm_topology::processor::aarch64::GicMsiController;
@@ -1965,8 +1988,6 @@ mod test {
             virt_timer_ppi: 20,
             gic_nr_irqs: 992,
         })
-        .build(2)
-        .unwrap()
     }
 
     fn new_aarch64_builder<'a>(
@@ -1999,6 +2020,49 @@ mod test {
 
     fn contains_signature(data: &[u8], signature: &[u8; 4]) -> bool {
         data.array_windows::<4>().any(|window| window == signature)
+    }
+
+    #[test]
+    fn arm64_nested_vbsa_acpi_interrupts() {
+        use acpi_spec::madt::MadtEntry;
+        use acpi_spec::madt::MadtParser;
+        use vm_topology::processor::aarch64::Arm64InterruptProfile;
+
+        let mem = new_mem();
+        let bridges = vec![];
+        let mut topology_builder = new_aarch64_its_topology_builder();
+        for (profile, maintenance, timer_ids) in [
+            (Arm64InterruptProfile::Legacy, 0, [0, 20, 0, 0]),
+            (Arm64InterruptProfile::Vbsa, 25, [19, 20, 26, 28]),
+        ] {
+            topology_builder.arm64_interrupt_profile(profile);
+            let topology = topology_builder.build(2).unwrap();
+            let builder = new_aarch64_builder(&mem, &topology, &bridges);
+            let madt = builder.build_madt();
+            let maintenance_ids: Vec<_> = MadtParser::new(&madt)
+                .unwrap()
+                .entries()
+                .filter_map(|entry| match entry.unwrap() {
+                    MadtEntry::Gicc(gicc) => Some(gicc.vgic_maintenance_interrupt.get()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(maintenance_ids, [maintenance; 2]);
+
+            let gtdt = builder.build_gtdt();
+            let (gtdt, _) =
+                acpi_spec::gtdt::Gtdt::read_from_prefix(&gtdt[size_of::<acpi_spec::Header>()..])
+                    .unwrap();
+            assert_eq!(
+                [
+                    gtdt.non_secure_el1_timer_gsiv,
+                    gtdt.virtual_el1_timer_gsiv,
+                    gtdt.el2_timer_gsiv,
+                    gtdt.virtual_el2_timer_gsiv
+                ],
+                timer_ids
+            );
+        }
     }
 
     #[test]

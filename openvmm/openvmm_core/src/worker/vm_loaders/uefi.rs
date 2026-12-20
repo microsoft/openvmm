@@ -379,6 +379,9 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
             gic_distributor_base: processor_topology.gic_distributor_base(),
             gic_redistributors_base: redistributors_base,
         });
+        if let Some(interrupts) = config::Arm64Interrupts::for_topology(processor_topology) {
+            cfg.add(&interrupts);
+        }
     }
 
     for table in acpi_tables {

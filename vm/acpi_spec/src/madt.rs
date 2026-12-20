@@ -317,7 +317,9 @@ impl MadtGicIts {
 // TODO: use LE types everywhere, as here, to avoid #[repr(packed)] and to be
 // specific about endianness (which the ACPI spec dictates is always LE).
 #[repr(C)]
-#[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes, Unaligned)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, IntoBytes, Immutable, KnownLayout, FromBytes, Unaligned,
+)]
 pub struct MadtGicc {
     pub typ: MadtType,
     pub length: u8,
@@ -411,6 +413,7 @@ impl<'a> MadtParser<'a> {
                         continue;
                     }
                 }
+                MadtEntry::Gicc(_) => continue,
             };
 
             // ACPI uids start at 1.
@@ -450,6 +453,8 @@ pub enum MadtEntry {
     Apic(MadtApic),
     /// An X2 APIC entry
     X2Apic(MadtX2Apic),
+    /// An ARM64 GIC CPU interface entry.
+    Gicc(MadtGicc),
 }
 
 /// The MADT iterator. Ignores unknown entries.
@@ -461,6 +466,9 @@ impl MadtIter<'_> {
     fn parse(&mut self) -> Result<Option<MadtEntry>, ParserError> {
         // TODO: zerocopy: map_err (https://github.com/microsoft/openvmm/issues/759)
         while let Ok((header, _)) = MadtEntryHeader::read_from_prefix(self.entries) {
+            if usize::from(header.length) < size_of::<MadtEntryHeader>() {
+                return Err(ParserError);
+            }
             // TODO: zerocopy: ok (https://github.com/microsoft/openvmm/issues/759)
             let buf = self
                 .entries
@@ -474,6 +482,9 @@ impl MadtIter<'_> {
                 MadtType::X2APIC => {
                     MadtEntry::X2Apic(FromBytes::read_from_prefix(buf).map_err(|_| ParserError)?.0)
                     // TODO: zerocopy: map_err (https://github.com/microsoft/openvmm/issues/759)
+                }
+                MadtType::GICC => {
+                    MadtEntry::Gicc(FromBytes::read_from_prefix(buf).map_err(|_| ParserError)?.0)
                 }
                 _ => continue,
             };

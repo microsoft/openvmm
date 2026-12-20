@@ -581,6 +581,7 @@ struct Aarch64TopologyResult {
 fn build_aarch64_topology(
     config: &ProcessorTopologyConfig,
     platform_info: &virt::PlatformInfo,
+    interrupt_profile: vm_topology::processor::aarch64::Arm64InterruptProfile,
     smmu_count: usize,
     virtio_mmio_count: u32,
     acpi_hotplug_port_count: u32,
@@ -727,6 +728,7 @@ fn build_aarch64_topology(
     };
 
     let mut builder = TopologyBuilder::new_aarch64(platform);
+    builder.arm64_interrupt_profile(interrupt_profile);
     if let Some(smt) = config.enable_smt {
         builder.smt_enabled(smt);
     }
@@ -1222,6 +1224,11 @@ impl InitializedVm {
                     let result = build_aarch64_topology(
                         &cfg.processor_topology,
                         &platform_info,
+                        if cfg.hypervisor.nested_virt {
+                            vm_topology::processor::aarch64::Arm64InterruptProfile::Vbsa
+                        } else {
+                            vm_topology::processor::aarch64::Arm64InterruptProfile::Legacy
+                        },
                         smmu_count,
                         virtio_mmio_count as u32,
                         acpi_hotplug_port_count,
@@ -1265,6 +1272,24 @@ impl InitializedVm {
         // ignored during partition creation.
         if cfg.hypervisor.nested_virt && !hypervisor.recognizes_nested_virt() {
             anyhow::bail!("the selected hypervisor does not support nested virtualization");
+        }
+
+        #[cfg(guest_arch = "aarch64")]
+        if cfg.hypervisor.nested_virt {
+            anyhow::ensure!(
+                matches!(processor_topology.gic_version(), GicVersion::V3 { .. }),
+                "ARM64 nested virtualization requires GICv3"
+            );
+            anyhow::ensure!(
+                !matches!(
+                    cfg.load_mode,
+                    LoadMode::Linux {
+                        boot_mode: openvmm_defs::config::LinuxDirectBootMode::DeviceTree,
+                        ..
+                    }
+                ),
+                "ARM64 nested virtualization requires ACPI, not device-tree boot"
+            );
         }
 
         #[cfg(guest_arch = "aarch64")]
