@@ -37,6 +37,10 @@ use vmcore::save_restore::SavedStateNotSupported;
 
 const BAR_SIZE: u64 = 0x20000;
 const RESPONSE: u32 = 1 << 31;
+// AMD 55766 rev. 3.24, Table 3: the command ID is bits 25:16;
+// bit 26 is reserved, even though the Linux driver includes it in its mask.
+const COMMAND_ID_MASK: u32 = 0x3ff;
+const RESERVED_COMMAND_BIT: u32 = 1 << 26;
 const IOC: u32 = 1;
 const COMPLETE: u32 = 1 << 1;
 const RING_BUFFER: u32 = 0xf;
@@ -144,8 +148,8 @@ impl Mailbox {
                 self.response = value & 0xe0000303;
                 return self.poll_ring(backend);
             }
-            0x10980 if value & RESPONSE == 0 && self.pending.is_none() => {
-                let command = (value >> 16) & 0x7ff;
+            0x10980 if value & (RESPONSE | RESERVED_COMMAND_BIT) == 0 && self.pending.is_none() => {
+                let command = (value >> 16) & COMMAND_ID_MASK;
                 self.response = value;
                 self.pending = Some(Command {
                     id: command,
@@ -514,6 +518,22 @@ mod tests {
         assert!(!mailbox.ring);
         mailbox.write(0x109e0, 0x5678, &mut backend);
         assert_eq!(mailbox.read(0x109e0), 0x5678);
+    }
+
+    #[test]
+    fn reserved_command_bit_does_not_dispatch_or_alias() {
+        let mut mailbox = Mailbox::default();
+        let mut backend = Backend::default();
+        mailbox.write(0x10690, COMPLETE, &mut backend);
+
+        assert!(!mailbox.write(0x10980, (0x7ff << 16) | IOC, &mut backend));
+        assert!(backend.0.is_empty());
+        assert_eq!(mailbox.read(0x10980), RESPONSE);
+        assert_eq!(mailbox.read(0x10694), 0);
+
+        assert!(mailbox.write(0x10980, (0x3ff << 16) | IOC, &mut backend));
+        assert_eq!(backend.0, [(0x3ff, 0)]);
+        assert_eq!(mailbox.read(0x10980), RESPONSE | (0x3ff << 16) | 0x1a);
     }
 
     #[test]
