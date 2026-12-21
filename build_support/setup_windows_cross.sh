@@ -47,6 +47,17 @@ function setup_windows_cross {
     export MIDLRT_x86_64_pc_windows_msvc=$(tool "$tooldir" x86_64-midlrt.exe)
     export OPENVMM_WINDOWS_CROSS_TOOL="$tooldir/cross_tool.py"
 
+    # ms-tcg-tpm-sys needs unversioned llvm-objcopy and llvm-nm. LLVM installed
+    # from apt.llvm.org only puts versioned names on the PATH, so add the newest
+    # version's bin directory.
+    if ! command -v llvm-objcopy >/dev/null 2>&1 || ! command -v llvm-nm >/dev/null 2>&1; then
+        local versioned
+        versioned=$(compgen -c llvm-objcopy- | sort -V | tail -n 1)
+        if [[ -n "$versioned" ]]; then
+            export PATH="$PATH:$(dirname "$(realpath "$(command -v "$versioned")")")"
+        fi
+    fi
+
     # Used by CMake-based build scripts, such as the one for TPM 1.85.
     export CMAKE_GENERATOR_aarch64_pc_windows_msvc=Ninja
     export CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc="$tooldir/aarch64-toolchain.cmake"
