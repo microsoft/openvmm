@@ -61,6 +61,7 @@ use pal::unix::affinity;
 use pal::unix::affinity::CpuSet;
 use pal_async::driver::Driver;
 use pal_async::driver::PollImpl;
+use pal_async::timer::Instant;
 use pal_async::timer::PollTimer;
 use pal_uring::IdleControl;
 use private::BackingPrivate;
@@ -78,6 +79,7 @@ use virt::VpIndex;
 use virt::io::CpuIo;
 use virt::vp::AccessVpState;
 use vm_topology::processor::TargetVpInfo;
+use vmcore::vmtime::HostTime;
 use vmcore::vmtime::VmTimeAccess;
 
 /// An object to run lower VTLs and to access processor state.
@@ -813,8 +815,18 @@ impl<'p, T: Backing> Processor for UhProcessor<'p, T> {
 
                     // Arm the timer.
                     if let Some(timeout) = self.vmtime.get_timeout() {
-                        let deadline = self.vmtime.host_time(timeout);
-                        if self.timer.poll_timer(cx, deadline).is_ready() {
+                        let deadline = match self.vmtime.host_time(timeout) {
+                            // Do not poll with None: that retains the old deadline.
+                            HostTime::Stopped => None,
+                            HostTime::At(deadline) => Some(deadline),
+                            // Clamp past deadlines to the resume timestamp, which is already due.
+                            HostTime::BeforeResume { resume_time } => Some(resume_time),
+                            // Keep distant deadlines pending on the host timer.
+                            HostTime::BeyondHostRange => Some(Instant::from_nanos(u64::MAX)),
+                        };
+                        if let Some(deadline) = deadline
+                            && self.timer.poll_timer(cx, Some(deadline)).is_ready()
+                        {
                             continue;
                         }
                     }
