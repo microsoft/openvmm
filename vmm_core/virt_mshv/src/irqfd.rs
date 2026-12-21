@@ -11,9 +11,6 @@
 //! Wider destinations require direct interrupt injection; this module does not
 //! provide a userspace event-delivery fallback.
 
-// UNSAFETY: Calling mshv ioctls for irqfd and MSI routing.
-#![expect(unsafe_code)]
-
 use crate::MshvPartitionInner;
 use anyhow::Context;
 use headervec::HeaderVec;
@@ -124,21 +121,21 @@ impl MshvPartitionInner {
 
     /// Registers an eventfd as an irqfd for the given GSI.
     ///
-    /// # Safety
-    /// The caller must ensure that `event` outlives the irqfd registration
-    /// (i.e., until `unregister_irqfd` is called). The kernel holds a
-    /// reference to the underlying eventfd file descriptor.
-    unsafe fn register_irqfd(&self, event: &Event, gsi: u32) -> anyhow::Result<()> {
+    /// The kernel takes its own reference to the eventfd, so `event` may be
+    /// closed while registered; it must be passed to `unregister_irqfd` to
+    /// unregister it.
+    fn register_irqfd(&self, event: &Event, gsi: u32) -> anyhow::Result<()> {
         let irqfd_arg = mshv_user_irqfd {
             fd: event.as_fd().as_raw_fd(),
             resamplefd: 0,
             gsi,
             flags: 0,
         };
-        // SAFETY: `self.vmfd` is valid because it is owned by
-        // `MshvPartitionInner` which outlives this call. The `irqfd_arg`
-        // struct is properly initialized on the stack. The caller guarantees
-        // `event` will outlive the registration.
+        // SAFETY: `self.vmfd` is a live mshv partition fd owned by `self`, and
+        // `irqfd_arg` is a live, initialized mshv_user_irqfd for the kernel to
+        // read. The kernel validates `irqfd_arg.fd` and takes its own
+        // reference to the eventfd, so no process resources need to outlive
+        // the call.
         let ret = unsafe {
             libc::ioctl(
                 self.vmfd.as_raw_fd(),
@@ -154,20 +151,19 @@ impl MshvPartitionInner {
 
     /// Unregisters an eventfd from an irqfd for the given GSI.
     ///
-    /// # Safety
     /// Must be called with the same `event` that was passed to
     /// `register_irqfd`. After this call returns successfully, the kernel
     /// no longer holds a reference to the eventfd.
-    unsafe fn unregister_irqfd(&self, event: &Event, gsi: u32) -> anyhow::Result<()> {
+    fn unregister_irqfd(&self, event: &Event, gsi: u32) -> anyhow::Result<()> {
         let irqfd_arg = mshv_user_irqfd {
             fd: event.as_fd().as_raw_fd(),
             resamplefd: 0,
             gsi,
             flags: 1 << MSHV_IRQFD_BIT_DEASSIGN,
         };
-        // SAFETY: `self.vmfd` is valid because it is owned by
-        // `MshvPartitionInner` which outlives this call. The caller guarantees
-        // this is the same event passed to `register_irqfd`.
+        // SAFETY: `self.vmfd` is a live mshv partition fd owned by `self`, and
+        // `irqfd_arg` is a live, initialized mshv_user_irqfd for the kernel to
+        // read. Deassignment only drops the kernel's own references.
         let ret = unsafe {
             libc::ioctl(
                 self.vmfd.as_raw_fd(),
@@ -236,8 +232,7 @@ impl MshvIrqFdRoute {
     fn disarm(&self) {
         let mut armed = self.armed.lock();
         if *armed {
-            // SAFETY: `self.event` is the same event passed to `register_irqfd`.
-            if let Err(e) = unsafe { self.partition.unregister_irqfd(&self.event, self.gsi) } {
+            if let Err(e) = self.partition.unregister_irqfd(&self.event, self.gsi) {
                 tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to unregister irqfd");
                 return;
             }
@@ -274,9 +269,7 @@ impl IrqFdRoute for MshvIrqFdRoute {
         }
 
         if !*armed {
-            // SAFETY: `self.event` is owned by this struct and will outlive
-            // the registration (unregistered in `disarm` or `Drop`).
-            if let Err(e) = unsafe { self.partition.register_irqfd(&self.event, self.gsi) } {
+            if let Err(e) = self.partition.register_irqfd(&self.event, self.gsi) {
                 tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to register irqfd");
                 return;
             }

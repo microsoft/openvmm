@@ -81,6 +81,7 @@ use openvmm_defs::config::HypervisorConfig;
 use openvmm_defs::config::LoadMode;
 use openvmm_defs::config::NumaTopology;
 use openvmm_defs::config::PcieDeviceConfig;
+use openvmm_defs::config::PcieHotplugMode;
 use openvmm_defs::config::PcieIommuConfig;
 use openvmm_defs::config::PcieRootComplexConfig;
 use openvmm_defs::config::PcieSwitchConfig;
@@ -94,6 +95,7 @@ use openvmm_defs::config::Vtl2BaseAddressType;
 use openvmm_defs::config::Vtl2Config;
 use openvmm_defs::config::X2ApicConfig;
 use openvmm_defs::config::X86TopologyConfig;
+use openvmm_defs::rpc::PcieRemovalMode;
 use openvmm_defs::rpc::PulseSaveRestoreError;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
@@ -2435,13 +2437,17 @@ impl InitializedVm {
                         || matches!(&cfg.load_mode, LoadMode::Uefi { .. }),
                 });
 
-                if rc.ports.iter().any(|port| port.acpi_hotplug) {
+                if rc
+                    .ports
+                    .iter()
+                    .any(|port| matches!(port.hotplug, Some(PcieHotplugMode::Acpi)))
+                {
                     anyhow::ensure!(
                         rc.cxl.is_none()
                             && !rc
                                 .ports
                                 .iter()
-                                .any(|port| port.cxl || (port.hotplug && !port.acpi_hotplug)),
+                                .any(|port| matches!(port.hotplug, Some(PcieHotplugMode::Native))),
                         "ACPI PCIe hotplug requires a non-CXL host bridge without native hotplug on other ports"
                     );
                     anyhow::ensure!(
@@ -2451,7 +2457,11 @@ impl InitializedVm {
                         "ACPI PCIe hotplug does not support switches on its host bridge"
                     );
                 }
-                for port in rc.ports.iter().filter(|port| port.acpi_hotplug) {
+                for port in rc
+                    .ports
+                    .iter()
+                    .filter(|port| matches!(port.hotplug, Some(PcieHotplugMode::Acpi)))
+                {
                     let port = &port.name;
                     let (line, gsi) = acpi_pcie_interrupts
                         .next()
@@ -3955,16 +3965,12 @@ impl LoadedVm {
                         device_removal.start(driver, async move {
                             unit.remove().await;
                             drop(device);
-                            if let Some(response) = response {
-                                response.complete(Ok(()));
-                            }
+                            response.complete(Ok(()));
                         });
                     } else {
                         let error = anyhow::anyhow!("ACPI PCIe eject on '{port}' has no tracked device");
                         tracing::error!(%error);
-                        if let Some(response) = response {
-                            response.complete(Err(RemoteError::new(error)));
-                        }
+                        response.complete(Err(RemoteError::new(error)));
                     }
                 }
                 Event::WorkerRpc(Err(_)) => break,
@@ -4285,38 +4291,39 @@ impl LoadedVm {
                         })
                         .await
                     }
-                    VmRpc::EjectPcieDevice(rpc) => {
-                        let ((port, timeout), response) = rpc.split();
-                        let result = (|| {
-                            anyhow::ensure!(self.running, "VM must be running for ACPI PCIe eject");
-                            self.inner.acpi_pcie_hotplug.iter()
-                                .find(|slot| slot.port == port)
-                                .context("port is not managed by ACPI PCIe hotplug")
-                        })();
-                        match result {
-                            Ok(slot) => slot.device.lock().request_eject(
-                                self.inner.driver_source.simple(), timeout, response,
-                            ),
-                            Err(error) => response.complete(Err(RemoteError::new(error))),
-                        }
-                    }
-                    VmRpc::ForceRemovePcieDevice(rpc) => {
-                        let (port, response) = rpc.split();
-                        let result = self.inner.acpi_pcie_hotplug.iter()
-                            .find(|slot| slot.port == port)
-                            .context("port is not managed by ACPI PCIe hotplug");
-                        match result {
-                            Ok(slot) => slot.device.lock().force_remove(response),
-                            Err(error) => response.complete(Err(RemoteError::new(error))),
-                        }
-                    }
                     VmRpc::RemovePcieDevice(rpc) => {
-                        let (port_name, response) = rpc.split();
+                        let ((port_name, mode), response) = rpc.split();
+                        let acpi_slot = self.inner.acpi_pcie_hotplug.iter().find(|slot| slot.port == port_name);
+                        match (mode, acpi_slot) {
+                            (PcieRemovalMode::Orderly, Some(slot)) if self.running => {
+                                slot.device.lock().request_eject(response);
+                                continue;
+                            }
+                            (PcieRemovalMode::Surprise, Some(slot)) => {
+                                slot.device.lock().force_remove(response);
+                                continue;
+                            }
+                            (PcieRemovalMode::Orderly, Some(_)) => {
+                                response.complete(Err(RemoteError::new(anyhow::anyhow!(
+                                    "VM must be running for ACPI PCIe eject"
+                                ))));
+                                continue;
+                            }
+                            (PcieRemovalMode::Orderly, None) => {
+                                response.complete(Err(RemoteError::new(anyhow::anyhow!(
+                                    "orderly removal requires an ACPI PCIe hotplug port"
+                                ))));
+                                continue;
+                            }
+                            (PcieRemovalMode::Legacy, Some(_)) => {
+                                response.complete(Err(RemoteError::new(anyhow::anyhow!(
+                                    "use orderly eject or surprise removal for the ACPI PCIe port"
+                                ))));
+                                continue;
+                            }
+                            (PcieRemovalMode::Legacy | PcieRemovalMode::Surprise, None) => {}
+                        }
                         let device = (|| {
-                            anyhow::ensure!(
-                                !self.inner.acpi_pcie_hotplug.iter().any(|slot| slot.port == port_name),
-                                "use orderly eject for the ACPI PCIe port"
-                            );
                             // Only allow removing dynamically hot-added devices.
                             // Statically-attached devices don't have a tracked unit
                             // and removing them would leave their state unit/MMIO

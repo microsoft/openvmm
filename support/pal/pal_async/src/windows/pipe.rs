@@ -405,7 +405,9 @@ impl ListeningPipe {
         if !inner.sync_success && inner.overlapped.io_status().is_none() {
             let event = inner.event.into_inner();
             if inner.overlapped.io_status().is_none() {
-                // SAFETY: calling as documented.
+                // SAFETY: the handle is owned by `inner.file`, and the
+                // overlapped pointer is only used by the kernel to identify
+                // the IO to cancel.
                 unsafe { CancelIoEx(inner.file.as_raw_handle(), inner.overlapped.as_ptr()) };
                 event.wait();
                 assert!(inner.overlapped.io_status().is_some());
