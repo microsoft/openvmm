@@ -9,6 +9,7 @@
 //!
 
 use alloc::boxed::Box;
+use bitfield_struct::bitfield;
 use core::ops::Range;
 
 use hvdef::Vtl;
@@ -82,6 +83,15 @@ pub trait HypercallPlatformTrait {
     ) -> TmkResult<()>;
 }
 
+/// Flags controlling VP startup.
+#[bitfield(u8)]
+pub struct StartVpFlags {
+    /// Skip enabling VTL1 when it already has the default executor context.
+    pub skip_enable_vp_vtl: bool,
+    #[bits(7)]
+    _reserved: u8,
+}
+
 /// Trait for platforms that support Virtual Processors (VPs) and VTL management.
 pub trait VirtualProcessorPlatformTrait<T>
 where
@@ -111,7 +121,10 @@ where
     fn queue_command_vp(&mut self, cmd: VpExecToken<T>) -> TmkResult<()>;
 
     /// Synchronously executes `cmd` on its target VP.
-    fn start_on_vp(&mut self, cmd: VpExecToken<T>) -> TmkResult<()>;
+    ///
+    /// Use [`StartVpFlags::with_skip_enable_vp_vtl`] when VTL1 has already
+    /// been enabled on the target VP with the default executor context.
+    fn start_on_vp(&mut self, flags: StartVpFlags, cmd: VpExecToken<T>) -> TmkResult<()>;
 
     /// Starts the target VP (if required) and executes `cmd` with a
     /// platform provided default VTL context.
@@ -130,7 +143,11 @@ pub trait VtlPlatformTrait {
     fn get_current_vtl(&self) -> TmkResult<Vtl>;
 
     /// Performs partition wide initialisation for a given `vtl`.
-    fn setup_partition_vtl(&mut self, vtl: Vtl) -> TmkResult<()>;
+    fn setup_partition_vtl(
+        &mut self,
+        vtl: Vtl,
+        flags: Option<hvdef::hypercall::EnablePartitionVtlFlags>,
+    ) -> TmkResult<()>;
 
     /// Platform specific global VTL preparation (stage 2 translation,
     /// EPT, etc.).

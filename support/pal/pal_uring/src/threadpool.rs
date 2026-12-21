@@ -193,7 +193,8 @@ impl Wake for Worker {
                 }
                 // Submit a nop request to wake up the worker.
                 //
-                // SAFETY: nop opcode does not reference any data.
+                // SAFETY: nop opcode does not reference any data and produces a
+                // single completion.
                 unsafe {
                     self.io_ring.push(opcode::Nop::new().build(), true);
                 }
@@ -395,9 +396,9 @@ impl IoInitiator {
     ///
     /// # Safety
     ///
-    /// The caller must guarantee that `f` returns a submission queue entry that
-    /// only references memory of static lifetime or that is part of the
-    /// `io_mem` object passed to `f`.
+    /// The caller must guarantee that `f` returns a valid submission queue
+    /// entry that produces a single completion and only references memory of
+    /// static lifetime or that is part of the `io_mem` object passed to `f`.
     ///
     /// # Aborts
     ///
@@ -437,7 +438,11 @@ impl IoInitiator {
             move |cx: &mut Context<'_>| {
                 match std::mem::replace(&mut state, State::Invalid) {
                     State::NotIssued(f) => {
-                        // SAFETY: validity of the entry is guaranteed by the caller.
+                        // SAFETY: validity of the entry is guaranteed by the
+                        // caller. `io_mem` is owned by this async fn's state,
+                        // which is pinned (so it does not move), and it is not
+                        // freed while the IO is in flight: the future aborts
+                        // the process if dropped before the IO completes.
                         state = State::Issued(unsafe {
                             self.submit_io((f)(io_mem), IoMemory::new(()), cx.waker().clone())
                         });
@@ -472,7 +477,10 @@ impl IoInitiator {
 
     /// # Safety
     ///
-    /// The caller must guarantee that the given io_mem is compatible with the given sqe.
+    /// The caller must guarantee that `sqe` is valid, produces a single
+    /// completion, and only references memory that stays valid until the IO
+    /// completes (e.g. memory owned by `io_mem` at an address that does not
+    /// change when `io_mem` is moved).
     unsafe fn submit_io(&self, sqe: squeue::Entry, io_mem: IoMemory, waker: Waker) -> usize {
         // Only submit if the worker is not currently running on this thread--if it is, the
         // IO will be submitted soon.
@@ -500,6 +508,13 @@ impl IoInitiator {
     }
 }
 
+/// The kind of cancellation to issue for an [`Io`].
+enum CancelKind {
+    Async,
+    Timeout,
+    Poll,
+}
+
 /// A future representing an IO request submitted to an `IoRingPool`.
 pub struct Io<T, Init: Borrow<IoInitiator> = IoInitiator> {
     initiator: Init,
@@ -525,8 +540,11 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
     ///
     /// # Safety
     ///
-    /// The caller must guarantee that the `submission_queue_entry` only references memory
-    /// owned by the supplied `io_mem` object.
+    /// The caller must guarantee that the `submission_queue_entry` is valid,
+    /// produces a single completion, and only references memory of static
+    /// lifetime or owned by the supplied `io_mem` object at an address that
+    /// does not change when `io_mem` is moved (e.g. a heap allocation, not an
+    /// inline array, since `io_mem` is moved into the ring's tracking state).
     pub unsafe fn new(initiator: Init, submission_queue_entry: squeue::Entry, io_mem: T) -> Self {
         Self {
             initiator,
@@ -541,34 +559,29 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
 
     /// Issues an async cancel operation for this IO.
     pub fn cancel(&self) {
-        // SAFETY: the AsyncCancel entry does not reference any external memory.
-        unsafe {
-            self.cancel_inner(|user_data| opcode::AsyncCancel::new(user_data).build());
-        }
+        self.cancel_inner(CancelKind::Async);
     }
 
     /// Issues a timeout remove operation for this IO.
     pub fn cancel_timeout(&self) {
-        // SAFETY: the TimeoutRemove entry does not reference any external memory.
-        unsafe {
-            self.cancel_inner(|user_data| opcode::TimeoutRemove::new(user_data).build());
-        }
+        self.cancel_inner(CancelKind::Timeout);
     }
 
     /// Issues a poll remove operation for this IO.
     pub fn cancel_poll(&self) {
-        // SAFETY: the PollRemove entry does not reference any external memory.
-        unsafe {
-            self.cancel_inner(|user_data| opcode::PollRemove::new(user_data).build());
-        }
+        self.cancel_inner(CancelKind::Poll);
     }
 
-    /// # Safety
-    ///
-    /// Caller must ensure that `f` produces a safe sqe entry.
-    unsafe fn cancel_inner(&self, f: impl FnOnce(u64) -> squeue::Entry) {
-        let sqe = f(self.user_data().unwrap());
-        // SAFETY: guaranteed by caller
+    fn cancel_inner(&self, kind: CancelKind) {
+        let user_data = self.user_data().unwrap();
+        let sqe = match kind {
+            CancelKind::Async => opcode::AsyncCancel::new(user_data).build(),
+            CancelKind::Timeout => opcode::TimeoutRemove::new(user_data).build(),
+            CancelKind::Poll => opcode::PollRemove::new(user_data).build(),
+        };
+        // SAFETY: these cancellation entries only identify the target IO by
+        // its user data, do not reference any memory, and produce a single
+        // completion.
         let idx = unsafe {
             self.initiator
                 .borrow()
@@ -608,7 +621,10 @@ impl<T: 'static + Sync + Send + Unpin, Init: Borrow<IoInitiator> + Unpin> Future
         let this = Pin::get_mut(self);
         let result = match std::mem::replace(&mut this.state, IoState::Invalid) {
             IoState::NotStarted(entry, io_mem) => {
-                // SAFETY: guaranteed by unsafe Self::new.
+                // SAFETY: the caller of `Self::new` guaranteed that `entry` is
+                // valid and only references memory owned by `io_mem` (at a
+                // stable address), which the ring keeps alive until the IO
+                // completes, even if this future is dropped.
                 let idx = unsafe {
                     this.initiator.borrow().submit_io(
                         entry,

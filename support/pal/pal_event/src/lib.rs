@@ -58,10 +58,89 @@ impl Event {
 
 #[cfg(test)]
 mod tests {
+    use crate::Event;
+
     #[test]
     fn test_event() {
-        let event = crate::Event::new();
+        let event = Event::new();
         event.signal();
         event.wait();
+    }
+
+    #[test]
+    fn try_wait_consumes_signal() {
+        let event = Event::new();
+        assert!(!event.try_wait());
+        event.signal();
+        assert!(event.try_wait());
+        assert!(!event.try_wait());
+    }
+
+    #[test]
+    fn repeated_signals_coalesce() {
+        let event = Event::new();
+        event.signal();
+        event.signal();
+        event.signal();
+        assert!(event.try_wait());
+        assert!(!event.try_wait());
+    }
+
+    #[test]
+    fn clone_shares_signal_state() {
+        let event = Event::new();
+        let clone = event.clone();
+        clone.signal();
+        assert!(event.try_wait());
+        assert!(!clone.try_wait());
+    }
+
+    #[test]
+    fn os_resource_round_trip() {
+        #[cfg(unix)]
+        type Os = std::os::fd::OwnedFd;
+        #[cfg(windows)]
+        type Os = std::os::windows::io::OwnedHandle;
+
+        let event = Event::new();
+        event.signal();
+        let event = Event::from(Os::from(event));
+        assert!(event.try_wait());
+        assert!(!event.try_wait());
+    }
+
+    #[test]
+    fn wait_blocks_until_signaled_from_other_thread() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let event = Event::new();
+        let (ready_send, ready_recv) = mpsc::channel();
+        let (send, recv) = mpsc::channel();
+        // Not scoped, so a waiter that misses the signal fails the test via
+        // the timeout below instead of hanging on join.
+        std::thread::spawn({
+            let event = event.clone();
+            move || {
+                ready_send.send(()).unwrap();
+                event.wait();
+                send.send(()).unwrap();
+            }
+        });
+
+        // Wait for the thread to start so that thread startup time isn't
+        // counted as time spent in `wait`.
+        ready_recv
+            .recv_timeout(Duration::from_secs(30))
+            .expect("waiter thread did not start");
+        assert_eq!(
+            recv.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "wait returned before the event was signaled"
+        );
+        event.signal();
+        recv.recv_timeout(Duration::from_secs(30))
+            .expect("wait did not return after the event was signaled");
+        assert!(!event.try_wait());
     }
 }

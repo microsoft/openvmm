@@ -3,8 +3,6 @@
 
 //! An executor backed by IO completion ports.
 
-#![expect(clippy::undocumented_unsafe_blocks)]
-
 use super::overlapped::IoOverlapped;
 use super::overlapped::OverlappedIoDriver;
 use super::socket::AfdHandle;
@@ -204,20 +202,44 @@ impl IoBackend for IocpBackend {
                     match entry.lpCompletionKey {
                         KEY_WAKEUP => {}
                         KEY_WAIT_COMPLETE => {
+                            // SAFETY: packets with this key are only queued by
+                            // wait packets associated in `Wait::poll_wait`,
+                            // whose APC context (returned here as
+                            // `lpOverlapped`) is an `Arc<WaitOp>` reference
+                            // leaked for the association. Each association
+                            // delivers at most one packet, and the reference
+                            // is only reclaimed elsewhere if the association
+                            // was cancelled before delivery.
                             let wait =
                                 unsafe { Arc::from_raw(entry.lpOverlapped.cast::<WaitOp>()) };
                             wait.wait_complete(&mut wakers);
                         }
-                        KEY_AFD => unsafe {
-                            AfdSocketReady::io_complete(
-                                self.as_ref(),
-                                entry.lpOverlapped,
-                                &mut wakers,
-                            );
-                        },
-                        KEY_FILE => unsafe {
-                            overlapped_io_done(entry.lpOverlapped, &mut wakers);
-                        },
+                        KEY_AFD => {
+                            // SAFETY: only the AFD file is associated with this
+                            // key, and AFD IOs are only issued by
+                            // `AfdSocketReady`. Since the file skips completion
+                            // packets on synchronous success, this packet is the
+                            // single completion of a pending IO.
+                            unsafe {
+                                AfdSocketReady::io_complete(
+                                    self.as_ref(),
+                                    entry.lpOverlapped,
+                                    &mut wakers,
+                                );
+                            }
+                        }
+                        KEY_FILE => {
+                            // SAFETY: only files registered with
+                            // `new_overlapped_file` use this key, and the caller
+                            // of `OverlappedFile::new` guarantees their
+                            // asynchronous IO is only issued via `Io::issue`.
+                            // Since the files skip completion packets on
+                            // synchronous success, this packet is the single
+                            // completion of a pending IO.
+                            unsafe {
+                                overlapped_io_done(entry.lpOverlapped, &mut wakers);
+                            }
+                        }
                         key => panic!("unknown key {:#x}", key),
                     }
                 }
@@ -303,13 +325,18 @@ impl PollWait for Wait {
                 Poll::Ready(Ok(()))
             }
             WaitState::NotWaiting => {
-                // SAFETY: handle is valid
+                // SAFETY: the waited handle is not dereferenced by this
+                // process; the creator of the `Wait` is responsible for it
+                // referring to the intended object, and an invalid handle just
+                // fails (and panics in) the association. The leaked `op`
+                // reference is reclaimed when the packet is delivered (in
+                // `IocpBackend::run`) or cancelled.
                 unsafe {
                     self.packet.associate(
                         &self.iocp.port,
                         self.handle.0,
                         KEY_WAIT_COMPLETE,
-                        Arc::into_raw(self.op.clone()) as usize,
+                        Arc::into_raw(self.op.clone()).expose_provenance(),
                         0,
                         0,
                     );
@@ -414,7 +441,8 @@ impl SocketReadyDriver for IocpDriver {
         // has non-zero cost and winsock may not be available for this process.
         self.inner.afd_file.get_or_try_init(|| -> io::Result<_> {
             let file = afd::open_afd()?;
-            // SAFETY: handle is valid
+            // SAFETY: the handle is owned by `file`, which is stored in
+            // `afd_file` alongside the port.
             unsafe {
                 self.inner.port.associate(file.as_raw_handle(), KEY_AFD)?;
             }
@@ -537,7 +565,8 @@ impl OverlappedIoDriver for IocpDriver {
     type OverlappedIo = OverlappedIo;
 
     unsafe fn new_overlapped_file(&self, handle: RawHandle) -> io::Result<Self::OverlappedIo> {
-        // SAFETY: handle is valid
+        // SAFETY: the caller guarantees that the handle is valid and
+        // exclusively owned.
         unsafe {
             self.inner.port.associate(handle, KEY_FILE)?;
         }
@@ -562,7 +591,8 @@ impl OverlappedIoDriver for Arc<IocpDriver> {
     type OverlappedIo = OverlappedIo;
 
     unsafe fn new_overlapped_file(&self, handle: RawHandle) -> io::Result<Self::OverlappedIo> {
-        // SAFETY: handle is valid
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
         unsafe { self.as_ref().new_overlapped_file(handle) }
     }
 }

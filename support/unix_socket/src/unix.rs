@@ -702,12 +702,7 @@ mod tests {
         let (a, b) = socketpair();
         let (r1, w1) = io::pipe().unwrap();
         let (r2, w2) = io::pipe().unwrap();
-        send_with_fds(
-            a.as_fd(),
-            &[IoSlice::new(b"x")],
-            [r1.as_fd(), r2.as_fd()],
-        )
-        .unwrap();
+        send_with_fds(a.as_fd(), &[IoSlice::new(b"x")], [r1.as_fd(), r2.as_fd()]).unwrap();
         drop((r1, r2));
 
         let mut rx = ScmReceiver::new(1);

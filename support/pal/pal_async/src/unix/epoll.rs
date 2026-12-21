@@ -288,7 +288,7 @@ impl IoBackend for EpollBackend {
 }
 
 #[derive(Debug)]
-struct EpollFd(File);
+pub(super) struct EpollFd(File);
 
 // Miri only supports epoll_wait.
 static USE_EPOLL_PWAIT2: AtomicBool = AtomicBool::new(!cfg!(miri));
@@ -302,12 +302,14 @@ impl EpollFd {
         Ok(Self(epfd))
     }
 
-    fn add(&self, fd: RawFd, events: i32, context: u64) -> Result<(), Errno> {
+    pub(super) fn add(&self, fd: RawFd, events: i32, context: u64) -> Result<(), Errno> {
         let mut event = libc::epoll_event {
             events: events as u32,
             u64: context,
         };
-        // SAFETY: safe to call with any fd.
+        // SAFETY: `event` is a valid `epoll_event` for the duration of the
+        // call, and the kernel does not retain the pointer. `fd` is not
+        // dereferenced by this process; an invalid `fd` just fails the call.
         unsafe {
             libc::epoll_ctl(self.0.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event)
                 .syscall_result()?;
@@ -316,7 +318,9 @@ impl EpollFd {
     }
 
     fn del(&self, fd: RawFd) -> Result<(), Errno> {
-        // SAFETY: safe to call with any fd.
+        // SAFETY: EPOLL_CTL_DEL ignores the event pointer, so null is allowed.
+        // `fd` is not dereferenced by this process; an invalid `fd` just fails
+        // the call.
         unsafe {
             libc::epoll_ctl(
                 self.0.as_raw_fd(),
@@ -420,11 +424,14 @@ impl FdReadyDriver for EpollDriver {
                 interests: PollInterestSet::default(),
             }),
         });
-        self.inner.epfd.add(
-            fd,
-            libc::EPOLLET | libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLPRI | libc::EPOLLRDHUP,
-            Arc::as_ptr(&op) as usize as u64,
-        )?;
+        let mut events = libc::EPOLLET | libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP;
+        // Miri does not support EPOLLPRI.
+        if !cfg!(miri) {
+            events |= libc::EPOLLPRI;
+        }
+        self.inner
+            .epfd
+            .add(fd, events, Arc::as_ptr(&op) as usize as u64)?;
         // Add reference owned by epfd, reclaimed in drop.
         let _ = Arc::into_raw(op.clone());
 
@@ -507,11 +514,9 @@ impl crate::io_uring::IoUringDriver for EpollDriver {
     fn io_uring_submitter(&self) -> Option<&EpollIoUring> {
         self.inner
             .io_uring
-            .get_or_try_init(|| {
-                EpollIoUring::new(
-                    self.inner.epfd.0.as_raw_fd(),
-                    self.inner.wake_event.as_fd().as_raw_fd(),
-                )
+            .get_or_try_init(|| -> io::Result<_> {
+                let wake_event = Event::from(self.inner.wake_event.as_fd().try_clone_to_owned()?);
+                EpollIoUring::new(&self.inner.epfd, wake_event)
             })
             .ok()
     }

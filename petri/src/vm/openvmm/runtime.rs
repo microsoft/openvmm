@@ -346,7 +346,7 @@ impl PetriVmOpenVmm {
     petri_vm_fn!(
         /// Request an orderly eject on an ACPI managed PCIe port.
         ///
-        /// A timeout does not cancel an eject notification sent to the guest.
+        /// The timeout only bounds how long the caller waits.
         pub async fn eject_pcie_device(
             &mut self,
             port_name: String,
@@ -354,7 +354,7 @@ impl PetriVmOpenVmm {
         ) -> anyhow::Result<()>
     );
     petri_vm_fn!(
-        /// Force ACPI PCIe removal after an orderly eject timeout.
+        /// Force ACPI PCIe removal without waiting for guest acknowledgment.
         pub async fn force_remove_pcie_device(&mut self, port_name: String) -> anyhow::Result<()>
     );
     petri_vm_fn!(

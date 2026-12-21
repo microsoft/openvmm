@@ -2110,6 +2110,10 @@ enum WorkerError {
     RndisMessageTypeNotImplemented,
     #[error("invalid TCP header offset {0}")]
     InvalidTcpHeaderOffset(u16),
+    #[error("RNDIS LSO MSS {0} exceeds the backend representation")]
+    InvalidLsoMss(u32),
+    #[error("RNDIS packet has {0} segments, exceeding the backend representation")]
+    TooManyTxSegments(usize),
     #[error("cancelled")]
     Cancelled(task_control::Cancelled),
     #[error("tearing down because send/receive buffer is revoked")]
@@ -2120,6 +2124,10 @@ enum WorkerError {
     CoordinatorMessageSendFailed(#[source] TrySendError<CoordinatorMessage>),
     #[error("invalid rx buffer configuration: {0}")]
     InvalidRxBufferConfig(#[source] RxBufferConfigError),
+}
+
+fn checked_tx_segment_count(segment_count: usize) -> Result<u8, WorkerError> {
+    u8::try_from(segment_count).map_err(|_| WorkerError::TooManyTxSegments(segment_count))
 }
 
 impl From<task_control::Cancelled> for WorkerError {
@@ -2692,7 +2700,8 @@ impl<T: RingMem> NetChannel<T> {
                         metadata.flags.set_offload_ip_header_checksum(n.is_ipv4());
                         metadata.flags.set_is_ipv4(n.is_ipv4());
                         metadata.flags.set_is_ipv6(n.is_ipv6() && !n.is_ipv4());
-                        metadata.max_segment_size = n.mss() as u16;
+                        metadata.max_segment_size = u16::try_from(n.mss())
+                            .map_err(|_| WorkerError::InvalidLsoMss(n.mss()))?;
                         metadata.transport_header_offset = n.tcp_header_offset();
                     }
                     rndisprot::PPI_VLAN => {
@@ -2778,7 +2787,8 @@ impl<T: RingMem> NetChannel<T> {
             });
         }
 
-        metadata.segment_count = (segments.len() - start) as u8;
+        let segment_count = segments.len() - start;
+        metadata.segment_count = checked_tx_segment_count(segment_count)?;
 
         stats.tx_packets.increment();
         if metadata.flags.offload_tcp_checksum() || metadata.flags.offload_udp_checksum() {
