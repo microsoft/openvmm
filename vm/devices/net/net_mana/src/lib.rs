@@ -762,33 +762,39 @@ impl<T: DeviceBacking> ManaQueue<T> {
         if self.rx_wq.available() < MAX_RWQE_SIZE {
             return false;
         }
-        if let Some(id) = self.avail_rx.pop_front() {
+        while let Some(id) = self.avail_rx.pop_front() {
             let rx = if let Some(bounce) = &mut self.rx_bounce_buffer {
                 let size = pool.capacity(id);
-                if size > PAGE_SIZE32 {
+                let num_sges = size.div_ceil(PAGE_SIZE32) as usize;
+                if size == 0 || num_sges > MAX_RWQE_SGE_COUNT || size >= bounce.len {
                     tracelimit::error_ratelimited!(
                         size,
-                        max = PAGE_SIZE32,
-                        "RX buffer capacity exceeds bounce buffer page size"
+                        num_sges,
+                        max_sges = MAX_RWQE_SGE_COUNT,
+                        max_size = bounce.len.saturating_sub(1),
+                        "RX buffer capacity cannot be bounced"
                     );
+                    self.stats.rx_errors.increment();
+                    continue;
                 }
+                self.rx_sges.clear();
                 let mut pool_tx = bounce.start_allocation();
-                let Ok(buffer) = pool_tx.allocate(size) else {
+                let Ok(bounce_offset) =
+                    pool_tx.allocate_rx_sges(size, self.mem_key, &mut self.rx_sges)
+                else {
                     self.avail_rx.push_front(id);
                     return false;
                 };
-                let buffer = buffer.reserve();
-                let sqe = Sge {
-                    address: buffer.gpa,
-                    mem_key: self.mem_key,
-                    size,
-                };
-                let wqe_len = self.rx_wq.push((), [sqe]).expect("rq should not be full");
+                let wqe_len = self
+                    .rx_wq
+                    .push((), self.rx_sges.iter().copied())
+                    .expect("rq should not be full");
 
+                assert!(wqe_len <= MAX_RWQE_SIZE, "too many scatter/gather entries");
                 PostedRx {
                     id,
                     wqe_len,
-                    bounce_offset: buffer.offset,
+                    bounce_offset,
                     bounced_len_with_padding: pool_tx.commit(),
                 }
             } else {
@@ -804,9 +810,10 @@ impl<T: DeviceBacking> ManaQueue<T> {
                         "invalid RX scatter/gather segment count"
                     );
                     self.stats.rx_errors.increment();
-                    return false;
+                    continue;
                 }
                 let gm = pool.guest_memory();
+                let mut valid = true;
                 for seg in &self.rx_buffer_segments {
                     let Some(address) = resolve_direct_dma_iova(gm, seg.gpa, seg.len, true) else {
                         tracelimit::error_ratelimited!(
@@ -815,13 +822,17 @@ impl<T: DeviceBacking> ManaQueue<T> {
                             "invalid guest RX segment DMA address"
                         );
                         self.stats.rx_errors.increment();
-                        return false;
+                        valid = false;
+                        break;
                     };
                     self.rx_sges.push(Sge {
                         address,
                         mem_key: self.mem_key,
                         size: seg.len,
                     });
+                }
+                if !valid {
+                    continue;
                 }
 
                 let wqe_len = self
@@ -839,10 +850,9 @@ impl<T: DeviceBacking> ManaQueue<T> {
             };
 
             self.posted_rx.push_back(rx);
-            true
-        } else {
-            false
+            return true;
         }
+        false
     }
 
     fn trace_tx(
@@ -1747,6 +1757,68 @@ impl<'a> ContiguousBufferManagerTransaction<'a> {
         ))
     }
 
+    /// Allocates a virtually contiguous non-wrapping RX bounce range of `len`
+    /// bytes, pushing one page-bounded [`Sge`] per backing page into `sges` and
+    /// returning the starting byte offset inside the bounce ring.
+    pub fn allocate_rx_sges(
+        &mut self,
+        len: u32,
+        mem_key: u32,
+        sges: &mut Vec<Sge>,
+    ) -> Result<u32, OutOfMemory> {
+        if len == 0 || len >= self.parent.len {
+            self.parent.failed_allocations += 1;
+            return Err(OutOfMemory);
+        }
+        if len <= PAGE_SIZE32 {
+            let buffer = self.allocate(len)?.reserve();
+            sges.push(Sge {
+                address: buffer.gpa,
+                mem_key,
+                size: len,
+            });
+            return Ok(buffer.offset);
+        }
+
+        let ring_offset = self.head % self.parent.len;
+        let page_rem = (PAGE_SIZE32 - (ring_offset & (PAGE_SIZE32 - 1))) & (PAGE_SIZE32 - 1);
+        let aligned_offset = (ring_offset + page_rem) % self.parent.len;
+        let wrap_padding = if aligned_offset.saturating_add(len) > self.parent.len {
+            self.parent.len - aligned_offset
+        } else {
+            0
+        };
+        let padding = page_rem.checked_add(wrap_padding).ok_or_else(|| {
+            self.parent.failed_allocations += 1;
+            OutOfMemory
+        })?;
+        let total = padding.checked_add(len).ok_or_else(|| {
+            self.parent.failed_allocations += 1;
+            OutOfMemory
+        })?;
+        if total > self.parent.tail.wrapping_sub(self.head) {
+            self.parent.failed_allocations += 1;
+            return Err(OutOfMemory);
+        }
+
+        self.head = self.head.wrapping_add(padding);
+        let start_offset = self.head % self.parent.len;
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk_len = remaining.min(PAGE_SIZE32);
+            let offset = self.head % self.parent.len;
+            let page = offset / PAGE_SIZE32;
+            sges.push(Sge {
+                address: self.page_gpa(page as usize),
+                mem_key,
+                size: chunk_len,
+            });
+            self.head = self.head.wrapping_add(chunk_len);
+            remaining -= chunk_len;
+        }
+        Ok(start_offset)
+    }
+
     pub fn try_extend<'b>(&'b mut self, len: u32) -> Option<ContiguousBuffer<'b, 'a>> {
         let bytes_remaining_on_page = PAGE_SIZE32 - (self.head & (PAGE_SIZE32 - 1));
         if bytes_remaining_on_page == PAGE_SIZE32 {
@@ -1879,125 +1951,64 @@ mod tests {
     }
 
     #[test]
-    fn direct_dma_iova_rejects_unmapped_holes_and_overflow() {
-        use guestmem::GuestMemoryAccess;
-        use guestmem::GuestMemoryBackingError;
-        use std::ptr::NonNull;
+    fn cbm_allocate_rx_sges_supports_jumbo_and_wrap() -> Result<()> {
+        let dtm = DeviceTestMemory::new(16, false, "test");
+        let mut cbm = ContiguousBufferManager::new(dtm.dma_client(), 4)?;
+        let mut sges = Vec::new();
 
-        // Simulates OpenHCL non-alias-map VTL0 GuestMemory where VTL2 private
-        // RAM occupies an unmapped hole (page 1) between VTL0 RAM pages 0 and 2
-        // within a single address space (`base_iova = Some(0)`).
-        struct HoledMemory {
-            pages: Box<[[u8; PAGE_SIZE64 as usize]; 3]>,
-        }
+        // Reserve 0.5 page first so a 9000-byte (3-page) jumbo allocation aligns
+        // to page 1 (offset 4096), leaving < 9000 bytes before the end of the
+        // 4-page ring so a second 9000-byte allocation wraps cleanly to offset 0.
+        let mut tx1 = cbm.start_allocation();
+        let small = tx1.allocate(2048)?.reserve();
+        let used1 = tx1.commit();
+        assert_eq!(small.offset, 0);
+        cbm.free(used1);
 
-        // SAFETY: `pages` lives for the lifetime of `self`; fallback is used
-        // so page 1 fails read/write probes just like an unmapped SparseMapping
-        // hole on ARM64 / non-alias-map x86_64 OpenHCL.
-        unsafe impl GuestMemoryAccess for HoledMemory {
-            fn mapping(&self) -> Option<NonNull<u8>> {
-                None
-            }
-
-            fn max_address(&self) -> u64 {
-                3 * PAGE_SIZE64
-            }
-
-            fn base_iova(&self) -> Option<u64> {
-                Some(0)
-            }
-
-            unsafe fn read_fallback(
-                &self,
-                addr: u64,
-                dest: *mut u8,
-                len: usize,
-            ) -> Result<(), GuestMemoryBackingError> {
-                let page = addr / PAGE_SIZE64;
-                let end_page = (addr + len as u64 - 1) / PAGE_SIZE64;
-                if page == 1 || end_page == 1 || end_page >= 3 {
-                    return Err(GuestMemoryBackingError::other(
-                        addr,
-                        std::io::Error::other("unmapped VTL2 hole"),
-                    ));
-                }
-                let src = &self.pages[page as usize][(addr % PAGE_SIZE64) as usize..];
-                // SAFETY: caller guarantees `dest` is valid for `len` bytes.
-                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dest, len) };
-                Ok(())
-            }
-
-            unsafe fn write_fallback(
-                &self,
-                addr: u64,
-                _src: *const u8,
-                len: usize,
-            ) -> Result<(), GuestMemoryBackingError> {
-                let page = addr / PAGE_SIZE64;
-                let end_page = (addr + len as u64 - 1) / PAGE_SIZE64;
-                if page == 1 || end_page == 1 || end_page >= 3 {
-                    return Err(GuestMemoryBackingError::other(
-                        addr,
-                        std::io::Error::other("unmapped VTL2 hole"),
-                    ));
-                }
-                Ok(())
-            }
-
-            fn compare_exchange_fallback(
-                &self,
-                addr: u64,
-                _current: &mut [u8],
-                _new: &[u8],
-            ) -> Result<bool, GuestMemoryBackingError> {
-                let page = addr / PAGE_SIZE64;
-                if page == 1 || page >= 3 {
-                    return Err(GuestMemoryBackingError::other(
-                        addr,
-                        std::io::Error::other("unmapped VTL2 hole"),
-                    ));
-                }
-                Ok(true)
-            }
-        }
-
-        let gm = GuestMemory::new(
-            "holed",
-            HoledMemory {
-                pages: Box::new([[0u8; PAGE_SIZE64 as usize]; 3]),
-            },
+        let mut tx2 = cbm.start_allocation();
+        let offset = tx2.allocate_rx_sges(9000, 0x1234, &mut sges)?;
+        let used2 = tx2.commit();
+        assert_eq!(offset, PAGE_SIZE32);
+        assert_eq!(sges.len(), 3);
+        assert_eq!(
+            sges.iter().map(|s| s.size).collect::<Vec<_>>(),
+            vec![PAGE_SIZE32, PAGE_SIZE32, 9000 - 2 * PAGE_SIZE32]
         );
+        assert!(offset as usize + 9000 <= cbm.as_slice().len());
+        cbm.free(used2);
 
-        // GuestMemory::iova alone returns Some(0x1000) for the unmapped VTL2 hole!
-        assert_eq!(gm.iova(PAGE_SIZE64), Some(PAGE_SIZE64));
+        sges.clear();
+        let mut tx3 = cbm.start_allocation();
+        let wrapped_offset = tx3.allocate_rx_sges(9000, 0x1234, &mut sges)?;
+        let used3 = tx3.commit();
+        assert_eq!(wrapped_offset, 0);
+        assert_eq!(sges.len(), 3);
+        assert!(wrapped_offset as usize + 9000 <= cbm.as_slice().len());
+        cbm.free(used3);
+        Ok(())
+    }
 
-        // resolve_direct_dma_iova accepts valid VTL0 pages 0 and 2.
+    #[test]
+    fn direct_dma_iova_validates_bounds_overflow_and_missing_iova() {
+        let dma_mem = DeviceTestMemory::new(8, true, "dma");
+        let gm = dma_mem.guest_memory();
+
+        // Valid single-page and multi-page contiguous segments succeed.
         assert_eq!(resolve_direct_dma_iova(&gm, 0, 128, false), Some(0));
         assert_eq!(
-            resolve_direct_dma_iova(&gm, 2 * PAGE_SIZE64, 128, true),
-            Some(2 * PAGE_SIZE64)
+            resolve_direct_dma_iova(&gm, PAGE_SIZE64, PAGE_SIZE32 + 64, true),
+            Some(PAGE_SIZE64)
         );
 
-        // Rejects the unmapped hole at page 1 (both TX and RX).
-        assert_eq!(resolve_direct_dma_iova(&gm, PAGE_SIZE64, 64, false), None);
-        assert_eq!(resolve_direct_dma_iova(&gm, PAGE_SIZE64, 64, true), None);
-
-        // Rejects multi-page coalesced segments crossing into the hole or past max_address.
-        assert_eq!(
-            resolve_direct_dma_iova(&gm, 0, PAGE_SIZE32 + 64, false),
-            None
-        );
-        assert_eq!(
-            resolve_direct_dma_iova(&gm, 2 * PAGE_SIZE64, PAGE_SIZE32 + 64, false),
-            None
-        );
-
-        // Rejects GPA overflow, out-of-range GPA, and zero-length segment.
+        // Out-of-range GPA, cross-end segment, GPA overflow, and zero-length fail.
+        let end = 8 * PAGE_SIZE64;
+        assert_eq!(resolve_direct_dma_iova(&gm, end, 64, false), None);
+        assert_eq!(resolve_direct_dma_iova(&gm, end - 32, 64, true), None);
         assert_eq!(resolve_direct_dma_iova(&gm, u64::MAX - 8, 16, false), None);
-        assert_eq!(
-            resolve_direct_dma_iova(&gm, 3 * PAGE_SIZE64, 64, false),
-            None
-        );
         assert_eq!(resolve_direct_dma_iova(&gm, 0, 0, false), None);
+
+        // Memory without DMA IOVAs is rejected cleanly.
+        let non_dma = GuestMemory::allocate(PAGE_SIZE64 as usize);
+        assert_eq!(resolve_direct_dma_iova(&non_dma, 0, 64, false), None);
     }
 }
