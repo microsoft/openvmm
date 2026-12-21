@@ -99,7 +99,6 @@ in pkgs.mkShell ({
     python3
     pkg-config
     binutils
-    cmake
   ]);
 
   buildInputs = [
@@ -157,7 +156,7 @@ in pkgs.mkShell ({
     # aarch64-linux-gnu-gcc and x86_64-linux-gnu-gcc, but nixpkgs provides
     # aarch64-unknown-linux-gnu-gcc and x86_64-unknown-linux-gnu-gcc (for cross)
     # and just gcc (for native). objcopy is needed by run_split_debug_info.rs.
-    # objcopy and nm are needed by ms-tcg-tpm-sys to build the TPM for musl.
+    # objcopy and nm are needed by ms-tcg-tpm-sys to namespace the prebuilt TPM.
     export NIX_CC_WRAPPER_DIR=$(mktemp -d)
     ${if hostArch == "x86_64" then ''
     # On x64 host: native x64 + cross aarch64
