@@ -40,6 +40,9 @@ const TEST_FILE_MIB: u64 = 512;
 /// guest.
 const VFS_TAG: &str = "perf_vfs";
 
+/// Number of guest vCPUs (and matching virtio-fs request queues).
+const GUEST_VPS: u32 = 2;
+
 fn finish_export(
     root: tempfile::TempDir,
     backend_stopped: anyhow::Result<()>,
@@ -177,7 +180,7 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
         let mut builder =
             petri::PetriVmBuilder::minimal("virtio_fs", &log_source, artifacts, driver)?
                 .with_processor_topology(petri::ProcessorTopology {
-                    vp_count: 2,
+                    vp_count: GUEST_VPS,
                     ..Default::default()
                 })
                 .with_memory(petri::MemoryConfig {
@@ -227,7 +230,7 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
                                     mount_options: String::new(),
                                     windows_options: None,
                                 },
-                                num_request_queues: None,
+                                num_request_queues: Some(GUEST_VPS),
                             }
                             .into_resource(),
                         )
