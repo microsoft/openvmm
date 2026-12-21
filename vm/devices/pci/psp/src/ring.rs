@@ -38,7 +38,7 @@ enum Work {
 
 pub(crate) struct RingPoll {
     pub interrupt: bool,
-    pub exit_status: Option<CommandStatus>,
+    pub exited: bool,
 }
 
 impl Ring {
@@ -119,7 +119,7 @@ impl Ring {
     pub fn poll(&mut self, cx: &mut Context<'_>, backend: &mut dyn CommandBackend) -> RingPoll {
         let mut result = RingPoll {
             interrupt: false,
-            exit_status: None,
+            exited: false,
         };
         if !self.started {
             return result;
@@ -197,13 +197,8 @@ impl Ring {
         }
 
         if self.exiting {
-            if let Poll::Ready(status) = self.memory.poll_close(cx) {
-                result.exit_status = Some(match status {
-                    Ok(()) => CommandStatus::RB_MODE_EXITED,
-                    Err(status) => CommandStatus(status),
-                });
-                result.interrupt = true;
-            }
+            result.exited = true;
+            result.interrupt = true;
         } else if self.next_queue().is_some() {
             cx.waker().wake_by_ref();
         }

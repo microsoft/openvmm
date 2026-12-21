@@ -82,6 +82,7 @@ pub struct RingSetup {
 }
 
 /// A lease on ring pages. `Pending` always requires arranging a wake.
+/// Dropping the lease releases its reservations without changing page ownership.
 pub trait RingMemory: Send {
     /// Read one 16-byte command descriptor from the authorized page.
     fn poll_read_descriptor(
@@ -99,10 +100,6 @@ pub trait RingMemory: Send {
         index: u8,
         status: &[u8; 16],
     ) -> Poll<Result<(), u16>>;
-
-    /// Finish the provider's page transitions before the device exits ring mode.
-    /// Dropping the lease also releases reservations, including on reset.
-    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), u16>>;
 }
 
 /// Executes PSP commands for this VM. The backend owns address validation,
@@ -242,10 +239,10 @@ impl Mailbox {
             self.poll_command(cx, backend)
         } else if let Some(ring) = &mut self.ring {
             let result = ring.poll(cx, backend);
-            if let Some(status) = result.exit_status {
+            if result.exited {
                 self.command_register = CommandResponse::new()
                     .with_response(true)
-                    .with_payload(status.0)
+                    .with_payload(CommandStatus::RB_MODE_EXITED.0)
                     .into_bits();
                 self.address = CommandAddress::new()
                     .with_low(ring.head())
@@ -585,7 +582,7 @@ mod tests {
         status_waiter: Option<Waker>,
         block_status: bool,
         fail_status: bool,
-        closed: bool,
+        released: bool,
     }
 
     impl TestRingMemory {
@@ -599,6 +596,12 @@ mod tests {
     }
 
     struct TestRingLease(Arc<Mutex<TestRingMemory>>);
+
+    impl Drop for TestRingLease {
+        fn drop(&mut self) {
+            self.0.lock().released = true;
+        }
+    }
 
     impl RingMemory for TestRingLease {
         fn poll_read_descriptor(
@@ -626,11 +629,6 @@ mod tests {
                 return Poll::Ready(Err(9));
             }
             state.statuses.insert((queue as u8, index), *status);
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_close(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), u16>> {
-            self.0.lock().closed = true;
             Poll::Ready(Ok(()))
         }
     }
@@ -772,7 +770,7 @@ mod tests {
         assert!(!mailbox.write_and_poll(Reg::CMD_RESP, 0xe000_0001, &mut backend));
         assert_eq!(backend.calls.len(), 256);
         assert!(mailbox.write_and_poll(Reg::CMD_RESP, RESPONSE, &mut backend));
-        assert!(backend.memory.lock().closed);
+        assert!(backend.memory.lock().released);
         assert_eq!(mailbox.read(Reg::CMD_RESP), 0x8000_001f);
     }
 
@@ -822,7 +820,7 @@ mod tests {
         assert!(mailbox.write_and_poll(Reg::CMD_ADDR_HI, 2, &mut backend));
         assert_eq!(mailbox.read(Reg::CMD_RESP), 0x8000_001f);
         assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 1);
-        assert!(backend.memory.lock().closed);
+        assert!(backend.memory.lock().released);
         assert!(!mailbox.poll(&mut cx, &mut backend));
         assert_eq!(
             backend.calls,
