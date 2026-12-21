@@ -31,6 +31,7 @@ open_enum! {
     #[derive(Inspect)]
     #[inspect(debug)]
     pub enum CommandId: u16 {
+        SHUTDOWN = 0x0002,
         RING_BUFFER = 0x000f,
     }
 }
@@ -86,9 +87,8 @@ pub struct CommandResponse {
     pub payload: u16,
     #[bits(10, from = CommandId::from_bits, into = CommandId::into_bits)]
     pub command_id: CommandId,
-    pub reserved_bit_26: bool,
-    #[bits(4)]
-    _reserved: u8,
+    #[bits(5)]
+    pub reserved: u8,
     pub response: bool,
 }
 
@@ -96,7 +96,7 @@ pub struct CommandResponse {
 pub struct CommandFlags {
     pub interrupt_on_completion: bool,
     #[bits(15)]
-    _reserved: u16,
+    pub reserved: u16,
 }
 
 /// Ring descriptor and completion records, Tables 6–8.
@@ -150,8 +150,8 @@ pub struct RingControl {
 }
 
 impl RingControl {
-    pub fn clear_reserved(self) -> Self {
-        self.with_reserved_low(0).with_reserved_high(0)
+    pub fn is_valid(self) -> bool {
+        self.host_owned() && self.active() && self.reserved_low() == 0 && self.reserved_high() == 0
     }
 }
 

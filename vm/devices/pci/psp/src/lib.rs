@@ -41,6 +41,7 @@ pub mod resolver;
 mod ring;
 mod spec;
 use ring::Ring;
+use ring::RingExit;
 use ring::RingSetup;
 use spec::BAR;
 use spec::BAR_SIZE;
@@ -83,6 +84,7 @@ pub struct QueuePages {
 /// Dropping the lease releases its reservations without changing page ownership.
 pub trait RingMemory: Send {
     /// Read one 16-byte command descriptor from the authorized page.
+    /// A pending read can be abandoned on ring exit without dispatching it.
     fn poll_read_descriptor(
         &mut self,
         cx: &mut Context<'_>,
@@ -221,20 +223,25 @@ impl Mailbox {
             }
             RegisterOffset::CMD_RESP if self.pending.is_none() => {
                 if let Some(ring) = &mut self.ring {
-                    let control = RingControl::from_bits(value).clear_reserved();
-                    self.command_register = control.into_bits();
-                    ring.write_control(control);
+                    let control = RingControl::from_bits(value);
+                    if !ring.write_control(control) {
+                        return WriteAction::None;
+                    }
+                    if control.is_valid() || !control.host_owned() {
+                        self.command_register = value;
+                    }
                     return WriteAction::Poll;
                 }
                 let command = CommandResponse::from_bits(value);
-                if command.response() || command.reserved_bit_26() {
+                let flags = CommandFlags::from_bits(command.payload());
+                if command.response() || command.reserved() != 0 || flags.reserved() != 0 {
                     return WriteAction::None;
                 }
                 self.command_register = value;
                 self.pending = Some(Command {
                     id: command.command_id(),
                     address: self.address.into_bits(),
-                    ioc: CommandFlags::from_bits(command.payload()).interrupt_on_completion(),
+                    ioc: flags.interrupt_on_completion(),
                     setup: None,
                 });
                 return WriteAction::Poll;
@@ -248,12 +255,25 @@ impl Mailbox {
         if self.pending.is_some() {
             self.poll_command(cx, backend)
         } else if let Some(ring) = &mut self.ring {
-            let result = ring.poll(cx, backend);
-            if result.exited {
-                self.command_register = CommandResponse::new()
-                    .with_response(true)
-                    .with_payload(CommandStatus::RB_MODE_EXITED.0)
-                    .into_bits();
+            let mut result = ring.poll(cx, backend);
+            if let Some(exit) = result.exit {
+                let ready = CommandResponse::new().with_response(true);
+                self.command_register = match exit {
+                    RingExit::Mailbox { id, ioc } => {
+                        result.interrupt |= ioc;
+                        ready
+                            .with_command_id(id)
+                            .with_payload(CommandStatus::RB_MODE_EXITED.0)
+                    }
+                    RingExit::Control | RingExit::Shutdown => ready,
+                    // The ABI specifies no completion for inaccessible ring
+                    // memory. Report the provider error without advancing the head.
+                    RingExit::MemoryError(status) => {
+                        result.interrupt = true;
+                        ready.with_payload(status.0)
+                    }
+                }
+                .into_bits();
                 self.address = CommandAddress::new()
                     .with_low(ring.head())
                     .with_high(ring.tail());
@@ -590,6 +610,9 @@ mod tests {
         descriptors: BTreeMap<(u8, u8), [u8; 16]>,
         statuses: BTreeMap<(u8, u8), [u8; 16]>,
         status_waiter: Option<Waker>,
+        read_waiter: Option<Waker>,
+        block_read: bool,
+        fail_read: bool,
         block_status: bool,
         fail_status: bool,
         released: bool,
@@ -616,11 +639,19 @@ mod tests {
     impl RingMemory for TestRingLease {
         fn poll_read_descriptor(
             &mut self,
-            _cx: &mut Context<'_>,
+            cx: &mut Context<'_>,
             queue: RingQueue,
             index: u8,
         ) -> Poll<Result<[u8; 16], u16>> {
-            Poll::Ready(Ok(self.0.lock().descriptors[&(queue as u8, index)]))
+            let mut state = self.0.lock();
+            if state.block_read {
+                state.read_waiter = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            if state.fail_read {
+                return Poll::Ready(Err(9));
+            }
+            Poll::Ready(Ok(state.descriptors[&(queue as u8, index)]))
         }
 
         fn poll_write_status(
@@ -648,6 +679,7 @@ mod tests {
         calls: Vec<(u32, u64)>,
         memory: Arc<Mutex<TestRingMemory>>,
         block_execute: bool,
+        shutdown_error: Option<u16>,
         execute_waiter: Option<Waker>,
         config: Option<[u8; 40]>,
         reads: usize,
@@ -663,7 +695,11 @@ mod tests {
                 self.execute_waiter = Some(cx.waker().clone());
                 return Poll::Pending;
             }
-            Poll::Ready(if command == 0x3ff { 0x11 } else { 0 })
+            Poll::Ready(match command {
+                0x3ff => 0x11,
+                2 => self.shutdown_error.unwrap_or(0),
+                _ => 0,
+            })
         }
 
         fn poll_read_ring_buffer(
@@ -782,6 +818,175 @@ mod tests {
     }
 
     #[test]
+    fn invalid_control_exits_without_submitting_or_signalling_a_command() {
+        for active in [false, true] {
+            for value in [0x8000_0000, 0xc000_0004, 0xc000_0400, 0xd000_0000] {
+                let mut backend = RingBackend::default();
+                let mut mailbox = configured_ring(&mut backend);
+                mailbox.write(Reg::INT_ENABLE, COMPLETE);
+                if active {
+                    mailbox.write_and_poll(Reg::CMD_RESP, 0xc000_0000, &mut backend);
+                }
+                mailbox.write(Reg::CMD_ADDR_HI, 1);
+                assert!(!mailbox.write_and_poll(Reg::CMD_RESP, value, &mut backend));
+                assert_eq!(mailbox.read(Reg::CMD_RESP), RESPONSE);
+                assert_eq!(mailbox.read(Reg::INT_STATUS), 0);
+                assert!(backend.memory.lock().released);
+                assert!(backend.calls.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn mailbox_collision_exits_and_ignores_the_command_until_reissued() {
+        for ioc in [0, IOC] {
+            let mut backend = RingBackend::default();
+            let mut mailbox = configured_ring(&mut backend);
+            mailbox.write(Reg::INT_ENABLE, COMPLETE);
+            mailbox.write_and_poll(Reg::CMD_RESP, 0xc000_0000, &mut backend);
+            assert_eq!(
+                mailbox.write_and_poll(Reg::CMD_RESP, 0x000e_0000 | ioc, &mut backend),
+                ioc != 0
+            );
+            assert_eq!(mailbox.read(Reg::CMD_RESP), 0x800e_001f);
+            assert_eq!(
+                mailbox.read(Reg::INT_STATUS),
+                if ioc != 0 { COMPLETE } else { 0 }
+            );
+            assert!(backend.calls.is_empty());
+            assert!(backend.memory.lock().released);
+            mailbox.write_and_poll(Reg::CMD_RESP, 0x000e_0000, &mut backend);
+            assert_eq!(mailbox.read(Reg::CMD_RESP), 0x800e_0000);
+            assert_eq!(backend.calls.len(), 1);
+        }
+    }
+
+    #[test]
+    fn exit_abandons_an_unread_descriptor_but_read_failure_reports_the_provider_error() {
+        for blocked in [true, false] {
+            let mut backend = RingBackend::default();
+            let mut mailbox = configured_ring(&mut backend);
+            backend.memory.lock().block_read = blocked;
+            backend.memory.lock().fail_read = !blocked;
+            mailbox.write(Reg::INT_ENABLE, COMPLETE);
+            mailbox.write(Reg::CMD_ADDR_HI, 1);
+            assert_eq!(
+                mailbox.write_and_poll(Reg::CMD_RESP, 0xc000_0000, &mut backend),
+                !blocked
+            );
+            if blocked {
+                let waiter = backend.memory.lock().read_waiter.take().unwrap();
+                backend.memory.lock().block_read = false;
+                assert!(!mailbox.write_and_poll(Reg::CMD_RESP, 0x000e_0000, &mut backend));
+                waiter.wake();
+                assert!(!mailbox.poll(&mut Context::from_waker(Waker::noop()), &mut backend));
+                assert_eq!(mailbox.read(Reg::CMD_RESP), 0x800e_001f);
+            } else {
+                assert_eq!(mailbox.read(Reg::CMD_RESP), 0x8000_0009);
+            }
+            assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 0);
+            assert!(backend.calls.is_empty());
+            assert!(backend.memory.lock().released);
+        }
+    }
+
+    #[test]
+    fn exit_finishes_accepted_work_before_releasing_the_ring() {
+        for during_execute in [true, false] {
+            let mut backend = RingBackend {
+                block_execute: during_execute,
+                ..Default::default()
+            };
+            let mut mailbox = configured_ring(&mut backend);
+            backend
+                .memory
+                .lock()
+                .post(RingQueue::Low, 0, 0x0e, 0, 0x1234);
+            backend.memory.lock().block_status = true;
+            mailbox.write(Reg::INT_ENABLE, COMPLETE);
+            mailbox.write(Reg::CMD_ADDR_HI, 2);
+            assert!(!mailbox.write_and_poll(Reg::CMD_RESP, 0xc000_0000, &mut backend));
+            assert!(!mailbox.write_and_poll(Reg::CMD_RESP, 0x000e_0001, &mut backend));
+            assert_eq!(mailbox.read(Reg::CMD_RESP), 0x000e_0001);
+            assert_eq!(mailbox.read(Reg::INT_STATUS), 0);
+            assert!(!backend.memory.lock().released);
+            let mut cx = Context::from_waker(Waker::noop());
+            if during_execute {
+                backend.block_execute = false;
+                backend.execute_waiter.take().unwrap().wake();
+                assert!(!mailbox.poll(&mut cx, &mut backend));
+            }
+            let calls = backend.calls.len();
+            assert!(matches!(
+                mailbox.write(Reg::CMD_RESP, 0xc000_0000),
+                WriteAction::None
+            ));
+            backend.memory.lock().block_status = false;
+            backend.memory.lock().status_waiter.take().unwrap().wake();
+            assert!(mailbox.poll(&mut cx, &mut backend));
+            assert_eq!(backend.calls.len(), calls);
+            assert_eq!(
+                backend.memory.lock().statuses[&(RingQueue::Low as u8, 0)],
+                [0; 16]
+            );
+            assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 1);
+            assert_eq!(mailbox.read(Reg::CMD_RESP), 0x800e_001f);
+            assert!(backend.memory.lock().released);
+        }
+    }
+
+    #[test]
+    fn shutdown_publishes_its_status_then_exits_without_a_mailbox_collision() {
+        let mut backend = RingBackend::default();
+        let mut mailbox = configured_ring(&mut backend);
+        backend.memory.lock().post(RingQueue::Low, 0, 2, 0, 0);
+        mailbox.write(Reg::INT_ENABLE, COMPLETE);
+        mailbox.write(Reg::CMD_ADDR_HI, 2);
+        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, 0xc000_0000, &mut backend));
+        assert_eq!(backend.calls, [(2, 0)]);
+        assert_eq!(
+            backend.memory.lock().statuses[&(RingQueue::Low as u8, 0)],
+            [0; 16]
+        );
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 1);
+        assert_eq!(mailbox.read(Reg::CMD_RESP), RESPONSE);
+        assert_eq!(mailbox.read(Reg::INT_STATUS), 0);
+        assert!(backend.memory.lock().released);
+    }
+
+    #[test]
+    fn failed_shutdown_obeys_continue_on_error_instead_of_exiting() {
+        let mut backend = RingBackend {
+            shutdown_error: Some(0x13),
+            ..Default::default()
+        };
+        let mut mailbox = configured_ring(&mut backend);
+        backend.memory.lock().post(RingQueue::Low, 0, 2, 2, 0);
+        backend.memory.lock().post(RingQueue::Low, 1, 0x0e, 0, 0);
+        mailbox.write(Reg::CMD_ADDR_HI, 2);
+        mailbox.write_and_poll(Reg::CMD_RESP, 0xc000_0000, &mut backend);
+        assert_eq!(
+            backend.memory.lock().statuses[&(RingQueue::Low as u8, 0)][0],
+            0x13
+        );
+        mailbox.poll(&mut Context::from_waker(Waker::noop()), &mut backend);
+        assert_eq!(backend.calls, [(2, 0), (0x0e, 0)]);
+        assert!(!backend.memory.lock().released);
+    }
+
+    #[test]
+    fn failing_last_command_latches_all_four_interrupt_causes() {
+        let mut backend = RingBackend::default();
+        let mut mailbox = configured_ring(&mut backend);
+        backend.memory.lock().post(RingQueue::Low, 0, 0x3ff, 1, 0);
+        mailbox.write(Reg::INT_ENABLE, COMPLETE);
+        mailbox.write(Reg::CMD_ADDR_HI, 1);
+        assert!(mailbox.write_and_poll(Reg::CMD_RESP, 0xc000_0001, &mut backend));
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO), 0xf800_0001);
+        assert!(!mailbox.poll(&mut Context::from_waker(Waker::noop()), &mut backend));
+    }
+
+    #[test]
     fn processing_ring_samples_live_tails_but_idle_ring_waits_for_control() {
         let mut backend = RingBackend::default();
         {
@@ -885,9 +1090,9 @@ mod tests {
         assert_eq!(backend.calls.len(), 256);
         assert!(!mailbox.write_and_poll(Reg::CMD_RESP, 0xe000_0001, &mut backend));
         assert_eq!(backend.calls.len(), 256);
-        assert!(mailbox.write_and_poll(Reg::CMD_RESP, RESPONSE, &mut backend));
+        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, RESPONSE, &mut backend));
         assert!(backend.memory.lock().released);
-        assert_eq!(mailbox.read(Reg::CMD_RESP), 0x8000_001f);
+        assert_eq!(mailbox.read(Reg::CMD_RESP), RESPONSE);
     }
 
     #[test]
@@ -939,7 +1144,7 @@ mod tests {
 
         backend.memory.lock().fail_status = true;
         assert!(mailbox.poll(&mut cx, &mut backend));
-        assert_eq!(mailbox.read(Reg::CMD_RESP), 0x8000_001f);
+        assert_eq!(mailbox.read(Reg::CMD_RESP), 0x8000_0009);
         assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 1);
         assert!(backend.memory.lock().released);
         assert!(!mailbox.poll(&mut cx, &mut backend));
@@ -1055,6 +1260,24 @@ mod tests {
         assert_eq!(mmio_read(&mut psp, Reg::INT_STATUS), COMPLETE);
         assert_eq!(*interrupts.0.lock(), [(0xfee0_0000, 0x50)]);
 
+        // A completion while MSI is disabled must not survive a device reset.
+        cfg_write(&mut psp, msi_offset, 0);
+        mmio_write(&mut psp, Reg::INT_STATUS, COMPLETE);
+        mmio_write(&mut psp, Reg::CMD_RESP, 0x00a1_0001);
+        assert_eq!(mmio_read(&mut psp, Reg::INT_STATUS), COMPLETE);
+        assert!(std::pin::pin!(psp.stop()).poll(&mut cx).is_ready());
+        assert!(std::pin::pin!(psp.reset()).poll(&mut cx).is_ready());
+        cfg_write(&mut psp, 0x18, BASE as u32);
+        cfg_write(&mut psp, 0x04, 2);
+        cfg_write(&mut psp, msi_offset + 4, 0xfee0_0000);
+        cfg_write(&mut psp, msi_offset + 12, 0x51);
+        cfg_write(&mut psp, msi_offset, 0x0001_0000);
+        assert_eq!(mmio_read(&mut psp, Reg::INT_STATUS), 0);
+        assert_eq!(*interrupts.0.lock(), [(0xfee0_0000, 0x50)]);
+        psp.start();
+        psp.poll_device(&mut cx);
+        mmio_write(&mut psp, Reg::CMD_ADDR_LO, 0x1234);
+
         assert!(std::pin::pin!(psp.stop()).poll(&mut cx).is_ready());
         *state.lock() = State::default();
         mmio_write(&mut psp, Reg::CMD_RESP, 0x00a2_0001);
@@ -1070,7 +1293,13 @@ mod tests {
         let mut backend = Backend::default();
         mailbox.write_and_poll(Reg::INT_ENABLE, COMPLETE, &mut backend);
 
-        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, (0x7ff << 16) | IOC, &mut backend));
+        for bit in (1..=15).chain(26..=30) {
+            assert!(!mailbox.write_and_poll(
+                Reg::CMD_RESP,
+                (0x3ff << 16) | IOC | (1 << bit),
+                &mut backend
+            ));
+        }
         assert!(backend.0.is_empty());
         assert_eq!(mailbox.read(Reg::CMD_RESP), RESPONSE);
         assert_eq!(mailbox.read(Reg::INT_STATUS), 0);

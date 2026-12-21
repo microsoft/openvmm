@@ -268,11 +268,13 @@ impl PciCapability for MsiCapability {
     fn reset(&mut self) {
         let mut state = self.state.lock();
 
-        // Disable MSI
-        if state.enabled {
-            if let Some(ref mut interrupt) = state.interrupt {
+        // Unlike simply disabling MSI, reset discards interrupts latched
+        // while delivery was disabled.
+        if let Some(interrupt) = &state.interrupt {
+            if state.enabled {
                 interrupt.disable();
             }
+            interrupt.drain_pending();
         }
 
         // Reset to default values

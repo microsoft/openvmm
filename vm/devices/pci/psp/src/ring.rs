@@ -5,7 +5,9 @@ use crate::CommandBackend;
 use crate::QueuePages;
 use crate::RingMemory;
 use crate::RingQueue;
+use crate::spec::CommandFlags;
 use crate::spec::CommandId;
+use crate::spec::CommandResponse;
 use crate::spec::CommandStatus;
 use crate::spec::RingBufferCommand;
 use crate::spec::RingBufferFlags;
@@ -68,24 +70,32 @@ pub(crate) struct Ring {
     work: Option<Work>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum RingState {
     Configured,
     Processing,
     Idle,
-    Exiting,
+    Exiting(RingExit),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RingExit {
+    Control,
+    Mailbox { id: CommandId, ioc: bool },
+    Shutdown,
+    MemoryError(CommandStatus),
 }
 
 #[derive(Clone, Copy)]
 enum Work {
     Read(RingQueue),
     Execute(RingQueue, RingDescriptor),
-    Publish(RingQueue, RingFlags, CommandStatus),
+    Publish(RingQueue, RingFlags, CommandId, CommandStatus),
 }
 
 pub(crate) struct RingPoll {
     pub interrupt: bool,
-    pub exited: bool,
+    pub exit: Option<RingExit>,
 }
 
 impl Ring {
@@ -133,16 +143,30 @@ impl Ring {
         self.tail = tail;
     }
 
-    pub fn write_control(&mut self, control: RingControl) {
-        self.control = control;
-        if self.state == RingState::Exiting {
-            return;
+    pub fn write_control(&mut self, control: RingControl) -> bool {
+        if matches!(self.state, RingState::Exiting(_)) {
+            return false;
         }
-        if control.host_owned() && control.active() {
+        if control.is_valid() {
+            self.control = control;
             self.state = RingState::Processing;
-        } else if self.state != RingState::Configured {
-            self.state = RingState::Exiting;
+        } else {
+            // AMD 55766 section 4.2, Table 9 and the exit rules. Keep
+            // the last valid control settings for any in-flight completion.
+            let command = CommandResponse::from_bits(control.into_bits());
+            self.state = RingState::Exiting(if command.response() {
+                RingExit::Control
+            } else {
+                RingExit::Mailbox {
+                    id: command.command_id(),
+                    ioc: CommandFlags::from_bits(command.payload()).interrupt_on_completion(),
+                }
+            });
+            if matches!(self.work, Some(Work::Read(_))) {
+                self.work = None;
+            }
         }
+        true
     }
 
     fn eligible(&self, queue: RingQueue) -> bool {
@@ -182,13 +206,13 @@ impl Ring {
     pub fn poll(&mut self, cx: &mut Context<'_>, backend: &mut dyn CommandBackend) -> RingPoll {
         let mut result = RingPoll {
             interrupt: false,
-            exited: false,
+            exit: None,
         };
         if matches!(self.state, RingState::Configured | RingState::Idle) {
             return result;
         }
 
-        if self.state == RingState::Processing {
+        if matches!(self.state, RingState::Processing) {
             if self.control.low_resume() && !self.head.low_running() {
                 self.head.set_low_running(true);
                 result.interrupt = true;
@@ -210,17 +234,20 @@ impl Ring {
             let Poll::Ready(descriptor) = self.memory.poll_read_descriptor(cx, queue, index) else {
                 return result;
             };
-            if let Ok(bytes) = descriptor {
-                if self.control.clear_interrupt_status() {
-                    self.head.set_all_empty(false);
-                    self.head.set_command_done(false);
-                    self.head.set_queue_paused(false);
-                    self.head.set_queue_near_empty(false);
+            match descriptor {
+                Ok(bytes) => {
+                    if self.control.clear_interrupt_status() {
+                        self.head.set_all_empty(false);
+                        self.head.set_command_done(false);
+                        self.head.set_queue_paused(false);
+                        self.head.set_queue_near_empty(false);
+                    }
+                    self.work = Some(Work::Execute(queue, zerocopy::transmute!(bytes)));
                 }
-                self.work = Some(Work::Execute(queue, zerocopy::transmute!(bytes)));
-            } else {
-                self.work = None;
-                self.state = RingState::Exiting;
+                Err(status) => {
+                    self.work = None;
+                    self.state = RingState::Exiting(RingExit::MemoryError(CommandStatus(status)));
+                }
             }
         }
         if let Some(Work::Execute(queue, descriptor)) = self.work {
@@ -238,9 +265,9 @@ impl Ring {
                 };
                 CommandStatus(status)
             };
-            self.work = Some(Work::Publish(queue, flags, status));
+            self.work = Some(Work::Publish(queue, flags, command, status));
         }
-        if let Some(Work::Publish(queue, flags, status)) = self.work {
+        if let Some(Work::Publish(queue, flags, command, status)) = self.work {
             let entry = RingStatus {
                 status: status.0.into(),
                 reserved: [0; 14],
@@ -252,16 +279,24 @@ impl Ring {
                 return result;
             };
             self.work = None;
-            if written.is_ok() {
-                result.interrupt |= self.complete(queue, flags, status);
-            } else {
-                self.state = RingState::Exiting;
+            match written {
+                Ok(()) => {
+                    result.interrupt |= self.complete(queue, flags, status);
+                    if command == CommandId::SHUTDOWN
+                        && status == CommandStatus::SUCCESS
+                        && !matches!(self.state, RingState::Exiting(_))
+                    {
+                        self.state = RingState::Exiting(RingExit::Shutdown);
+                    }
+                }
+                Err(status) => {
+                    self.state = RingState::Exiting(RingExit::MemoryError(CommandStatus(status)));
+                }
             }
         }
 
-        if self.state == RingState::Exiting {
-            result.exited = true;
-            result.interrupt = true;
+        if let RingState::Exiting(reason) = self.state {
+            result.exit = Some(reason);
         } else if self.next_queue().is_some() {
             cx.waker().wake_by_ref();
         } else {
@@ -295,11 +330,9 @@ impl Ring {
             self.head.set_all_empty(true);
             interrupt = true;
         }
-        if (self.head.low_running()
-            && self.control.low_free_interrupt_enable()
+        if (self.control.low_free_interrupt_enable()
             && u16::from(self.depth(RingQueue::Low)) < self.low_threshold)
-            || (self.head.high_running()
-                && self.control.high_free_interrupt_enable()
+            || (self.control.high_free_interrupt_enable()
                 && self
                     .high_threshold
                     .is_some_and(|threshold| u16::from(self.depth(RingQueue::High)) < threshold))
