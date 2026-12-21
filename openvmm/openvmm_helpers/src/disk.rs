@@ -31,6 +31,36 @@ pub struct OpenDiskOptions {
     pub direct: bool,
 }
 
+/// Disk image format inferred from a file path's extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskFormat {
+    /// Raw file or host block/physical disk device.
+    Raw,
+    /// VHD (version 1) image (`.vhd`).
+    Vhd,
+    /// VHDX (version 2) image (`.vhdx`).
+    Vhdx,
+    /// VMDK descriptor/image (`.vmdk`).
+    Vmdk,
+    /// ISO optical media image (`.iso`).
+    Iso,
+    /// VM Guest State fixed VHD1 image (`.vmgs`).
+    Vmgs,
+}
+
+impl From<&Path> for DiskFormat {
+    fn from(path: &Path) -> Self {
+        match path.extension().and_then(|s| s.to_str()) {
+            Some("vmdk") => Self::Vmdk,
+            Some("vhd") => Self::Vhd,
+            Some("vhdx") => Self::Vhdx,
+            Some("iso") => Self::Iso,
+            Some("vmgs") => Self::Vmgs,
+            _ => Self::Raw,
+        }
+    }
+}
+
 /// Opens the resources needed for using a disk from a file at `path`.
 ///
 /// If the file ends with .vhd and is a fixed VHD1, it will be opened using
@@ -56,13 +86,13 @@ pub async fn open_disk_type(
         };
         Ok(())
     };
-    Ok(match path.extension().and_then(|s| s.to_str()) {
-        Some("vmdk") => {
+    Ok(match DiskFormat::from(path) {
+        DiskFormat::Vmdk => {
             ensure_no_direct(".vmdk")?;
             disk_vmdk::open_vmdk(path, read_only)
                 .with_context(|| disk_open_error(path, "failed to open"))?
         }
-        Some("vhd") => {
+        DiskFormat::Vhd => {
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(!read_only)
@@ -93,7 +123,7 @@ pub async fn open_disk_type(
                 Err(err) => return Err(err.into()),
             }
         }
-        Some("vhdx") => cfg_select! {
+        DiskFormat::Vhdx => cfg_select! {
             windows => Resource::new(disk_vhdmp::OpenVhdmpDiskConfig(
                 disk_vhdmp::VhdmpDisk::options()
                     .read_only(read_only)
@@ -106,10 +136,10 @@ pub async fn open_disk_type(
                 disklayer_vhdx::chain::open_vhdx_chain(path, read_only).await?
             }}
         },
-        Some("iso") if !read_only => {
+        DiskFormat::Iso if !read_only => {
             anyhow::bail!("iso file cannot be opened as read/write")
         }
-        Some("vmgs") => {
+        DiskFormat::Vmgs => {
             ensure_no_direct(".vmgs")?;
             // VMGS files are fixed VHD1s. Don't bother to validate the footer
             // here; let the resource resolver do that later.
@@ -121,7 +151,7 @@ pub async fn open_disk_type(
 
             Resource::new(disk_backend_resources::FixedVhd1DiskHandle(file))
         }
-        _ => open_raw_disk(path, options, None)?,
+        DiskFormat::Iso | DiskFormat::Raw => open_raw_disk(path, options, None)?,
     })
 }
 
@@ -131,8 +161,8 @@ pub fn create_disk_type(
     size: u64,
     options: OpenDiskOptions,
 ) -> anyhow::Result<Resource<DiskHandleKind>> {
-    Ok(match path.extension().and_then(|s| s.to_str()) {
-        Some("vhd") | Some("vmgs") => {
+    Ok(match DiskFormat::from(path) {
+        DiskFormat::Vhd | DiskFormat::Vmgs => {
             if options.direct {
                 anyhow::bail!("direct I/O is not supported for VHD files");
             }
@@ -148,16 +178,16 @@ pub fn create_disk_type(
             disk_vhd1::Vhd1Disk::make_fixed(&file)?;
             Resource::new(disk_backend_resources::FixedVhd1DiskHandle(file))
         }
-        Some("vhdx") => {
+        DiskFormat::Vhdx => {
             anyhow::bail!("creating vhdx not supported")
         }
-        Some("vmdk") => {
+        DiskFormat::Vmdk => {
             anyhow::bail!("creating vmdk not supported")
         }
-        Some("iso") => {
+        DiskFormat::Iso => {
             anyhow::bail!("creating iso not supported")
         }
-        _ => open_raw_disk(path, options, Some(size))?,
+        DiskFormat::Raw => open_raw_disk(path, options, Some(size))?,
     })
 }
 
@@ -168,11 +198,21 @@ fn open_raw_disk(
     options: OpenDiskOptions,
     size: Option<u64>,
 ) -> anyhow::Result<Resource<DiskHandleKind>> {
-    if options.direct && !cfg!(target_os = "linux") {
-        anyhow::bail!("direct I/O is only supported on Linux");
+    let create = size.is_some();
+    if options.direct {
+        cfg_select! {
+            target_os = "linux" => {}
+            windows => {
+                if create {
+                    anyhow::bail!("direct I/O is not supported when creating raw files on Windows");
+                }
+            }
+            _ => {
+                anyhow::bail!("direct I/O is not supported for raw files on this platform");
+            }
+        }
     }
 
-    let create = size.is_some();
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(!options.read_only);
     if create {
@@ -183,6 +223,12 @@ fn open_raw_disk(
     if options.direct {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_DIRECT);
+    }
+
+    #[cfg(windows)]
+    if options.direct {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING);
     }
 
     let verb = if create {
@@ -205,6 +251,8 @@ fn open_raw_disk(
         windows => {
             if !create && disk_physical::PhysicalDisk::ensure_physical_disk(&file).is_ok() {
                 Resource::new(disk_backend_resources::PhysicalDiskHandle(file))
+            } else if options.direct {
+                anyhow::bail!("direct I/O is not supported for raw files on Windows");
             } else {
                 Resource::new(disk_backend_resources::FileDiskHandle(file))
             }
@@ -311,5 +359,31 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(disk.id(), disk_backend_resources::FileDiskHandle::ID);
+
+        // Regular raw files still reject direct I/O on Windows (both open and create).
+        assert!(
+            open_disk_type(
+                &path,
+                OpenDiskOptions {
+                    read_only: true,
+                    direct: true,
+                },
+            )
+            .await
+            .is_err()
+        );
+        let new_path = directory.path().join("new.raw");
+        assert!(
+            create_disk_type(
+                &new_path,
+                512,
+                OpenDiskOptions {
+                    read_only: false,
+                    direct: true,
+                },
+            )
+            .is_err()
+        );
+        assert!(!new_path.exists());
     }
 }
