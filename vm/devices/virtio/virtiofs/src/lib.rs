@@ -365,12 +365,15 @@ impl Fuse for VirtioFs {
         inode.read_link()
     }
 
-    fn read(&self, _request: &Request, arg: &fuse_read_in) -> lx::Result<Vec<u8>> {
+    fn read(
+        &self,
+        _request: &Request,
+        arg: &fuse_read_in,
+        buf: &mut ReplyBuf<'_>,
+    ) -> lx::Result<usize> {
         let file = self.get_file(arg.fh)?;
-        let mut buffer = vec![0u8; arg.size as usize];
-        let size = file.read(&mut buffer, arg.offset)?;
-        buffer.truncate(size);
-        Ok(buffer)
+        let slice = buf.prepare_full()?;
+        file.read(slice, arg.offset)
     }
 
     fn write(&self, request: &Request, arg: &fuse_write_in, data: &[u8]) -> lx::Result<usize> {
@@ -1083,7 +1086,7 @@ mod tests {
         };
         let mut bytes = header.as_bytes().to_vec();
         bytes.extend_from_slice(b".\0");
-        Request::new(bytes.as_slice()).unwrap()
+        Request::new(bytes.as_slice(), &mut fuse::IoBuffer::new()).unwrap()
     }
 
     pub(super) fn read_directory(

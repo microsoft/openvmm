@@ -8,6 +8,7 @@
 use super::Fuse;
 use crate::reply::ReplySender;
 use crate::request::*;
+use crate::session::IoBuffer;
 use crate::session::Session;
 use crate::util;
 use std::ffi;
@@ -77,12 +78,13 @@ impl Connection {
     pub fn run<T: 'static + Fuse + Send + Sync>(&mut self, fs: T) -> lx::Result<()> {
         // TODO: the size of the buffer should be adjusted based on max_write.
         let mut buffer = vec![0u8; 1028 * 1024];
+        let mut io_buf = IoBuffer::new();
         let session = Session::new(fs);
 
         let mut size = self.read(&mut buffer);
         while size > 0 {
-            let request = Request::new(&buffer[..size])?;
-            session.dispatch(request, self, None);
+            let request = Request::new(&buffer[..size], &mut io_buf)?;
+            session.dispatch(request, self, None, &mut io_buf);
 
             size = self.read(&mut buffer);
         }

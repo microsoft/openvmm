@@ -22,6 +22,9 @@ pub use request::FuseOperation;
 pub use request::Request;
 pub use request::RequestReader;
 pub use request::check_name;
+pub use session::IoBuffer;
+pub use session::IoSliceBuf;
+pub use session::ReplyBuf;
 pub use session::Session;
 pub use session::SessionInfo;
 pub use session::saved_state::SessionInfoState;
@@ -169,8 +172,13 @@ pub trait Fuse {
         Err(lx::Error::ENOSYS)
     }
 
-    /// Reads data from an open file.
-    fn read(&self, _request: &Request, _arg: &fuse_read_in) -> lx::Result<Vec<u8>> {
+    /// Reads data from an open file into `buf`, returning the number of bytes read.
+    fn read(
+        &self,
+        _request: &Request,
+        _arg: &fuse_read_in,
+        _buf: &mut ReplyBuf<'_>,
+    ) -> lx::Result<usize> {
         Err(lx::Error::ENOSYS)
     }
 
