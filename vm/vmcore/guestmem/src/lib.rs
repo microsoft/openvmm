@@ -1055,8 +1055,8 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
     fn access_bitmap(&self) -> Option<BitmapInfo> {
         let region = &self.base.regions[self.region];
         region.bitmaps.map(|bitmaps| {
-            let offset = (self.offset & self.base.region_def.region_mask)
-                + region.bitmap_page_offset as u64;
+            let offset =
+                (self.offset & self.base.region_def.region_mask) + region.bitmap_page_offset as u64;
             let bit_offset = region.bitmap_start as u64 + offset / PAGE_SIZE64;
             let [read_bitmap, write_bitmap] = bitmaps.map(|SendPtrU8(ptr)| {
                 // The bitmap is big enough for the region by construction.
@@ -1475,9 +1475,9 @@ impl MemoryRegion {
             return Ok(());
         } else if let Some(bitmaps) = &self.bitmaps {
             let SendPtrU8(bitmap) = bitmaps[access_type as usize];
-            let adjusted_offset = offset + self.bitmap_page_offset as u64;
-            let start = adjusted_offset / PAGE_SIZE64;
-            let end = (adjusted_offset + len - 1) / PAGE_SIZE64;
+            let offset = offset + self.bitmap_page_offset as u64;
+            let start = offset / PAGE_SIZE64;
+            let end = (offset + len - 1) / PAGE_SIZE64;
             // FUTURE: consider optimizing this separately for multi-page and
             // single-page accesses.
             for gpn in start..=end {
@@ -1497,7 +1497,7 @@ impl MemoryRegion {
                         & (1 << (bit_offset % 8))
                 };
                 if bit == 0 {
-                    return Err((gpn * PAGE_SIZE64).saturating_sub(adjusted_offset));
+                    return Err((gpn * PAGE_SIZE64).saturating_sub(offset));
                 }
             }
         }
@@ -1610,32 +1610,13 @@ impl GuestMemory {
             (((imp.offset & imp.base.region_def.region_mask) + region.bitmap_page_offset as u64)
                 % PAGE_SIZE64) as u16
         };
-        if imp.mapping().is_some() && !cfg!(miri) {
-            trycopy::initialize_try_copy();
-        }
         #[cfg_attr(not(feature = "bitmap"), expect(unused_mut))]
-        let mut region = MemoryRegion::new(&imp);
+        let mut gm = Self::new(debug_name, imp);
         #[cfg(feature = "bitmap")]
         {
-            region.bitmap_page_offset = bitmap_page_offset;
+            Arc::get_mut(&mut gm.inner).unwrap().regions[0].bitmap_page_offset = bitmap_page_offset;
         }
-        let supports_kernel_lock = imp.supports_kernel_lock();
-        let supports_user_lock = imp.supports_user_lock();
-        Self {
-            inner: Arc::new(GuestMemoryInner {
-                imp,
-                debug_name,
-                region_def: RegionDefinition {
-                    invalid_mask: 1 << 63,
-                    region_mask: !0 >> 1,
-                    region_bits: 63,
-                },
-                regions: vec![region],
-                allocated: false,
-                supports_kernel_lock,
-                supports_user_lock,
-            }),
-        }
+        gm
     }
 
     /// Creates a new multi-region guest memory, made up of multiple mappings.
@@ -4104,19 +4085,20 @@ mod tests {
     #[test]
     fn unaligned_subrange_enforces_bitmap_across_page_boundary() {
         struct TwoPageBitmapMapping {
-            storage: Box<[u8; 2 * PAGE_SIZE]>,
+            storage: AlignedHeapMemory,
             bitmaps: Box<[std::sync::atomic::AtomicU8; 2]>,
         }
 
-        // SAFETY: `storage` is a boxed 2-page buffer alive for the lifetime of
-        // `self`, and `bitmaps` covers both pages (2 bits in 1 byte).
+        // SAFETY: `storage` delegates to `AlignedHeapMemory` which provides valid
+        // interior-mutable backing storage for the lifetime of `self`, and
+        // `bitmaps` covers both pages (2 bits in 1 byte).
         unsafe impl GuestMemoryAccess for TwoPageBitmapMapping {
             fn mapping(&self) -> Option<NonNull<u8>> {
-                NonNull::new(self.storage.as_ptr().cast_mut())
+                self.storage.mapping()
             }
 
             fn max_address(&self) -> u64 {
-                self.storage.len() as u64
+                self.storage.max_address()
             }
 
             fn access_bitmap(&self) -> Option<crate::BitmapInfo> {
@@ -4129,10 +4111,11 @@ mod tests {
             }
         }
 
-        let mut storage = Box::new([0u8; 2 * PAGE_SIZE]);
+        let mut storage = AlignedHeapMemory::new(2 * PAGE_SIZE);
         // Mark page 0 with 0xAA and protected page 1 with sentinel 0x55.
-        storage[..PAGE_SIZE].fill(0xAA);
-        storage[PAGE_SIZE..].fill(0x55);
+        let bytes: &mut [u8] = storage.as_mut();
+        bytes[..PAGE_SIZE].fill(0xAA);
+        bytes[PAGE_SIZE..].fill(0x55);
 
         // Bitmap bit 0 = 1 (page 0 R/W allowed), bit 1 = 0 (page 1 disallowed).
         let gm = GuestMemory::new(
@@ -4187,18 +4170,19 @@ mod tests {
     #[test]
     fn unaligned_subrange_bitmap_exhaustive_edge_vectors() {
         struct FourPageBitmapMapping {
-            storage: Box<[u8; 4 * PAGE_SIZE]>,
+            storage: AlignedHeapMemory,
             // read_bitmap, write_bitmap
             bitmaps: Box<[std::sync::atomic::AtomicU8; 2]>,
         }
 
-        // SAFETY: `storage` is 4 pages alive for `self`, `bitmaps` has 8 bits >= 4 pages.
+        // SAFETY: `storage` delegates to `AlignedHeapMemory` (4 pages alive for
+        // `self`), and `bitmaps` has 8 bits >= 4 pages.
         unsafe impl GuestMemoryAccess for FourPageBitmapMapping {
             fn mapping(&self) -> Option<NonNull<u8>> {
-                NonNull::new(self.storage.as_ptr().cast_mut())
+                self.storage.mapping()
             }
             fn max_address(&self) -> u64 {
-                self.storage.len() as u64
+                self.storage.max_address()
             }
             fn access_bitmap(&self) -> Option<crate::BitmapInfo> {
                 let [read, write] = &*self.bitmaps;
@@ -4210,9 +4194,10 @@ mod tests {
             }
         }
 
-        let mut storage = Box::new([0u8; 4 * PAGE_SIZE]);
+        let mut storage = AlignedHeapMemory::new(4 * PAGE_SIZE);
+        let bytes: &mut [u8] = storage.as_mut();
         for p in 0..4 {
-            storage[p * PAGE_SIZE..(p + 1) * PAGE_SIZE].fill(0x10 * (p as u8 + 1));
+            bytes[p * PAGE_SIZE..(p + 1) * PAGE_SIZE].fill(0x10 * (p as u8 + 1));
         }
         // Page 0: RW (bit 0 = R+W)
         // Page 1: None (bit 1 = 0)
@@ -4234,18 +4219,7 @@ mod tests {
             sub.write_at(0, &[]).unwrap();
 
             // Check every underlying page boundary inside this subrange.
-            for target_base_gpa in [
-                0u64,
-                1,
-                4095,
-                4096,
-                4097,
-                8191,
-                8192,
-                12287,
-                12288,
-                16383,
-            ] {
+            for target_base_gpa in [0u64, 1, 4095, 4096, 4097, 8191, 8192, 12287, 12288, 16383] {
                 if target_base_gpa < base_off {
                     continue;
                 }
