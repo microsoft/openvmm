@@ -65,20 +65,24 @@ impl FlowNode for Node {
         for (target_triple, output) in doc_requests {
             // This is a bin crate with no interesting docs; easier to just exclude it.
             let mut exclude = vec!["vmfirmwareigvm_dll".into()];
-            // vtpm_util unconditionally enables TPM 1.38, which requires OpenSSL.
+            let mut features = Vec::new();
+            // Build vtpm_util with all features. Its TPM 1.38 support requires
+            // OpenSSL, which isn't set up for Windows and macOS builds.
             if matches!(
                 target_triple.operating_system,
                 target_lexicon::OperatingSystem::Windows
                     | target_lexicon::OperatingSystem::Darwin(_)
             ) {
                 exclude.push("vtpm_util".into());
+            } else {
+                features.push("vtpm_util/tpm_1_38".into());
             }
 
             let cargo_cmd = ctx.reqv(|v| flowey_lib_common::run_cargo_doc::Request {
                 in_folder: openvmm_repo_path.clone(),
                 packages: vec![
                     DocPackage {
-                        kind: DocPackageKind::Workspace { exclude },
+                        kind: DocPackageKind::Workspace { exclude, features },
                         no_deps,
                         document_private_items,
                     },

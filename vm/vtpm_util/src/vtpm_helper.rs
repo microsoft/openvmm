@@ -4,6 +4,7 @@
 //! Helper for creating and managing a TPM engine with in-memory NV state.
 
 use ms_tcg_tpm_sys::MsTpm185Platform;
+#[cfg(feature = "tpm_1_38")]
 use ms_tpm_20_ref::MsTpm20RefPlatform;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use crate::TpmVersion;
 pub(crate) static TPM_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 pub enum CvmTpmEngine {
+    #[cfg(feature = "tpm_1_38")]
     V138(MsTpm20RefPlatform),
     V185(MsTpm185Platform),
 }
@@ -26,6 +28,7 @@ pub enum CvmTpmEngine {
 impl CvmTpmEngine {
     pub fn reset(&mut self, nvram: Option<&[u8]>) -> anyhow::Result<()> {
         match self {
+            #[cfg(feature = "tpm_1_38")]
             Self::V138(engine) => engine.reset(nvram).map_err(Into::into),
             Self::V185(engine) => engine.reset(nvram).map_err(Into::into),
         }
@@ -39,6 +42,7 @@ impl TpmEngine for CvmTpmEngine {
         response: &mut [u8],
     ) -> Result<(), TpmEngineError> {
         match self {
+            #[cfg(feature = "tpm_1_38")]
             Self::V138(engine) => MsTpm20RefPlatform::execute_command(engine, command, response)
                 .map(|_| ())
                 .map_err(TpmEngineError::from_error),
@@ -50,6 +54,7 @@ impl TpmEngine for CvmTpmEngine {
 
     fn command_response_buffer_size(&self) -> usize {
         match self {
+            #[cfg(feature = "tpm_1_38")]
             Self::V138(_) => tpm_lib::TPM_V138_BUFFER_SIZE,
             Self::V185(_) => tpm_lib::TPM_V185_BUFFER_SIZE,
         }
@@ -57,6 +62,7 @@ impl TpmEngine for CvmTpmEngine {
 
     fn max_nv_index_size(&self) -> u16 {
         match self {
+            #[cfg(feature = "tpm_1_38")]
             Self::V138(_) => tpm_lib::TPM_V138_MAX_NV_INDEX_SIZE,
             Self::V185(_) => tpm_lib::TPM_V185_MAX_NV_INDEX_SIZE,
         }
@@ -83,6 +89,7 @@ impl TestPlatformCallbacks {
     }
 }
 
+#[cfg(feature = "tpm_1_38")]
 impl ms_tpm_20_ref::PlatformCallbacks for TestPlatformCallbacks {
     fn commit_nv_state(&mut self, state: &[u8]) -> ms_tpm_20_ref::DynResult<()> {
         tracing::trace!("committing nv state with len {}", state.len());
@@ -139,6 +146,7 @@ pub fn create_tpm_engine_helper(
     let (callbacks, nv_blob_accessor) = TestPlatformCallbacks::new();
 
     let tpm_engine = match version {
+        #[cfg(feature = "tpm_1_38")]
         TpmVersion::V138 => MsTpm20RefPlatform::initialize(
             Box::new(callbacks),
             ms_tpm_20_ref::InitKind::ColdInitWithSize(default_vtpm_size(
