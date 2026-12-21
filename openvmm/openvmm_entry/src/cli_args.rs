@@ -1110,6 +1110,10 @@ flags:
     #[clap(long)]
     pub nested_virt: bool,
 
+    /// Attach a PSP to a PCIe port using the platform PSP backend, if available.
+    #[clap(long, value_name = "PORT", conflicts_with("pcat"))]
+    pub psp: Option<String>,
+
     /// attach an ide drive (can be passed multiple times)
     ///
     /// Each ide controller has two channels. Each channel can have up to two

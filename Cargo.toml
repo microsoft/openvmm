@@ -66,6 +66,7 @@ members = [
   "opentmk/opentmk_executor",
   # support crates consumed by closed-source only
   "support/debug_output_tracing",
+  # Temporary: remove once a workspace member depends on this crate.
   # TDISP
   # Temporary: remove once a workspace member depends on this crate.
   "vm/devices/tdisp_lstoraccel",
@@ -331,6 +332,8 @@ pci_bus = { path = "vm/devices/pci/pci_bus" }
 pci_core = { path = "vm/devices/pci/pci_core" }
 pci_resource_assignment = { path = "vm/devices/pci/pci_resource_assignment" }
 pci_resources = { path = "vm/devices/pci/pci_resources" }
+psp = { path = "vm/devices/pci/psp" }
+psp_resources = { path = "vm/devices/pci/psp_resources" }
 pcie = { path = "vm/devices/pci/pcie" }
 iommu_common = { path = "vm/devices/iommu/iommu_common" }
 smmu = { path = "vm/devices/iommu/smmu" }

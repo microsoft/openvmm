@@ -6346,6 +6346,7 @@ dependencies = [
  "parking_lot",
  "pcie_remote_resources",
  "prost",
+ "psp_resources",
  "rustyline",
  "scsidisk_resources",
  "serial_16550_resources",
@@ -6532,6 +6533,7 @@ dependencies = [
  "nvme",
  "nvme_test",
  "openvmm_core",
+ "psp",
  "rusqlite",
  "scsidisk",
  "serial_16550",
@@ -7452,6 +7454,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "213622a1460818959ac1181aaeb2dc9c7f63df720db7d788b3e24eacd1983e13"
 dependencies = [
  "prost",
+]
+
+[[package]]
+name = "psp"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "bitfield-struct 0.11.0",
+ "chipset_device",
+ "device_emulators",
+ "inspect",
+ "open_enum",
+ "parking_lot",
+ "pci_core",
+ "pci_resources",
+ "psp_resources",
+ "vm_resource",
+ "vmcore",
+ "zerocopy",
+]
+
+[[package]]
+name = "psp_resources"
+version = "0.0.0"
+dependencies = [
+ "mesh",
+ "vm_resource",
 ]
 
 [[package]]
