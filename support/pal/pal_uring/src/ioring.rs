@@ -87,23 +87,13 @@ struct RingState {
     // track the kernel's tail. A 64-bit count prevents a long-lived IO's
     // position from aliasing a newer entry's.
     sq_tail: u64,
-    // Tracks the assigned SQ position of queued entries (such as a `submit =
-    // true` cancel that overflowed into `queue`) until they are pushed into the
-    // submission ring.
-    tracked_positions: Slab<Option<u64>>,
 }
 
 impl RingState {
     /// Records that `entry` was pushed to the submission queue.
     fn pushed(&mut self, entry: &QueueEntry) {
-        match entry.owner {
-            EntryOwner::None => {}
-            EntryOwner::Iocb(idx) => {
-                self.iocbs[idx].submission = Submission::Pushed(self.sq_tail);
-            }
-            EntryOwner::Tracked(slot) => {
-                self.tracked_positions[slot] = Some(self.sq_tail);
-            }
+        if let Some(idx) = entry.iocb_idx {
+            self.iocbs[idx].submission = Submission::Pushed(self.sq_tail);
         }
         self.sq_tail += 1;
     }
@@ -122,19 +112,13 @@ impl AsFd for IoRing {
     }
 }
 
-enum EntryOwner {
-    None,
-    Iocb(usize),
-    Tracked(usize),
-}
-
 struct QueueEntry {
     sqe: squeue::Entry,
-    owner: EntryOwner,
+    iocb_idx: Option<usize>,
 }
 
 struct FlushResult {
-    has_sqes: bool,
+    sq_len: usize,
     has_more: bool,
 }
 
@@ -223,7 +207,6 @@ impl IoRing {
                 iocbs: Slab::new(),
                 queue: VecDeque::with_capacity(size as usize),
                 sq_tail: 0,
-                tracked_positions: Slab::new(),
             }),
             pending_io_count: AtomicUsize::new(0),
         });
@@ -273,25 +256,26 @@ impl IoRing {
         Ok(())
     }
 
-    /// Submits queued SQEs to the kernel. Returns `false` if the completion
+    /// Submits queued SQEs to the kernel. Returns `None` if the completion
     /// queue is full (`EBUSY`) and no further submissions can make progress
     /// until completions are drained.
-    fn try_submit(&self) -> bool {
-        match while_eintr(|| self.inner.ring.submit()) {
-            Ok(_) => true,
+    fn try_submit(&self) -> Option<usize> {
+        match self.submit_sqes() {
+            Ok(n) => Some(n),
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
                 tracing::trace!("completion queue is full");
-                false
+                None
             }
             Err(e) => panic!("iouring submit failed: {}", e),
         }
     }
 
+    fn submit_sqes(&self) -> io::Result<usize> {
+        while_eintr(|| self.inner.ring.submit())
+    }
+
     fn sqe(entry: &QueueEntry) -> squeue::Entry {
-        let user_data = match entry.owner {
-            EntryOwner::Iocb(idx) => idx as u64,
-            EntryOwner::None | EntryOwner::Tracked(_) => !0,
-        };
+        let user_data = entry.iocb_idx.map_or(!0, |idx| idx as u64);
         entry.sqe.clone().user_data(user_data)
     }
 
@@ -328,13 +312,19 @@ impl IoRing {
         }
 
         FlushResult {
-            has_sqes: !ring.is_empty(),
+            sq_len: ring.len(),
             has_more: !state.queue.is_empty(),
         }
     }
 
     fn finish_submit(&self, mut res: FlushResult) {
-        while res.has_sqes && self.try_submit() && res.has_more {
+        while res.sq_len > 0 {
+            let Some(submitted) = self.try_submit() else {
+                break;
+            };
+            if !res.has_more && submitted >= res.sq_len {
+                break;
+            }
             res = self.flush_queue(&mut self.inner.state.lock(), None);
         }
     }
@@ -345,6 +335,18 @@ impl IoRing {
         self.finish_submit(res);
     }
 
+    /// Submits at most one batch when the deferred queue reaches SQ capacity.
+    pub(crate) fn submit_full_batch(&self) {
+        let mut state = self.inner.state.lock();
+        if state.queue.len() >= self.inner.ring.params().sq_entries() as usize {
+            let res = self.flush_queue(&mut state, None);
+            drop(state);
+            if res.sq_len > 0 {
+                self.try_submit();
+            }
+        }
+    }
+
     /// Submits as many entries as possible and waits for the next completion.
     pub fn submit_and_wait(&self) {
         // Push entries from the userspace queue, submitting intermediate
@@ -352,7 +354,7 @@ impl IoRing {
         // stranded while waiting for a completion.
         loop {
             let res = self.flush_queue(&mut self.inner.state.lock(), None);
-            if !res.has_more || !res.has_sqes || !self.try_submit() {
+            if !res.has_more || res.sq_len == 0 || self.try_submit().is_none() {
                 break;
             }
         }
@@ -415,7 +417,7 @@ impl IoRing {
             self.inner.pending_io_count.fetch_add(1, Ordering::Relaxed);
             let entry = QueueEntry {
                 sqe,
-                owner: EntryOwner::Iocb(iocb_idx),
+                iocb_idx: Some(iocb_idx),
             };
             if submit {
                 Some(self.flush_queue(&mut state, Some(entry)))
@@ -443,7 +445,7 @@ impl IoRing {
     pub unsafe fn push(&self, sqe: squeue::Entry, submit: bool) {
         let entry = QueueEntry {
             sqe,
-            owner: EntryOwner::None,
+            iocb_idx: None,
         };
         let res = {
             let mut state = self.inner.state.lock();
@@ -572,7 +574,7 @@ impl IoRing {
                 let pos = state
                     .queue
                     .iter()
-                    .position(|entry| matches!(entry.owner, EntryOwner::Iocb(i) if i == idx))
+                    .position(|entry| entry.iocb_idx == Some(idx))
                     .expect("queued io not in queue");
                 state.queue.remove(pos);
                 match std::mem::replace(&mut iocb.state, IoState::Completed(-libc::ECANCELED)) {
@@ -603,79 +605,53 @@ impl IoRing {
             }
         }
 
-        let mut wait_pos = None;
-        let mut tracked_slot = None;
-        if submit {
-            // Flush queued entries and push `cancel`, tracking its exact SQ
-            // position so we wait until the kernel consumes it (even across
-            // partial submits or SQ-capacity overflow). Since `cancel` is
-            // enqueued after the target in FIFO order, consuming `cancel` also
-            // guarantees the target has been consumed.
-            let res = self.flush_queue(
-                state,
-                Some(QueueEntry {
-                    sqe: cancel,
-                    owner: EntryOwner::None,
-                }),
-            );
-            if res.has_more {
-                let slot = state.tracked_positions.insert(None);
-                state.queue.back_mut().expect("queued cancel missing").owner =
-                    EntryOwner::Tracked(slot);
-                tracked_slot = Some(slot);
-            } else {
-                wait_pos = Some(state.sq_tail - 1);
-            }
-        } else if let Some(pos) = target_pos {
-            self.flush_queue(
-                state,
-                Some(QueueEntry {
-                    sqe: cancel,
-                    owner: EntryOwner::None,
-                }),
-            );
-            wait_pos = Some(pos);
+        let entry = QueueEntry {
+            sqe: cancel,
+            iocb_idx: None,
+        };
+        let res = if submit || target_pos.is_some() {
+            self.flush_queue(state, Some(entry))
         } else {
-            state.queue.push_back(QueueEntry {
-                sqe: cancel,
-                owner: EntryOwner::None,
-            });
+            state.queue.push_back(entry);
             return;
-        }
+        };
         drop(guard);
 
-        loop {
-            let submitted = self.try_submit();
-            let mut state = self.inner.state.lock();
-            if let Some(slot) = tracked_slot {
-                if state.tracked_positions[slot].is_none() {
-                    self.flush_queue(&mut state, None);
-                }
-                if let Some(pos) = state.tracked_positions[slot] {
-                    state.tracked_positions.remove(slot);
-                    tracked_slot = None;
-                    wait_pos = Some(pos);
+        if let Some(pos) = target_pos {
+            // Unwinding before the barrier could close the fd before kernel lookup.
+            struct AbortOnUnwind;
+            impl Drop for AbortOnUnwind {
+                fn drop(&mut self) {
+                    std::process::abort();
                 }
             }
-            let barrier_complete = if let Some(pos) = wait_pos {
+            let abort_on_unwind = AbortOnUnwind;
+
+            loop {
+                let submitted = self.submit_sqes();
+                let state = self.inner.state.lock();
                 // SAFETY: holding `state` excludes all other submission queue
                 // handles.
                 let unconsumed = unsafe { self.inner.ring.submission_shared() }.len() as u64;
-                state.sq_tail - pos > unconsumed
-            } else {
-                false
-            };
-            if barrier_complete {
-                break;
+                if state.sq_tail - pos > unconsumed {
+                    break;
+                }
+                if let Err(error) = submitted {
+                    drop(state);
+                    tracing::error!(
+                        %error,
+                        "io_uring submission failed while cancellation was waiting for SQ consumption"
+                    );
+                    std::process::abort();
+                }
             }
-            if !submitted {
-                // Unwinding could close the descriptor before kernel lookup.
-                drop(state);
-                tracing::error!(
-                    "io_uring returned EBUSY while cancellation was waiting for SQ consumption"
-                );
-                std::process::abort();
+            std::mem::forget(abort_on_unwind);
+
+            if submit {
+                self.submit();
             }
+        } else if submit {
+            self.finish_submit(res);
         }
     }
 }
@@ -825,7 +801,6 @@ mod tests {
             let state = self.ring.inner.state.lock();
             assert!(state.iocbs.is_empty());
             assert!(state.queue.is_empty());
-            assert!(state.tracked_positions.is_empty());
             assert!(self.completions.is_empty());
             assert!(self.completions.results.is_empty());
         }
@@ -1004,6 +979,45 @@ mod tests {
     }
 
     #[test]
+    fn busy_worker_submits_a_full_deferred_batch() {
+        let Some(ring) = WaitRing::new() else {
+            return;
+        };
+        let mut batch = None;
+        ring.worker.run(
+            ring.completions,
+            poll_fn(|cx| {
+                if let Some(batch) = batch.take() {
+                    for index in batch {
+                        assert!(matches!(ring.ring.poll_io(cx, index), Poll::Ready((0, _))));
+                    }
+                    return Poll::Ready(());
+                }
+
+                batch = Some(
+                    (0..ring.ring.inner.ring.params().sq_entries())
+                        .map(|_| {
+                            // SAFETY: NOP references no external memory.
+                            unsafe {
+                                ring.ring.new_io(
+                                    opcode::Nop::new().build(),
+                                    IoMemory::new(()),
+                                    cx.waker().clone(),
+                                    false,
+                                )
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                // Force the busy path instead of letting the worker submit
+                // when it is about to sleep.
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }),
+        );
+    }
+
+    #[test]
     fn submit_and_wait_drains_deferred_queue_beyond_sq_capacity() {
         let Some(mut ring) = WaitRing::new() else {
             return;
@@ -1093,7 +1107,6 @@ mod tests {
         {
             let state = ring.ring.inner.state.lock();
             assert!(state.queue.is_empty());
-            assert!(state.tracked_positions.is_empty());
             // SAFETY: holding `state` excludes all other submission queue
             // handles.
             assert_eq!(unsafe { ring.ring.inner.ring.submission_shared() }.len(), 0);
@@ -1112,8 +1125,7 @@ mod tests {
         let index = new_read(&ring.ring, &event, true);
 
         // Queue more deferred entries than SQ capacity (8) so the cancel SQE
-        // overflows into `state.queue` and must be tracked until pushed and
-        // consumed.
+        // overflows into `state.queue` and must be flushed and submitted.
         for _ in 0..10 {
             // SAFETY: NOP references no external memory.
             unsafe {
@@ -1125,7 +1137,6 @@ mod tests {
         {
             let state = ring.ring.inner.state.lock();
             assert!(state.queue.is_empty());
-            assert!(state.tracked_positions.is_empty());
             // SAFETY: holding `state` excludes all other submission queue
             // handles.
             assert_eq!(unsafe { ring.ring.inner.ring.submission_shared() }.len(), 0);

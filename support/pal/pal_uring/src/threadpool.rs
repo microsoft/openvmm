@@ -276,6 +276,7 @@ impl Worker {
                             }
 
                             if state.wake.take() {
+                                state.worker.io_ring.submit_full_batch();
                                 continue;
                             }
                         }
@@ -302,6 +303,8 @@ impl Worker {
                         minircu::global().quiesce();
 
                         state.worker.io_ring.submit_and_wait();
+                    } else {
+                        state.worker.io_ring.submit_full_batch();
                     }
                 }
             })
