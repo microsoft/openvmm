@@ -46,8 +46,6 @@ impl ResolveResource<ChipsetDeviceHandleKind, GenerationIdDeviceHandle> for Gene
             GenerationIdNotify::Gpe0(bit) => input.configure.new_line(GPE0_LINE_SET, "genid", bit),
             GenerationIdNotify::Irq(line) => input.configure.new_line(IRQ_LINE_SET, "genid", line),
         };
-        // Publish a clone's new ID before guest code runs.
-        input.configure.start_before_processors();
 
         Ok(GenerationIdDevice::new(
             initial_generation_id,

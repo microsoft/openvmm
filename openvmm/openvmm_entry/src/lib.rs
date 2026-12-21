@@ -1417,8 +1417,10 @@ async fn vm_config_from_command_line(
     // restored as a clone. Device-tree Linux has no description of the
     // device, so it is excluded.
     //
-    // FUTURE: non-isolated IGVM Linux boots also get the standalone device,
-    // but only OpenVMM's Linux loader reserves its buffer page.
+    // FUTURE: We expose the generation ID to non-isolated IGVM Linux boot
+    // personalities, but we don't yet have a way to describe to IGVM-booted
+    // guests that the generation ID device is present, nor what GPA should be
+    // used for communication, or if the guest should negotiate that itself.
     let generation_id_send = if !opt.device_tree {
         let (send, recv) = mesh::channel();
         chipset = chipset.with_generation_id(recv);
