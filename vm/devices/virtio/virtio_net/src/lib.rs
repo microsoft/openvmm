@@ -39,6 +39,7 @@ use net_backend::TxSegmentType;
 use net_backend_resources::mac_address::MacAddress;
 use pal_async::wait::PolledWait;
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::future::pending;
 use std::mem::offset_of;
 use std::sync::Arc;
@@ -241,25 +242,7 @@ pub struct Device {
     coordinator: TaskControl<CoordinatorState, Coordinator>,
     adapter: Arc<Adapter>,
     driver_source: VmTaskDriverSource,
-    /// Per-pair state tracking.
-    pairs: Vec<QueuePairState>,
-}
-
-/// Tracks the state of a queue pair through the start_queue lifecycle.
-#[expect(clippy::large_enum_variant)]
-enum QueuePairState {
-    /// No queues started for this pair.
-    Empty,
-    /// One queue started, waiting for its partner.
-    HalfOpen {
-        driver: VmTaskDriver,
-        queue: VirtioQueue,
-        queue_size: u16,
-        /// true if this is the RX queue (even index), false if TX (odd).
-        is_rx: bool,
-    },
-    /// Both queues started, worker running.
-    Active,
+    enabled: Vec<bool>,
 }
 
 impl VirtioDevice for Device {
@@ -342,165 +325,232 @@ impl VirtioDevice for Device {
     ) -> anyhow::Result<()> {
         let pair_idx = (idx / 2) as usize;
         let is_rx = idx.is_multiple_of(2);
-
-        match &self.pairs[pair_idx] {
-            QueuePairState::Empty => {
-                // First queue of the pair — buffer it.
-
-                // Build the driver for this queue pair
-                let mut builder = self.driver_source.builder();
-                // TODO: set this correctly
-                builder.target_vp(0);
-                // If tx completions arrive quickly, then just do tx processing
-                // on whatever processor the guest happens to signal from.
-                // Subsequent transmits will be pulled from the completion
-                // processor.
-                builder.run_on_target(!self.adapter.tx_fast_completions);
-                let driver = builder.build("virtio-net");
-
-                let queue_size = resources.params.size;
-                let queue_event = PolledWait::new(&driver, resources.event)
-                    .context("failed creating queue event")?;
-                let queue = VirtioQueue::new(
-                    *features,
-                    resources.params,
-                    resources.guest_memory,
-                    resources.notify,
-                    queue_event,
-                    initial_state,
-                )
-                .context("failed creating virtio net queue")?;
-
-                self.pairs[pair_idx] = QueuePairState::HalfOpen {
-                    driver,
-                    queue,
-                    queue_size,
-                    is_rx,
-                };
-            }
-            QueuePairState::HalfOpen {
-                driver,
-                is_rx: pending_is_rx,
-                ..
-            } => {
-                if *pending_is_rx == is_rx {
-                    anyhow::bail!(
-                        "duplicate {} queue for pair {pair_idx}",
-                        if is_rx { "RX" } else { "TX" }
-                    );
-                }
-
-                let guest_memory = resources.guest_memory.clone();
-                let queue_size = resources.params.size;
-                let queue_event = PolledWait::new(driver, resources.event)
-                    .context("failed creating queue event")?;
-                let queue = VirtioQueue::new(
-                    *features,
-                    resources.params,
-                    resources.guest_memory,
-                    resources.notify,
-                    queue_event,
-                    initial_state,
-                )
-                .context("failed creating virtio net queue")?;
-
-                // Both queues are successfully constructed; extract the first and form the pair.
-                let first_pair = !self
-                    .pairs
-                    .iter()
-                    .any(|p| matches!(p, QueuePairState::Active));
-
-                let prev = std::mem::replace(&mut self.pairs[pair_idx], QueuePairState::Active);
-                let QueuePairState::HalfOpen {
-                    driver,
-                    queue: pending_queue,
-                    queue_size: pending_queue_size,
-                    is_rx: pending_is_rx,
-                } = prev
-                else {
-                    unreachable!()
-                };
-
-                let negotiated_features = NetworkFeaturesBank0::from(features.bank(0));
-                let negotiated_features_bank1 = NetworkFeaturesBank1::from(features.bank(1));
-
-                let (rx_queue, rx_queue_size, tx_queue, tx_queue_size) = if pending_is_rx {
-                    (pending_queue, pending_queue_size, queue, queue_size)
-                } else {
-                    (queue, queue_size, pending_queue, pending_queue_size)
-                };
-
-                if first_pair {
-                    if self.coordinator.has_state() {
-                        self.coordinator.stop().await;
-                        self.coordinator.remove();
-                    }
-                    self.insert_coordinator(self.pairs.len() as u16, negotiated_features);
-                }
-
-                let virtio_state = VirtioState {
-                    rx_queue,
-                    rx_queue_size,
-                    tx_queue,
-                    tx_queue_size,
-                    rx_in_order: InOrderCompletion::new(rx_queue_size),
-                    tx_in_order: InOrderCompletion::new(tx_queue_size),
-                };
-                self.insert_worker(
-                    virtio_state,
-                    pair_idx,
-                    &guest_memory,
-                    negotiated_features,
-                    negotiated_features_bank1,
-                    driver,
-                );
-
-                if first_pair {
+        let was_running = self.park().await;
+        let driver = if let Some(worker) = self
+            .coordinator
+            .state()
+            .and_then(|coordinator| coordinator.workers.get(pair_idx))
+            .and_then(|worker| worker.state())
+        {
+            worker.driver.clone()
+        } else {
+            let mut builder = self.driver_source.builder();
+            // TODO: set this correctly
+            builder.target_vp(0);
+            builder.run_on_target(!self.adapter.tx_fast_completions);
+            builder.build("virtio-net")
+        };
+        let guest_memory = resources.guest_memory.clone();
+        let queue_size = resources.params.size;
+        let queue = match self.prepare_queue(idx, &driver, resources, features, initial_state) {
+            Ok(queue) => queue,
+            Err(err) => {
+                if was_running {
                     self.coordinator.start();
                 }
+                return Err(err);
             }
-            QueuePairState::Active => {
-                anyhow::bail!("queue pair {pair_idx} already active");
-            }
+        };
+
+        let negotiated_features = NetworkFeaturesBank0::from(features.bank(0));
+        let negotiated_features_bank1 = NetworkFeaturesBank1::from(features.bank(1));
+        // A queue-less coordinator may already be watching for link changes.
+        // The first queue needs workers sized for the negotiated configuration.
+        if self
+            .coordinator
+            .state()
+            .is_some_and(|c| c.workers.is_empty())
+        {
+            self.coordinator.remove();
         }
+        if !self.coordinator.has_state() {
+            self.insert_coordinator(self.adapter.max_queue_pairs, negotiated_features);
+        }
+        let worker = &mut self.coordinator.state_mut().unwrap().workers[pair_idx];
+        if !worker.has_state() {
+            self.insert_worker(
+                VirtioState {
+                    rx_queue: None,
+                    rx_queue_size: 0,
+                    tx_queue: None,
+                    tx_queue_size: 0,
+                    rx_in_order: InOrderCompletion::new(0),
+                    tx_in_order: InOrderCompletion::new(0),
+                },
+                pair_idx,
+                &guest_memory,
+                negotiated_features,
+                negotiated_features_bank1,
+                driver,
+            );
+        }
+        // A successful start lets vhost-user acknowledge a memory remap. Wait
+        // for the shared endpoint queue before handing the ring to its worker.
+        let (state, coordinator) = self.coordinator.get_mut();
+        let coordinator = coordinator.unwrap();
+        if coordinator.restart || coordinator.workers[pair_idx].task().state.is_none() {
+            if let Err(err) = coordinator.restart_queues(state).await {
+                state.endpoint.stop().await;
+                self.remove_empty_worker(pair_idx);
+                if was_running {
+                    self.start_device();
+                }
+                return Err(err.into());
+            }
+            coordinator.restart = false;
+        }
+
+        let worker = coordinator.workers[pair_idx].state_mut().unwrap();
+        if is_rx {
+            worker.virtio_state.rx_queue = Some(queue);
+            worker.virtio_state.rx_queue_size = queue_size;
+            worker.virtio_state.rx_in_order = InOrderCompletion::new(queue_size);
+            worker.active_state.pending_rx_packets = VirtioWorkPool::new(guest_memory, queue_size);
+            worker.active_state.data.rx_ready = vec![RxId(0); queue_size as usize].into();
+        } else {
+            worker.virtio_state.tx_queue = Some(queue);
+            worker.virtio_state.tx_queue_size = queue_size;
+            worker.virtio_state.tx_in_order = InOrderCompletion::new(queue_size);
+            worker.active_state.pending_tx_packets = (0..queue_size).map(|_| None).collect();
+            worker.active_state.data.tx_done = vec![TxId(0); queue_size as usize].into();
+        }
+        worker.rx_enabled = self.enabled[pair_idx * 2];
+        worker.tx_enabled = self.enabled[pair_idx * 2 + 1];
+        self.coordinator.start();
         Ok(())
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
+        let was_running = self.park().await;
         let pair_idx = (idx / 2) as usize;
-
-        if pair_idx < self.pairs.len() {
-            if let QueuePairState::HalfOpen { is_rx, .. } = self.pairs[pair_idx] {
-                let stopping_rx = idx.is_multiple_of(2);
-                if is_rx != stopping_rx {
-                    // The caller is stopping the queue that wasn't started;
-                    // leave the pending half intact.
-                    return None;
-                }
-                // Drop the pending half-open queue.
-                self.pairs[pair_idx] = QueuePairState::Empty;
-            } else if matches!(self.pairs[pair_idx], QueuePairState::Active) {
-                let was_running = self.coordinator.stop().await;
-                if let Some(coordinator) = self.coordinator.state_mut() {
-                    for worker in &mut coordinator.workers {
-                        worker.stop().await;
-                    }
-                }
-                let _ = self.coordinator.remove();
-                self.pairs[pair_idx] = QueuePairState::Empty;
-                // Device-wide shutdown stops the coordinator before stopping queues.
-                if was_running {
-                    self.start_device();
-                }
+        if !self.queue_is_active(idx) {
+            if was_running {
+                self.coordinator.start();
             }
+            return None;
         }
-
-        // We don't support save/restore of virtio-net queue state yet.
-        None
+        self.release_queue_backend(idx).await;
+        let coordinator = self.coordinator.state_mut().unwrap();
+        let worker = coordinator.workers[pair_idx].state_mut().unwrap();
+        let queue = if idx.is_multiple_of(2) {
+            worker.virtio_state.rx_queue.take()
+        } else {
+            worker.virtio_state.tx_queue.take()
+        }
+        .unwrap();
+        let state = queue.queue_state();
+        self.remove_empty_worker(pair_idx);
+        if was_running {
+            self.start_device();
+        }
+        Some(state)
     }
 
     async fn reset(&mut self) {
-        self.pairs.fill_with(|| QueuePairState::Empty);
+        self.park().await;
+        if let Some(coordinator) = self.coordinator.state_mut() {
+            for worker in &mut coordinator.workers {
+                worker.task_mut().state = None;
+            }
+            self.coordinator.task_mut().endpoint.stop().await;
+            let _ = self.coordinator.remove();
+        }
+        self.enabled.fill(true);
+    }
+
+    async fn pause(&mut self) -> Option<Vec<Option<QueueState>>> {
+        self.park().await;
+        let mut states = vec![None; self.enabled.len()];
+        if let Some(coordinator) = self.coordinator.state_mut() {
+            for (i, worker) in coordinator.workers.iter_mut().enumerate() {
+                if let Some(worker) = worker.state_mut() {
+                    states[2 * i] = worker
+                        .virtio_state
+                        .rx_queue
+                        .as_ref()
+                        .map(VirtioQueue::queue_state);
+                    states[2 * i + 1] = worker
+                        .virtio_state
+                        .tx_queue
+                        .as_ref()
+                        .map(VirtioQueue::queue_state);
+                }
+            }
+        }
+        Some(states)
+    }
+
+    async fn resume(&mut self) {
+        if self.coordinator.has_state() {
+            self.coordinator.start();
+        }
+    }
+
+    fn restore_queue(
+        &mut self,
+        idx: u16,
+        resources: QueueResources,
+        features: &VirtioDeviceFeatures,
+        state: QueueState,
+    ) -> Result<QueueState, vmcore::save_restore::RestoreError> {
+        let restore = || -> anyhow::Result<QueueState> {
+            let event = PolledWait::new(&self.adapter.driver, resources.event)
+                .context("creating restored queue event")?;
+            let mut queue = VirtioQueue::new(
+                *features,
+                resources.params,
+                resources.guest_memory,
+                resources.notify,
+                event,
+                Some(state),
+            )
+            .context("validating restored virtio-net queue")?;
+            if idx.is_multiple_of(2) {
+                queue.rewind_uncompleted();
+            } else {
+                queue
+                    .complete_uncompleted()
+                    .context("restoring outstanding TX")?;
+            }
+            Ok(queue.queue_state())
+        };
+        restore().map_err(vmcore::save_restore::RestoreError::InvalidSavedState)
+    }
+
+    async fn set_queue_enabled(&mut self, idx: u16, enabled: bool) -> anyhow::Result<()> {
+        if *self
+            .enabled
+            .get(usize::from(idx))
+            .context("invalid queue index")?
+            == enabled
+        {
+            return Ok(());
+        }
+        let was_running = self.park().await;
+        if !enabled && self.queue_is_active(idx) {
+            self.release_queue_backend(idx).await;
+        }
+        self.enabled[idx as usize] = enabled;
+        if let Some(worker) = self
+            .coordinator
+            .state_mut()
+            .and_then(|c| c.workers.get_mut((idx / 2) as usize))
+            .and_then(|w| w.state_mut())
+        {
+            if idx.is_multiple_of(2) {
+                worker.rx_enabled = enabled;
+            } else {
+                worker.tx_enabled = enabled;
+            }
+        }
+        if was_running {
+            self.coordinator.start();
+        }
+        Ok(())
+    }
+
+    fn supports_queue_enable(&self) -> bool {
+        true
     }
 
     fn supports_save_restore(&self) -> bool {
@@ -669,9 +719,7 @@ impl NicBuilder {
             coordinator,
             adapter,
             driver_source: driver_source.clone(),
-            pairs: (0..max_queue_pairs)
-                .map(|_| QueuePairState::Empty)
-                .collect(),
+            enabled: vec![true; 2 * max_queue_pairs as usize],
         })
     }
 }
@@ -688,6 +736,77 @@ fn negotiated_rx_offload_support(features: NetworkFeaturesBank0) -> RxOffloadSup
 }
 
 impl Device {
+    async fn park(&mut self) -> bool {
+        let was_running = self.coordinator.stop().await;
+        if let Some(coordinator) = self.coordinator.state_mut() {
+            coordinator.stop_workers().await;
+        }
+        was_running
+    }
+
+    fn queue_is_active(&self, idx: u16) -> bool {
+        self.coordinator
+            .state()
+            .and_then(|c| c.workers.get(usize::from(idx / 2)))
+            .and_then(|w| w.state())
+            .is_some_and(|w| {
+                if idx.is_multiple_of(2) {
+                    w.virtio_state.rx_queue.is_some()
+                } else {
+                    w.virtio_state.tx_queue.is_some()
+                }
+            })
+    }
+
+    fn prepare_queue(
+        &self,
+        idx: u16,
+        driver: &VmTaskDriver,
+        resources: QueueResources,
+        features: &VirtioDeviceFeatures,
+        initial_state: Option<QueueState>,
+    ) -> anyhow::Result<VirtioQueue> {
+        anyhow::ensure!(usize::from(idx) < self.enabled.len(), "invalid queue index");
+        anyhow::ensure!(!self.queue_is_active(idx), "queue {idx} already active");
+        let event =
+            PolledWait::new(driver, resources.event).context("failed creating queue event")?;
+        let queue = VirtioQueue::new(
+            *features,
+            resources.params,
+            resources.guest_memory,
+            resources.notify,
+            event,
+            initial_state,
+        )
+        .context("failed creating virtio net queue")?;
+        let progress = queue.queue_state();
+        anyhow::ensure!(
+            progress.avail_index == progress.used_index,
+            "outstanding virtio-net buffers must be reconstructed before queue start"
+        );
+        Ok(queue)
+    }
+
+    async fn release_queue_backend(&mut self, idx: u16) {
+        let (state, coordinator) = self.coordinator.get_mut();
+        let coordinator = coordinator.expect("an active ring has a coordinator");
+        let discard_tx = (!idx.is_multiple_of(2)).then_some(usize::from(idx / 2));
+        coordinator.release_backend(state, discard_tx).await;
+        coordinator.restart = true;
+    }
+
+    fn remove_empty_worker(&mut self, pair_idx: usize) {
+        let coordinator = self.coordinator.state_mut().unwrap();
+        let worker = &mut coordinator.workers[pair_idx];
+        let queues = &worker.state().unwrap().virtio_state;
+        if queues.rx_queue.is_none() && queues.tx_queue.is_none() {
+            worker.remove();
+            if coordinator.workers.iter().all(|w| !w.has_state()) {
+                self.coordinator.remove();
+            }
+        }
+    }
+
     /// Create a builder with the transport control for this attachment.
     pub fn builder(control: VirtioDeviceControl) -> NicBuilder {
         NicBuilder {
@@ -743,11 +862,12 @@ impl Device {
             active_state,
             negotiated_features,
             negotiated_features_bank1,
+            rx_enabled: true,
+            tx_enabled: true,
         };
         let coordinator = self.coordinator.state_mut().unwrap();
         let worker_task = &mut coordinator.workers[idx];
         worker_task.insert(&driver, "virtio-net".to_string(), worker);
-        worker_task.start();
     }
 }
 
@@ -827,10 +947,11 @@ impl Coordinator {
                 // The queue restart operation is not restartable, so do not
                 // poll on `stop` here.
                 if let Err(err) = self.restart_queues(state).await {
-                    tracing::error!(
+                    tracelimit::error_ratelimited!(
                         error = &err as &dyn std::error::Error,
                         "failed to restart queues"
                     );
+                    state.control.request_reset();
                 }
                 self.restart = false;
             }
@@ -851,12 +972,20 @@ impl Coordinator {
         }
     }
 
-    async fn restart_queues(&mut self, c_state: &mut CoordinatorState) -> Result<(), WorkerError> {
-        // Drop all of the current queues.
+    async fn release_backend(&mut self, state: &mut CoordinatorState, discard_tx: Option<usize>) {
         for worker in &mut self.workers {
             worker.task_mut().state = None;
         }
+        state.endpoint.stop().await;
+        for (pair, worker) in self.workers.iter_mut().enumerate() {
+            if let Some(worker) = worker.state_mut() {
+                worker.cancel_pending(discard_tx == Some(pair));
+            }
+        }
+    }
 
+    async fn restart_queues(&mut self, c_state: &mut CoordinatorState) -> Result<(), WorkerError> {
+        self.release_backend(c_state, None).await;
         let queue_config = self
             .workers
             .iter()
@@ -875,12 +1004,7 @@ impl Coordinator {
 
         assert_eq!(queues.len(), self.workers.len());
 
-        for (worker, mut queue) in self.workers.iter_mut().zip(queues) {
-            let state = &mut worker.state_mut().unwrap().active_state;
-            let n = state
-                .pending_rx_packets
-                .fill_ready(&mut state.data.rx_ready);
-            queue.rx_avail(&mut state.pending_rx_packets, &state.data.rx_ready[..n]);
+        for (worker, queue) in self.workers.iter_mut().zip(queues) {
             worker.task_mut().state = Some(EndpointQueueState { queue });
         }
 
@@ -913,9 +1037,9 @@ impl AsyncRun<Worker> for NetQueue {
 
 #[derive(Inspect)]
 struct VirtioState {
-    rx_queue: VirtioQueue,
+    rx_queue: Option<VirtioQueue>,
     rx_queue_size: u16,
-    tx_queue: VirtioQueue,
+    tx_queue: Option<VirtioQueue>,
     tx_queue_size: u16,
     /// In-order completion discipline for the RX queue. virtio-net requires
     /// the used ring to be published in avail order so the outstanding set is
@@ -961,9 +1085,47 @@ struct Worker {
     negotiated_features: NetworkFeaturesBank0,
     #[inspect(skip)]
     negotiated_features_bank1: NetworkFeaturesBank1,
+    rx_enabled: bool,
+    tx_enabled: bool,
 }
 
 impl Worker {
+    /// Called only after backend queues have released all buffer ownership.
+    fn cancel_pending(&mut self, discard_tx: bool) {
+        if let Some(queue) = &mut self.virtio_state.tx_queue {
+            let segments = &mut self.active_state.data.tx_segments;
+            if discard_tx {
+                segments.clear();
+            }
+            // Only segments not accepted by tx_avail remain here. Keep their
+            // tokens and ordering slots for the replacement backend.
+            let unsubmitted: HashSet<_> = segments
+                .iter()
+                .filter_map(|seg| match &seg.ty {
+                    TxSegmentType::Head(meta) => Some(meta.id.0 as usize),
+                    TxSegmentType::Tail => None,
+                })
+                .collect();
+            for (id, packet) in self.active_state.pending_tx_packets.iter_mut().enumerate() {
+                if !unsubmitted.contains(&id)
+                    && let Some(packet) = packet.take()
+                {
+                    self.virtio_state
+                        .tx_in_order
+                        .complete(queue, packet.completion, 0);
+                }
+            }
+        }
+        self.active_state.pending_rx_packets = VirtioWorkPool::new(
+            self.active_state.pending_rx_packets.mem().clone(),
+            self.virtio_state.rx_queue_size,
+        );
+        self.virtio_state.rx_in_order = InOrderCompletion::new(self.virtio_state.rx_queue_size);
+        if let Some(queue) = &mut self.virtio_state.rx_queue {
+            queue.rewind_uncompleted();
+        }
+    }
+
     async fn process(
         &mut self,
         stop: &mut StopTask<'_>,
@@ -1014,12 +1176,16 @@ impl Worker {
                 }
 
                 if tx_segments.is_empty()
+                    && let Some(tx_queue) = tx_queue
                     && let Poll::Ready(()) = tx_in_order.poll_kick(tx_queue, cx)
                 {
                     return Poll::Ready(());
                 }
 
-                if let Poll::Ready(()) = rx_in_order.poll_kick(rx_queue, cx) {
+                if self.rx_enabled
+                    && let Some(rx_queue) = rx_queue
+                    && let Poll::Ready(()) = rx_in_order.poll_kick(rx_queue, cx)
+                {
                     return Poll::Ready(());
                 }
 
@@ -1034,6 +1200,9 @@ impl Worker {
         queue_state: &mut EndpointQueueState,
         check: &task_control::StopCheck<'_>,
     ) -> Result<bool, WorkerError> {
+        if self.virtio_state.tx_queue.is_none() {
+            return Ok(false);
+        }
         let mut did_work = false;
         loop {
             check.check()?;
@@ -1046,7 +1215,7 @@ impl Worker {
                 let Some(work) = self
                     .virtio_state
                     .tx_in_order
-                    .try_next(&mut self.virtio_state.tx_queue)
+                    .try_next(self.virtio_state.tx_queue.as_mut().unwrap())
                     .map_err(WorkerError::VirtioQueue)?
                 else {
                     break;
@@ -1062,6 +1231,14 @@ impl Worker {
     }
 
     fn queue_tx_packet(&mut self, work: VirtioQueueCallbackWork) {
+        if !self.tx_enabled {
+            self.virtio_state.tx_in_order.complete(
+                self.virtio_state.tx_queue.as_mut().unwrap(),
+                work.into_completion(),
+                0,
+            );
+            return;
+        }
         let seg_start = self.active_state.data.tx_segments.len();
         match self.try_queue_tx_packet(&work) {
             Ok(idx) => {
@@ -1079,7 +1256,7 @@ impl Worker {
                 // Complete (drop) the packet in avail order via the in-order
                 // completion discipline.
                 self.virtio_state.tx_in_order.complete(
-                    &mut self.virtio_state.tx_queue,
+                    self.virtio_state.tx_queue.as_mut().unwrap(),
                     work.into_completion(),
                     0,
                 );
@@ -1376,6 +1553,12 @@ impl Worker {
         epqueue: &mut dyn net_backend::Queue,
         check: &task_control::StopCheck<'_>,
     ) -> Result<bool, WorkerError> {
+        if !self.rx_enabled {
+            return Ok(false);
+        }
+        let Some(rx_queue) = &mut self.virtio_state.rx_queue else {
+            return Ok(false);
+        };
         // Fill the receive queue with any available buffers.
         let mut rx_ids = Vec::new();
         let cancelled = loop {
@@ -1387,7 +1570,7 @@ impl Worker {
             let Some(work) = self
                 .virtio_state
                 .rx_in_order
-                .try_next(&mut self.virtio_state.rx_queue)
+                .try_next(rx_queue)
                 .map_err(WorkerError::VirtioQueue)?
             else {
                 break None;
@@ -1399,11 +1582,9 @@ impl Worker {
                     // Complete (drop) the buffer in avail order via the in-order
                     // completion discipline. Reason traced by callee.
                     self.active_state.stats.rx_dropped.increment();
-                    self.virtio_state.rx_in_order.complete(
-                        &mut self.virtio_state.rx_queue,
-                        work.into_completion(),
-                        0,
-                    );
+                    self.virtio_state
+                        .rx_in_order
+                        .complete(rx_queue, work.into_completion(), 0);
                 }
             }
         };
@@ -1437,7 +1618,7 @@ impl Worker {
                 state.stats.rx_packets.increment();
             }
             self.virtio_state.rx_in_order.complete(
-                &mut self.virtio_state.rx_queue,
+                self.virtio_state.rx_queue.as_mut().unwrap(),
                 work.into_completion(),
                 bytes,
             );
@@ -1514,7 +1695,7 @@ impl Worker {
         let state = &mut self.active_state;
         let tx_packet = state.pending_tx_packets[id.0 as usize].take().unwrap();
         self.virtio_state.tx_in_order.complete(
-            &mut self.virtio_state.tx_queue,
+            self.virtio_state.tx_queue.as_mut().unwrap(),
             tx_packet.completion,
             0,
         );

@@ -16,7 +16,9 @@ use std::sync::atomic::Ordering;
 use virtio::queue::QueueParams;
 use virtio::spec::queue::DescriptorFlags;
 use virtio::test_helpers::*;
+use vmcore::device_state::ChangeDeviceState;
 use vmcore::interrupt::Interrupt;
+use vmcore::line_interrupt::LineInterrupt;
 use vmcore::vm_task::SingleDriverBackend;
 
 const BLOCK: u64 = 2 * 1024 * 1024;
@@ -415,7 +417,6 @@ async fn verify_plugged_size_generation(
 
 #[async_test]
 async fn plugged_size_versions_mmio_reads_and_requests_without_interrupts(driver: DefaultDriver) {
-    use vmcore::{device_state::ChangeDeviceState, line_interrupt::LineInterrupt};
     let (device, memory, worker) = config_device(&driver).await;
     let control = device.config.policy.lock().control.clone();
     let mut transport = virtio::transport::VirtioMmioDevice::new(
@@ -429,9 +430,11 @@ async fn plugged_size_versions_mmio_reads_and_requests_without_interrupts(driver
         0x1000,
     )
     .unwrap();
+    transport.start();
     enable_config_notifications(&mut transport, (112, 36, 32)).await;
     verify_plugged_size_generation(&mut transport, 0x100, (0xfc, 0), &memory, &worker).await;
     assert_eq!(transport_u32(&mut transport, 96).await, 0);
+    transport.stop().await;
     transport.teardown().await;
 }
 
@@ -441,7 +444,6 @@ async fn plugged_size_versions_pci_reads_and_requests_without_interrupts(driver:
         mmio::ExternallyManagedMmioIntercepts,
         pci::{ByteEnabledDwordWrite, PciConfigSpace},
     };
-    use vmcore::{device_state::ChangeDeviceState, line_interrupt::LineInterrupt};
     const BAR: u64 = 0x10000;
     let (device, memory, worker) = config_device(&driver).await;
     let control = device.config.policy.lock().control.clone();
@@ -465,9 +467,11 @@ async fn plugged_size_versions_pci_reads_and_requests_without_interrupts(driver:
     transport
         .pci_cfg_write(4, ByteEnabledDwordWrite::with_all_bytes_enabled(2))
         .unwrap();
+    transport.start();
     enable_config_notifications(&mut transport, (BAR + 20, BAR + 8, BAR + 12)).await;
     verify_plugged_size_generation(&mut transport, BAR + 64, (BAR + 20, 8), &memory, &worker).await;
     assert_eq!(transport_u32(&mut transport, BAR + 60).await, 0);
+    transport.stop().await;
     transport.teardown().await;
 }
 
@@ -959,7 +963,6 @@ async fn inspect_control_resizes_a_running_queue_and_reports_owner_state(driver:
 async fn inspect_control_notifies_the_transport_without_active_queues(driver: DefaultDriver) {
     use chipset_device::{mmio::MmioIntercept, poll_device::PollDevice};
     use virtio::transport::VirtioMmioDevice;
-    use vmcore::line_interrupt::LineInterrupt;
 
     fn read(device: &mut VirtioMmioDevice, offset: u64) -> u32 {
         let mut bytes = [0; 4];
@@ -986,6 +989,7 @@ async fn inspect_control_notifies_the_transport_without_active_queues(driver: De
         0x1000,
     )
     .unwrap();
+    transport.start();
     inspect::update(
         "device/worker/requested_size",
         &BLOCK.to_string(),
@@ -1024,7 +1028,9 @@ async fn inspect_control_notifies_the_transport_without_active_queues(driver: De
     assert_eq!(read(&mut transport, 0xfc), 1);
     poll(&mut transport);
     assert_eq!(read(&mut transport, 96), 2);
-    vmcore::device_state::ChangeDeviceState::reset(&mut transport).await;
+    transport.stop().await;
+    transport.reset().await;
+    transport.start();
     assert_eq!(read(&mut transport, 0xfc), 1);
     assert_eq!(config.policy.lock().requested_size, 0);
     assert_eq!(transport_u32(&mut transport, 0x130).await, 0);
@@ -1039,6 +1045,8 @@ async fn inspect_control_notifies_the_transport_without_active_queues(driver: De
     assert_eq!(read(&mut transport, 0xfc), 2);
     assert_eq!(read(&mut transport, 96), 0);
     assert_eq!(config.policy.lock().requested_size, BLOCK);
+    transport.stop().await;
+    transport.teardown().await;
 }
 
 struct QueueGuest {
