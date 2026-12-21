@@ -22,6 +22,7 @@ pub use request::FuseOperation;
 pub use request::Request;
 pub use request::RequestReader;
 pub use request::check_name;
+pub use session::BackgroundLimits;
 pub use session::Session;
 pub use session::SessionInfo;
 pub use session::saved_state::SessionInfoState;

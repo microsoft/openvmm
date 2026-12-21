@@ -49,6 +49,11 @@ const DEFAULT_NUM_REQUEST_QUEUES: u32 = 2;
 /// costs a guest MSI-X vector plus a kernel worker thread.
 const MAX_REQUEST_QUEUES: u32 = 8;
 
+/// Background FUSE requests budgeted per active request virtqueue (1/8 of the
+/// default 256-entry ring, keeping the remainder free for foreground ops and
+/// multi-descriptor chains).
+const BACKGROUND_REQUESTS_PER_QUEUE: u16 = 32;
+
 /// Static busy-poll duration before arming guest->host kick notifications and
 /// sleeping.
 const POLL_DURATION: Duration = Duration::from_micros(100);
@@ -136,11 +141,14 @@ impl VirtioFsDevice {
             })
             .collect();
 
+        let background_limits =
+            fuse::BackgroundLimits::new(BACKGROUND_REQUESTS_PER_QUEUE * num_request_queues as u16);
+
         Self {
             task_name: task_name.into(),
             drivers,
             config,
-            fs: Arc::new(fuse::Session::new(fs)),
+            fs: Arc::new(fuse::Session::with_background_limits(fs, background_limits)),
             workers: Vec::new(),
             shmem_size: options.shared_memory_size,
             shared_memory_region: None,

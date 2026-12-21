@@ -43,11 +43,46 @@ const MIN_SUPPORTED_MINOR: u32 = 27;
 // a difference.
 const PAGE_SIZE: u32 = 4096;
 
+/// Background request concurrency limits advertised during `FUSE_INIT`.
+///
+/// Controls how many asynchronous ("background") FUSE requests—such as async
+/// direct I/O, kernel page-cache read-ahead, and writeback—the guest kernel
+/// may have in flight simultaneously, and the threshold at which the guest
+/// marks the mount congested to back off speculative work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundLimits {
+    max_background: u16,
+    congestion_threshold: u16,
+}
+
+impl BackgroundLimits {
+    /// Creates background limits with `congestion_threshold` set to 75% of
+    /// `max_background`, matching Linux FUSE's default ratio.
+    pub const fn new(max_background: u16) -> Self {
+        Self {
+            max_background,
+            congestion_threshold: ((max_background as u32 * 3) / 4) as u16,
+        }
+    }
+
+    /// Returns the maximum number of in-flight background requests.
+    pub const fn max_background(&self) -> u16 {
+        self.max_background
+    }
+
+    /// Returns the in-flight background request count at which congestion
+    /// signaling begins.
+    pub const fn congestion_threshold(&self) -> u16 {
+        self.congestion_threshold
+    }
+}
+
 /// A FUSE session for a file system.
 ///
 /// Handles negotiation and dispatching requests to the file system.
 pub struct Session {
     fs: Box<dyn Fuse + Send + Sync>,
+    default_background_limits: Option<BackgroundLimits>,
     // Ordinary requests only need this bit. Lifecycle transitions update it under
     // the state write lock so a snapshot observes one complete negotiation.
     initialized: atomic::AtomicBool,
@@ -62,6 +97,23 @@ impl Session {
     {
         Self {
             fs: Box::new(fs),
+            default_background_limits: None,
+            initialized: atomic::AtomicBool::new(false),
+            state: RwLock::default(),
+        }
+    }
+
+    /// Create a new `Session` whose `FUSE_INIT` defaults use `limits`.
+    ///
+    /// The filesystem's [`Fuse::init`] callback sees these values in
+    /// [`SessionInfo`] and may override them.
+    pub fn with_background_limits<T>(fs: T, limits: BackgroundLimits) -> Self
+    where
+        T: 'static + Fuse + Send + Sync,
+    {
+        Self {
+            fs: Box::new(fs),
+            default_background_limits: Some(limits),
             initialized: atomic::AtomicBool::new(false),
             state: RwLock::default(),
         }
@@ -487,12 +539,18 @@ impl Session {
         }
 
         // Prepare the session info and call the file system to negotiate.
+        let (max_background, congestion_threshold) = match self.default_background_limits {
+            Some(limits) => (limits.max_background(), limits.congestion_threshold()),
+            None => (0, 0),
+        };
         let mut info = SessionInfo {
             major: init.major,
             minor: init.minor.min(FUSE_KERNEL_MINOR_VERSION),
             max_readahead: init.max_readahead,
             capable: init.flags,
             want: DEFAULT_FLAGS & init.flags,
+            max_background,
+            congestion_threshold,
             time_gran: 1,
             max_write: DEFAULT_MAX_PAGES * PAGE_SIZE,
             ..Default::default()
@@ -1213,6 +1271,41 @@ mod tests {
             init_out.max_pages, 2,
             "max_pages must round up to cover max_write"
         );
+    }
+
+    #[test]
+    fn init_applies_and_allows_overriding_background_limits() {
+        let request_data = make_init_request(7, 39, 131072, 0x003FFFFB, 0);
+
+        let session =
+            Session::with_background_limits(InitCapturingFs::default(), BackgroundLimits::new(64));
+        let mut sender = CapturingSender::default();
+        session.dispatch(
+            Request::new(request_data.as_slice()).unwrap(),
+            &mut sender,
+            None,
+        );
+        let (_hdr, init_out) = sender.parse_init_reply();
+        assert_eq!(init_out.max_background, 64);
+        assert_eq!(init_out.congestion_threshold, 48);
+
+        struct OverridingFs;
+        impl Fuse for OverridingFs {
+            fn init(&self, info: &mut SessionInfo) {
+                info.max_background = 16;
+                info.congestion_threshold = 12;
+            }
+        }
+        let session = Session::with_background_limits(OverridingFs, BackgroundLimits::new(64));
+        let mut sender = CapturingSender::default();
+        session.dispatch(
+            Request::new(request_data.as_slice()).unwrap(),
+            &mut sender,
+            None,
+        );
+        let (_hdr, init_out) = sender.parse_init_reply();
+        assert_eq!(init_out.max_background, 16);
+        assert_eq!(init_out.congestion_threshold, 12);
     }
 
     /// Creates a FUSE_LOOKUP request with a name that's too long (256 bytes, exceeds NAME_MAX of 255)
