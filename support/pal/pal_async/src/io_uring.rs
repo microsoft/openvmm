@@ -58,8 +58,15 @@ pub trait IoUringSubmit: Send + Sync {
     ///
     /// The SQE must produce exactly one completion: multishot operations and
     /// flags that suppress or add completions (such as
-    /// `IOSQE_CQE_SKIP_SUCCESS`) are not allowed. The SQE's `user_data` is
-    /// overwritten by the implementation.
+    /// `IOSQE_CQE_SKIP_SUCCESS`) are not allowed. The SQE must not use
+    /// `IOSQE_ASYNC`, `IOSQE_IO_DRAIN`, `IOSQE_IO_LINK`, or
+    /// `IOSQE_IO_HARDLINK`, since these can defer file lookup beyond
+    /// `io_uring_enter` (and linked SQEs can interact with unrelated operations
+    /// on the shared ring). The SQE's `user_data` is overwritten by the
+    /// implementation.
+    /// Some opcodes can defer or retry file lookup even without those flags;
+    /// the caller must keep their referenced descriptors open and unchanged
+    /// until completion.
     ///
     /// This can be hard to do safely; in particular, if this future can be
     /// leaked (via [`std::mem::forget`] or otherwise) then the caller must

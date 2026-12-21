@@ -276,6 +276,7 @@ impl Worker {
                             }
 
                             if state.wake.take() {
+                                state.worker.io_ring.submit_full_batch();
                                 continue;
                             }
                         }
@@ -302,6 +303,8 @@ impl Worker {
                         minircu::global().quiesce();
 
                         state.worker.io_ring.submit_and_wait();
+                    } else {
+                        state.worker.io_ring.submit_full_batch();
                     }
                 }
             })
@@ -397,7 +400,13 @@ impl IoInitiator {
     ///
     /// The caller must guarantee that `f` returns a submission queue entry that
     /// only references memory of static lifetime or that is part of the
-    /// `io_mem` object passed to `f`.
+    /// `io_mem` object passed to `f`. The SQE must not use `IOSQE_ASYNC`,
+    /// `IOSQE_IO_DRAIN`, `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`, since these
+    /// can defer file lookup beyond `io_uring_enter`.
+    /// If the IO may be cancelled and a referenced descriptor closed or reused
+    /// before completion, the caller must ensure the opcode captures that
+    /// descriptor during submission. Otherwise, keep the descriptor open and
+    /// unchanged until the IO completes.
     ///
     /// # Aborts
     ///
@@ -472,23 +481,28 @@ impl IoInitiator {
 
     /// # Safety
     ///
-    /// The caller must guarantee that the given io_mem is compatible with the given sqe.
+    /// The caller must guarantee that the given `io_mem` is compatible with
+    /// `sqe`, and that `sqe` does not use `IOSQE_ASYNC`, `IOSQE_IO_DRAIN`,
+    /// `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`.
     unsafe fn submit_io(&self, sqe: squeue::Entry, io_mem: IoMemory, waker: Waker) -> usize {
-        // Only submit if the worker is not currently running on this thread--if it is, the
-        // IO will be submitted soon.
-        let needs_submit = THREADPOOL_WORKER_STATE.with(|state| {
-            state.borrow(|state| {
-                state.is_none_or(|state| !Arc::ptr_eq(&state.worker, &self.client.worker))
-            })
-        });
-
-        // SAFETY: caller guarantees sqe and io_mem are compatible.
+        // SAFETY: caller guarantees `sqe` and `io_mem` are compatible and `sqe`
+        // does not use forbidden flags.
         unsafe {
             self.client
                 .worker
                 .io_ring
-                .new_io(sqe, io_mem, waker, needs_submit)
+                .new_io(sqe, io_mem, waker, self.needs_submit())
         }
+    }
+
+    /// Returns whether submitted entries must be submitted immediately. If the
+    /// worker is running on this thread, it will submit them soon.
+    fn needs_submit(&self) -> bool {
+        THREADPOOL_WORKER_STATE.with(|state| {
+            state.borrow(|state| {
+                state.is_none_or(|state| !Arc::ptr_eq(&state.worker, &self.client.worker))
+            })
+        })
     }
 
     fn poll_io(&self, cx: &mut Context<'_>, idx: usize) -> Poll<(i32, IoMemory)> {
@@ -497,6 +511,22 @@ impl IoInitiator {
 
     fn drop_io(&self, idx: usize) {
         self.client.worker.io_ring.drop_io(idx);
+    }
+
+    /// # Safety
+    ///
+    /// The caller must ensure that `cancel` is valid, does not reference any
+    /// external buffers, and does not use `IOSQE_ASYNC`, `IOSQE_IO_DRAIN`,
+    /// `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`.
+    unsafe fn cancel_io(&self, idx: usize, cancel: squeue::Entry) {
+        // SAFETY: caller guarantees `cancel` is valid, references no external
+        // buffers, and uses no forbidden flags.
+        unsafe {
+            self.client
+                .worker
+                .io_ring
+                .cancel_io(idx, cancel, self.needs_submit());
+        }
     }
 }
 
@@ -526,7 +556,13 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
     /// # Safety
     ///
     /// The caller must guarantee that the `submission_queue_entry` only references memory
-    /// owned by the supplied `io_mem` object.
+    /// owned by the supplied `io_mem` object. It must not use `IOSQE_ASYNC`,
+    /// `IOSQE_IO_DRAIN`, `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`, since these can
+    /// defer file lookup beyond `io_uring_enter`. If the IO may be cancelled
+    /// and a referenced descriptor closed or reused before completion, the
+    /// caller must ensure the opcode captures that descriptor during
+    /// submission. Otherwise, keep the descriptor open and unchanged until the
+    /// IO completes.
     pub unsafe fn new(initiator: Init, submission_queue_entry: squeue::Entry, io_mem: T) -> Self {
         Self {
             initiator,
@@ -540,8 +576,13 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
     }
 
     /// Issues an async cancel operation for this IO.
+    ///
+    /// This does not wait for the IO to complete. Keep descriptors used by
+    /// operations that can defer or retry file lookup open and unchanged until
+    /// the IO completes, even after requesting cancellation.
     pub fn cancel(&self) {
-        // SAFETY: the AsyncCancel entry does not reference any external memory.
+        // SAFETY: the AsyncCancel entry does not reference any external memory
+        // and uses no forbidden SQE flags.
         unsafe {
             self.cancel_inner(|user_data| opcode::AsyncCancel::new(user_data).build());
         }
@@ -549,7 +590,8 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
 
     /// Issues a timeout remove operation for this IO.
     pub fn cancel_timeout(&self) {
-        // SAFETY: the TimeoutRemove entry does not reference any external memory.
+        // SAFETY: the TimeoutRemove entry does not reference any external
+        // memory and uses no forbidden SQE flags.
         unsafe {
             self.cancel_inner(|user_data| opcode::TimeoutRemove::new(user_data).build());
         }
@@ -557,7 +599,8 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
 
     /// Issues a poll remove operation for this IO.
     pub fn cancel_poll(&self) {
-        // SAFETY: the PollRemove entry does not reference any external memory.
+        // SAFETY: the PollRemove entry does not reference any external memory
+        // and uses no forbidden SQE flags.
         unsafe {
             self.cancel_inner(|user_data| opcode::PollRemove::new(user_data).build());
         }
@@ -565,16 +608,18 @@ impl<T: 'static + Send + Sync + Unpin, Init: Borrow<IoInitiator> + Unpin> Io<T, 
 
     /// # Safety
     ///
-    /// Caller must ensure that `f` produces a safe sqe entry.
+    /// Caller must ensure that `f` produces a valid SQE that does not reference
+    /// external buffers and does not use `IOSQE_ASYNC`, `IOSQE_IO_DRAIN`,
+    /// `IOSQE_IO_LINK`, or `IOSQE_IO_HARDLINK`.
     unsafe fn cancel_inner(&self, f: impl FnOnce(u64) -> squeue::Entry) {
-        let sqe = f(self.user_data().unwrap());
-        // SAFETY: guaranteed by caller
-        let idx = unsafe {
+        let user_data = self.user_data().unwrap();
+        // SAFETY: caller guarantees `f` produces a valid cancel SQE with no
+        // external buffers or forbidden flags.
+        unsafe {
             self.initiator
                 .borrow()
-                .submit_io(sqe, IoMemory::new(()), Waker::noop().clone())
-        };
-        self.initiator.borrow().drop_io(idx);
+                .cancel_io(user_data as usize, f(user_data));
+        }
     }
 
     /// Retrieves the IO memory.
