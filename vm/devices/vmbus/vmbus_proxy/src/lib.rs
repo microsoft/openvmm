@@ -5,7 +5,6 @@
 #![cfg(windows)]
 // UNSAFETY: Calling vmbus proxy ioctls.
 #![expect(unsafe_code)]
-#![expect(clippy::undocumented_unsafe_blocks, clippy::missing_safety_doc)]
 
 use futures::poll;
 use guestmem::GuestMemory;
@@ -55,9 +54,11 @@ impl ProxyHandle {
         let pathu = UnicodeStringRef::try_from(DEVICE_PATH).expect("string fits");
         let mut oa = ObjectAttributes::new();
         oa.name(&pathu);
-        // SAFETY: calling API according to docs.
+        // SAFETY: `oa` and the name it references are initialized and outlive
+        // the call, and `handle` and `iosb` are valid out pointers. On success,
+        // NtOpenFile returns a new file handle that is owned by the caller.
         unsafe {
-            let mut iosb = zeroed();
+            let mut iosb = Default::default();
             let mut handle = HANDLE::default();
             NtOpenFile(
                 &mut handle,
@@ -138,10 +139,17 @@ pub enum ProxyAction {
     },
 }
 
+/// An inline IOCTL buffer holding a single value.
+///
+/// Whether the driver may read or write the bytes of `T` is a property of the
+/// specific IOCTL, which callers of the unsafe [`VmbusProxy::ioctl`] methods
+/// must guarantee.
 struct StaticIoctlBuffer<T>(T);
 
-// SAFETY: this is not generically safe, so callers must be careful to only use
-// this newtype for values that can be safely passed to overlapped IO.
+// SAFETY: the pointer and length describe exactly the storage of `self`,
+// which the buffer owns. The overlapped IO machinery moves the buffer into its
+// final (heap) location before calling `as_ptr` and does not move it again
+// until the IO completes, so the pointer remains stable.
 unsafe impl<T> IoBuf for StaticIoctlBuffer<T> {
     fn as_ptr(&self) -> *const u8 {
         std::ptr::from_ref::<Self>(self).cast()
@@ -152,8 +160,8 @@ unsafe impl<T> IoBuf for StaticIoctlBuffer<T> {
     }
 }
 
-// SAFETY: this is not generically safe, so callers must be careful to only use
-// this newtype for values that can be safely passed to overlapped IO.
+// SAFETY: as above, the pointer describes the storage of `self`, which is
+// exclusively borrowed.
 unsafe impl<T> IoBufMut for StaticIoctlBuffer<T> {
     fn as_mut_ptr(&mut self) -> *mut u8 {
         std::ptr::from_mut::<Self>(self).cast()
@@ -185,6 +193,13 @@ impl VmbusProxy {
         self.file.get().as_handle()
     }
 
+    /// Issues the IOCTL `code` and waits for it to complete.
+    ///
+    /// # Safety
+    /// `code` must be a proxy driver IOCTL whose input and output buffers
+    /// match `In` and `Out`: the driver must read at most `input.len()` bytes
+    /// from `input` and write at most `output.len()` bytes into `output`, and
+    /// any bytes it writes must form a valid `Out`.
     async unsafe fn ioctl<In, Out>(&self, code: u32, input: In, output: Out) -> Result<Out>
     where
         In: IoBufMut,
@@ -197,6 +212,11 @@ impl VmbusProxy {
         Ok(output)
     }
 
+    /// Issues the IOCTL `code` and waits for it to complete or for the cancel
+    /// context to be cancelled.
+    ///
+    /// # Safety
+    /// The same requirements as [`Self::ioctl`] apply.
     async unsafe fn ioctl_cancellable<In, Out>(
         &self,
         code: u32,
@@ -241,7 +261,10 @@ impl VmbusProxy {
     where
         T: IntoBytes + zerocopy::Immutable,
     {
-        // SAFETY: Calling API as documented
+        // SAFETY: the handle is open for the lifetime of `self.file`, the
+        // input buffer is `size_of_val(input)` initialized bytes that outlive
+        // this synchronous call, there is no output buffer, and `bytes` is a
+        // valid out pointer.
         unsafe {
             let mut bytes = 0;
             DeviceIoControl(
@@ -263,6 +286,9 @@ impl VmbusProxy {
             std::io::Error::other("vmbusproxy not supported without mapped memory")
         })?;
         self.guest_memory = Some(guest_memory.clone());
+        // SAFETY: SET_MEMORY takes a `VMBUS_PROXY_SET_MEMORY_INPUT` and has no
+        // output. The registered mapping is kept alive by `self.guest_memory`
+        // until after the driver is detached in `drop`.
         unsafe {
             self.ioctl(
                 proxyioctl::IOCTL_VMBUS_PROXY_SET_MEMORY,
@@ -277,6 +303,10 @@ impl VmbusProxy {
     }
 
     pub async fn next_action(&self) -> Result<ProxyAction> {
+        // SAFETY: NEXT_ACTION has no input and writes a
+        // `VMBUS_PROXY_NEXT_ACTION_OUTPUT`, a plain-old-data structure of
+        // integers, GUIDs, and unions of them, for which any bytes (including
+        // all zeroes) are valid.
         let output = unsafe {
             self.ioctl_cancellable(
                 proxyioctl::IOCTL_VMBUS_PROXY_NEXT_ACTION,
@@ -287,6 +317,9 @@ impl VmbusProxy {
             .0
         };
         match output.Type {
+            // SAFETY: the driver fills in the `Offer` member for offer actions,
+            // and creates new event handles in this process (the outgoing one
+            // only if non-zero) whose ownership it transfers to us.
             proxyioctl::VmbusProxyActionTypeOffer => unsafe {
                 Ok(ProxyAction::Offer {
                     id: output.ProxyId,
@@ -312,6 +345,8 @@ impl VmbusProxy {
                 Ok(ProxyAction::Revoke { id: output.ProxyId })
             }
             proxyioctl::VmbusProxyActionTypeInterruptPolicy => Ok(ProxyAction::InterruptPolicy {}),
+            // SAFETY: the driver fills in the `TlConnectResult` member for TL
+            // connect result actions.
             proxyioctl::VmbusProxyActionTypeTlConnectResult => unsafe {
                 Ok(ProxyAction::TlConnectResult {
                     result: HvsockConnectResult {
@@ -332,6 +367,9 @@ impl VmbusProxy {
         params: &VMBUS_SERVER_OPEN_CHANNEL_OUTPUT_PARAMETERS,
         event: &Event,
     ) -> Result<()> {
+        // SAFETY: OPEN_CHANNEL takes a `VMBUS_PROXY_OPEN_CHANNEL_INPUT` and
+        // writes a `VMBUS_PROXY_OPEN_CHANNEL_OUTPUT` (a status code). `event`
+        // is borrowed, so the handle stays open for the duration of the IOCTL.
         let output = unsafe {
             let handle = event.as_handle().as_raw_handle().addr() as u64;
             self.ioctl(
@@ -350,6 +388,9 @@ impl VmbusProxy {
         NTSTATUS(output.Status).ok()
     }
     pub async fn set_interrupt(&self, id: u64, event: &Event) -> Result<()> {
+        // SAFETY: RESTORE_SET_INTERRUPT takes a
+        // `VMBUS_PROXY_SET_INTERRUPT_INPUT` and has no output. `event` is
+        // borrowed, so the handle stays open for the duration of the IOCTL.
         unsafe {
             let handle = event.as_handle().as_raw_handle().addr() as u64;
             self.ioctl(
@@ -403,6 +444,9 @@ impl VmbusProxy {
 
         // Copy the header now that the GPADL count is known.
         buffer[..HEADER_LEN].copy_from_slice(header.as_bytes());
+        // SAFETY: RESTORE_CHANNEL takes a `VMBUS_PROXY_RESTORE_CHANNEL_INPUT`
+        // followed by the GPADL descriptors it counts, and writes a
+        // `VMBUS_PROXY_RESTORE_CHANNEL_OUTPUT` (an integer ID).
         Ok(unsafe {
             self.ioctl(
                 proxyioctl::IOCTL_VMBUS_PROXY_RESTORE_CHANNEL,
@@ -416,6 +460,7 @@ impl VmbusProxy {
     }
 
     pub async fn revoke_unclaimed_channels(&self) -> Result<()> {
+        // SAFETY: REVOKE_UNCLAIMED_CHANNELS has no input or output.
         unsafe {
             self.ioctl(
                 proxyioctl::IOCTL_VMBUS_PROXY_REVOKE_UNCLAIMED_CHANNELS,
@@ -427,6 +472,8 @@ impl VmbusProxy {
     }
 
     pub async fn close(&self, id: u64) -> Result<()> {
+        // SAFETY: CLOSE_CHANNEL takes a `VMBUS_PROXY_CLOSE_CHANNEL_INPUT` and
+        // has no output.
         unsafe {
             self.ioctl(
                 proxyioctl::IOCTL_VMBUS_PROXY_CLOSE_CHANNEL,
@@ -438,6 +485,8 @@ impl VmbusProxy {
     }
 
     pub async fn release(&self, id: u64) -> Result<()> {
+        // SAFETY: RELEASE_CHANNEL takes a `VMBUS_PROXY_RELEASE_CHANNEL_INPUT`
+        // and has no output.
         unsafe {
             self.ioctl(
                 proxyioctl::IOCTL_VMBUS_PROXY_RELEASE_CHANNEL,
@@ -457,6 +506,8 @@ impl VmbusProxy {
     ) -> Result<()> {
         let mut buf = Vec::new();
         Self::add_gpadl(&mut buf, id, gpadl_id, range_count, range_buf);
+        // SAFETY: CREATE_GPADL takes a `VMBUS_PROXY_CREATE_GPADL_INPUT`
+        // followed by the range buffer it describes, and has no output.
         unsafe {
             self.ioctl(proxyioctl::IOCTL_VMBUS_PROXY_CREATE_GPADL, buf, ())
                 .await
@@ -464,6 +515,8 @@ impl VmbusProxy {
     }
 
     pub async fn delete_gpadl(&self, id: u64, gpadl_id: u32) -> Result<()> {
+        // SAFETY: DELETE_GPADL takes a `VMBUS_PROXY_DELETE_GPADL_INPUT` and
+        // has no output.
         unsafe {
             self.ioctl(
                 proxyioctl::IOCTL_VMBUS_PROXY_DELETE_GPADL,
@@ -479,6 +532,8 @@ impl VmbusProxy {
     }
 
     pub async fn tl_connect_request(&self, request: &HvsockConnectRequest, vtl: u8) -> Result<()> {
+        // SAFETY: TL_CONNECT_REQUEST takes a
+        // `VMBUS_PROXY_TL_CONNECT_REQUEST_INPUT` and has no output.
         unsafe {
             self.ioctl(
                 proxyioctl::IOCTL_VMBUS_PROXY_TL_CONNECT_REQUEST,

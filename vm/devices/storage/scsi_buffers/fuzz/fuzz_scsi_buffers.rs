@@ -2,8 +2,6 @@
 // Licensed under the MIT License.
 
 #![cfg_attr(all(target_os = "linux", target_env = "gnu"), no_main)]
-// UNSAFETY: Manipulating IoBuffers for the crate to use.
-#![expect(unsafe_code)]
 #![expect(missing_docs)]
 
 use arbitrary::Arbitrary;
@@ -13,6 +11,7 @@ use guestmem::ranges::PagedRange;
 use scsi_buffers::BounceBuffer;
 use scsi_buffers::IoBuffer;
 use scsi_buffers::RequestBuffers;
+use std::sync::atomic::Ordering;
 use xtask_fuzz::fuzz_target;
 
 const GUEST_MEM_SIZE: usize = 0x1000 * 100;
@@ -58,9 +57,9 @@ enum ScsiBufferFuzzCase {
 // from the buffer, that may be less confusing.
 fn access_all_io_buffers(io_buffers: &[IoBuffer<'_>]) {
     for buffer in io_buffers.iter() {
-        // SAFETY: we know that the buffer is valid for the lifetime of the IoBuffer,
-        // and writing arbitrary data to it is ok, as it's just bytes.
-        unsafe { (buffer.as_ptr() as *mut u8).write_bytes(b'A', buffer.len()) }
+        for byte in buffer.iter() {
+            byte.store(b'A', Ordering::Relaxed);
+        }
     }
 }
 

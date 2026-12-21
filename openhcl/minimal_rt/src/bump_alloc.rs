@@ -83,7 +83,8 @@ impl BumpAllocator {
     /// # Safety
     ///
     /// The caller must guarantee that the memory range is both valid to
-    /// access via the current pagetable identity map, and that it is unused.
+    /// access via the current pagetable identity map, and that it is unused
+    /// by anything else for as long as allocations from it may be in use.
     pub unsafe fn init(&self, mem: MemoryRange) {
         let mut inner = self.inner.borrow_mut();
         assert!(
@@ -145,18 +146,20 @@ impl BumpAllocator {
             }
         };
     }
-}
 
-// SAFETY: The allocator points to a valid identity VA range via the
-// construction at init.
-unsafe impl GlobalAlloc for BumpAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    /// Allocates a block for `layout` from the remaining memory, or returns
+    /// null if it does not fit. Unlike `GlobalAlloc::alloc`, zero-sized
+    /// layouts are allowed.
+    ///
+    /// Panics if allocations are not currently enabled.
+    fn alloc_block(&self, layout: Layout) -> *mut u8 {
         let mut inner = self.inner.borrow_mut();
 
         if inner.allow_alloc != State::Enabled {
             panic!("allocations are not allowed {:?}", inner.allow_alloc);
         }
 
+        // `Layout` guarantees that the alignment is a power of two.
         let align_offset = inner.next.align_offset(layout.align());
         let alloc_start = inner.next.wrapping_add(align_offset);
         let alloc_end = alloc_start.wrapping_add(layout.size());
@@ -178,6 +181,17 @@ unsafe impl GlobalAlloc for BumpAllocator {
             alloc_start
         }
     }
+}
+
+// SAFETY: `alloc_block` returns null or a block that is aligned for the
+// layout and lies within the range passed to `init`, whose caller guaranteed
+// that it is valid and unused. `next` only increases, so blocks never overlap,
+// and since memory is never reused, blocks stay valid after `dealloc`. If `init`
+// was not called, the range is empty and null, so every allocation fails.
+unsafe impl GlobalAlloc for BumpAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        self.alloc_block(layout)
+    }
 
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
 
@@ -187,15 +201,15 @@ unsafe impl GlobalAlloc for BumpAllocator {
 }
 
 #[cfg(nightly)]
-// SAFETY: The allocator points to a valid identity VA range via the
-// construction at init, the same as for `GlobalAlloc`.
+// SAFETY: Blocks come from `alloc_block`, as for `GlobalAlloc` above. They are
+// never reused, so they stay valid for as long as the allocator exists, and
+// copies of the `&BumpAllocator` share the same state.
 unsafe impl core::alloc::Allocator for &BumpAllocator {
     fn allocate(
         &self,
         layout: Layout,
     ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        // SAFETY: The caller meets the `GlobalAlloc::alloc` contract.
-        let ptr = unsafe { self.alloc(layout) };
+        let ptr = self.alloc_block(layout);
         core::ptr::NonNull::new(ptr)
             .map(|ptr| core::ptr::NonNull::slice_from_raw_parts(ptr, layout.size()))
             .ok_or(core::alloc::AllocError)
@@ -267,6 +281,31 @@ mod tests {
         assert_eq!(stats.count, 3);
         assert_eq!(stats.allocated + stats.free, SIZE);
         assert!(stats.allocated >= 600);
+    }
+
+    #[test]
+    fn pads_to_alignment_and_failed_allocations_consume_nothing() {
+        let buffer = Buffer::new();
+        let allocator = buffer.allocator();
+        allocator.with_alloc(|| {
+            // SAFETY: The layout has a nonzero size.
+            let first = unsafe { allocator.alloc(layout(1, 1)) };
+            assert_eq!(first, buffer.0);
+            // SAFETY: The layout has a nonzero size.
+            let page = unsafe { allocator.alloc(layout(1, 0x1000)) };
+            assert_eq!(page as usize, buffer.0 as usize + 0x1000);
+            // SAFETY: The layout has a nonzero size.
+            let too_large = unsafe { allocator.alloc(layout(SIZE, 1)) };
+            assert!(too_large.is_null());
+            // SAFETY: The layout has a nonzero size.
+            let next = unsafe { allocator.alloc(layout(1, 1)) };
+            assert_eq!(next as usize, buffer.0 as usize + 0x1001);
+        });
+
+        let stats = allocator.stats();
+        assert_eq!(stats.count, 3);
+        assert_eq!(stats.allocated, 0x1002);
+        assert_eq!(stats.free, SIZE - 0x1002);
     }
 
     // NOTE: run this test with miri via

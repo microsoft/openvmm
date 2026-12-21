@@ -13,10 +13,6 @@
 //!   separate `Vec` of fds).
 
 #![cfg(unix)]
-// UNSAFETY: Calls to libc send/recvmsg fns and the work to prepare their inputs
-// and handle their outputs (mem::zeroed, cmsg pointer math, from_raw_fds).
-#![expect(unsafe_code)]
-
 use std::io;
 use std::io::IoSlice;
 use std::io::IoSliceMut;
@@ -135,6 +131,8 @@ pub struct ScmReceiver {
     control: Vec<u64>,
     /// Byte length of the control buffer.
     control_len: usize,
+    /// Maximum number of descriptors accepted from one message.
+    max_fds: usize,
     /// Byte offset within `control` of the received `RawFd` array. Meaningful
     /// only when `fd_count > 0`.
     fd_offset: usize,
@@ -145,8 +143,14 @@ pub struct ScmReceiver {
 impl ScmReceiver {
     /// Creates a receiver whose control buffer can hold up to `max_fds`
     /// descriptors per message. A message carrying more than `max_fds`
-    /// descriptors is rejected (the excess is truncated by the kernel; see
-    /// [`recv`](Self::recv)).
+    /// descriptors is rejected, including when ancillary-buffer padding
+    /// allows the excess to fit without kernel truncation.
+    ///
+    /// The control buffer is sized for `SCM_RIGHTS` only. Any truncated
+    /// ancillary data is treated as fatal, so this receiver must not be used on
+    /// sockets that enable other ancillary messages (such as `SO_PASSCRED` or
+    /// `SO_PASSSEC`): the kernel would truncate them and every
+    /// [`recv`](Self::recv) would fail.
     pub fn new(max_fds: usize) -> Self {
         let control_len = if max_fds == 0 {
             0
@@ -157,6 +161,7 @@ impl ScmReceiver {
         Self {
             control: vec![0u64; control_len.div_ceil(size_of::<u64>())],
             control_len,
+            max_fds,
             fd_offset: 0,
             fd_count: 0,
         }
@@ -169,8 +174,9 @@ impl ScmReceiver {
     ///
     /// Any descriptors still held from a previous `recv` are closed first (see
     /// the type-level docs), so consume them before calling again. If the
-    /// control buffer is too small for the descriptors in a message the
-    /// received descriptors are closed and an error is returned.
+    /// message carries more than `max_fds` descriptors, or its ancillary data
+    /// is otherwise truncated, the received descriptors are closed and an
+    /// [`io::ErrorKind::InvalidData`] error is returned.
     pub fn recv(&mut self, sock: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
         assert!(!buf.is_empty());
         // Close any descriptors left unconsumed from a previous `recv`. Each
@@ -224,8 +230,19 @@ impl ScmReceiver {
                     // `strict_sub` to fail loudly rather than silently if that
                     // assumption is ever violated.
                     let data_len = (c.cmsg_len as usize).strict_sub(data.addr() - cmsg.addr());
-                    self.fd_offset = data.addr() - self.control.as_ptr().addr();
-                    self.fd_count = data_len / size_of::<RawFd>();
+                    let fd_offset = data.addr() - self.control.as_ptr().addr();
+                    // `msg_controllen` is a value-result field: use the
+                    // returned control-sequence length, capped to the offered
+                    // buffer, rather than assuming either length field alone
+                    // bounds the descriptor array.
+                    let fd_count = bounded_fd_count(
+                        data_len,
+                        fd_offset,
+                        hdr.msg_controllen as usize,
+                        self.control_len,
+                    );
+                    self.fd_offset = fd_offset;
+                    self.fd_count = fd_count;
                     break;
                 }
                 // SAFETY: iterating per the `CMSG_NXTHDR` contract.
@@ -237,21 +254,35 @@ impl ScmReceiver {
             for fd in self.fds() {
                 set_cloexec(fd);
             }
+        }
 
-            // If ancillary data was truncated the kernel discarded the
-            // descriptors that did not fit; the ones we did get are useless
-            // without the full set, so close them and fail. Besides a control
-            // buffer too small for the sender's descriptors, this happens when
-            // installing them would exceed this process's RLIMIT_NOFILE
-            // (unix(7)).
-            if hdr.msg_flags & libc::MSG_CTRUNC != 0 {
-                self.clear();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "control message truncated: sender sent too many file descriptors, \
-                     or receiving them would exceed the open file limit (RLIMIT_NOFILE)",
-                ));
-            }
+        // If ancillary data was truncated the kernel discarded the descriptors
+        // that did not fit; the ones we did get are useless without the full
+        // set, so close them and fail. Besides a control buffer too small (or
+        // absent, when `max_fds == 0`) for the sender's descriptors, this
+        // happens when installing them would exceed this process's
+        // RLIMIT_NOFILE (unix(7)), or when the socket enables other ancillary
+        // messages (e.g. `SO_PASSCRED`) that the buffer was not sized for. All
+        // truncation is fatal; see `new`.
+        if hdr.msg_flags & libc::MSG_CTRUNC != 0 {
+            self.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ancillary data truncated: too many file descriptors or unexpected \
+                 control messages, or receiving the descriptors would exceed the \
+                 open file limit (RLIMIT_NOFILE)",
+            ));
+        }
+
+        // CMSG_SPACE includes alignment padding, which can leave room for more
+        // descriptors than max_fds. Reject those too, closing every descriptor
+        // the kernel delivered before returning.
+        if self.fd_count > self.max_fds {
+            self.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "control message contains more file descriptors than allowed",
+            ));
         }
 
         if n == 0 {
@@ -272,11 +303,14 @@ impl ScmReceiver {
         if self.fd_count == 0 {
             return &[];
         }
-        // SAFETY: `OwnedFd` is `repr(transparent)` over `RawFd` and never holds
-        // `-1`; the `fd_count` descriptors at `fd_offset` were delivered by
-        // `recvmsg` (each a valid, non-negative fd), so the region is a valid
-        // `[OwnedFd]`. The returned borrow keeps ownership with `self`, so the
-        // descriptors are not closed while it is live.
+        // SAFETY: `recv` bounded the `fd_count` descriptors at `fd_offset` to
+        // lie within `control`, and they are aligned for `RawFd`
+        // (`control` is 8-byte aligned and `CMSG_DATA` is aligned for
+        // `RawFd`). `OwnedFd` is `repr(transparent)` over `RawFd` and never
+        // holds `-1`; these values were delivered by `recvmsg`, so each is a
+        // valid, non-negative fd owned by `self`. The returned borrow keeps
+        // ownership with `self`, so the descriptors are neither closed nor
+        // overwritten while it is live.
         unsafe {
             let ptr = self
                 .control
@@ -337,9 +371,14 @@ impl Iterator for ScmDrainIter<'_> {
         if self.pos >= self.count {
             return None;
         }
-        // SAFETY: the `pos`-th slot holds a valid `RawFd` delivered by
-        // `recvmsg`; advancing `pos` ensures each is taken (and thus closed)
-        // exactly once.
+        // SAFETY: `pos < count`, and `recv` bounded the `count` slots at
+        // `offset` to lie within the control buffer that `base` points to, which
+        // the iterator's exclusive borrow keeps alive and unmodified. Each
+        // slot holds an aligned, valid `RawFd` delivered by `recvmsg` whose
+        // ownership `drain` transferred to this iterator (and away from the
+        // receiver); advancing `pos` ensures each is taken at most once, so no
+        // two `OwnedFd`s ever own the same descriptor. Leaking the iterator
+        // merely leaks the untaken descriptors, which is sound.
         let fd = unsafe {
             let p = self.base.add(self.offset).cast::<RawFd>().add(self.pos);
             OwnedFd::from_raw_fd(p.read())
@@ -363,9 +402,20 @@ impl Drop for ScmDrainIter<'_> {
     }
 }
 
+fn bounded_fd_count(
+    data_len: usize,
+    fd_offset: usize,
+    returned_len: usize,
+    control_len: usize,
+) -> usize {
+    let returned_len = returned_len.min(control_len);
+    data_len.min(returned_len.saturating_sub(fd_offset)) / size_of::<RawFd>()
+}
+
 #[cfg(not(target_os = "linux"))]
 fn set_cloexec(fd: impl AsFd) {
-    // SAFETY: using fcntl as documented.
+    // SAFETY: `fd` is a valid descriptor borrowed for this call; F_GETFD and
+    // F_SETFD take no pointers and only query/update its descriptor flags.
     unsafe {
         let flags = libc::fcntl(fd.as_fd().as_raw_fd(), libc::F_GETFD);
         assert!(flags >= 0);
@@ -501,12 +551,130 @@ mod tests {
         assert!(rx.fds().is_empty());
     }
 
+    /// Asserts that every read end of the pipe whose write end is `w` has
+    /// been closed, by observing `EPIPE` on write.
+    fn assert_read_end_closed(mut w: io::PipeWriter) {
+        let err = w.write(b"x").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
+    }
+
+    #[test]
+    fn received_fd_count_respects_control_lengths() {
+        let fd_size = size_of::<RawFd>();
+        let fd_offset = 8;
+        let data_len = 3 * fd_size;
+
+        // The cmsg advertises three fds, but only two complete fds fit in the
+        // returned control sequence.
+        let returned_len = fd_offset + 2 * fd_size + fd_size / 2;
+        assert_eq!(
+            bounded_fd_count(data_len, fd_offset, returned_len, returned_len + fd_size),
+            2
+        );
+
+        // A returned msg_controllen larger than the allocation cannot expose
+        // bytes beyond the buffer; count only complete fds within its bound.
+        let control_len = fd_offset + fd_size + fd_size / 2;
+        let returned_len = fd_offset + 2 * fd_size;
+        assert_eq!(
+            bounded_fd_count(data_len, fd_offset, returned_len, control_len),
+            1
+        );
+    }
+
+    #[test]
+    fn partial_drain_closes_remaining_fds() {
+        let (a, b) = socketpair();
+        let (r1, w1) = io::pipe().unwrap();
+        let (r2, w2) = io::pipe().unwrap();
+        send_with_fds(a.as_fd(), &[IoSlice::new(b"x")], [r1.as_fd(), r2.as_fd()]).unwrap();
+        drop((r1, r2));
+
+        let mut rx = ScmReceiver::new(4);
+        let mut buf = [0u8; 1];
+        rx.recv(b.as_fd(), &mut buf).unwrap();
+
+        // Take only the first descriptor; dropping the iterator must close the
+        // second, and the receiver must not close (or expose) either again.
+        let mut drain = rx.drain();
+        assert_eq!(drain.len(), 2);
+        let first = drain.next().unwrap();
+        drop(drain);
+        assert!(rx.fds().is_empty());
+        assert_read_end_closed(w2);
+
+        // The taken descriptor is still open and owned by the caller, even
+        // after the receiver is destroyed.
+        drop(rx);
+        let mut w1 = w1;
+        w1.write_all(b"ok").unwrap();
+        drop(w1);
+        let mut data = Vec::new();
+        std::fs::File::from(first).read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"ok");
+    }
+
+    #[test]
+    fn dropping_receiver_closes_held_fds() {
+        let (a, b) = socketpair();
+        let (r, w) = io::pipe().unwrap();
+        send_with_fds(a.as_fd(), &[IoSlice::new(b"x")], [r.as_fd()]).unwrap();
+        drop(r);
+
+        let mut rx = ScmReceiver::new(1);
+        let mut buf = [0u8; 1];
+        rx.recv(b.as_fd(), &mut buf).unwrap();
+        assert_eq!(rx.fds().len(), 1);
+        drop(rx);
+        assert_read_end_closed(w);
+    }
+
+    #[test]
+    fn send_tolerates_iterator_shorter_than_reported() {
+        /// Reports `len` items but yields only the first descriptor. `len`
+        /// must be large enough that an unshrunk `msg_controllen` would leave
+        /// room for another (zeroed, hence invalid) `cmsghdr`, so the kernel
+        /// rejects the send unless both length fields are fixed up.
+        struct ShortIter<'a> {
+            fd: Option<BorrowedFd<'a>>,
+            len: usize,
+        }
+        impl<'a> Iterator for ShortIter<'a> {
+            type Item = BorrowedFd<'a>;
+            fn next(&mut self) -> Option<Self::Item> {
+                self.fd.take()
+            }
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (self.len, Some(self.len))
+            }
+        }
+        impl ExactSizeIterator for ShortIter<'_> {}
+
+        let (a, b) = socketpair();
+        let (r, _w) = io::pipe().unwrap();
+        send_with_fds(
+            a.as_fd(),
+            &[IoSlice::new(b"x")],
+            ShortIter {
+                fd: Some(r.as_fd()),
+                len: 8,
+            },
+        )
+        .unwrap();
+
+        // Only the descriptor actually yielded is sent.
+        let mut rx = ScmReceiver::new(4);
+        let mut buf = [0u8; 1];
+        rx.recv(b.as_fd(), &mut buf).unwrap();
+        assert_eq!(rx.fds().len(), 1);
+    }
+
     #[test]
     fn ctrunc_cleans_up_fds() {
         let (a, b) = socketpair();
-        let (r1, _w1) = io::pipe().unwrap();
-        let (r2, _w2) = io::pipe().unwrap();
-        let (r3, _w3) = io::pipe().unwrap();
+        let (r1, w1) = io::pipe().unwrap();
+        let (r2, w2) = io::pipe().unwrap();
+        let (r3, w3) = io::pipe().unwrap();
 
         // The receiver has room for only two descriptors; send three.
         send_with_fds(
@@ -515,12 +683,49 @@ mod tests {
             [r1.as_fd(), r2.as_fd(), r3.as_fd()],
         )
         .unwrap();
+        drop((r1, r2, r3));
 
         let mut rx = ScmReceiver::new(2);
         let mut buf = [0u8; 64];
         let err = rx.recv(b.as_fd(), &mut buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        // All partially-received descriptors must have been dropped.
+        // All partially-received descriptors must have been closed, not
+        // merely forgotten, and none may leak.
         assert!(rx.fds().is_empty());
+        assert_read_end_closed(w1);
+        assert_read_end_closed(w2);
+        assert_read_end_closed(w3);
+    }
+
+    #[test]
+    fn rejects_fds_beyond_max_fds_and_closes_them() {
+        let (a, b) = socketpair();
+        let (r1, w1) = io::pipe().unwrap();
+        let (r2, w2) = io::pipe().unwrap();
+        send_with_fds(a.as_fd(), &[IoSlice::new(b"x")], [r1.as_fd(), r2.as_fd()]).unwrap();
+        drop((r1, r2));
+
+        let mut rx = ScmReceiver::new(1);
+        let mut buf = [0u8; 1];
+        let err = rx.recv(b.as_fd(), &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(rx.fds().is_empty());
+        assert_read_end_closed(w1);
+        assert_read_end_closed(w2);
+    }
+
+    #[test]
+    fn zero_max_fds_rejects_fds() {
+        let (a, b) = socketpair();
+        let (r, w) = io::pipe().unwrap();
+        send_with_fds(a.as_fd(), &[IoSlice::new(b"x")], [r.as_fd()]).unwrap();
+        drop(r);
+
+        let mut rx = ScmReceiver::new(0);
+        let mut buf = [0u8; 1];
+        let err = rx.recv(b.as_fd(), &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(rx.fds().is_empty());
+        assert_read_end_closed(w);
     }
 }

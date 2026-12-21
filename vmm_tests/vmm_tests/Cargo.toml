@@ -32,6 +32,7 @@ inspect.workspace = true
 inspect_proto.workspace = true
 initrd_cpio.workspace = true
 
+acpi_spec.workspace = true
 get_resources.workspace = true
 openvmm_defs.workspace = true
 openvmm_helpers.workspace = true
@@ -78,6 +79,7 @@ openvmm_ttrpc_vmservice.workspace = true
 mesh_rpc.workspace = true
 
 tempfile.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std"] }
 pipette_client.workspace = true
 

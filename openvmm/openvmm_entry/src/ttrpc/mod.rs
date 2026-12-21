@@ -92,6 +92,7 @@ use openvmm_defs::config::NumaNode;
 use openvmm_defs::config::NumaTopology;
 use openvmm_defs::config::PcieDeviceConfig;
 use openvmm_defs::config::PcieGenericInitiatorConfig;
+use openvmm_defs::config::PcieHotplugMode;
 use openvmm_defs::config::PcieMmioRangeConfig;
 use openvmm_defs::config::PciePortConfig;
 use openvmm_defs::config::PcieRootComplexConfig;
@@ -103,6 +104,7 @@ use openvmm_defs::config::VmbusConfig;
 use openvmm_defs::config::VpAssignment;
 use openvmm_defs::config::VpciDeviceConfig;
 use openvmm_defs::config::Vtl2BaseAddressType;
+use openvmm_defs::rpc::PcieRemovalMode;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
@@ -593,6 +595,7 @@ impl VmService {
 
 struct Vm {
     worker_rpc: mesh::Sender<VmRpc>,
+    pcie_removals: parking_lot::Mutex<std::collections::HashMap<Guid, PcieRemoval>>,
     shutdown_rpc: Option<mesh::Sender<ShutdownRpc>>,
     acpi_power_button_rpc: Option<mesh::Sender<PowerButtonRpc>>,
     scsi_rpc: Option<mesh::Sender<ScsiControllerRequest>>,
@@ -600,7 +603,65 @@ struct Vm {
     iommufds: Arc<IommufdContexts>,
 }
 
+struct PcieRemoval {
+    port_name: String,
+    mode: PcieRemovalMode,
+    state: PcieRemovalState,
+}
+
+enum PcieRemovalState {
+    Pending(mesh::rpc::PendingFailableRpc<()>),
+    Complete(vmservice::GetPcieRemovalStatusResponse, std::time::Instant),
+}
+
+impl PcieRemoval {
+    fn refresh(&mut self, now: std::time::Instant) {
+        use vmservice::get_pcie_removal_status_response::Outcome;
+        if let PcieRemovalState::Pending(future) = &mut self.state
+            && let Some(result) = future.now_or_never()
+        {
+            let (outcome, error) = match result {
+                Ok(()) => (Outcome::Removed, String::new()),
+                Err(error) => (Outcome::Failed, format!("{error:#}")),
+            };
+            self.state = PcieRemovalState::Complete(
+                vmservice::GetPcieRemovalStatusResponse {
+                    outcome: outcome as i32,
+                    error,
+                },
+                now,
+            );
+        }
+    }
+}
+
+const PCIE_REMOVAL_RETENTION: Duration = Duration::from_secs(600);
+const MAX_PCIE_REMOVALS: usize = 1024;
+
+fn pcie_removal_request_id(id: &str) -> anyhow::Result<Guid> {
+    id.parse().map_err(|_| {
+        anyhow!(Code::InvalidArgument).context("PCIe removal request ID must be a GUID")
+    })
+}
+
 impl Vm {
+    fn pcie_removals(
+        &self,
+    ) -> parking_lot::MutexGuard<'_, std::collections::HashMap<Guid, PcieRemoval>> {
+        let now = std::time::Instant::now();
+        let mut operations = self.pcie_removals.lock();
+        operations.retain(|_, operation| {
+            operation.refresh(now);
+            match &operation.state {
+                PcieRemovalState::Pending(_) => true,
+                PcieRemovalState::Complete(_, completed) => {
+                    now.duration_since(*completed) < PCIE_REMOVAL_RETENTION
+                }
+            }
+        });
+        operations
+    }
+
     fn consomme_rpc(&self, nic_id: Guid) -> anyhow::Result<mesh::Sender<ConsommeRequest>> {
         self.consomme_rpc
             .get(&nic_id)
@@ -1035,8 +1096,33 @@ impl VmService {
                 self.start_rpc(response, r);
             }
             vmservice::Vm::RemovePcieDevice(request, response) => {
-                let r = self.remove_pcie_device(request);
-                self.start_rpc(response, r);
+                use vmservice::PcieRemovalMode as Mode;
+                let result = match Mode::from_i32(request.mode) {
+                    Some(Mode::Unspecified) if request.request_id.is_empty() => {
+                        let r = self.remove_pcie_device(request.port_name);
+                        self.start_rpc(response, r);
+                        return HandleAction::None;
+                    }
+                    Some(Mode::Unspecified) => Err(anyhow!(Code::InvalidArgument)
+                        .context("PCIe removal mode is required with a request ID")),
+                    Some(mode @ (Mode::Orderly | Mode::Surprise)) => self.start_pcie_removal(
+                        ctx,
+                        &request.request_id,
+                        request.port_name,
+                        if mode == Mode::Orderly {
+                            PcieRemovalMode::Orderly
+                        } else {
+                            PcieRemovalMode::Surprise
+                        },
+                    ),
+                    None => {
+                        Err(anyhow!(Code::InvalidArgument).context("invalid PCIe removal mode"))
+                    }
+                };
+                response.send(map_grpc(result));
+            }
+            vmservice::Vm::GetPcieRemovalStatus(request, response) => {
+                response.send(map_grpc(self.get_pcie_removal_status(request)));
             }
             vmservice::Vm::AddVpciDevice(request, response) => {
                 let r = self.add_vpci_device(request);
@@ -1751,6 +1837,7 @@ impl VmService {
             scsi_rpc,
             consomme_rpc,
             worker_rpc: send,
+            pcie_removals: Default::default(),
             iommufds: Arc::new(iommufds),
         }));
         self.snapshot_saved = false;
@@ -2146,15 +2233,81 @@ impl VmService {
 
     fn remove_pcie_device(
         &self,
-        request: vmservice::RemovePcieDeviceRequest,
+        port_name: String,
     ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
         let recv = self
             .vm
             .as_ref()
             .context("VM not created yet")?
             .worker_rpc
-            .call_failable(VmRpc::RemovePcieDevice, request.port_name);
+            .call_failable(
+                VmRpc::RemovePcieDevice,
+                (port_name, PcieRemovalMode::Legacy),
+            );
         Ok(async move { recv.await.map_err(anyhow::Error::from) })
+    }
+
+    fn start_pcie_removal(
+        &self,
+        mut ctx: mesh::CancelContext,
+        request_id: &str,
+        port_name: String,
+        mode: PcieRemovalMode,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !port_name.is_empty(),
+            anyhow!(Code::InvalidArgument).context("PCIe port name must not be empty")
+        );
+        let id = pcie_removal_request_id(request_id)?;
+        let vm = self.vm.as_ref().context("VM not created yet")?;
+        let mut operations = vm.pcie_removals();
+        if let Some(reason) = ctx.cancelled().now_or_never() {
+            return Err(anyhow!(reason).context("PCIe removal request cancelled or timed out"));
+        }
+        if let Some(operation) = operations.get(&id) {
+            anyhow::ensure!(
+                operation.port_name == port_name && operation.mode == mode,
+                anyhow!(Code::AlreadyExists)
+                    .context("PCIe removal request ID has different arguments")
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(
+            operations.len() < MAX_PCIE_REMOVALS,
+            anyhow!(Code::ResourceExhausted).context("too many retained PCIe removal requests")
+        );
+        let state = vm
+            .worker_rpc
+            .call_failable(VmRpc::RemovePcieDevice, (port_name.clone(), mode));
+        operations.insert(
+            id,
+            PcieRemoval {
+                port_name,
+                mode,
+                state: PcieRemovalState::Pending(state),
+            },
+        );
+        Ok(())
+    }
+
+    fn get_pcie_removal_status(
+        &self,
+        request: vmservice::GetPcieRemovalStatusRequest,
+    ) -> anyhow::Result<vmservice::GetPcieRemovalStatusResponse> {
+        use vmservice::get_pcie_removal_status_response::Outcome;
+        let id = pcie_removal_request_id(&request.request_id)?;
+        let vm = self.vm.as_ref().context("VM not created yet")?;
+        let operations = vm.pcie_removals();
+        let operation = operations
+            .get(&id)
+            .ok_or_else(|| anyhow!(Code::NotFound).context("PCIe removal request ID not found"))?;
+        Ok(match &operation.state {
+            PcieRemovalState::Pending(_) => vmservice::GetPcieRemovalStatusResponse {
+                outcome: Outcome::Pending as i32,
+                ..Default::default()
+            },
+            PcieRemovalState::Complete(response, _) => response.clone(),
+        })
     }
 
     fn add_vpci_device(
@@ -2863,6 +3016,18 @@ struct BuiltPcieTopology {
     legacy_pci_config_io_for_pcie: bool,
 }
 
+fn pcie_hotplug_mode(hotplug: bool, mode: i32) -> anyhow::Result<Option<PcieHotplugMode>> {
+    use vmservice::PcieHotplugMode as Mode;
+    Ok(
+        match Mode::from_i32(mode).context("invalid PCIe hotplug mode")? {
+            Mode::Unspecified => hotplug.then_some(PcieHotplugMode::Native),
+            Mode::Disabled => None,
+            Mode::Native => Some(PcieHotplugMode::Native),
+            Mode::Acpi => Some(PcieHotplugMode::Acpi),
+        },
+    )
+}
+
 async fn build_pcie_topology(
     topology: vmservice::PcieTopologyConfig,
     registry: &ResourceRegistry,
@@ -2899,19 +3064,24 @@ async fn build_pcie_topology(
         for root_port in root_ports {
             let vmservice::PciePort {
                 name: port_name,
-                hotplug,
+                hotplug: native_hotplug,
                 attached,
                 devfn,
                 acs_capabilities_supported,
                 pasid,
+                hotplug_mode,
             } = root_port;
+            let hotplug = pcie_hotplug_mode(native_hotplug, hotplug_mode)?;
+            anyhow::ensure!(
+                hotplug != Some(PcieHotplugMode::Acpi) || attached.is_none(),
+                "ACPI PCIe hotplug port '{port_name}' must be empty at boot"
+            );
             ports.push(PciePortConfig {
                 name: port_name.clone(),
                 devfn: devfn
                     .map(|d| d.try_into().context("devfn out of range"))
                     .transpose()?,
                 hotplug,
-                acpi_hotplug: false,
                 acs_capabilities_supported: acs_capabilities_supported
                     .map(|acs| acs.try_into().context("ACS capability mask out of range"))
                     .transpose()?,
@@ -3037,19 +3207,24 @@ fn walk_pcie_attachment(
             for downstream in downstream_ports {
                 let vmservice::PciePort {
                     name: downstream_name,
-                    hotplug,
+                    hotplug: native_hotplug,
                     attached,
                     devfn,
                     acs_capabilities_supported,
                     pasid,
+                    hotplug_mode,
                 } = downstream;
+                let hotplug = pcie_hotplug_mode(native_hotplug, hotplug_mode)?;
+                anyhow::ensure!(
+                    hotplug != Some(PcieHotplugMode::Acpi),
+                    "ACPI PCIe hotplug requires a root port, not switch port '{downstream_name}'"
+                );
                 ports.push(PciePortConfig {
                     name: downstream_name.clone(),
                     devfn: devfn
                         .map(|d| d.try_into().context("devfn out of range"))
                         .transpose()?,
                     hotplug,
-                    acpi_hotplug: false,
                     acs_capabilities_supported: acs_capabilities_supported
                         .map(|acs| acs.try_into().context("ACS capability mask out of range"))
                         .transpose()?,
@@ -4472,6 +4647,7 @@ mod tests {
             driver,
             vm: Some(Arc::new(Vm {
                 worker_rpc,
+                pcie_removals: Default::default(),
                 shutdown_rpc,
                 acpi_power_button_rpc: None,
                 scsi_rpc: None,
@@ -4582,6 +4758,151 @@ mod tests {
             force: false,
             operation: 0,
         }
+    }
+
+    #[test]
+    fn pcie_removal_rpc_retries_and_reports_worker_outcomes() {
+        DefaultPool::run_with(async |driver| {
+            use vmservice::get_pcie_removal_status_response::Outcome;
+
+            let mut service = service(driver, None);
+            let (send, mut recv) = mesh::channel();
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+
+            for (mode, worker_mode) in [
+                (
+                    vmservice::PcieRemovalMode::Orderly,
+                    PcieRemovalMode::Orderly,
+                ),
+                (
+                    vmservice::PcieRemovalMode::Surprise,
+                    PcieRemovalMode::Surprise,
+                ),
+            ] {
+                let id = Guid::new_random().to_string();
+                let (send, response) = mesh::oneshot();
+                let request = vmservice::RemovePcieDeviceRequest {
+                    port_name: "rp0".into(),
+                    mode: mode as i32,
+                    request_id: id.clone(),
+                };
+                drop(response);
+                service
+                    .handle(
+                        mesh::CancelContext::new(),
+                        vmservice::Vm::RemovePcieDevice(request.clone(), send),
+                    )
+                    .await;
+                let (send, response) = mesh::oneshot();
+                service
+                    .handle(
+                        mesh::CancelContext::new(),
+                        vmservice::Vm::RemovePcieDevice(request, send),
+                    )
+                    .await;
+                response.await.unwrap().unwrap();
+                let error = service
+                    .start_pcie_removal(mesh::CancelContext::new(), &id, "rp1".into(), worker_mode)
+                    .unwrap_err();
+                assert_eq!(grpc_error(error).code, Code::AlreadyExists as i32);
+                let status = async |service: &mut VmService| {
+                    let (send, response) = mesh::oneshot();
+                    service
+                        .handle(
+                            mesh::CancelContext::new(),
+                            vmservice::Vm::GetPcieRemovalStatus(
+                                vmservice::GetPcieRemovalStatusRequest {
+                                    request_id: id.clone(),
+                                },
+                                send,
+                            ),
+                        )
+                        .await;
+                    response.await.unwrap().unwrap().outcome
+                };
+                assert_eq!(status(&mut service).await, Outcome::Pending as i32);
+                let VmRpc::RemovePcieDevice(request) = recv.recv().await.unwrap() else {
+                    panic!("unexpected worker request");
+                };
+                let (args, reply) = request.split();
+                assert_eq!(args, ("rp0".into(), worker_mode));
+                let expected = if worker_mode == PcieRemovalMode::Orderly {
+                    reply.complete(Err(RemoteError::new(anyhow!("worker rejected eject"))));
+                    Outcome::Failed
+                } else {
+                    reply.complete(Ok(()));
+                    Outcome::Removed
+                };
+                assert_eq!(status(&mut service).await, expected as i32);
+                assert_eq!(status(&mut service).await, expected as i32);
+                assert!(futures::poll!(recv.next()).is_pending());
+            }
+        });
+    }
+
+    #[test]
+    fn pcie_removal_rpc_honors_deadlines() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            let (send, mut recv) = mesh::channel();
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+
+            for mode in [PcieRemovalMode::Orderly, PcieRemovalMode::Surprise] {
+                let error = service
+                    .start_pcie_removal(
+                        mesh::CancelContext::new().with_timeout(Duration::ZERO),
+                        &Guid::new_random().to_string(),
+                        "rp0".into(),
+                        mode,
+                    )
+                    .unwrap_err();
+                assert_eq!(grpc_error(error).code, Code::DeadlineExceeded as i32);
+                assert!(futures::poll!(recv.next()).is_pending());
+            }
+        });
+    }
+
+    #[test]
+    fn pcie_removal_rpc_rejects_incomplete_or_unknown_mode() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            let (send, mut recv) = mesh::channel();
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+            for (mode, request_id) in [
+                (
+                    vmservice::PcieRemovalMode::Unspecified as i32,
+                    Guid::new_random().to_string(),
+                ),
+                (vmservice::PcieRemovalMode::Orderly as i32, String::new()),
+                (i32::MAX, Guid::new_random().to_string()),
+            ] {
+                let (send, response) = mesh::oneshot();
+                service
+                    .handle(
+                        mesh::CancelContext::new(),
+                        vmservice::Vm::RemovePcieDevice(
+                            vmservice::RemovePcieDeviceRequest {
+                                port_name: "rp0".into(),
+                                mode,
+                                request_id,
+                            },
+                            send,
+                        ),
+                    )
+                    .await;
+                assert_eq!(
+                    response.await.unwrap().unwrap_err().code,
+                    Code::InvalidArgument as i32
+                );
+                assert!(futures::poll!(recv.next()).is_pending());
+            }
+        });
     }
 
     #[test]
@@ -4963,7 +5284,9 @@ mod tests {
                     "invalid disk resource 'disk': expected an attached virtual disk or a whole physical disk: handle is not a whole physical disk"
                 }
                 target_os = "linux" => "invalid disk resource 'disk': expected a block device",
-                _ => "invalid disk resource 'disk': disk resources are only supported on Windows and Linux",
+                _ => {
+                    "invalid disk resource 'disk': disk resources are only supported on Windows and Linux"
+                }
             };
             assert_eq!(format!("{error:#}"), expected);
         });
@@ -6301,6 +6624,71 @@ mod tests {
         assert!(topology.legacy_pci_config_io_for_pcie);
         assert!(topology.root_complexes[0].legacy_pci_config_io);
         assert!(!topology.root_complexes[1].legacy_pci_config_io);
+    }
+
+    #[test]
+    fn pcie_topology_acpi_hotplug_requires_empty_root_port() {
+        let acpi_port = vmservice::PciePort {
+            name: "rp0".into(),
+            hotplug_mode: vmservice::PcieHotplugMode::Acpi as i32,
+            ..Default::default()
+        };
+        let build = |port| {
+            futures::executor::block_on(build_pcie_topology(
+                vmservice::PcieTopologyConfig {
+                    root_complexes: vec![vmservice::PcieRootComplex {
+                        name: "rc0".into(),
+                        root_ports: vec![port],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                &ResourceRegistry::default(),
+                &IommufdContexts::default(),
+                false,
+            ))
+        };
+        let topology = build(acpi_port.clone()).unwrap();
+        let port = &topology.root_complexes[0].ports[0];
+        assert_eq!(port.hotplug, Some(PcieHotplugMode::Acpi));
+        let legacy = build(vmservice::PciePort {
+            name: "rp0".into(),
+            hotplug: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            legacy.root_complexes[0].ports[0].hotplug,
+            Some(PcieHotplugMode::Native)
+        );
+
+        let switch = vmservice::PcieAttachment {
+            kind: Some(vmservice::pcie_attachment::Kind::Switch(
+                vmservice::PcieSwitch {
+                    name: "sw0".into(),
+                    downstream_ports: vec![acpi_port.clone()],
+                },
+            )),
+        };
+        for (port, expected) in [
+            (
+                vmservice::PciePort {
+                    attached: Some(switch.clone()),
+                    ..acpi_port
+                },
+                "must be empty at boot",
+            ),
+            (
+                vmservice::PciePort {
+                    attached: Some(switch),
+                    ..Default::default()
+                },
+                "requires a root port",
+            ),
+        ] {
+            let error = build(port).err().unwrap();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
     }
 
     #[test]

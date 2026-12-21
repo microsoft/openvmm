@@ -43,6 +43,7 @@ use vmcore::vpci_msi::MapVpciInterrupt;
 use vmcore::vpci_msi::MsiAddressData;
 use vmcore::vpci_msi::RegisterInterruptError;
 use vmcore::vpci_msi::VpciInterruptParameters;
+use zerocopy::FromZeros;
 
 /// Platform capabilities detected from the hypervisor before partition
 /// creation. On x86 there are currently no pre-partition queries.
@@ -234,6 +235,14 @@ pub struct InitialPageImport {
     pub tag: &'static str,
 }
 
+/// A page-aligned SNP VMSA page.
+#[repr(C, align(4096))]
+#[derive(Eq, PartialEq, Debug, Clone, FromZeros)]
+pub struct SnpVmsaPage {
+    /// The full VMSA page, including any bytes after the save area.
+    pub data: [u8; 4096],
+}
+
 /// An opaque SNP virtual processor context.
 #[derive(Eq, PartialEq, Debug, Clone)]
 pub struct SnpVpContext {
@@ -242,7 +251,7 @@ pub struct SnpVpContext {
     /// The virtual processor described by the context.
     pub vp_index: VpIndex,
     /// The complete 4-KiB VMSA page.
-    pub page: Box<[u8; 4096]>,
+    pub page: Box<SnpVmsaPage>,
 }
 
 /// SNP ID block and authentication data supplied by an IGVM file.

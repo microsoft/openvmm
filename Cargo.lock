@@ -5043,6 +5043,9 @@ version = "0.0.0"
 [[package]]
 name = "minimal_rt_reloc"
 version = "0.0.0"
+dependencies = [
+ "open_enum",
+]
 
 [[package]]
 name = "minircu"
@@ -7841,7 +7844,6 @@ version = "0.0.0"
 dependencies = [
  "event-listener",
  "guestmem",
- "safeatomic",
  "smallvec",
  "sparse_mmap",
  "test_with_tracing",
@@ -8782,7 +8784,9 @@ name = "tdisp_lstoraccel"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "crypto",
  "disklayer_ram",
+ "getrandom 0.4.2",
  "mesh_protobuf",
  "nvme_spec",
  "pal_async",
@@ -8793,6 +8797,7 @@ dependencies = [
  "vmgs",
  "vmgs_broker",
  "zerocopy",
+ "zeroize",
 ]
 
 [[package]]
@@ -9622,6 +9627,7 @@ name = "underhill_core"
 version = "0.0.0"
 dependencies = [
  "aarch64defs",
+ "acpi",
  "acpi_spec",
  "anyhow",
  "async-trait",
@@ -10087,6 +10093,7 @@ dependencies = [
  "memory_range",
  "nix 0.30.1",
  "pal_async",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -11339,6 +11346,7 @@ dependencies = [
  "disk_backend",
  "disk_vhd1",
  "futures",
+ "tempfile",
  "vmgs",
  "vmgs_format",
 ]
@@ -11514,6 +11522,7 @@ dependencies = [
 name = "vmm_tests"
 version = "0.0.0"
 dependencies = [
+ "acpi_spec",
  "anyhow",
  "build_rs_guest_arch",
  "der",
@@ -11555,6 +11564,7 @@ dependencies = [
  "petri_artifacts_vmm_test",
  "pipette_client",
  "scsidisk_resources",
+ "serde",
  "serde_json",
  "static_assertions",
  "storvsp_resources",

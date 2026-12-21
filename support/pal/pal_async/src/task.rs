@@ -3,9 +3,6 @@
 
 //! Task spawning support.
 
-// UNSAFETY: Managing information stored as pointers for debugging purposes.
-#![expect(unsafe_code)]
-
 use loan_cell::LoanCell;
 use parking_lot::Mutex;
 use slab::Slab;
@@ -509,5 +506,120 @@ impl TaskData {
     /// The state of the task.
     pub fn state(&self) -> TaskState {
         self.state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Runnable;
+    use super::Schedule;
+    use super::Spawn;
+    use super::TaskData;
+    use super::TaskList;
+    use super::TaskMetadata;
+    use super::with_current_task_metadata;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    /// A scheduler that queues runnables until the test runs them.
+    #[derive(Default)]
+    struct ManualScheduler(Mutex<Vec<Runnable>>);
+
+    impl Schedule for ManualScheduler {
+        fn schedule(&self, runnable: Runnable) {
+            self.0.lock().push(runnable);
+        }
+
+        fn name(&self) -> Arc<str> {
+            "manual".into()
+        }
+    }
+
+    impl ManualScheduler {
+        fn run_all(&self) {
+            let runnables = std::mem::take(&mut *self.0.lock());
+            for runnable in runnables {
+                runnable.run();
+            }
+        }
+    }
+
+    struct ManualSpawn(Arc<ManualScheduler>);
+
+    impl Spawn for ManualSpawn {
+        fn scheduler(&self, _metadata: &TaskMetadata) -> Arc<dyn Schedule> {
+            self.0.clone()
+        }
+    }
+
+    fn find_task(name: &str) -> Option<TaskData> {
+        TaskList::global()
+            .tasks()
+            .into_iter()
+            .find(|task| task.name() == name)
+    }
+
+    fn task_state(name: &str) -> Option<String> {
+        find_task(name).map(|task| task.state().to_string())
+    }
+
+    #[test]
+    fn task_list_tracks_task_lifetime() {
+        const NAME: &str = "pal_async::task::tests::task_list_tracks_task_lifetime";
+        let scheduler = Arc::new(ManualScheduler::default());
+        let spawner = ManualSpawn(scheduler.clone());
+        let (send, recv) = async_channel::bounded(1);
+        let task = spawner.spawn(NAME, async move {
+            let name = with_current_task_metadata(|m| m.map(|m| m.name().clone()));
+            assert_eq!(name.as_deref(), Some(NAME));
+            recv.recv().await.unwrap();
+            42
+        });
+        assert_eq!(task.metadata().name().as_ref(), NAME);
+        assert_eq!(task.metadata().location().file(), file!());
+
+        let data = find_task(NAME).unwrap();
+        assert_eq!(data.executor(), Some("manual"));
+        assert_eq!(data.location().file(), file!());
+        assert_eq!(task_state(NAME).as_deref(), Some("ready"));
+
+        scheduler.run_all();
+        assert_eq!(task_state(NAME).as_deref(), Some("waiting"));
+
+        send.try_send(()).unwrap();
+        assert_eq!(task_state(NAME).as_deref(), Some("ready"));
+
+        scheduler.run_all();
+        assert_eq!(task_state(NAME).as_deref(), Some("complete"));
+
+        assert_eq!(futures::executor::block_on(task), 42);
+        // The metadata has been freed, so it must no longer be published.
+        assert!(find_task(NAME).is_none());
+        assert!(with_current_task_metadata(|m| m.is_none()));
+    }
+
+    #[test]
+    fn dropped_runnable_cancels_task() {
+        const NAME: &str = "pal_async::task::tests::dropped_runnable_cancels_task";
+        let scheduler = Arc::new(ManualScheduler::default());
+        let spawner = ManualSpawn(scheduler.clone());
+        let task = spawner.spawn(NAME, std::future::pending::<()>());
+        assert_eq!(task_state(NAME).as_deref(), Some("ready"));
+        // Dropping the runnable drops the future without completing it.
+        drop(std::mem::take(&mut *scheduler.0.lock()));
+        assert_eq!(task_state(NAME).as_deref(), Some("cancelled"));
+        drop(task);
+        assert!(find_task(NAME).is_none());
+    }
+
+    #[test]
+    fn detached_task_unpublished_on_completion() {
+        const NAME: &str = "pal_async::task::tests::detached_task_unpublished_on_completion";
+        let scheduler = Arc::new(ManualScheduler::default());
+        let spawner = ManualSpawn(scheduler.clone());
+        spawner.spawn(NAME, async {}).detach();
+        assert!(find_task(NAME).is_some());
+        scheduler.run_all();
+        assert!(find_task(NAME).is_none());
     }
 }

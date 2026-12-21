@@ -1741,22 +1741,46 @@ impl<'a> TestNicChannel<'a> {
         udp_checksum: bool,
         lso: bool,
     ) {
+        assert!(lso || tcp_checksum || udp_checksum);
+        assert!(!(lso && (tcp_checksum || udp_checksum)));
+
+        if lso {
+            const NORMAL_MTU: u32 = 1460; // 1500 MTU - 40 bytes (IP + TCP Headers). 8960 would be jumbo frames.
+            self.send_rndis_lso_packet_with_mss(data, NORMAL_MTU).await;
+        } else {
+            const TCP_HEADER_OFFSET: u16 = 34; // Ethernet (14) + IPv4 (20)
+            let checksum_info = rndisprot::TxTcpIpChecksumInfo::new_zeroed()
+                .set_is_ipv4(true)
+                .set_tcp_checksum(tcp_checksum)
+                .set_udp_checksum(udp_checksum)
+                .set_ip_header_checksum(true)
+                .set_tcp_header_offset(TCP_HEADER_OFFSET);
+
+            self.send_rndis_packet_with_info(
+                data,
+                rndisprot::PPI_TCP_IP_CHECKSUM,
+                checksum_info.as_bytes(),
+            )
+            .await;
+        }
+    }
+
+    pub async fn send_rndis_lso_packet_with_mss(&mut self, data: &[u8], maximum_segment_size: u32) {
+        const TCP_HEADER_OFFSET: u32 = 34; // Ethernet (14) + IPv4 (20)
+        let lso_info = rndisprot::TcpLsoInfo(
+            maximum_segment_size | (TCP_HEADER_OFFSET << 20), // MSS in low 20 bits, TCP header offset in bits 20-29
+        );
+        self.send_rndis_packet_with_info(data, rndisprot::PPI_LSO, lso_info.as_bytes())
+            .await;
+    }
+
+    async fn send_rndis_packet_with_info(&mut self, data: &[u8], info_type: u32, info: &[u8]) {
         let mem = self.nic.mock_vmbus.memory.clone();
         let gpadl_view = self.gpadl_map.clone().view().map(self.send_buf_id).unwrap();
         let mut buf_writer = PagedRanges::new(&*gpadl_view).writer(&mem);
 
-        assert!(lso || tcp_checksum || udp_checksum);
-        // Calculate packet info length based on the offloads requested
         let per_packet_info_offset = size_of::<rndisprot::Packet>() as u32;
-        let mut per_packet_info_length = size_of::<rndisprot::PerPacketInfo>() as u32;
-        if tcp_checksum || udp_checksum {
-            per_packet_info_length += size_of::<rndisprot::TxTcpIpChecksumInfo>() as u32;
-            assert!(!lso);
-        }
-        if lso {
-            per_packet_info_length += size_of::<rndisprot::TcpLsoInfo>() as u32;
-            assert!(!(tcp_checksum || udp_checksum));
-        }
+        let per_packet_info_length = (size_of::<rndisprot::PerPacketInfo>() + info.len()) as u32;
 
         let message_length = size_of::<rndisprot::MessageHeader>()
             + size_of::<rndisprot::Packet>()
@@ -1789,51 +1813,17 @@ impl<'a> TestNicChannel<'a> {
         // Write RNDIS packet
         buf_writer.write(packet.as_bytes()).unwrap();
 
-        // Write per-packet info for checksum offload
-        const TCP_HEADER_OFFSET: u16 = 34; // Ethernet (14) + IPv4 (20)
-        if tcp_checksum || udp_checksum {
-            let checksum_info = rndisprot::TxTcpIpChecksumInfo::new_zeroed()
-                .set_is_ipv4(true)
-                .set_tcp_checksum(tcp_checksum)
-                .set_udp_checksum(udp_checksum)
-                .set_ip_header_checksum(true)
-                .set_tcp_header_offset(TCP_HEADER_OFFSET);
-
-            buf_writer
-                .write(
-                    rndisprot::PerPacketInfo {
-                        size: size_of::<rndisprot::PerPacketInfo>() as u32
-                            + size_of::<rndisprot::TxTcpIpChecksumInfo>() as u32,
-                        typ: rndisprot::PPI_TCP_IP_CHECKSUM,
-                        per_packet_information_offset: size_of::<rndisprot::PerPacketInfo>() as u32,
-                    }
-                    .as_bytes(),
-                )
-                .unwrap();
-            buf_writer.write(checksum_info.as_bytes()).unwrap();
-        }
-
-        // Write per-packet info for LSO
-        if lso {
-            const NORMAL_MTU: u32 = 1460; // 1500 MTU - 40 bytes (IP + TCP Headers). 8960 would be jumbo frames.
-            let maximum_segment_size = NORMAL_MTU;
-            let lso_info = rndisprot::TcpLsoInfo(
-                maximum_segment_size | ((TCP_HEADER_OFFSET as u32) << 20), // MSS in low 20 bits, TCP header offset in bits 20-29
-            );
-
-            buf_writer
-                .write(
-                    rndisprot::PerPacketInfo {
-                        size: size_of::<rndisprot::PerPacketInfo>() as u32
-                            + size_of::<rndisprot::TcpLsoInfo>() as u32,
-                        typ: rndisprot::PPI_LSO,
-                        per_packet_information_offset: size_of::<rndisprot::PerPacketInfo>() as u32,
-                    }
-                    .as_bytes(),
-                )
-                .unwrap();
-            buf_writer.write(lso_info.as_bytes()).unwrap();
-        }
+        buf_writer
+            .write(
+                rndisprot::PerPacketInfo {
+                    size: per_packet_info_length,
+                    typ: info_type,
+                    per_packet_information_offset: size_of::<rndisprot::PerPacketInfo>() as u32,
+                }
+                .as_bytes(),
+            )
+            .unwrap();
+        buf_writer.write(info).unwrap();
 
         // Write the packet data
         buf_writer.write(data).unwrap();
@@ -6004,6 +5994,16 @@ async fn rndis_send_single_packet_message(driver: DefaultDriver) {
     assert_eq!(endpoint_state.lock().tx_packets, [frame]);
 }
 
+#[test]
+fn checked_tx_segment_count_boundary() {
+    assert_eq!(checked_tx_segment_count(1).unwrap(), 1);
+    assert_eq!(checked_tx_segment_count(u8::MAX.into()).unwrap(), u8::MAX);
+    assert!(matches!(
+        checked_tx_segment_count(usize::from(u8::MAX) + 1),
+        Err(WorkerError::TooManyTxSegments(256))
+    ));
+}
+
 // Test: Submit two concatenated RNDIS packets and then a zero-length second packet.
 // Expected: Valid payloads reach the backend; the malformed batch fails explicitly.
 #[async_test]
@@ -6707,6 +6707,72 @@ async fn rndis_send_lso_packet(driver: DefaultDriver) {
     assert!(state.tx_metadata[0].flags.offload_tcp_segmentation());
     assert_eq!(state.tx_metadata[0].l4_len, 20);
     assert_eq!(state.tx_metadata[0].max_segment_size, 1460);
+}
+
+// Test: Send LSO requests at and immediately above the backend MSS width.
+// Expected: MSS 65535 is preserved; MSS 65536 fails without backend delivery.
+#[async_test]
+async fn rndis_send_lso_packet_mss_boundary(driver: DefaultDriver) {
+    let endpoint_state = TestNicEndpointState::new();
+    let endpoint = TestNicEndpoint::new(Some(endpoint_state.clone()));
+    let nic = Nic::builder().build(
+        &VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone())),
+        Guid::new_random(),
+        Box::new(endpoint),
+        [1, 2, 3, 4, 5, 6].into(),
+        0,
+    );
+    let mut nic = TestNicDevice::new_with_nic(&driver, nic).await;
+    nic.start_vmbus_channel();
+    let mut channel = nic.connect_vmbus_channel().await;
+    channel
+        .initialize(0, protocol::NdisConfigCapabilities::new())
+        .await;
+    channel
+        .send_rndis_control_message(
+            rndisprot::MESSAGE_TYPE_INITIALIZE_MSG,
+            rndisprot::InitializeRequest {
+                request_id: 123,
+                major_version: rndisprot::MAJOR_VERSION,
+                minor_version: rndisprot::MINOR_VERSION,
+                max_transfer_size: 0,
+            },
+            &[],
+        )
+        .await;
+    let initialize_complete: rndisprot::InitializeComplete = channel
+        .read_rndis_control_message(rndisprot::MESSAGE_TYPE_INITIALIZE_CMPLT)
+        .await
+        .unwrap();
+    assert_eq!(initialize_complete.status, rndisprot::STATUS_SUCCESS);
+
+    let data = build_ipv4_tcp_packet();
+    channel
+        .send_rndis_lso_packet_with_mss(&data, u16::MAX.into())
+        .await;
+    let completion = channel.read_rndis_packet_complete_message().await.unwrap();
+    assert_eq!(completion.status, protocol::Status::SUCCESS);
+    {
+        let state = endpoint_state.lock();
+        assert_eq!(state.tx_packets.as_slice(), std::slice::from_ref(&data));
+        assert_eq!(state.tx_metadata.len(), 1);
+        assert_eq!(state.tx_metadata[0].max_segment_size, u16::MAX);
+    }
+
+    channel
+        .send_rndis_lso_packet_with_mss(&data, u32::from(u16::MAX) + 1)
+        .await;
+    let completion = channel.read_rndis_packet_complete_message().await.unwrap();
+    assert_eq!(completion.status, protocol::Status::FAILURE);
+    assert_eq!(endpoint_state.lock().tx_packets.len(), 1);
+
+    channel.send_rndis_lso_packet_with_mss(&data, 1460).await;
+    let completion = channel.read_rndis_packet_complete_message().await.unwrap();
+    assert_eq!(completion.status, protocol::Status::SUCCESS);
+    let state = endpoint_state.lock();
+    assert_eq!(state.tx_packets, [data.clone(), data]);
+    assert_eq!(state.tx_metadata.len(), 2);
+    assert_eq!(state.tx_metadata[1].max_segment_size, 1460);
 }
 
 // Test: Request LSO with the TCP header outside the packet or its data-offset

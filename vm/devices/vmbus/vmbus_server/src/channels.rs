@@ -3718,7 +3718,8 @@ impl<'a, N: 'a + Notifier> ServerWithNotifier<'a, N> {
             }
             Message::Pause(protocol::Pause, ..) => self.handle_pause(),
             Message::Resume(protocol::Resume, ..) => {}
-            // Messages that should only be received by a vmbus client.
+            // The remaining messages are only sent by a host to the guest, so should never be
+            // received by the server.
             Message::OfferChannel(..)
             | Message::RescindChannelOffer(..)
             | Message::AllOffersDelivered(..)
@@ -3734,7 +3735,9 @@ impl<'a, N: 'a + Notifier> ServerWithNotifier<'a, N> {
             | Message::ModifyChannelResponse(..)
             | Message::ModifyConnectionResponse(..)
             | Message::PauseResponse(..) => {
-                unreachable!("Server received client message {:?}", msg);
+                return Err(ChannelError::ParseError(
+                    protocol::ParseError::InvalidMessageType(msg.message_type()),
+                ));
             }
         }
         Ok(())

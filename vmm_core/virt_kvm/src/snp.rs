@@ -100,7 +100,7 @@ pub(crate) struct KvmSnpConfig {
 }
 
 fn parse_vmsa_page(context: &virt::SnpVpContext) -> Result<KvmSnpVpConfig, SnpError> {
-    let (vmsa, _) = x86defs::snp::SevVmsa::read_from_prefix(context.page.as_ref())
+    let (vmsa, _) = x86defs::snp::SevVmsa::read_from_prefix(&context.page.data)
         .map_err(|_| SnpError::InvalidIgvmVmsa("invalid VMSA page size"))?;
     Ok(KvmSnpVpConfig {
         gpa: context.gpa,
@@ -785,10 +785,13 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
     use zerocopy::FromZeros;
-    use zerocopy::IntoBytes;
 
-    fn valid_vmsa_page_at_rip(features: x86defs::snp::SevFeatures, rip: u64) -> Box<[u8; 4096]> {
-        let mut vmsa = x86defs::snp::SevVmsa::new_zeroed();
+    fn valid_vmsa_page_at_rip(
+        features: x86defs::snp::SevFeatures,
+        rip: u64,
+    ) -> Box<virt::SnpVmsaPage> {
+        let mut page = Box::new(virt::SnpVmsaPage::new_zeroed());
+        let (vmsa, _) = x86defs::snp::SevVmsa::mut_from_prefix(&mut page.data).unwrap();
         vmsa.efer = x86defs::Efer::new()
             .with_svme(true)
             .with_lme(true)
@@ -814,20 +817,18 @@ mod tests {
         vmsa.x87_fcw = x86defs::xsave::INIT_FCW;
         vmsa.mxcsr = x86defs::xsave::DEFAULT_MXCSR;
 
-        let mut page = [0; 4096];
-        page[..size_of::<x86defs::snp::SevVmsa>()].copy_from_slice(vmsa.as_bytes());
-        Box::new(page)
+        page
     }
 
-    fn valid_vmsa_page(features: x86defs::snp::SevFeatures) -> Box<[u8; 4096]> {
+    fn valid_vmsa_page(features: x86defs::snp::SevFeatures) -> Box<virt::SnpVmsaPage> {
         valid_vmsa_page_at_rip(features, 0x100000)
     }
 
-    fn vmsa_mut(page: &mut [u8; 4096]) -> &mut x86defs::snp::SevVmsa {
-        x86defs::snp::SevVmsa::mut_from_prefix(page).unwrap().0
+    fn vmsa_mut(page: &mut virt::SnpVmsaPage) -> &mut x86defs::snp::SevVmsa {
+        x86defs::snp::SevVmsa::mut_from_prefix(&mut page.data).unwrap().0
     }
 
-    fn vp_context(vp_index: u32, page: Box<[u8; 4096]>) -> virt::SnpVpContext {
+    fn vp_context(vp_index: u32, page: Box<virt::SnpVmsaPage>) -> virt::SnpVpContext {
         virt::SnpVpContext {
             gpa: KVM_SNP_VMSA_GPA,
             vp_index: virt::VpIndex::new(vp_index),
@@ -847,7 +848,7 @@ mod tests {
         }
     }
 
-    fn snp_config(page: Box<[u8; 4096]>) -> virt::SnpConfig {
+    fn snp_config(page: Box<virt::SnpVmsaPage>) -> virt::SnpConfig {
         snp_config_with_contexts(vec![vp_context(0, page)])
     }
 

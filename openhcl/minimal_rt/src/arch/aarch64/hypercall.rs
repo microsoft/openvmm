@@ -65,7 +65,10 @@ pub unsafe fn invoke_hypercall(
     let mut status: u64;
 
     // Note `#1` for the Hyper-V Aa64 ABI.
-    // SAFETY: following the ABI.
+    // SAFETY: `hvc #1` traps to the hypervisor, which returns the status in x0.
+    // The caller guarantees that the hypercall and any accesses to the
+    // input/output pages at the passed GPAs are safe. The asm has no memory
+    // options, so the compiler treats it as reading and writing memory.
     unsafe {
         core::arch::asm!("hvc #1", inout("x0") u64::from(control) => status, in("x1") input, in("x2") output);
     }
@@ -73,11 +76,15 @@ pub unsafe fn invoke_hypercall(
     status.into()
 }
 
-/// 6 input words, 2 output words.
+/// Invokes a fast hypercall with 6 input words and 2 output words.
+///
+/// Panics if `control` is not a fast hypercall.
 ///
 /// # Safety
 ///
-/// Caller must ensure that the Hyper-V ABI contract is followed.
+/// The caller must ensure that the hypercall is safe to issue with this input
+/// (for example, that it does not change state Rust code relies on) and that
+/// it returns its output in X15 and X16 only.
 unsafe fn invoke_hypercall_fast_6_2(
     control: hvdef::hypercall::Control,
     input: [u64; 6],
@@ -89,7 +96,10 @@ unsafe fn invoke_hypercall_fast_6_2(
     let mut output1;
 
     // Note `#1` for the Hyper-V Aa64 ABI.
-    // SAFETY: following the ABI.
+    // SAFETY: `hvc #1` traps to the hypervisor. Following the Hyper-V Aa64
+    // ABI for fast hypercalls, the input is in X1-X6, and the status (X0) and
+    // output (X15, X16) registers are declared as outputs. The caller
+    // guarantees that the hypercall itself is safe to issue.
     unsafe {
         core::arch::asm!(
             "hvc #1",
@@ -109,7 +119,12 @@ unsafe fn invoke_hypercall_fast_6_2(
 }
 
 /// Sets a register for the current VTL using a fast hypercall.
-pub fn set_register_fast(name: HvRegisterName, value: HvRegisterValue) -> HvResult<()> {
+///
+/// # Safety
+///
+/// The caller must ensure that setting this register to `value` does not
+/// invalidate state that Rust code relies on for memory safety.
+pub unsafe fn set_register_fast(name: HvRegisterName, value: HvRegisterValue) -> HvResult<()> {
     #[repr(C)]
     #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
     struct Input {
@@ -123,7 +138,8 @@ pub fn set_register_fast(name: HvRegisterName, value: HvRegisterValue) -> HvResu
         .with_fast(true);
 
     // SAFETY: invoking the fast hypercall with the appropriate input size.
-    // There is no output.
+    // There is no output. The caller guarantees that setting this register
+    // does not invalidate state that Rust code relies on for memory safety.
     let (status, _) = unsafe {
         invoke_hypercall_fast_6_2(
             control,
@@ -164,6 +180,8 @@ pub fn get_register_fast(name: HvRegisterName) -> HvResult<HvRegisterValue> {
         .with_fast(true);
 
     // SAFETY: invoking the fast hypercall with the appropriate input and output sizes.
+    // HvCallGetVpRegisters only reads a register, and its single 128-bit output
+    // value is returned in X15 and X16.
     let (status, output) = unsafe {
         invoke_hypercall_fast_6_2(
             control,

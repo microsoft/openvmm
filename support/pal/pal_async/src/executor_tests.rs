@@ -579,12 +579,10 @@ pub mod io_uring_tests {
     //! These test the full path from `Driver::io_uring_submit()` through
     //! SQE queuing, flush, kernel completion, and future wakeup.
 
-    // UNSAFETY: `IoUringSubmit::submit` is unsafe.
-    #![expect(unsafe_code)]
-
     use crate::driver::Driver;
     use io_uring::opcode;
     use io_uring::types;
+    use std::os::fd::AsFd;
     use std::os::fd::AsRawFd;
     use std::task::Poll;
 
@@ -605,7 +603,7 @@ pub mod io_uring_tests {
     /// Submit a single NOP and await its completion.
     async fn uring_nop(uring: &dyn Driver) {
         let sqe = opcode::Nop::new().build();
-        // SAFETY: NOP references no memory.
+        // SAFETY: NOP references no memory and produces a single completion.
         let result = unsafe { uring.io_uring_submit(sqe) }.await.unwrap();
         assert_eq!(result, 0);
     }
@@ -622,7 +620,7 @@ pub mod io_uring_tests {
         let mut futures: Vec<_> = (0..10)
             .map(|_| {
                 let sqe = opcode::Nop::new().build();
-                // SAFETY: NOP references no memory.
+                // SAFETY: NOP references no memory and produces a single completion.
                 unsafe { uring.io_uring_submit(sqe) }
             })
             .collect();
@@ -640,7 +638,7 @@ pub mod io_uring_tests {
         let mut futures: Vec<_> = (0..count)
             .map(|_| {
                 let sqe = opcode::Nop::new().build();
-                // SAFETY: NOP references no memory.
+                // SAFETY: NOP references no memory and produces a single completion.
                 unsafe { uring.io_uring_submit(sqe) }
             })
             .collect();
@@ -660,7 +658,7 @@ pub mod io_uring_tests {
         let mut futures: Vec<_> = (0..count)
             .map(|_| {
                 let sqe = opcode::Nop::new().build();
-                // SAFETY: NOP references no memory.
+                // SAFETY: NOP references no memory and produces a single completion.
                 unsafe { uring.io_uring_submit(sqe) }
             })
             .collect();
@@ -681,7 +679,7 @@ pub mod io_uring_tests {
     /// the remote queue and delivers the completion.
     async fn uring_remote_submit(uring: &dyn Driver) {
         let sqe = opcode::Nop::new().build();
-        // SAFETY: NOP references no memory.
+        // SAFETY: NOP references no memory and produces a single completion.
         let fut = unsafe { uring.io_uring_submit(sqe) };
         let fut = parking_lot::Mutex::new(Some(fut));
 
@@ -713,7 +711,7 @@ pub mod io_uring_tests {
                     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                     for _ in 0..count_per_thread {
                         let sqe = opcode::Nop::new().build();
-                        // SAFETY: NOP references no memory.
+                        // SAFETY: NOP references no memory and produces a single completion.
                         let mut fut = unsafe { uring.io_uring_submit(sqe) };
                         // Poll once to queue via remote path.
                         let _ = fut.as_mut().poll(&mut cx);
@@ -735,7 +733,7 @@ pub mod io_uring_tests {
     /// happens during RunAgain (not just before sleep).
     async fn uring_busy_loop_completions(uring: &dyn Driver) {
         let sqe = opcode::Nop::new().build();
-        // SAFETY: NOP references no memory.
+        // SAFETY: NOP references no memory and produces a single completion.
         let mut fut = unsafe { uring.io_uring_submit(sqe) };
 
         // Busy-loop: yield back to the executor several times while
@@ -761,36 +759,26 @@ pub mod io_uring_tests {
     /// Submit a real read via io-uring on an eventfd, verifying
     /// non-NOP operations work end-to-end.
     async fn uring_read_write(uring: &dyn Driver) {
-        // Create an eventfd for testing.
-        // SAFETY: eventfd with valid flags.
-        let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        assert!(efd >= 0, "eventfd creation failed");
-
-        // Write a value to the eventfd.
-        let write_val: u64 = 42;
-        // SAFETY: valid fd and buffer.
-        let ret =
-            unsafe { libc::write(efd, std::ptr::from_ref(&write_val).cast(), size_of::<u64>()) };
-        assert_eq!(ret, 8);
+        let event = pal_event::Event::new();
+        // Signaling an eventfd-backed event adds 1 to its counter.
+        event.signal();
 
         // Read from the eventfd via io-uring.
         let mut read_buf: u64 = 0;
         let sqe = opcode::Read::new(
-            types::Fd(efd),
+            types::Fd(event.as_fd().as_raw_fd()),
             std::ptr::from_mut(&mut read_buf).cast(),
             size_of::<u64>() as u32,
         )
         .build();
 
-        // SAFETY: read_buf is a local in this async fn; it lives as
-        // long as the returned future. The abort-on-drop guard ensures
-        // soundness on cancellation.
+        // SAFETY: `read_buf` and `event` are locals owned by this async fn, so
+        // they live as long as the returned future (and leak with it if it is
+        // leaked). The read produces a single completion.
         let result = unsafe { uring.io_uring_submit(sqe) }.await.unwrap();
         assert_eq!(result, 8);
-        assert_eq!(read_buf, 42);
-
-        // SAFETY: closing a valid fd.
-        unsafe { libc::close(efd) };
+        assert_eq!(read_buf, 1);
+        assert!(!event.try_wait());
     }
 
     /// Submit a write + read via io-uring to a pipe, verifying the
@@ -807,7 +795,9 @@ pub mod io_uring_tests {
         )
         .build();
 
-        // SAFETY: write_buf is a static-lifetime byte string literal.
+        // SAFETY: `write_buf` is a static-lifetime byte string literal, and
+        // `write_pipe` is owned by this async fn. The write produces a single
+        // completion.
         let result = unsafe { uring.io_uring_submit(write_sqe) }.await.unwrap();
         assert_eq!(result, 5);
 
@@ -820,7 +810,9 @@ pub mod io_uring_tests {
         )
         .build();
 
-        // SAFETY: read_buf is a local in this async fn.
+        // SAFETY: `read_buf` and `read_pipe` are locals owned by this async fn,
+        // so they live as long as the returned future (and leak with it if it
+        // is leaked). The read produces a single completion.
         let result = unsafe { uring.io_uring_submit(read_sqe) }.await.unwrap();
         assert_eq!(result, 5);
         assert_eq!(&read_buf, b"hello");
@@ -829,9 +821,6 @@ pub mod io_uring_tests {
 
 #[cfg(windows)]
 pub mod windows {
-    // UNSAFETY: needed to use `OverlappedFile`.
-    #![expect(unsafe_code)]
-
     //! Windows-specific executor tests.
 
     use crate::driver::Driver;
