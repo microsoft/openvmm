@@ -6329,6 +6329,7 @@ dependencies = [
  "parking_lot",
  "pcie_remote_resources",
  "prost",
+ "psp_resources",
  "rustyline",
  "scsidisk_resources",
  "serial_16550_resources",
@@ -6515,6 +6516,7 @@ dependencies = [
  "nvme",
  "nvme_test",
  "openvmm_core",
+ "psp",
  "rusqlite",
  "scsidisk",
  "serial_16550",
@@ -7446,13 +7448,21 @@ dependencies = [
  "chipset_device",
  "device_emulators",
  "inspect",
- "mesh",
  "open_enum",
  "pci_core",
  "pci_resources",
+ "psp_resources",
  "vm_resource",
  "vmcore",
  "zerocopy",
+]
+
+[[package]]
+name = "psp_resources"
+version = "0.0.0"
+dependencies = [
+ "mesh",
+ "vm_resource",
 ]
 
 [[package]]

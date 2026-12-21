@@ -36,7 +36,6 @@ use zerocopy::FromBytes;
 use zerocopy::little_endian::U32;
 
 pub mod resolver;
-pub mod resources;
 mod spec;
 use spec::BAR;
 use spec::BAR_SIZE;

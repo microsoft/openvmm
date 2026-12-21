@@ -89,6 +89,7 @@ vm_resource::register_static_resolvers! {
     gdma::resolver::GdmaDeviceResolver,
     nvme::resolver::NvmeControllerResolver,
     nvme_test::resolver::NvmeFaultControllerResolver,
+    psp::resolver::PspDeviceResolver,
     virtio::resolver::VirtioPciResolver,
 
     // SCSI

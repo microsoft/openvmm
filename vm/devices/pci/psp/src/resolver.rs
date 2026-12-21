@@ -3,12 +3,14 @@
 
 //! Resource resolver for the PSP PCI endpoint.
 
-use crate::resources::PspDeviceHandle;
-use crate::resources::ResolvedPspBackend;
+use crate::CommandBackend;
 use async_trait::async_trait;
 use pci_resources::ResolvePciDeviceHandleParams;
 use pci_resources::ResolvedPciDevice;
+use psp_resources::PspBackendKind;
+use psp_resources::PspDeviceHandle;
 use vm_resource::AsyncResolveResource;
+use vm_resource::CanResolveTo;
 use vm_resource::ResolveError;
 use vm_resource::ResourceResolver;
 use vm_resource::declare_static_async_resolver;
@@ -16,6 +18,13 @@ use vm_resource::kind::PciDeviceHandleKind;
 
 /// Resolves a [`PspDeviceHandle`] and its command backend.
 pub struct PspDeviceResolver;
+
+/// The command backend returned by a provider resolver.
+pub struct ResolvedPspBackend(pub Box<dyn CommandBackend>);
+
+impl CanResolveTo<ResolvedPspBackend> for PspBackendKind {
+    type Input<'a> = ();
+}
 
 declare_static_async_resolver! {
     PspDeviceResolver,

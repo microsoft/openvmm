@@ -883,6 +883,15 @@ async fn vm_config_from_command_line(
             resource: config.into_resource(),
         });
     }
+    if let Some(port) = &opt.psp {
+        pcie_devices.push(PcieDeviceConfig {
+            port_name: port.clone(),
+            resource: psp_resources::PspDeviceHandle {
+                backend: vm_resource::PlatformResource.into_resource(),
+            }
+            .into_resource(),
+        });
+    }
     for (index, cli_cfg) in opt.pcie_remote.iter().enumerate() {
         tracing::info!(
             port_name = %cli_cfg.port_name,

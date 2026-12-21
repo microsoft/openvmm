@@ -3,9 +3,7 @@
 
 //! PSP resource definitions.
 
-use crate::CommandBackend;
 use mesh::MeshPayload;
-use vm_resource::CanResolveTo;
 use vm_resource::Resource;
 use vm_resource::ResourceId;
 use vm_resource::ResourceKind;
@@ -16,13 +14,6 @@ pub enum PspBackendKind {}
 
 impl ResourceKind for PspBackendKind {
     const NAME: &'static str = "psp_backend";
-}
-
-/// The command backend returned by a provider resolver.
-pub struct ResolvedPspBackend(pub Box<dyn CommandBackend>);
-
-impl CanResolveTo<ResolvedPspBackend> for PspBackendKind {
-    type Input<'a> = ();
 }
 
 /// A PSP PCI endpoint backed by a separately resolved command provider.

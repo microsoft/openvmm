@@ -539,6 +539,10 @@ as a generic initiator for a NUMA node:
 
 ### Attaching devices to PCIe
 
+`--psp <port>` attaches a PSP PCI device using the platform's PSP command
+backend. OpenVMM does not provide a default backend; VM startup fails if
+the platform has not registered one.
+
 Several device types support the `pcie_port=<name>` option to attach to a
 PCIe root port. The syntax varies slightly between device types:
 
