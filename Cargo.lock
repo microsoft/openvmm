@@ -7449,6 +7449,7 @@ dependencies = [
  "device_emulators",
  "inspect",
  "open_enum",
+ "parking_lot",
  "pci_core",
  "pci_resources",
  "psp_resources",

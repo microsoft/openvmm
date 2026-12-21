@@ -6,6 +6,11 @@
 use bitfield_struct::bitfield;
 use inspect::Inspect;
 use open_enum::open_enum;
+use zerocopy::FromBytes;
+use zerocopy::IntoBytes;
+use zerocopy::little_endian::U16;
+use zerocopy::little_endian::U32;
+use zerocopy::little_endian::U64;
 
 pub const BAR: u8 = 2;
 pub const BAR_SIZE: u64 = 0x20000;
@@ -45,6 +50,9 @@ open_enum! {
     #[inspect(debug)]
     pub enum CommandStatus: u16 {
         SUCCESS = 0x0000,
+        INVALID_COMMAND = 0x0011,
+        INVALID_PARAM = 0x0016,
+        RB_MODE_EXITED = 0x001f,
     }
 }
 
@@ -66,6 +74,31 @@ pub struct CommandFlags {
     pub interrupt_on_completion: bool,
     #[bits(15)]
     _reserved: u16,
+}
+
+/// Ring descriptor and completion records, Tables 6–8.
+#[derive(Clone, Copy, FromBytes)]
+#[repr(C)]
+pub struct RingDescriptor {
+    pub command: U16,
+    pub flags: U16,
+    _software_data: U32,
+    pub address: U64,
+}
+
+#[derive(IntoBytes)]
+#[repr(C)]
+pub struct RingStatus {
+    pub status: U16,
+    pub reserved: [u8; 14],
+}
+
+#[bitfield(u16)]
+pub struct RingFlags {
+    pub interrupt_on_completion: bool,
+    pub continue_on_error: bool,
+    #[bits(14)]
+    pub reserved: u16,
 }
 
 /// CmdBufAddr_Lo and CmdBufAddr_Hi, Tables 4 and 5. The same registers
@@ -112,6 +145,25 @@ impl RingTail {
     pub fn clear_reserved(self) -> Self {
         self.with_reserved_low(0).with_reserved_high(0)
     }
+}
+
+/// RBHead, Table 11.
+#[bitfield(u32)]
+pub struct RingHead {
+    pub low: u8,
+    #[bits(3)]
+    _reserved_low: u8,
+    pub low_running: bool,
+    #[bits(4)]
+    _reserved_middle: u8,
+    pub high: u8,
+    #[bits(3)]
+    _reserved_high: u8,
+    pub high_running: bool,
+    pub all_empty: bool,
+    pub command_done: bool,
+    pub queue_paused: bool,
+    pub queue_near_empty: bool,
 }
 
 #[bitfield(u32)]

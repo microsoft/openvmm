@@ -7,6 +7,7 @@ use chipset_device::ChipsetDevice;
 use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
 use chipset_device::mmio::MmioIntercept;
+use chipset_device::mmio::RegisterMmioIntercept;
 use chipset_device::pci::ByteEnabledDwordRead;
 use chipset_device::pci::ByteEnabledDwordWrite;
 use chipset_device::pci::PciConfigSpace;
@@ -17,6 +18,7 @@ use pci_core::cfg_space_emu::BarMemoryKind;
 use pci_core::cfg_space_emu::ConfigSpaceType0Emulator;
 use pci_core::cfg_space_emu::DeviceBars;
 use pci_core::cfg_space_emu::Prefetchability;
+use pci_core::msi::MsiTarget;
 use pci_core::spec::hwid::ClassCode;
 use pci_core::spec::hwid::HardwareIds;
 use pci_core::spec::hwid::ProgrammingInterface;
@@ -36,7 +38,9 @@ use zerocopy::FromBytes;
 use zerocopy::little_endian::U32;
 
 pub mod resolver;
+mod ring;
 mod spec;
+use ring::Ring;
 use spec::BAR;
 use spec::BAR_SIZE;
 use spec::CommandAddress;
@@ -56,18 +60,49 @@ const FEATURES: Features = Features::new()
     .with_sev(true)
     .with_security_reporting_valid(true);
 
-/// Register state after the backend has published ring completion memory.
-pub struct RingProgress {
-    /// Command/response register, interpreted as ring control while active.
-    pub control: u32,
-    /// Firmware-owned queue heads, running flags and interrupt causes.
-    pub head: u32,
-    /// Whether subsequent accesses still use the ring register protocol.
-    pub in_ring_mode: bool,
-    /// Generate a completion interrupt, subject to the device's interrupt mask.
-    pub interrupt: bool,
-    /// More work is runnable now, without requiring a new doorbell.
-    pub pending: bool,
+/// Queues in a PSP ring.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RingQueue {
+    /// Mandatory low-priority queue.
+    Low,
+    /// Optional high-priority queue.
+    High,
+}
+
+/// Validated ring configuration and authorized ring page access.
+pub struct RingSetup {
+    /// Low-priority near-empty threshold in entries.
+    pub low_threshold: u16,
+    /// High-priority threshold, or `None` when the queue is disabled.
+    pub high_threshold: Option<u16>,
+    /// Request an interrupt when completion empties both queues.
+    pub interrupt_on_empty: bool,
+    /// Scoped access to the configured pages for the life of this ring.
+    pub memory: Box<dyn RingMemory>,
+}
+
+/// A lease on ring pages. `Pending` always requires arranging a wake.
+pub trait RingMemory: Send {
+    /// Read one 16-byte command descriptor from the authorized page.
+    fn poll_read_descriptor(
+        &mut self,
+        cx: &mut Context<'_>,
+        queue: RingQueue,
+        index: u8,
+    ) -> Poll<Result<[u8; 16], u16>>;
+
+    /// Publish one 16-byte status entry to the authorized page.
+    fn poll_write_status(
+        &mut self,
+        cx: &mut Context<'_>,
+        queue: RingQueue,
+        index: u8,
+        status: &[u8; 16],
+    ) -> Poll<Result<(), u16>>;
+
+    /// Finish the provider's page transitions before the device exits ring mode.
+    /// Dropping the lease also releases reservations, including on reset.
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), u16>>;
 }
 
 /// Executes PSP commands for this VM. The backend owns address validation,
@@ -79,16 +114,15 @@ pub trait CommandBackend: Send {
     /// On `Pending`, arrange to wake `cx.waker()` when the request can progress.
     fn poll_execute(&mut self, cx: &mut Context<'_>, command: u32, address: u64) -> Poll<u16>;
 
-    /// Process bounded ring work and publish status memory before returning.
-    /// A backend without ring support must reject RING_BUFFER in `poll_execute`.
-    /// On `Pending`, arrange to wake `cx.waker()` when work can progress.
-    fn poll_ring(
+    /// Validate a RING_BUFFER command at a VM system physical address and
+    /// acquire its page lease. The device owns all queue and register state.
+    /// On `Pending`, arrange to wake `cx.waker()` and retry the same request.
+    fn poll_acquire_ring(
         &mut self,
         _cx: &mut Context<'_>,
-        _control: u32,
-        _tail: u32,
-    ) -> Poll<RingProgress> {
-        unreachable!("backend accepted RING_BUFFER without implementing ring processing")
+        _address: u64,
+    ) -> Poll<Result<RingSetup, u16>> {
+        Poll::Ready(Err(CommandStatus::INVALID_COMMAND.0))
     }
 
     /// Reset this VM's command state, not the physical platform.
@@ -104,8 +138,8 @@ struct Mailbox {
     interrupt_enable: InterruptBits,
     interrupt_status: InterruptBits,
     pending: Option<Command>,
-    ring: bool,
-    ring_pending: bool,
+    #[inspect(skip)]
+    ring: Option<Ring>,
 }
 
 impl Default for Mailbox {
@@ -116,8 +150,7 @@ impl Default for Mailbox {
             interrupt_enable: InterruptBits::new(),
             interrupt_status: InterruptBits::new(),
             pending: None,
-            ring: false,
-            ring_pending: false,
+            ring: None,
         }
     }
 }
@@ -127,7 +160,6 @@ struct Command {
     id: CommandId,
     address: u64,
     ioc: bool,
-    status: Option<CommandStatus>,
 }
 
 enum WriteAction {
@@ -140,8 +172,12 @@ impl Mailbox {
     fn read(&self, offset: RegisterOffset) -> u32 {
         match offset {
             RegisterOffset::CMD_RESP => self.command_register,
-            RegisterOffset::CMD_ADDR_LO => self.address.low(),
-            RegisterOffset::CMD_ADDR_HI => self.address.high(),
+            RegisterOffset::CMD_ADDR_LO => {
+                self.ring.as_ref().map_or(self.address.low(), Ring::head)
+            }
+            RegisterOffset::CMD_ADDR_HI => {
+                self.ring.as_ref().map_or(self.address.high(), Ring::tail)
+            }
             RegisterOffset::FEATURE => FEATURES.into_bits(),
             RegisterOffset::INT_ENABLE => self.interrupt_enable.into_bits(),
             RegisterOffset::INT_STATUS => self.interrupt_status.into_bits(),
@@ -151,15 +187,15 @@ impl Mailbox {
 
     fn write(&mut self, offset: RegisterOffset, value: u32) -> WriteAction {
         match offset {
-            RegisterOffset::CMD_ADDR_LO if !self.ring => self.address.set_low(value),
+            RegisterOffset::CMD_ADDR_LO if self.ring.is_none() => self.address.set_low(value),
             RegisterOffset::CMD_ADDR_HI => {
-                // Publishing a tail does not restart an idle firmware queue.
-                let value = if self.ring {
-                    RingTail::from_bits(value).clear_reserved().into_bits()
+                if let Some(ring) = &mut self.ring {
+                    if ring.write_tail(RingTail::from_bits(value).clear_reserved()) {
+                        return WriteAction::Poll;
+                    }
                 } else {
-                    value
-                };
-                self.address.set_high(value);
+                    self.address.set_high(value);
+                }
             }
             RegisterOffset::INT_ENABLE => {
                 let was_enabled = self.interrupt_enable.complete();
@@ -177,12 +213,13 @@ impl Mailbox {
                     self.interrupt_status.set_complete(false);
                 }
             }
-            RegisterOffset::CMD_RESP if self.ring => {
-                self.command_register = RingControl::from_bits(value).clear_reserved().into_bits();
-                self.ring_pending = true;
-                return WriteAction::Poll;
-            }
             RegisterOffset::CMD_RESP if self.pending.is_none() => {
+                if let Some(ring) = &mut self.ring {
+                    let control = RingControl::from_bits(value).clear_reserved();
+                    self.command_register = control.into_bits();
+                    ring.write_control(control);
+                    return WriteAction::Poll;
+                }
                 let command = CommandResponse::from_bits(value);
                 if command.response() || command.reserved_bit_26() {
                     return WriteAction::None;
@@ -192,7 +229,6 @@ impl Mailbox {
                     id: command.command_id(),
                     address: self.address.into_bits(),
                     ioc: CommandFlags::from_bits(command.payload()).interrupt_on_completion(),
-                    status: None,
                 });
                 return WriteAction::Poll;
             }
@@ -204,76 +240,60 @@ impl Mailbox {
     fn poll(&mut self, cx: &mut Context<'_>, backend: &mut dyn CommandBackend) -> bool {
         if self.pending.is_some() {
             self.poll_command(cx, backend)
-        } else if self.ring_pending {
-            self.poll_ring(cx, backend)
+        } else if let Some(ring) = &mut self.ring {
+            let result = ring.poll(cx, backend);
+            if let Some(status) = result.exit_status {
+                self.command_register = CommandResponse::new()
+                    .with_response(true)
+                    .with_payload(status.0)
+                    .into_bits();
+                self.address = CommandAddress::new()
+                    .with_low(ring.head())
+                    .with_high(ring.tail());
+                self.ring = None;
+            }
+            self.complete(result.interrupt)
         } else {
             false
         }
     }
 
     fn poll_command(&mut self, cx: &mut Context<'_>, backend: &mut dyn CommandBackend) -> bool {
-        let Some(command) = &mut self.pending else {
+        let Some(command) = &self.pending else {
             return false;
         };
-        let status = match command.status {
-            Some(status) => status,
-            None => {
-                let Poll::Ready(status) =
-                    backend.poll_execute(cx, u32::from(command.id.0), command.address)
-                else {
-                    return false;
-                };
-                let status = CommandStatus(status);
-                command.status = Some(status);
-                status
+        let status = if command.id == CommandId::RING_BUFFER {
+            match backend.poll_acquire_ring(cx, command.address) {
+                Poll::Pending => return false,
+                Poll::Ready(Ok(setup)) => {
+                    self.ring = Some(Ring::new(setup));
+                    CommandStatus::SUCCESS
+                }
+                Poll::Ready(Err(status)) => CommandStatus(status),
             }
+        } else {
+            let Poll::Ready(status) =
+                backend.poll_execute(cx, u32::from(command.id.0), command.address)
+            else {
+                return false;
+            };
+            CommandStatus(status)
         };
-        let response = CommandResponse::new()
+        self.command_register = CommandResponse::new()
             .with_command_id(command.id)
             .with_response(true)
             .with_payload(status.0)
             .into_bits();
         let ioc = command.ioc;
-        let mut interrupt = ioc;
-        if command.id == CommandId::RING_BUFFER && status == CommandStatus::SUCCESS {
-            let Poll::Ready(progress) = backend.poll_ring(cx, response, 0) else {
-                return false;
-            };
-            self.command_register = progress.control;
-            self.address = CommandAddress::new().with_low(progress.head);
-            self.ring = progress.in_ring_mode;
-            self.ring_pending = progress.pending;
-            if progress.pending {
-                cx.waker().wake_by_ref();
-            }
-            interrupt |= progress.interrupt;
-        } else {
-            self.command_register = response;
-        }
         self.pending = None;
+        self.complete(ioc)
+    }
+
+    fn complete(&mut self, interrupt: bool) -> bool {
         if interrupt {
             self.interrupt_status.set_complete(true);
         }
         interrupt && self.interrupt_enable.complete()
-    }
-
-    fn poll_ring(&mut self, cx: &mut Context<'_>, backend: &mut dyn CommandBackend) -> bool {
-        let Poll::Ready(progress) =
-            backend.poll_ring(cx, self.command_register, self.address.high())
-        else {
-            return false;
-        };
-        self.command_register = progress.control;
-        self.address.set_low(progress.head);
-        self.ring = progress.in_ring_mode;
-        self.ring_pending = progress.pending;
-        if progress.pending {
-            cx.waker().wake_by_ref();
-        }
-        if progress.interrupt {
-            self.interrupt_status.set_complete(true);
-        }
-        progress.interrupt && self.interrupt_enable.complete()
     }
 }
 
@@ -293,37 +313,46 @@ fn new_device(
     input: ResolvePciDeviceHandleParams<'_>,
     backend: Box<dyn CommandBackend>,
 ) -> ResolvedPciDevice {
-    let capability = MsiCapability::new(0, true, false, input.dma_target.msi_target());
-    let interrupt = capability.interrupt().expect("one MSI vector");
-    let regs = input.register_mmio.new_io_region("psp", BAR_SIZE);
-    let config = ConfigSpaceType0Emulator::new(
-        HardwareIds {
-            vendor_id: 0x1022,
-            device_id: 0x1486,
-            revision_id: 0,
-            prog_if: ProgrammingInterface(0),
-            sub_class: Subclass(0x80),
-            base_class: ClassCode::ENCRYPTION_CONTROLLER,
-            type0_sub_vendor_id: 0,
-            type0_sub_system_id: 0,
-        },
-        vec![Box::new(capability)],
-        Vec::new(),
-        DeviceBars::new().bar32(
-            BAR,
-            BAR_SIZE as u32,
-            Prefetchability::NonPrefetchable,
-            BarMemoryKind::Intercept(regs),
-        ),
-    );
-    Psp {
-        config,
-        mailbox: Mailbox::default(),
-        interrupt,
-        backend,
-        waker: None,
+    Psp::new(input.dma_target.msi_target(), input.register_mmio, backend).into()
+}
+
+impl Psp {
+    fn new(
+        msi: &MsiTarget,
+        register_mmio: &mut dyn RegisterMmioIntercept,
+        backend: Box<dyn CommandBackend>,
+    ) -> Self {
+        let capability = MsiCapability::new(0, true, false, msi);
+        let interrupt = capability.interrupt().expect("one MSI vector");
+        let regs = register_mmio.new_io_region("psp", BAR_SIZE);
+        let config = ConfigSpaceType0Emulator::new(
+            HardwareIds {
+                vendor_id: 0x1022,
+                device_id: 0x1486,
+                revision_id: 0,
+                prog_if: ProgrammingInterface(0),
+                sub_class: Subclass(0x80),
+                base_class: ClassCode::ENCRYPTION_CONTROLLER,
+                type0_sub_vendor_id: 0,
+                type0_sub_system_id: 0,
+            },
+            vec![Box::new(capability)],
+            Vec::new(),
+            DeviceBars::new().bar32(
+                BAR,
+                BAR_SIZE as u32,
+                Prefetchability::NonPrefetchable,
+                BarMemoryKind::Intercept(regs),
+            ),
+        );
+        Psp {
+            config,
+            mailbox: Mailbox::default(),
+            interrupt,
+            backend,
+            waker: None,
+        }
     }
-    .into()
 }
 
 impl ChipsetDevice for Psp {
@@ -409,7 +438,9 @@ impl MmioIntercept for Psp {
 impl ChangeDeviceState for Psp {
     fn start(&mut self) {}
 
-    async fn stop(&mut self) {}
+    async fn stop(&mut self) {
+        self.waker = None;
+    }
 
     async fn reset(&mut self) {
         self.config.reset();
@@ -434,6 +465,11 @@ impl SaveRestore for Psp {
 mod tests {
     use super::RegisterOffset as Reg;
     use super::*;
+    use chipset_device::mmio::ExternallyManagedMmioIntercepts;
+    use parking_lot::Mutex;
+    use pci_core::msi::MsiConnection;
+    use pci_core::msi::SignalMsi;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
@@ -542,102 +578,371 @@ mod tests {
         assert_eq!(backend.calls.len(), 2);
     }
 
-    #[test]
-    fn ring_initialization_retries_publication_then_updates_heads_before_interrupts() {
-        struct RingBackend {
-            ready: bool,
-            commands: Vec<(u32, u64)>,
-            head: u32,
-            completion_published: bool,
-            polls: usize,
+    #[derive(Default)]
+    struct TestRingMemory {
+        descriptors: BTreeMap<(u8, u8), [u8; 16]>,
+        statuses: BTreeMap<(u8, u8), [u8; 16]>,
+        status_waiter: Option<Waker>,
+        block_status: bool,
+        fail_status: bool,
+        closed: bool,
+    }
+
+    impl TestRingMemory {
+        fn post(&mut self, queue: RingQueue, index: u8, id: u16, flags: u16, address: u64) {
+            let mut descriptor = [0; 16];
+            descriptor[..2].copy_from_slice(&id.to_le_bytes());
+            descriptor[2..4].copy_from_slice(&flags.to_le_bytes());
+            descriptor[8..].copy_from_slice(&address.to_le_bytes());
+            self.descriptors.insert((queue as u8, index), descriptor);
         }
-        impl CommandBackend for RingBackend {
-            fn poll_execute(
-                &mut self,
-                _cx: &mut Context<'_>,
-                command: u32,
-                address: u64,
-            ) -> Poll<u16> {
-                self.commands.push((command, address));
-                Poll::Ready(0)
-            }
-            fn poll_ring(
-                &mut self,
-                _cx: &mut Context<'_>,
-                control: u32,
-                tail: u32,
-            ) -> Poll<RingProgress> {
-                self.polls += 1;
-                if !self.ready {
-                    return Poll::Pending;
-                }
-                let active = control & (1 << 30) != 0;
-                let completed = active && tail & 0xff != self.head & 0xff;
-                if completed {
-                    self.completion_published = true;
-                    self.head = (self.head & !0xff) | ((self.head + 1) & 0xff);
-                }
-                let leaving = control == RESPONSE;
-                Poll::Ready(RingProgress {
-                    control: if leaving { RESPONSE | 0x1f } else { control },
-                    head: self.head,
-                    in_ring_mode: !leaving,
-                    interrupt: completed,
-                    pending: completed && tail & 0xff != self.head & 0xff,
-                })
-            }
-            fn reset(&mut self) {}
+    }
+
+    struct TestRingLease(Arc<Mutex<TestRingMemory>>);
+
+    impl RingMemory for TestRingLease {
+        fn poll_read_descriptor(
+            &mut self,
+            _cx: &mut Context<'_>,
+            queue: RingQueue,
+            index: u8,
+        ) -> Poll<Result<[u8; 16], u16>> {
+            Poll::Ready(Ok(self.0.lock().descriptors[&(queue as u8, index)]))
         }
-        let mut backend = RingBackend {
-            ready: false,
-            commands: Vec::new(),
-            head: (1 << 11) | (1 << 27),
-            completion_published: false,
-            polls: 0,
-        };
+
+        fn poll_write_status(
+            &mut self,
+            cx: &mut Context<'_>,
+            queue: RingQueue,
+            index: u8,
+            status: &[u8; 16],
+        ) -> Poll<Result<(), u16>> {
+            let mut state = self.0.lock();
+            if state.block_status {
+                state.status_waiter = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            if state.fail_status {
+                return Poll::Ready(Err(9));
+            }
+            state.statuses.insert((queue as u8, index), *status);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), u16>> {
+            self.0.lock().closed = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Default)]
+    struct RingBackend {
+        calls: Vec<(u32, u64)>,
+        memory: Arc<Mutex<TestRingMemory>>,
+        block_execute: bool,
+        execute_waiter: Option<Waker>,
+    }
+
+    impl CommandBackend for RingBackend {
+        fn poll_execute(&mut self, cx: &mut Context<'_>, command: u32, address: u64) -> Poll<u16> {
+            self.calls.push((command, address));
+            if self.block_execute {
+                self.execute_waiter = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(if command == 0x3ff { 0x11 } else { 0 })
+        }
+
+        fn poll_acquire_ring(
+            &mut self,
+            _cx: &mut Context<'_>,
+            address: u64,
+        ) -> Poll<Result<RingSetup, u16>> {
+            assert_eq!(address, 0x1234);
+            Poll::Ready(Ok(RingSetup {
+                low_threshold: 2,
+                high_threshold: Some(2),
+                interrupt_on_empty: true,
+                memory: Box::new(TestRingLease(self.memory.clone())),
+            }))
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    fn configured_ring(backend: &mut RingBackend) -> Mailbox {
         let mut mailbox = Mailbox::default();
-        mailbox.write_and_poll(Reg::CMD_ADDR_LO, 0x1234, &mut backend);
-        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, 0x000f_0000, &mut backend));
-        assert_eq!(mailbox.read(Reg::CMD_RESP) & RESPONSE, 0);
-        assert!(mailbox.pending.is_some());
-        backend.ready = true;
-        assert!(!mailbox.poll(&mut Context::from_waker(Waker::noop()), &mut backend));
-        assert_eq!(backend.commands, [(0x000f, 0x1234)]);
-        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO), (1 << 11) | (1 << 27));
+        mailbox.write(Reg::CMD_ADDR_LO, 0x1234);
+        mailbox.write_and_poll(Reg::CMD_RESP, 0x000f_0000, backend);
+        assert_eq!(mailbox.read(Reg::CMD_RESP), 0x800f_0000);
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO), 0x0800_0800);
         assert_eq!(mailbox.read(Reg::CMD_ADDR_HI), 0);
-        assert!(mailbox.pending.is_none() && !mailbox.ring_pending);
-        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, 0xd000_0404, &mut backend));
-        assert_eq!(mailbox.read(Reg::CMD_RESP), 0xc000_0000);
-        mailbox.write_and_poll(Reg::CMD_ADDR_LO, u32::MAX, &mut backend);
-        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO), (1 << 11) | (1 << 27));
-        assert!(!mailbox.write_and_poll(Reg::CMD_ADDR_HI, 0xff000002, &mut backend));
-        assert!(!backend.completion_published);
-        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO), (1 << 11) | (1 << 27));
+        mailbox
+    }
+
+    #[test]
+    fn ring_prioritizes_high_and_live_tails_start_work_after_activation() {
+        let mut backend = RingBackend::default();
+        {
+            let mut memory = backend.memory.lock();
+            memory.post(RingQueue::Low, 0, 0x0e, 0, 0x1000);
+            memory.post(RingQueue::High, 0, 0x0e, 1, 0x2000);
+            memory.post(RingQueue::High, 1, 0x0e, 0, 0x3000);
+        }
+        let mut mailbox = configured_ring(&mut backend);
         let wakes = Arc::new(WakeCount::default());
         let waker = Waker::from(wakes.clone());
         let mut cx = Context::from_waker(&waker);
+        mailbox.write(Reg::INT_ENABLE, COMPLETE);
         assert!(matches!(
-            mailbox.write(Reg::CMD_RESP, 0xc0000000),
+            mailbox.write(Reg::CMD_ADDR_HI, 0xff01_ff01),
+            WriteAction::None
+        ));
+        assert!(!mailbox.poll(&mut cx, &mut backend));
+        assert!(backend.calls.is_empty());
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_HI), 0x0001_0001);
+
+        mailbox.write(Reg::CMD_RESP, 0xc000_0000);
+        assert!(mailbox.poll(&mut cx, &mut backend));
+        assert_eq!(backend.calls, [(0x0e, 0x2000)]);
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0x00ff_00ff, 0x0001_0000);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            backend.memory.lock().statuses[&(RingQueue::High as u8, 0)],
+            [0; 16]
+        );
+
+        assert!(matches!(
+            mailbox.write(Reg::CMD_ADDR_HI, 0x0002_0001),
             WriteAction::Poll
         ));
         assert!(!mailbox.poll(&mut cx, &mut backend));
-        assert!(backend.completion_published);
-        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 1);
-        assert_eq!(mailbox.read(Reg::CMD_ADDR_HI), 2);
+        assert!(mailbox.poll(&mut cx, &mut backend));
+        assert_eq!(
+            backend.calls,
+            [(0x0e, 0x2000), (0x0e, 0x3000), (0x0e, 0x1000)]
+        );
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0x00ff_00ff, 0x0002_0001);
+
+        backend
+            .memory
+            .lock()
+            .post(RingQueue::Low, 1, 0x0e, 0, 0x4000);
+        assert!(matches!(
+            mailbox.write(Reg::CMD_ADDR_HI, 0x0002_0002),
+            WriteAction::Poll
+        ));
+        assert!(mailbox.poll(&mut cx, &mut backend));
+        assert_eq!(backend.calls.last(), Some(&(0x0e, 0x4000)));
+        assert!(!mailbox.poll(&mut cx, &mut backend));
+    }
+
+    #[test]
+    fn paused_queue_waits_for_resume_handshake_and_wraps() {
+        let mut backend = RingBackend::default();
+        {
+            let mut memory = backend.memory.lock();
+            memory.post(RingQueue::Low, 0, 0x3ff, 0, 0);
+            for index in 1..=255 {
+                memory.post(RingQueue::Low, index, 0x0e, 2, 0);
+            }
+        }
+        let mut mailbox = configured_ring(&mut backend);
+        mailbox.write(Reg::INT_ENABLE, COMPLETE);
+        mailbox.write(Reg::CMD_ADDR_HI, 1);
+        assert!(mailbox.write_and_poll(Reg::CMD_RESP, 0xc000_0000, &mut backend));
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0x4000_08ff, 0x4000_0001);
+        assert!(matches!(
+            mailbox.write(Reg::CMD_ADDR_HI, 0),
+            WriteAction::None
+        ));
+        assert_eq!(backend.calls.len(), 1);
+        assert!(mailbox.write_and_poll(Reg::CMD_RESP, 0xe000_0100, &mut backend));
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0x8ff, 0x801);
+        assert_eq!(backend.calls.len(), 1);
+        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, 0xe000_0001, &mut backend));
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0x4000_00ff, 2);
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 2..255 {
+            mailbox.poll(&mut cx, &mut backend);
+        }
+        assert!(mailbox.poll(&mut cx, &mut backend));
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0x9000_08ff, 0x9000_0800);
+        assert_eq!(backend.calls.len(), 256);
+        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, 0xe000_0001, &mut backend));
+        assert_eq!(backend.calls.len(), 256);
+        assert!(mailbox.write_and_poll(Reg::CMD_RESP, RESPONSE, &mut backend));
+        assert!(backend.memory.lock().closed);
+        assert_eq!(mailbox.read(Reg::CMD_RESP), 0x8000_001f);
+    }
+
+    #[test]
+    fn deferred_ring_work_captures_the_descriptor_and_does_not_reexecute_on_status_retry() {
+        let mut backend = RingBackend {
+            block_execute: true,
+            ..Default::default()
+        };
+        {
+            let mut memory = backend.memory.lock();
+            memory.post(RingQueue::Low, 0, 0x0e, 1, 0x1000);
+            memory.post(RingQueue::Low, 1, 0x0e, 1, 0x2000);
+            memory.block_status = true;
+        }
+        let mut mailbox = configured_ring(&mut backend);
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        mailbox.write(Reg::INT_ENABLE, COMPLETE);
+        mailbox.write(Reg::CMD_ADDR_HI, 1);
+        mailbox.write(Reg::CMD_RESP, 0xc000_0000);
+        assert!(!mailbox.poll(&mut cx, &mut backend));
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 0);
+        assert_eq!(mailbox.read(Reg::INT_STATUS), 0);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        backend.memory.lock().post(RingQueue::Low, 0, 0x3ff, 0, 0);
+        backend.block_execute = false;
+        backend.execute_waiter.take().unwrap().wake();
         assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
         assert!(!mailbox.poll(&mut cx, &mut backend));
-        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 2);
-        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-        assert_eq!(mailbox.read(Reg::INT_STATUS), COMPLETE);
-        assert!(mailbox.write_and_poll(Reg::INT_ENABLE, COMPLETE, &mut backend));
-        let polls = backend.polls;
-        assert!(!mailbox.write_and_poll(Reg::INT_STATUS, COMPLETE, &mut backend));
-        assert_eq!(backend.polls, polls);
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 0);
         assert_eq!(mailbox.read(Reg::INT_STATUS), 0);
-        assert!(!mailbox.write_and_poll(Reg::CMD_RESP, RESPONSE, &mut backend));
-        assert!(!mailbox.ring);
-        mailbox.write_and_poll(Reg::CMD_ADDR_LO, 0x5678, &mut backend);
-        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO), 0x5678);
+        let waiter = {
+            let mut memory = backend.memory.lock();
+            assert!(memory.statuses.is_empty());
+            memory.block_status = false;
+            memory.status_waiter.take().unwrap()
+        };
+        waiter.wake();
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+        assert!(mailbox.poll(&mut cx, &mut backend));
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 1);
+        assert_eq!(backend.calls, [(0x0e, 0x1000); 2]);
+
+        backend.memory.lock().fail_status = true;
+        assert!(mailbox.write_and_poll(Reg::CMD_ADDR_HI, 2, &mut backend));
+        assert_eq!(mailbox.read(Reg::CMD_RESP), 0x8000_001f);
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 1);
+        assert!(backend.memory.lock().closed);
+        assert!(!mailbox.poll(&mut cx, &mut backend));
+        assert_eq!(
+            backend.calls,
+            [(0x0e, 0x1000), (0x0e, 0x1000), (0x0e, 0x2000)]
+        );
+    }
+
+    #[test]
+    fn device_polls_bar_commands_and_delivers_one_msi_after_wake() {
+        #[derive(Default)]
+        struct State {
+            command: Option<(u32, u64)>,
+            waiter: Option<Waker>,
+            ready: bool,
+        }
+
+        struct Deferred(Arc<Mutex<State>>);
+        impl CommandBackend for Deferred {
+            fn poll_execute(&mut self, cx: &mut Context<'_>, id: u32, address: u64) -> Poll<u16> {
+                let mut state = self.0.lock();
+                if state.ready {
+                    assert_eq!(state.command, Some((id, address)));
+                    return Poll::Ready(0);
+                }
+                state.command = Some((id, address));
+                state.waiter = Some(cx.waker().clone());
+                Poll::Pending
+            }
+
+            fn reset(&mut self) {}
+        }
+
+        #[derive(Default)]
+        struct Interrupts(Mutex<Vec<(u64, u32)>>);
+        impl SignalMsi for Interrupts {
+            fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
+                self.0.lock().push((address, data));
+            }
+        }
+
+        const BASE: u64 = 0x4000_0000;
+        fn mmio_write(psp: &mut Psp, reg: RegisterOffset, value: u32) {
+            assert!(matches!(
+                psp.mmio_write(BASE + reg.0, &value.to_le_bytes()),
+                IoResult::Ok
+            ));
+        }
+        fn mmio_read(psp: &mut Psp, reg: RegisterOffset) -> u32 {
+            let mut bytes = [0; 4];
+            assert!(matches!(
+                psp.mmio_read(BASE + reg.0, &mut bytes),
+                IoResult::Ok
+            ));
+            u32::from_le_bytes(bytes)
+        }
+        fn cfg_write(psp: &mut Psp, reg: u16, value: u32) {
+            assert!(matches!(
+                psp.pci_cfg_write(reg, ByteEnabledDwordWrite::with_all_bytes_enabled(value)),
+                IoResult::Ok
+            ));
+        }
+
+        let state = Arc::new(Mutex::new(State::default()));
+        let interrupts = Arc::new(Interrupts::default());
+        let msi = MsiConnection::new();
+        msi.connect(interrupts.clone());
+        let mut psp = Psp::new(
+            &msi.target(),
+            &mut ExternallyManagedMmioIntercepts,
+            Box::new(Deferred(state.clone())),
+        );
+        cfg_write(&mut psp, 0x18, BASE as u32);
+        cfg_write(&mut psp, 0x04, 2);
+        let mut caps = 0;
+        assert!(matches!(
+            psp.pci_cfg_read(
+                0x34,
+                ByteEnabledDwordRead::with_all_bytes_enabled(&mut caps)
+            ),
+            IoResult::Ok
+        ));
+        let msi_offset = (caps & 0xff) as u16;
+        assert_ne!(msi_offset, 0);
+        cfg_write(&mut psp, msi_offset + 4, 0xfee0_0000);
+        cfg_write(&mut psp, msi_offset + 12, 0x50);
+        cfg_write(&mut psp, msi_offset, 0x0001_0000);
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        psp.start();
+        psp.poll_device(&mut cx);
+        mmio_write(&mut psp, Reg::INT_ENABLE, COMPLETE);
+        mmio_write(&mut psp, Reg::CMD_ADDR_LO, 0x1234);
+        mmio_write(&mut psp, Reg::CMD_RESP, 0x00a1_0001);
+        assert_eq!(state.lock().command, Some((0xa1, 0x1234)));
+        assert_eq!(mmio_read(&mut psp, Reg::CMD_RESP), 0x00a1_0001);
+        assert_eq!(mmio_read(&mut psp, Reg::INT_STATUS), 0);
+        assert!(interrupts.0.lock().is_empty());
+
+        let waiter = {
+            let mut state = state.lock();
+            state.ready = true;
+            state.waiter.take().unwrap()
+        };
+        waiter.wake();
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        psp.poll_device(&mut cx);
+        psp.poll_device(&mut cx);
+        assert_eq!(mmio_read(&mut psp, Reg::CMD_RESP), 0x80a1_0000);
+        assert_eq!(mmio_read(&mut psp, Reg::INT_STATUS), COMPLETE);
+        assert_eq!(*interrupts.0.lock(), [(0xfee0_0000, 0x50)]);
+
+        assert!(std::pin::pin!(psp.stop()).poll(&mut cx).is_ready());
+        *state.lock() = State::default();
+        mmio_write(&mut psp, Reg::CMD_RESP, 0x00a2_0001);
+        assert!(state.lock().command.is_none());
+        psp.start();
+        psp.poll_device(&mut cx);
+        assert_eq!(state.lock().command, Some((0xa2, 0x1234)));
     }
 
     #[test]
