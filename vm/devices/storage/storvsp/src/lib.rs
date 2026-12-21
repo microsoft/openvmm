@@ -85,10 +85,12 @@ use scsi::srb::SrbStatusAndFlags;
 use scsi_buffers::RequestBuffers;
 use scsi_core::AsyncScsiDisk;
 use scsi_core::Request;
+use scsi_core::ScsiRequestToken;
 use scsi_core::ScsiResult;
 use scsi_defs as scsi;
 use scsidisk::illegal_request_sense;
 use slab::Slab;
+use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::collections::hash_map::HashMap;
 use std::fmt::Debug;
@@ -275,11 +277,26 @@ struct WorkerInner {
     scsi_queue: Arc<ScsiCommandQueue>,
     scsi_requests: FuturesUnordered<ScsiRequest>,
     scsi_requests_states: Slab<ScsiRequestState>,
+    next_scsi_sequence: u64,
+    recent_ingress: VecDeque<IngressCommand>,
     full_request_pool: Vec<Arc<ScsiRequestAndRange>>,
     future_pool: Vec<OversizedBox<(), ScsiOpStorage>>,
     channel_control: ChannelControl,
     max_io_queue_depth: usize,
     stats: WorkerStats,
+}
+
+#[derive(Copy, Clone)]
+struct IngressCommand {
+    sequence: u64,
+    transaction_id: u64,
+    path_id: u8,
+    target_id: u8,
+    lun: u8,
+    opcode: u8,
+    lba: Option<u64>,
+    block_count: Option<u32>,
+    srb_flags: u32,
 }
 
 #[derive(Debug, Default, Inspect)]
@@ -362,7 +379,7 @@ type ScsiOpFuture = Pin<OversizedBox<dyn Future<Output = ScsiResult> + Send, Scs
 ///
 /// This was chosen by running `cargo test -p storvsp -- --no-capture` and looking at the required
 /// size that was given in the failure message
-const SCSI_REQUEST_STACK_SIZE: usize = scsi_core::ASYNC_SCSI_DISK_STACK_SIZE + 272;
+const SCSI_REQUEST_STACK_SIZE: usize = scsi_core::ASYNC_SCSI_DISK_STACK_SIZE + 336;
 
 struct ScsiRequest {
     request_id: usize,
@@ -649,6 +666,29 @@ struct ScsiCommandQueue {
 }
 
 impl ScsiCommandQueue {
+    fn request_token(&self, request: &storvsp_protocol::ScsiRequest) -> ScsiRequestToken {
+        let path_id = self.force_path_id.unwrap_or(request.path_id);
+        let controller_disk = self
+            .controller
+            .disks
+            .read()
+            .get(&ScsiPath {
+                path: path_id,
+                target: request.target_id,
+                lun: request.lun,
+            })
+            .cloned();
+
+        controller_disk.map_or_else(ScsiRequestToken::default, |controller_disk| {
+            let mut cdb = [0; 16];
+            cdb.copy_from_slice(&request.payload[0..storvsp_protocol::CDB16GENERIC_LENGTH]);
+            controller_disk.disk.request_token(&Request {
+                cdb,
+                srb_flags: request.srb_flags,
+            })
+        })
+    }
+
     async fn execute_scsi(&self, full_request: &ScsiRequestAndRange) -> ScsiResult {
         let request = &full_request.request;
         let op = ScsiOp(request.payload[0]);
@@ -857,6 +897,8 @@ impl<T: RingMem + 'static> Worker<T> {
                 }),
                 scsi_requests: FuturesUnordered::new(),
                 scsi_requests_states: Slab::with_capacity(max_io_queue_depth),
+                next_scsi_sequence: 0,
+                recent_ingress: VecDeque::with_capacity(32),
                 channel_control,
                 max_io_queue_depth,
                 future_pool: Vec::new(),
@@ -910,6 +952,22 @@ impl InspectTask<Worker> for WorkerState {
                 .field("stats", &worker.inner.stats)
                 .field("ring", &worker.queue)
                 .field("max_io_queue_depth", worker.inner.max_io_queue_depth);
+            resp.child("recent_ingress", |req| {
+                let mut ingress_resp = req.respond();
+                for command in &worker.inner.recent_ingress {
+                    ingress_resp.child(&command.sequence.to_string(), |req| {
+                        req.respond()
+                            .field("transaction_id", command.transaction_id)
+                            .field("path_id", command.path_id)
+                            .field("target_id", command.target_id)
+                            .field("lun", command.lun)
+                            .hex("opcode", command.opcode)
+                            .field("lba", command.lba)
+                            .field("block_count", command.block_count)
+                            .hex("srb_flags", command.srb_flags);
+                    });
+                }
+            });
         }
     }
 }
@@ -1408,8 +1466,24 @@ impl WorkerInner {
         let status = convert_srb_status_to_nt_status(result.srb_status);
         let mut payload = [0; 0x14];
         if let Some(sense) = result.sense_data {
-            payload[..size_of_val(&sense)].copy_from_slice(sense.as_bytes());
-            tracing::trace!(sense_info = ?payload, sense_key = payload[2], asc = payload[12], "execute_scsi");
+            if sense.information().is_some() {
+                let descriptor = sense.descriptor_bytes();
+                payload.copy_from_slice(&descriptor);
+                tracing::trace!(
+                    sense_info = ?payload,
+                    sense_key = payload[1],
+                    asc = payload[2],
+                    "execute_scsi"
+                );
+            } else {
+                payload[..size_of_val(&sense)].copy_from_slice(sense.as_bytes());
+                tracing::trace!(
+                    sense_info = ?payload,
+                    sense_key = payload[2],
+                    asc = payload[12],
+                    "execute_scsi"
+                );
+            }
         };
         let response = storvsp_protocol::ScsiRequest {
             length: size_of::<storvsp_protocol::ScsiRequest>() as u16,
@@ -1501,7 +1575,28 @@ impl WorkerInner {
 
     fn push_scsi_request(&mut self, transaction_id: u64, full_request: Arc<ScsiRequestAndRange>) {
         let scsi_queue = self.scsi_queue.clone();
+        let sequence = self.next_scsi_sequence;
+        self.next_scsi_sequence = self.next_scsi_sequence.wrapping_add(1);
+        let request = &full_request.request;
+        let request_token = scsi_queue.request_token(request);
+        let op = ScsiOp(request.payload[0]);
+        let (lba, block_count) = scsi_request_range(request);
+        if self.recent_ingress.len() == 32 {
+            self.recent_ingress.pop_front();
+        }
+        self.recent_ingress.push_back(IngressCommand {
+            sequence,
+            transaction_id,
+            path_id: request.path_id,
+            target_id: request.target_id,
+            lun: request.lun,
+            opcode: op.0,
+            lba,
+            block_count,
+            srb_flags: request.srb_flags,
+        });
         let scsi_request_state = ScsiRequestState {
+            sequence,
             transaction_id,
             request: full_request.clone(),
         };
@@ -1511,6 +1606,7 @@ impl WorkerInner {
             .pop()
             .unwrap_or_else(|| OversizedBox::new(()));
         let future = OversizedBox::refill(future, async move {
+            let _completion = request_token.wait().await;
             scsi_queue.execute_scsi(full_request.as_ref()).await
         });
         let request = ScsiRequest::new(request_id, oversized_box::coerce!(future));
@@ -1536,6 +1632,7 @@ pub struct ScsiPathNotInUse(ScsiPath);
 
 #[derive(Clone)]
 struct ScsiRequestState {
+    sequence: u64,
     transaction_id: u64,
     request: Arc<ScsiRequestAndRange>,
 }
@@ -1551,6 +1648,7 @@ struct ScsiRequestAndRange {
 impl Inspect for ScsiRequestState {
     fn inspect(&self, req: inspect::Request<'_>) {
         req.respond()
+            .field("sequence", self.sequence)
             .field("transaction_id", self.transaction_id)
             .display(
                 "address",
@@ -1560,7 +1658,60 @@ impl Inspect for ScsiRequestState {
                     lun: self.request.request.lun,
                 },
             )
-            .display_debug("operation", &ScsiOp(self.request.request.payload[0]));
+            .display_debug("operation", &ScsiOp(self.request.request.payload[0]))
+            .field("queue_tag", self.request.request.queue_tag)
+            .field("queue_action", self.request.request.queue_action)
+            .field("queue_sort_key", self.request.request.queue_sort_key)
+            .display_debug(
+                "cdb",
+                &&self.request.request.payload[..storvsp_protocol::CDB16GENERIC_LENGTH],
+            );
+    }
+}
+
+fn scsi_request_range(request: &storvsp_protocol::ScsiRequest) -> (Option<u64>, Option<u32>) {
+    match ScsiOp(request.payload[0]) {
+        ScsiOp::READ | ScsiOp::WRITE | ScsiOp::WRITE_SAME => {
+            let cdb = scsi::Cdb10::read_from_prefix(&request.payload).unwrap().0;
+            (
+                Some(cdb.logical_block.get() as u64),
+                Some(cdb.transfer_blocks.get() as u32),
+            )
+        }
+        ScsiOp::READ6 | ScsiOp::WRITE6 => {
+            let cdb = scsi::Cdb6ReadWrite::read_from_prefix(&request.payload)
+                .unwrap()
+                .0;
+            let block_count = if cdb.transfer_blocks == 0 {
+                256
+            } else {
+                cdb.transfer_blocks as u32
+            };
+            (
+                Some(u32::from_be_bytes([
+                    0,
+                    cdb.logical_block[0],
+                    cdb.logical_block[1],
+                    cdb.logical_block[2],
+                ]) as u64),
+                Some(block_count),
+            )
+        }
+        ScsiOp::READ12 | ScsiOp::WRITE12 => {
+            let cdb = scsi::Cdb12::read_from_prefix(&request.payload).unwrap().0;
+            (
+                Some(cdb.logical_block.get() as u64),
+                Some(cdb.transfer_blocks.get()),
+            )
+        }
+        ScsiOp::READ16 | ScsiOp::WRITE16 | ScsiOp::WRITE_SAME16 => {
+            let cdb = scsi::Cdb16::read_from_prefix(&request.payload).unwrap().0;
+            (
+                Some(cdb.logical_block.get()),
+                Some(cdb.transfer_blocks.get()),
+            )
+        }
+        _ => (None, None),
     }
 }
 
@@ -1941,13 +2092,154 @@ mod tests {
     use crate::test_helpers::parse_guest_completion_check_flags_status;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
+    use pal_async::timer::PolledTimer;
     use scsi::srb::SrbStatus;
     use scsi_buffers::OwnedRequestBuffers;
+    use scsi_core::SRB_FLAGS_SEQUENTIAL_REQUIRED;
+    use scsi_core::ScsiRequestSequencer;
+    use stackfuture::StackFuture;
     use std::task::Wake;
+    use std::time::Duration;
     use test_with_tracing::test;
     use vmbus_channel::connected_async_channels;
     use vmcore::vm_task::SingleDriverBackend;
     use vmcore::vm_task::VmTaskDriverSource;
+
+    struct DelayedScsiDisk {
+        started: Arc<Mutex<Vec<u64>>>,
+        wait_for_release: Mutex<Option<mesh::OneshotReceiver<()>>>,
+        sequential_requests: Mutex<ScsiRequestSequencer>,
+    }
+
+    impl Inspect for DelayedScsiDisk {
+        fn inspect(&self, req: inspect::Request<'_>) {
+            req.respond();
+        }
+    }
+
+    impl scsi_core::ScsiSaveRestore for DelayedScsiDisk {
+        fn save(&self) -> Result<Option<scsi_core::save_restore::ScsiSavedState>, SaveError> {
+            Ok(None)
+        }
+
+        fn restore(
+            &self,
+            _state: &scsi_core::save_restore::ScsiSavedState,
+        ) -> Result<(), RestoreError> {
+            Ok(())
+        }
+    }
+
+    impl AsyncScsiDisk for DelayedScsiDisk {
+        fn request_token(&self, request: &Request) -> ScsiRequestToken {
+            self.sequential_requests
+                .lock()
+                .next(request.srb_flags & SRB_FLAGS_SEQUENTIAL_REQUIRED != 0)
+        }
+
+        fn execute_scsi<'a>(
+            &'a self,
+            external_data: &'a RequestBuffers<'a>,
+            request: &'a Request,
+        ) -> StackFuture<'a, ScsiResult, { scsi_core::ASYNC_SCSI_DISK_STACK_SIZE }> {
+            let cdb = scsi::Cdb10::read_from_prefix(&request.cdb).unwrap().0;
+            let lba = cdb.logical_block.get() as u64;
+            let tx = external_data.len();
+            let wait_for_release = if lba == 1 {
+                self.wait_for_release.lock().take()
+            } else {
+                None
+            };
+
+            StackFuture::from_or_box(async move {
+                self.started.lock().push(lba);
+                if let Some(wait_for_release) = wait_for_release {
+                    let _ = wait_for_release.await;
+                }
+                ScsiResult {
+                    scsi_status: ScsiStatus::GOOD,
+                    srb_status: SrbStatus::SUCCESS,
+                    tx,
+                    sense_data: None,
+                }
+            })
+        }
+    }
+
+    #[async_test]
+    async fn test_sequential_required_srb_executes_in_ingress_order(driver: DefaultDriver) {
+        let (host, guest_channel) = connected_async_channels(16 * 1024);
+        let guest_queue = Queue::new(guest_channel).unwrap();
+        let guest_mem = GuestMemory::allocate(16 * 1024);
+        let controller = ScsiController::new();
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let (release_first, wait_for_release) = mesh::oneshot();
+
+        controller
+            .attach(
+                ScsiPath::default(),
+                ScsiControllerDisk::new(Arc::new(DelayedScsiDisk {
+                    started: started.clone(),
+                    wait_for_release: Mutex::new(Some(wait_for_release)),
+                    sequential_requests: Default::default(),
+                })),
+            )
+            .unwrap();
+
+        let _test_worker =
+            TestWorker::start(controller, driver.clone(), guest_mem.clone(), host, None);
+        let mut guest = test_helpers::TestGuest {
+            queue: guest_queue,
+            transaction_id: 0,
+        };
+        guest.perform_protocol_negotiation().await;
+
+        const IO_LEN: usize = 512;
+        let write_buf = [7u8; IO_LEN];
+        guest_mem.write_at(4096, &write_buf).unwrap();
+        guest_mem.write_at(8192, &write_buf).unwrap();
+        guest
+            .send_write_packet_with_flags(
+                ScsiPath::default(),
+                4096,
+                1,
+                IO_LEN,
+                SRB_FLAGS_SEQUENTIAL_REQUIRED,
+            )
+            .await;
+        guest
+            .send_write_packet_with_flags(
+                ScsiPath::default(),
+                8192,
+                2,
+                IO_LEN,
+                SRB_FLAGS_SEQUENTIAL_REQUIRED,
+            )
+            .await;
+
+        let mut timer = PolledTimer::new(&driver);
+        for _ in 0..100 {
+            if !started.lock().is_empty() {
+                break;
+            }
+            timer.sleep(Duration::from_millis(10)).await;
+        }
+        timer.sleep(Duration::from_millis(10)).await;
+        assert_eq!(&*started.lock(), &[1]);
+
+        release_first.send(());
+        guest
+            .verify_completion(|packet| {
+                test_helpers::parse_guest_completed_io(packet, SrbStatus::SUCCESS)
+            })
+            .await;
+        guest
+            .verify_completion(|packet| {
+                test_helpers::parse_guest_completed_io(packet, SrbStatus::SUCCESS)
+            })
+            .await;
+        assert_eq!(&*started.lock(), &[1, 2]);
+    }
 
     #[test]
     fn test_rescan_notification_latches_coalesces_and_resets() {
