@@ -186,7 +186,7 @@ fn verify_inner(
                 return Ok(true);
             }
             let issuer_verifies = trusted.issued(current)?
-                && match trusted.public_key().ok().and_then(|key| key.rsa()) {
+                && match trusted.public_key()?.rsa() {
                     Some(key) => current.verify(&crate::x509::X509PublicKey::Rsa(key))?,
                     None => false,
                 };
@@ -201,7 +201,7 @@ fn verify_inner(
                 continue;
             }
             let issuer_verifies = candidate.issued(current)?
-                && match candidate.public_key().ok().and_then(|key| key.rsa()) {
+                && match candidate.public_key()?.rsa() {
                     Some(key) => current.verify(&crate::x509::X509PublicKey::Rsa(key))?,
                     None => false,
                 };
@@ -466,7 +466,9 @@ mod tests {
             };
             let multi_p7 = Pkcs7SignedData::from_der(&multi_ci.to_der().unwrap()).unwrap();
             assert!(
-                multi_p7.verify_uefi(&[trusted_copy()], SIGNED_CONTENT).is_err(),
+                multi_p7
+                    .verify_uefi(&[trusted_copy()], SIGNED_CONTENT)
+                    .is_err(),
                 "PKCS#7 with multiple signers must be rejected"
             );
 
