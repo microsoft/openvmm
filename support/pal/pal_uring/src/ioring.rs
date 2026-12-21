@@ -14,9 +14,11 @@ use parking_lot::Mutex;
 use slab::Slab;
 use smallbox::smallbox;
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::io;
+use std::marker::PhantomData;
 use std::os::unix::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -32,7 +34,7 @@ use std::task::Waker;
 /// is dropped or forgotten.
 ///
 /// The internals use a SmallBox<_, S4> to avoid allocations for common sizes.
-pub struct IoMemory(SmallBox<dyn Any + Sync + Send + Unpin, S4>);
+pub struct IoMemory(SmallBox<dyn Any + Send, S4>);
 
 impl IoMemory {
     /// Creates a new memory, erasing the type.
@@ -45,11 +47,7 @@ impl IoMemory {
     /// Panics if the type is not the same as that of the object passed to
     /// `new`.
     pub fn downcast<T: Any>(self) -> T {
-        // Remove the Unpin bound so that `downcast` is available.
-        //
-        // SAFETY: The vtable for Any is the same as Any + Sync + Send + Unpin.
-        let inner: SmallBox<dyn Any, S4> = unsafe { std::mem::transmute(self.0) };
-        let inner: SmallBox<T, _> = inner.downcast().unwrap();
+        let inner: SmallBox<T, _> = self.0.downcast().unwrap();
         inner.into_inner()
     }
 }
@@ -91,8 +89,7 @@ impl Debug for IoRing {
 
 impl AsFd for IoRing {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        // SAFETY: fd is valid as long as `ring`
-        unsafe { BorrowedFd::borrow_raw(self.inner.ring.as_raw_fd()) }
+        self.inner.ring.as_fd()
     }
 }
 
@@ -102,10 +99,14 @@ struct QueueEntry {
 }
 
 /// An IO completion ring.
+///
+/// There is exactly one of these per ring, and it is `!Sync`, so only one
+/// thread at a time can access the ring's completion queue through it.
 pub struct IoCompletionRing {
     inner: Arc<RingInner>,
     // Keep this Vec around to avoid repeated allocations.
     results: Vec<Result<Waker, Iocb>>,
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 impl IoCompletionRing {
@@ -116,8 +117,10 @@ impl IoCompletionRing {
             let mut state = self.inner.state.lock();
             // SAFETY: Callers of `completion_shared` must ensure that no other
             // `CompletionQueue` may exist at the time of the call. This is
-            // guaranteed because there is only once instance of
-            // IoCompletionRing per io-uring.
+            // guaranteed because only `IoCompletionRing` accesses the
+            // completion queue, there is only one instance per io-uring, and
+            // it is `!Sync`. The queue is a temporary dropped before the next
+            // iteration.
             while let Some(cqe) = unsafe { self.inner.ring.completion_shared().next() } {
                 let result = cqe.result();
 
@@ -147,8 +150,10 @@ impl IoCompletionRing {
     }
 
     pub fn is_empty(&self) -> bool {
-        // SAFETY: there is only one instance of this type per io-uring, so
-        // there cannot be other concurrent users of the completion ring.
+        // SAFETY: only `IoCompletionRing` accesses the completion queue, there
+        // is only one instance per io-uring, and it is `!Sync`, so no other
+        // `CompletionQueue` can exist concurrently (`process` holds `&mut
+        // self`).
         unsafe { self.inner.ring.completion_shared().is_empty() }
     }
 }
@@ -178,6 +183,7 @@ impl IoRing {
         let cring = IoCompletionRing {
             inner,
             results: Vec::new(),
+            _not_sync: PhantomData,
         };
         Ok((this, cring))
     }
@@ -240,7 +246,9 @@ impl IoRing {
         assert_eq!(std::ptr::from_mut(state), self.inner.state.data_ptr());
         // SAFETY: Callers of submission_shared must ensure that no other
         // SubmissionQueue may exist at the time of the call. This is guaranteed
-        // by holding the lock associated with `state`.
+        // by holding the lock associated with `state`. Queued entries were
+        // provided by callers of `new_io` or `push`, which guarantee their
+        // validity.
         unsafe {
             let mut ring = self.inner.ring.submission_shared();
             if ring.is_full() {
@@ -307,8 +315,11 @@ impl IoRing {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `sqe` is valid and that `io_mem` will ensure
-    /// the lifetime of any required buffers.
+    /// The caller must ensure that `sqe` is valid and produces a single
+    /// completion, and that any memory it references stays valid until the
+    /// IO completes, e.g. because it is owned by `io_mem` (at an address that
+    /// does not change when `io_mem` is moved) or because the caller keeps it
+    /// alive.
     pub unsafe fn new_io(
         &self,
         sqe: squeue::Entry,
