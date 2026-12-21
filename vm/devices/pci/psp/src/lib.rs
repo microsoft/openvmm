@@ -198,9 +198,7 @@ impl Mailbox {
             RegisterOffset::CMD_ADDR_LO if self.ring.is_none() => self.address.set_low(value),
             RegisterOffset::CMD_ADDR_HI => {
                 if let Some(ring) = &mut self.ring {
-                    if ring.write_tail(RingTail::from_bits(value).clear_reserved()) {
-                        return WriteAction::Poll;
-                    }
+                    ring.write_tail(RingTail::from_bits(value).clear_reserved());
                 } else {
                     self.address.set_high(value);
                 }
@@ -784,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn ring_prioritizes_high_and_live_tails_start_work_after_activation() {
+    fn processing_ring_samples_live_tails_but_idle_ring_waits_for_control() {
         let mut backend = RingBackend::default();
         {
             let mut memory = backend.memory.lock();
@@ -817,7 +815,7 @@ mod tests {
 
         assert!(matches!(
             mailbox.write(Reg::CMD_ADDR_HI, 0x0002_0001),
-            WriteAction::Poll
+            WriteAction::None
         ));
         assert!(!mailbox.poll(&mut cx, &mut backend));
         assert!(mailbox.poll(&mut cx, &mut backend));
@@ -826,6 +824,7 @@ mod tests {
             [(0x0e, 0x2000), (0x0e, 0x3000), (0x0e, 0x1000)]
         );
         assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0x00ff_00ff, 0x0002_0001);
+        let wake_count = wakes.0.load(Ordering::Relaxed);
 
         backend
             .memory
@@ -833,6 +832,18 @@ mod tests {
             .post(RingQueue::Low, 1, 0x0e, 0, 0x4000);
         assert!(matches!(
             mailbox.write(Reg::CMD_ADDR_HI, 0x0002_0002),
+            WriteAction::None
+        ));
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_HI), 0x0002_0002);
+        mailbox.write(Reg::INT_STATUS, COMPLETE);
+        // Even a stale backend wake must not start a new scan.
+        assert!(!mailbox.poll(&mut cx, &mut backend));
+        assert_eq!(backend.calls.len(), 3);
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0x00ff_00ff, 0x0002_0001);
+        assert_eq!(mailbox.read(Reg::INT_STATUS), 0);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), wake_count);
+        assert!(matches!(
+            mailbox.write(Reg::CMD_RESP, 0xc000_0000),
             WriteAction::Poll
         ));
         assert!(mailbox.poll(&mut cx, &mut backend));
@@ -903,6 +914,10 @@ mod tests {
         assert_eq!(mailbox.read(Reg::INT_STATUS), 0);
         assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
         backend.memory.lock().post(RingQueue::Low, 0, 0x3ff, 0, 0);
+        assert!(matches!(
+            mailbox.write(Reg::CMD_ADDR_HI, 2),
+            WriteAction::None
+        ));
         backend.block_execute = false;
         backend.execute_waiter.take().unwrap().wake();
         assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
@@ -920,9 +935,10 @@ mod tests {
         assert!(mailbox.poll(&mut cx, &mut backend));
         assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 1);
         assert_eq!(backend.calls, [(0x0e, 0x1000); 2]);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 3);
 
         backend.memory.lock().fail_status = true;
-        assert!(mailbox.write_and_poll(Reg::CMD_ADDR_HI, 2, &mut backend));
+        assert!(mailbox.poll(&mut cx, &mut backend));
         assert_eq!(mailbox.read(Reg::CMD_RESP), 0x8000_001f);
         assert_eq!(mailbox.read(Reg::CMD_ADDR_LO) & 0xff, 1);
         assert!(backend.memory.lock().released);

@@ -61,12 +61,19 @@ pub(crate) struct Ring {
     low_threshold: u16,
     high_threshold: Option<u16>,
     interrupt_on_empty: bool,
-    started: bool,
-    exiting: bool,
+    state: RingState,
     control: RingControl,
     head: RingHead,
     tail: RingTail,
     work: Option<Work>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RingState {
+    Configured,
+    Processing,
+    Idle,
+    Exiting,
 }
 
 #[derive(Clone, Copy)]
@@ -103,8 +110,7 @@ impl Ring {
             low_threshold: setup.low_threshold,
             high_threshold: setup.high_threshold,
             interrupt_on_empty: setup.interrupt_on_empty,
-            started: false,
-            exiting: false,
+            state: RingState::Configured,
             control: RingControl::new(),
             head: RingHead::new()
                 .with_low_running(true)
@@ -122,18 +128,20 @@ impl Ring {
         self.tail.into_bits()
     }
 
-    pub fn write_tail(&mut self, tail: RingTail) -> bool {
-        let changed = self.tail.into_bits() != tail.into_bits();
+    pub fn write_tail(&mut self, tail: RingTail) {
+        // A running engine samples live tails. Only RBCtl starts an idle scan.
         self.tail = tail;
-        changed && self.started && (self.eligible(RingQueue::High) || self.eligible(RingQueue::Low))
     }
 
     pub fn write_control(&mut self, control: RingControl) {
         self.control = control;
+        if self.state == RingState::Exiting {
+            return;
+        }
         if control.host_owned() && control.active() {
-            self.started = true;
-        } else if self.started {
-            self.exiting = true;
+            self.state = RingState::Processing;
+        } else if self.state != RingState::Configured {
+            self.state = RingState::Exiting;
         }
     }
 
@@ -176,11 +184,11 @@ impl Ring {
             interrupt: false,
             exited: false,
         };
-        if !self.started {
+        if matches!(self.state, RingState::Configured | RingState::Idle) {
             return result;
         }
 
-        if !self.exiting {
+        if self.state == RingState::Processing {
             if self.control.low_resume() && !self.head.low_running() {
                 self.head.set_low_running(true);
                 result.interrupt = true;
@@ -212,7 +220,7 @@ impl Ring {
                 self.work = Some(Work::Execute(queue, zerocopy::transmute!(bytes)));
             } else {
                 self.work = None;
-                self.exiting = true;
+                self.state = RingState::Exiting;
             }
         }
         if let Some(Work::Execute(queue, descriptor)) = self.work {
@@ -247,15 +255,17 @@ impl Ring {
             if written.is_ok() {
                 result.interrupt |= self.complete(queue, flags, status);
             } else {
-                self.exiting = true;
+                self.state = RingState::Exiting;
             }
         }
 
-        if self.exiting {
+        if self.state == RingState::Exiting {
             result.exited = true;
             result.interrupt = true;
         } else if self.next_queue().is_some() {
             cx.waker().wake_by_ref();
+        } else {
+            self.state = RingState::Idle;
         }
         result
     }
