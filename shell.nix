@@ -99,6 +99,7 @@ in pkgs.mkShell ({
     python3
     pkg-config
     binutils
+    cmake
   ]);
 
   buildInputs = [
@@ -156,19 +157,24 @@ in pkgs.mkShell ({
     # aarch64-linux-gnu-gcc and x86_64-linux-gnu-gcc, but nixpkgs provides
     # aarch64-unknown-linux-gnu-gcc and x86_64-unknown-linux-gnu-gcc (for cross)
     # and just gcc (for native). objcopy is needed by run_split_debug_info.rs.
+    # objcopy and nm are needed by ms-tcg-tpm-sys to build the TPM for musl.
     export NIX_CC_WRAPPER_DIR=$(mktemp -d)
     ${if hostArch == "x86_64" then ''
     # On x64 host: native x64 + cross aarch64
     ln -sf ${nativeGcc}/bin/gcc $NIX_CC_WRAPPER_DIR/x86_64-linux-gnu-gcc
     ln -sf ${pkgs.binutils}/bin/objcopy $NIX_CC_WRAPPER_DIR/x86_64-linux-gnu-objcopy
+    ln -sf ${pkgs.binutils}/bin/nm $NIX_CC_WRAPPER_DIR/x86_64-linux-gnu-nm
     ln -sf ${aarch64CrossGcc}/bin/aarch64-unknown-linux-gnu-gcc $NIX_CC_WRAPPER_DIR/aarch64-linux-gnu-gcc
     ln -sf ${aarch64CrossGcc}/bin/aarch64-unknown-linux-gnu-objcopy $NIX_CC_WRAPPER_DIR/aarch64-linux-gnu-objcopy
+    ln -sf ${aarch64CrossGcc}/bin/aarch64-unknown-linux-gnu-nm $NIX_CC_WRAPPER_DIR/aarch64-linux-gnu-nm
     '' else ''
     # On aarch64 host: native aarch64 + cross x64
     ln -sf ${nativeGcc}/bin/gcc $NIX_CC_WRAPPER_DIR/aarch64-linux-gnu-gcc
     ln -sf ${pkgs.binutils}/bin/objcopy $NIX_CC_WRAPPER_DIR/aarch64-linux-gnu-objcopy
+    ln -sf ${pkgs.binutils}/bin/nm $NIX_CC_WRAPPER_DIR/aarch64-linux-gnu-nm
     ln -sf ${x64CrossGcc}/bin/x86_64-unknown-linux-gnu-gcc $NIX_CC_WRAPPER_DIR/x86_64-linux-gnu-gcc
     ln -sf ${x64CrossGcc}/bin/x86_64-unknown-linux-gnu-objcopy $NIX_CC_WRAPPER_DIR/x86_64-linux-gnu-objcopy
+    ln -sf ${x64CrossGcc}/bin/x86_64-unknown-linux-gnu-nm $NIX_CC_WRAPPER_DIR/x86_64-linux-gnu-nm
     ''}
     export PATH="$NIX_CC_WRAPPER_DIR:$PATH"
   '';

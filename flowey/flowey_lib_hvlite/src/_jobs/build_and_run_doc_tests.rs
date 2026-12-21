@@ -62,7 +62,7 @@ impl SimpleFlowNode for Node {
             let openvmm_repo_path = openvmm_repo_path.claim(ctx);
             move |rt| {
                 let mut extra_args = Vec::new();
-                // vtpm_util unconditionally enables the TPM's OpenSSL backend.
+                // vtpm_util unconditionally enables TPM 1.38, which requires OpenSSL.
                 if matches!(
                     target.operating_system,
                     target_lexicon::OperatingSystem::Windows

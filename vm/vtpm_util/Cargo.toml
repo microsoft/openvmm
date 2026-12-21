@@ -18,7 +18,6 @@ crypto = { workspace = true, features = ["export_private", "native", "vendored"]
 getrandom.workspace = true
 hex.workspace = true
 ms-tpm-20-ref = { workspace = true, features = ["openssl", "vendored"] }
-ms-tcg-tpm-sys = { workspace = true, features = ["openssl", "vendored"] }
 parking_lot.workspace = true
 tempfile.workspace = true
 tpm_lib.workspace = true
@@ -27,6 +26,14 @@ tpm_resources.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zerocopy.workspace = true
+
+# TPM 1.85 uses SymCrypt on targets with a prebuilt SymCrypt library (restored by
+# `cargo xflowey restore-packages`), and OpenSSL everywhere else.
+[target.'cfg(any(windows, all(target_os = "linux", target_env = "musl")))'.dependencies]
+ms-tcg-tpm-sys = { workspace = true, features = ["symcrypt"] }
+
+[target.'cfg(not(any(windows, all(target_os = "linux", target_env = "musl"))))'.dependencies]
+ms-tcg-tpm-sys = { workspace = true, features = ["openssl", "vendored"] }
 
 [dev-dependencies]
 test_with_tracing.workspace = true

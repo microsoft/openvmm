@@ -181,7 +181,7 @@ impl SimpleFlowNode for Node {
                     );
                 }
 
-                // vtpm_util unconditionally enables the TPM's OpenSSL backend.
+                // vtpm_util unconditionally enables TPM 1.38, which requires OpenSSL.
                 if matches!(
                     target.operating_system,
                     target_lexicon::OperatingSystem::Windows
