@@ -92,7 +92,6 @@ pub fn generation_id_gpa(mem_layout: &MemoryLayout) -> u64 {
     }
 }
 
-#[cfg_attr(not(guest_arch = "aarch64"), expect(dead_code))]
 fn ram_start(mem_layout: &MemoryLayout) -> u64 {
     mem_layout
         .ram()

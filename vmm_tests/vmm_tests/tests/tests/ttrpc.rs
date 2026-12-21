@@ -2014,6 +2014,7 @@ async fn test_ttrpc_interface(
                 // Both clones must start from the saved shell state, not the
                 // preceding clone's writes. The in-place restore below must
                 // still start from the original snapshot too.
+                let mut clone_generation_ids = Vec::new();
                 for clone in 0..2 {
                     let restored = client
                         .call()
@@ -2072,7 +2073,13 @@ async fn test_ttrpc_interface(
                             )
                             .await?;
                         let original = generation_id.as_ref().unwrap();
-                        wait_for_new_generation_id(&mut shell, &driver, original).await?;
+                        let (clone_id, _) =
+                            wait_for_new_generation_id(&mut shell, &driver, original).await?;
+                        anyhow::ensure!(
+                            !clone_generation_ids.contains(&clone_id),
+                            "clones got the same generation ID {clone_id}"
+                        );
+                        clone_generation_ids.push(clone_id);
                         assert!(
                             !shell.output.contains("Linux version"),
                             "the CoW clone rebooted"
@@ -2651,13 +2658,16 @@ async fn wait_for_new_generation_id(
     previous: &(String, u64),
 ) -> anyhow::Result<(String, u64)> {
     let mut timer = pal_async::timer::PolledTimer::new(driver);
-    let mut current = read_generation_id(shell).await?;
-    for _ in 0..10 {
-        if current.0 != previous.0 && current.1 == previous.1 + 1 {
-            return Ok(current);
+    let mut current = None;
+    for attempt in 0..10 {
+        if attempt > 0 {
+            timer.sleep(Duration::from_secs(1)).await;
         }
-        timer.sleep(Duration::from_secs(1)).await;
-        current = read_generation_id(shell).await?;
+        let sample = read_generation_id(shell).await?;
+        if sample.0 != previous.0 && sample.1 == previous.1 + 1 {
+            return Ok(sample);
+        }
+        current = Some(sample);
     }
     anyhow::bail!(
         "expected a new generation ID and one notification after {previous:?}, got {current:?}"
