@@ -80,7 +80,12 @@ does not survive VM teardown or service restart.
 An RPC deadline does not stop a queued removal.
 On a native hotplug port, omitting both the mode and request ID preserves
 the original behavior of waiting for removal in the same RPC. Native ports
-also support polled surprise removal, but not orderly removal.
+also support polled surprise removal. Polled orderly removal needs a root
+port with `hotplug_mode` set to `PCIE_HOTPLUG_MODE_NATIVE_ATTENTION_BUTTON`:
+the service presses the slot's attention button and reports
+`OUTCOME_REMOVED` once the guest has powered the slot off and host cleanup
+finished. As on ACPI ports there is no VMM timeout, and a surprise removal
+supersedes a pending orderly request.
 
 ## Snapshots (SaveVM and RestoreVM)
 

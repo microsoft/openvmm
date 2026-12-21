@@ -937,6 +937,128 @@ done
     Ok(())
 }
 
+/// Orderly removal on a native PCIe port with an attention button: the host
+/// presses the button, the guest's pciehp driver releases the device and
+/// powers the slot off, and only then is the device detached.
+#[vmm_test_with(
+    openvmm,
+    configs(linux_direct_x64, uefi_x64(vhd(ubuntu_2404_server_x64)))
+)]
+async fn pcie_native_orderly_removal(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    use disk_backend_resources::LayeredDiskHandle;
+    use disk_backend_resources::layer::RamDiskLayerHandle;
+    use virtio_resources::VirtioPciDeviceHandle;
+    use virtio_resources::blk::VirtioBlkHandle;
+
+    const PORT: &str = "s0rc0rp0";
+    const PLAIN_PORT: &str = "s0rc0rp1";
+    // Linux pciehp waits five seconds after a button press before it acts, on
+    // hot-add as well as on removal.
+    const SLOT_TIMEOUT: Duration = Duration::from_secs(30);
+
+    let os_flavor = config.os_flavor();
+    let (mut vm, agent) = config
+        .modify_backend(|b| {
+            b.with_pcie_root_topology(1, 1, 2)
+                .with_pcie_attention_button_port(PORT)
+        })
+        .run()
+        .await?;
+    let sh = agent.unix_shell();
+    let initial = parse_guest_pci_devices(os_flavor, &agent).await?;
+
+    let virtio_disk = |serial: &str| {
+        VirtioPciDeviceHandle(
+            VirtioBlkHandle {
+                disk: LayeredDiskHandle::single_layer(RamDiskLayerHandle {
+                    len: Some(8 * 1024 * 1024),
+                    sector_size: None,
+                })
+                .into_resource(),
+                read_only: false,
+                serial: Some(serial.into()),
+                options: Default::default(),
+            }
+            .into_resource(),
+        )
+        .into_resource()
+    };
+    let wait_for_disk = async |serial: &str| {
+        let script = r#"
+for path in /sys/block/vd*/serial; do
+    [ -r "$path" ] || continue
+    [ "$(cat "$path")" = "$1" ] || continue
+    disk=${path%/serial}
+    disk=/dev/${disk##*/}
+    if [ -b "$disk" ]; then
+        printf '%s\n' "$disk"
+        break
+    fi
+done
+"#;
+        let mut timer = PolledTimer::new(&driver);
+        for _ in 0..120 {
+            let disk = cmd!(sh, "sh -c {script} sh {serial}").read().await?;
+            if !disk.is_empty()
+                && cmd!(sh, "dd if={disk} of=/dev/null bs=512 count=1 iflag=direct")
+                    .run()
+                    .await
+                    .is_ok()
+            {
+                return Ok(disk);
+            }
+            timer.sleep(Duration::from_millis(250)).await;
+        }
+        anyhow::bail!("disk '{serial}' did not become ready after hot-add")
+    };
+
+    // Twice on the same port: the second hot-add must find the slot powered
+    // off again and the guest must power it back on.
+    for serial in ["orderly_first", "orderly_second"] {
+        vm.add_pcie_device(PORT.into(), virtio_disk(serial)).await?;
+        let disk = wait_for_disk(serial).await?;
+        cmd!(
+            sh,
+            "sh -c 'printf \"%s\" \"$1\" | dd of=\"$2\" bs=512 count=1 oflag=direct conv=sync,fsync' sh {serial} {disk}"
+        )
+        .run()
+        .await?;
+        vm.backend()
+            .eject_pcie_device(PORT.into(), SLOT_TIMEOUT)
+            .await?;
+        // The removal completes only after the guest released the device.
+        cmd!(sh, "test ! -e {disk}").run().await?;
+        let remaining = parse_guest_pci_devices(os_flavor, &agent).await?;
+        assert_eq!(remaining.len(), initial.len());
+    }
+
+    // A port without a button refuses orderly removal and keeps the device.
+    // The disk stays attached for the shutdown: a surprise removal here would
+    // leave the guest's virtio reset polling a status register that reads
+    // all-ones, so the clean shutdown below could not be asserted.
+    vm.add_pcie_device(PLAIN_PORT.into(), virtio_disk("plain_port"))
+        .await?;
+    let disk = wait_for_disk("plain_port").await?;
+    let error = vm
+        .backend()
+        .eject_pcie_device(PLAIN_PORT.into(), SLOT_TIMEOUT)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("attention button"),
+        "unexpected error: {error:#}"
+    );
+    cmd!(sh, "test -b {disk}").run().await?;
+
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
 async fn disable_target_acpi_hotplug_notifications(
     sh: &pipette_client::shell::UnixShell<'_>,
 ) -> anyhow::Result<()> {

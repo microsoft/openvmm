@@ -218,6 +218,18 @@ impl MsiInterrupt {
         }
     }
 
+    /// Whether an interrupt raised while the vector was disabled is waiting for the
+    /// vector to be enabled.
+    pub fn is_pending(&self) -> bool {
+        self.0.lock().pending
+    }
+
+    /// Sets the waiting interrupt that [`Self::is_pending`] reported when the state was
+    /// saved. Call it before enabling the vector, which then delivers it.
+    pub fn restore_pending(&self, pending: bool) {
+        self.0.lock().pending = pending;
+    }
+
     pub fn drain_pending(&self) -> bool {
         let mut state = self.0.lock();
         if let Some(route) = &state.route {

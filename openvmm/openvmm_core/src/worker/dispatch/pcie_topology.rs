@@ -35,6 +35,7 @@ fn build_port_settings(port_cfg: &PciePortConfig) -> PciePortSettings {
                 .with_mem_capable(true),
         ),
         tlp_prefixing_supported: port_cfg.pasid.then_some(MaxEndEndTlpPrefixes::Four),
+        attention_button: port_cfg.hotplug == Some(PcieHotplugMode::NativeAttentionButton),
     }
 }
 
@@ -71,6 +72,24 @@ pub(super) fn acpi_hotplug_port_count(
         })
         .count()
         .try_into()?)
+}
+
+/// Refuses an attention button on a switch downstream port.
+///
+/// Runtime hot-add and hot-remove reach root ports only, so nothing could press it. The
+/// command line and ttrpc parsers refuse it too; this covers a caller that builds the
+/// config directly.
+pub(super) fn validate_switch_attention_buttons(
+    switches: &[PcieSwitchConfig],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !switches
+            .iter()
+            .flat_map(|s| &s.ports)
+            .any(|p| p.hotplug == Some(PcieHotplugMode::NativeAttentionButton)),
+        "the PCIe attention button is only supported on root ports"
+    );
+    Ok(())
 }
 
 /// Validates that the configured PCIe root complexes form a consistent
@@ -199,5 +218,38 @@ mod tests {
             ports: vec![acpi_port("downstream0")],
         }];
         assert!(acpi_hotplug_port_count(&[rc("rc0", 0, 0, 4)], &switches).is_err());
+    }
+
+    #[test]
+    fn rejects_attention_button_switch_ports() {
+        let switches = [PcieSwitchConfig {
+            name: "switch0".into(),
+            parent_port: "rp0".into(),
+            ports: vec![PciePortConfig {
+                hotplug: Some(PcieHotplugMode::NativeAttentionButton),
+                ..acpi_port("downstream0")
+            }],
+        }];
+        assert!(validate_switch_attention_buttons(&switches).is_err());
+        let mut native = switches;
+        native[0].ports[0].hotplug = Some(PcieHotplugMode::Native);
+        validate_switch_attention_buttons(&native).unwrap();
+    }
+
+    #[test]
+    fn only_the_attention_button_mode_adds_the_button() {
+        for (hotplug, button) in [
+            (None, false),
+            (Some(PcieHotplugMode::Native), false),
+            (Some(PcieHotplugMode::Acpi), false),
+            (Some(PcieHotplugMode::NativeAttentionButton), true),
+        ] {
+            let definition = build_port_definition(&PciePortConfig {
+                hotplug,
+                ..acpi_port("rp0")
+            });
+            assert_eq!(definition.hotplug, hotplug.is_some());
+            assert_eq!(definition.settings.attention_button, button);
+        }
     }
 }

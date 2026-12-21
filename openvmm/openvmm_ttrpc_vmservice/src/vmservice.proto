@@ -815,6 +815,9 @@ enum PcieHotplugMode {
     PCIE_HOTPLUG_MODE_NATIVE = 2;
     // Only valid on root ports that start empty.
     PCIE_HOTPLUG_MODE_ACPI = 3;
+    // Native hotplug with an attention button, power controller and power
+    // indicator, which PCIE_REMOVAL_MODE_ORDERLY needs. Root ports only.
+    PCIE_HOTPLUG_MODE_NATIVE_ATTENTION_BUTTON = 4;
 }
 
 // A PCIe switch: a set of downstream ports, each of which may have its own

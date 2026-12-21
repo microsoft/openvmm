@@ -1330,7 +1330,9 @@ Options:
     `addr=<dev>[.<fn>]`            device/function to place this port at (default:
                                    lowest available); dev 0-31, fn 0-7
     `hotplug=<mode>`               enable hotplug support for this root port
-        `<mode>`: `native` or `acpi`
+        `<mode>`: `native`, `native-attention-button` or `acpi`.
+        `native-attention-button` adds an attention button, power controller
+        and power indicator, which orderly removal needs
     `acs=<mask>`                   ACS capability bitmask (u16, decimal or 0x-prefixed hex)
     `cxl`                          configure this root port as CXL-capable
     `pasid`                        configure this port to support PASID for downstream devices
@@ -3704,6 +3706,7 @@ impl FromStr for PcieHotplug {
     fn from_str(s: &str) -> anyhow::Result<Self> {
         Ok(match s {
             "native" => Self(PcieHotplugMode::Native),
+            "native-attention-button" => Self(PcieHotplugMode::NativeAttentionButton),
             "acpi" => Self(PcieHotplugMode::Acpi),
             _ => anyhow::bail!("invalid hotplug mode '{s}'"),
         })
@@ -3802,6 +3805,12 @@ impl FromStr for GenericPcieSwitchCli {
         anyhow::ensure!(
             args.hotplug.as_ref().map(|h| h.0) != Some(PcieHotplugMode::Acpi),
             "ACPI PCIe hotplug is only supported on root ports"
+        );
+        // Runtime hot-add and hot-remove reach root ports only, so nothing
+        // could ever press a button on a switch downstream port.
+        anyhow::ensure!(
+            args.hotplug.as_ref().map(|h| h.0) != Some(PcieHotplugMode::NativeAttentionButton),
+            "the PCIe attention button is only supported on root ports"
         );
         Ok(GenericPcieSwitchCli {
             port_name: args.names.parent,
@@ -5641,6 +5650,12 @@ mod tests {
                 pasid: false,
             }
         );
+        assert_eq!(
+            PcieRootPortCli::from_str("my_rc:port2,hotplug=native-attention-button")
+                .unwrap()
+                .hotplug,
+            Some(PcieHotplugMode::NativeAttentionButton)
+        );
 
         assert_eq!(
             PcieRootPortCli::from_str("my_rc:port3,acs=0").unwrap(),
@@ -5899,6 +5914,9 @@ mod tests {
         assert!(GenericPcieSwitchCli::from_str("rp0:switch0,invalid_flag").is_err());
         assert!(GenericPcieSwitchCli::from_str("rp0:switch0,pasid=bar").is_err());
         assert!(GenericPcieSwitchCli::from_str("rp0:switch0,hotplug=acpi").is_err());
+        assert!(
+            GenericPcieSwitchCli::from_str("rp0:switch0,hotplug=native-attention-button").is_err()
+        );
     }
 
     #[test]
