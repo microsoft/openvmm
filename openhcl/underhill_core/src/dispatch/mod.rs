@@ -80,7 +80,7 @@ use vtl2_settings_worker::handle_vtl2_config_rpc;
 #[derive(MeshPayload)]
 pub enum UhVmRpc {
     Pause(Rpc<(), bool>),
-    Resume(Rpc<(), bool>),
+    Resume(FailableRpc<(), bool>),
     Save(FailableRpc<(), Vec<u8>>),
     ClearHalt(Rpc<(), bool>), // TODO: remove this, and use DebugRequest::Resume
     PacketCapture(FailableRpc<PacketCaptureParams<Socket>, PacketCaptureParams<Socket>>),
@@ -236,7 +236,13 @@ impl LoadedVm {
         mut worker_rpc: mesh::Receiver<WorkerRpc<T>>,
     ) -> Option<LoadedVmState<T>> {
         if autostart_vps {
-            self.start(correlation_id).await;
+            if let Err(err) = self.start(correlation_id).await {
+                tracing::error!(
+                    CVM_ALLOWED,
+                    error = err.as_ref() as &dyn std::error::Error,
+                    "startup failed; VM remains paused"
+                );
+            }
         }
 
         // VTL2 settings services
@@ -336,9 +342,11 @@ impl LoadedVm {
                                 .await
                             {
                                 Ok(servicing_state) => Some((rpc, servicing_state)),
-                                Err(err) => {
+                                Err(mut err) => {
                                     if running {
-                                        self.start(None).await;
+                                        if let Err(start_error) = self.start(None).await {
+                                            err = err.context(format!("failed to resume after restart failure: {start_error:#}"));
+                                        }
                                     }
                                     rpc.complete(Err(RemoteError::new(err)));
                                     None
@@ -406,12 +414,12 @@ impl LoadedVm {
                 }
                 Event::UhVmRpc(msg) => match msg {
                     UhVmRpc::Resume(rpc) => {
-                        rpc.handle(async |()| {
+                        rpc.handle_failable(async |()| {
                             if !self.state_units.is_running() {
-                                self.start(None).await;
-                                true
+                                self.start(None).await?;
+                                anyhow::Ok(true)
                             } else {
-                                false
+                                Ok(false)
                             }
                         })
                         .await
@@ -429,7 +437,7 @@ impl LoadedVm {
                                 )
                                 .await;
                             if running {
-                                self.start(None).await;
+                                self.start(None).await?;
                             }
                             r.map(mesh::payload::encode)
                         })
@@ -663,7 +671,7 @@ impl LoadedVm {
                     .context("failed to notify host of servicing-while-paused failure")?;
 
                 if running {
-                    self.start(Some(correlation_id)).await;
+                    self.start(Some(correlation_id)).await?;
                 }
                 false
             }
@@ -893,8 +901,8 @@ impl LoadedVm {
         }
     }
 
-    async fn start(&mut self, correlation_id: Option<Guid>) {
-        self.state_units.start().await;
+    async fn start(&mut self, correlation_id: Option<Guid>) -> anyhow::Result<()> {
+        self.state_units.start().await?;
 
         // Log the boot/blackout time.
         let reference_time = ReferenceTime::new(self.partition.reference_time());
@@ -920,6 +928,7 @@ impl LoadedVm {
                 "starting VM"
             )
         }
+        Ok(())
     }
 
     /// Returns true if the VM was previously running.
@@ -1150,7 +1159,14 @@ impl LoadedVm {
             )
             .await?;
 
-        self.state_units.start_stopped_units().await;
+        if let Err(error) = self.state_units.start_stopped_units().await {
+            self.network_settings
+                .as_mut()
+                .unwrap()
+                .remove_network(instance_id)
+                .await?;
+            return Err(error.into());
+        }
         self.emuplat_servicing.netvsp_state.push(save_state);
 
         Ok(())

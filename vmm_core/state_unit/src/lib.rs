@@ -71,8 +71,11 @@ use vmcore::save_restore::SavedStateBlob;
 /// A state change request.
 #[derive(Debug, MeshPayload)]
 pub enum StateRequest {
-    /// Start asynchronous operations.
-    Start(Rpc<(), ()>),
+    /// Start asynchronous operations, completing only once startup has finished.
+    ///
+    /// An error may leave the unit partially started. The caller must stop it
+    /// before retrying, just as for a successfully started unit.
+    Start(FailableRpc<(), ()>),
 
     /// Stop asynchronous operations.
     Stop(Rpc<(), ()>),
@@ -109,8 +112,12 @@ pub enum StateRequest {
 /// [`StateRequest`]s.
 #[expect(async_fn_in_trait)] // Don't need Send bounds
 pub trait StateUnit: InspectMut {
-    /// Start asynchronous processing.
-    async fn start(&mut self);
+    /// Start asynchronous processing, waiting for startup to finish.
+    ///
+    /// On error the unit may be partially started. `stop` must be valid after
+    /// either success or failure, quiescing any work without resetting valid
+    /// state or undoing legitimate progress. After `stop`, startup may be retried.
+    async fn start(&mut self) -> anyhow::Result<()>;
 
     /// Stop asynchronous processing.
     async fn stop(&mut self);
@@ -222,7 +229,7 @@ impl StateRequest {
     /// Runs this state request against `unit`.
     pub async fn apply(self, unit: &mut impl StateUnit) {
         match self {
-            StateRequest::Start(rpc) => rpc.handle(async |()| unit.start().await).await,
+            StateRequest::Start(rpc) => rpc.handle_failable(async |()| unit.start().await).await,
             StateRequest::Stop(rpc) => rpc.handle(async |()| unit.stop().await).await,
             StateRequest::QuiesceInput(rpc) => {
                 rpc.handle_failable(async |()| unit.quiesce_input().await)
@@ -523,27 +530,71 @@ impl StateUnits {
     /// via [`StateUnits::add`] while the VM was running.
     ///
     /// Does nothing if all units are stopped, via [`StateUnits::stop`].
-    pub async fn start_stopped_units(&mut self) {
+    /// On failure, only units started by this attempt are stopped; previously
+    /// running units and the collection's running status are unchanged.
+    pub async fn start_stopped_units(&mut self) -> Result<(), StateTransitionError> {
         if self.is_running() {
-            self.start().await;
+            self.start().await?;
         }
+        Ok(())
     }
 
     /// Starts all the state units.
-    pub async fn start(&mut self) {
+    ///
+    /// Startup errors block dependent units. After all in-flight starts finish,
+    /// units attempted by this call (including partially started failures) are
+    /// stopped in reverse dependency order before returning the error. Previously
+    /// running units are left running. No reset or restore is performed.
+    ///
+    /// Communication failures retain the fatal panic policy, including during
+    /// rollback; they do not establish that retrying is safe.
+    pub async fn start(&mut self) -> Result<(), StateTransitionError> {
         self.restore_allowed = false;
-        self.run_op(
-            "start",
-            None,
-            State::Stopped,
-            State::Starting,
-            State::Running,
-            StateRequest::Start,
-            |_, _| Some(()),
-            |unit| Some(&unit.dependencies),
-        )
-        .await;
+        let stopped = self
+            .inner
+            .lock()
+            .units
+            .iter()
+            .filter_map(|(&id, unit)| (unit.state == State::Stopped).then_some(id))
+            .collect::<BTreeSet<_>>();
+        let r = self
+            .run_op(
+                "start",
+                None,
+                State::Stopped,
+                State::Starting,
+                State::Running,
+                StateRequest::Start,
+                |_, _| Some(()),
+                |unit| Some(&unit.dependencies),
+                Result::is_ok,
+            )
+            .await;
+        if let Err(error) = check("start", r) {
+            let rollback = self
+                .inner
+                .lock()
+                .units
+                .keys()
+                .filter(|id| stopped.contains(id))
+                .copied()
+                .collect::<Vec<_>>();
+            self.run_op(
+                "start rollback",
+                Some(&rollback),
+                State::Running,
+                State::Stopping,
+                State::Stopped,
+                StateRequest::Stop,
+                |_, _| Some(()),
+                |unit| Some(&unit.dependents),
+                |_| true,
+            )
+            .await;
+            return Err(error);
+        }
         self.running = true;
+        Ok(())
     }
 
     /// Stops all the state units.
@@ -560,6 +611,7 @@ impl StateUnits {
             StateRequest::Stop,
             |_, _| Some(()),
             |unit| Some(&unit.dependents),
+            |_| true,
         )
         .await;
         self.running = false;
@@ -583,6 +635,7 @@ impl StateUnits {
                 StateRequest::Reset,
                 |_, _| Some(()),
                 |unit| Some(&unit.dependencies),
+                |_| true,
             )
             .await;
 
@@ -608,6 +661,7 @@ impl StateUnits {
                 StateRequest::Save,
                 |_, _| Some(()),
                 |_| None,
+                |_| true,
             )
             .await;
 
@@ -683,6 +737,7 @@ impl StateUnits {
                 StateRequest::Restore,
                 |id, _| states_by_id.remove(&id).map(|(_, blob)| blob),
                 |unit| Some(&unit.dependencies),
+                |_| true,
             )
             .await;
 
@@ -722,6 +777,10 @@ impl StateUnits {
     /// then communication with the unit is skipped, but the unit still
     /// transitions through the interim and into the new state, and its
     /// dependencies are still waited on by its dependents.
+    ///
+    /// `succeeded` determines whether dependents may proceed. Units blocked by
+    /// a failed dependency remain in `old_state`; attempted units transition to
+    /// `new_state` even on failure so they can be stopped during start rollback.
     async fn run_op<I: 'static, R: 'static + Send>(
         &self,
         op: &str,
@@ -732,6 +791,7 @@ impl StateUnits {
         request: impl Copy + FnOnce(Rpc<I, R>) -> StateRequest,
         mut input: impl FnMut(u64, &Unit) -> Option<I>,
         mut deps: impl FnMut(&Unit) -> Option<&BTreeSet<u64>>,
+        succeeded: impl Copy + Fn(&R) -> bool,
     ) -> Vec<(Arc<str>, R)> {
         let mut done = Vec::new();
         let ready_set;
@@ -761,10 +821,17 @@ impl StateUnits {
                         .collect::<Vec<_>>();
                     let fut = state_change(name.clone(), unit, request, input);
                     let recv = async move {
-                        ready_set.wait(op, id, &deps).await;
-                        let r = fut.await;
-                        ready_set.done(id, true);
-                        (name, id, r)
+                        let attempted = ready_set.wait(op, id, &deps).await;
+                        let r = if attempted { fut.await } else { Ok(None) };
+                        // Communication errors are handled below, retaining the
+                        // existing removal/panic policy rather than blocking stop.
+                        let success = attempted
+                            && match &r {
+                                Ok(Some(r)) => succeeded(r),
+                                Ok(None) | Err(_) => true,
+                            };
+                        ready_set.done(id, success);
+                        (name, id, r, attempted)
                     };
                     done.push(recv);
                     unit.state = interim_state;
@@ -782,9 +849,14 @@ impl StateUnits {
         .await;
 
         let mut inner = self.inner.lock();
-        let r = results
+
+        results
             .into_iter()
-            .filter_map(|(name, id, r)| {
+            .filter_map(|(name, id, r, attempted)| {
+                if let Some(unit) = inner.units.get_mut(&id) {
+                    assert_eq!(unit.state, interim_state);
+                    unit.state = if attempted { new_state } else { old_state };
+                }
                 match r {
                     Ok(Some(r)) => Some((name, r)),
                     Ok(None) => None,
@@ -800,23 +872,7 @@ impl StateUnits {
                     }
                 }
             })
-            .collect();
-        for (_, unit) in inner
-            .units
-            .iter_mut()
-            .filter(|(id, _)| ready_set.0.contains_key(id))
-        {
-            if unit.state == interim_state {
-                unit.state = new_state;
-            } else {
-                assert_eq!(
-                    unit.state, new_state,
-                    "unit {} in {:?} state, should be {:?} or {:?}",
-                    unit.name, unit.state, interim_state, new_state
-                );
-            }
-        }
-        r
+            .collect()
     }
 }
 
@@ -1093,6 +1149,270 @@ mod tests {
     use vmcore::save_restore::SavedStateRoot;
 
     #[derive(Default)]
+    struct StartupState {
+        running: std::collections::BTreeSet<&'static str>,
+        progress: std::collections::BTreeMap<&'static str, usize>,
+        stops: Vec<&'static str>,
+        fail: Option<&'static str>,
+    }
+
+    struct StartupUnit {
+        name: &'static str,
+        state: Arc<parking_lot::Mutex<StartupState>>,
+        gate: Option<mesh::OneshotReceiver<()>>,
+        entered: Option<mesh::OneshotSender<()>>,
+        finished: Option<mesh::OneshotSender<()>>,
+    }
+
+    impl InspectMut for StartupUnit {
+        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
+            req.respond();
+        }
+    }
+
+    impl StateUnit for StartupUnit {
+        async fn start(&mut self) -> anyhow::Result<()> {
+            {
+                let mut state = self.state.lock();
+                assert!(state.running.insert(self.name), "already started");
+                *state.progress.entry(self.name).or_default() += 1;
+            }
+            if let Some(entered) = self.entered.take() {
+                entered.send(());
+            }
+            if let Some(gate) = self.gate.take() {
+                gate.await.unwrap();
+            }
+            if let Some(finished) = self.finished.take() {
+                finished.send(());
+            }
+            anyhow::ensure!(
+                self.state.lock().fail != Some(self.name),
+                "injected start failure"
+            );
+            Ok(())
+        }
+
+        async fn stop(&mut self) {
+            let mut state = self.state.lock();
+            assert!(
+                state.running.remove(self.name),
+                "stop without attempted start"
+            );
+            state.stops.push(self.name);
+        }
+
+        async fn reset(&mut self) -> anyhow::Result<()> {
+            panic!("rollback must not reset");
+        }
+
+        async fn save(&mut self) -> Result<Option<SavedStateBlob>, SaveError> {
+            Ok(None)
+        }
+
+        async fn restore(&mut self, _: SavedStateBlob) -> Result<(), RestoreError> {
+            panic!("rollback must not restore");
+        }
+    }
+
+    #[async_test]
+    async fn failed_start_rolls_back_after_inflight_starts_and_retries(driver: DefaultDriver) {
+        let mut units = StateUnits::new();
+        let state = Arc::new(parking_lot::Mutex::new(StartupState {
+            fail: Some("partial"),
+            ..Default::default()
+        }));
+        let (release, gate) = mesh::oneshot();
+        let (entered, inflight) = mesh::oneshot();
+        let (finished, failed) = mesh::oneshot();
+        let make_unit = |name| StartupUnit {
+            name,
+            state: state.clone(),
+            gate: None,
+            entered: None,
+            finished: None,
+        };
+        let root = units
+            .add("root")
+            .spawn(&driver, |recv| run_unit(make_unit("root"), recv))
+            .unwrap();
+        let partial = units
+            .add("partial")
+            .depends_on(root.handle())
+            .spawn(&driver, |recv| {
+                run_unit(
+                    StartupUnit {
+                        finished: Some(finished),
+                        ..make_unit("partial")
+                    },
+                    recv,
+                )
+            })
+            .unwrap();
+        let blocked = units
+            .add("blocked")
+            .depends_on(partial.handle())
+            .spawn(&driver, |recv| run_unit(make_unit("blocked"), recv))
+            .unwrap();
+        let _transitive = units
+            .add("transitive")
+            .depends_on(blocked.handle())
+            .spawn(&driver, |recv| run_unit(make_unit("transitive"), recv))
+            .unwrap();
+        let _independent = units
+            .add("independent")
+            .spawn(&driver, |recv| {
+                run_unit(
+                    StartupUnit {
+                        gate: Some(gate),
+                        entered: Some(entered),
+                        ..make_unit("independent")
+                    },
+                    recv,
+                )
+            })
+            .unwrap();
+
+        let (result, ()) = futures::join!(units.start(), async {
+            inflight.await.unwrap();
+            failed.await.unwrap();
+            assert!(
+                state.lock().stops.is_empty(),
+                "rollback raced an in-flight start"
+            );
+            release.send(());
+        });
+        let error = anyhow::Error::new(result.unwrap_err());
+        assert!(format!("{error:#}").contains("partial"));
+        assert!(format!("{error:#}").contains("injected start failure"));
+        assert!(!units.is_running());
+        {
+            let mut state = state.lock();
+            assert!(state.running.is_empty());
+            assert!(!state.progress.contains_key("blocked"));
+            assert!(!state.progress.contains_key("transitive"));
+            assert_eq!(state.stops.len(), 3);
+            assert!(
+                state.stops.iter().position(|&n| n == "partial").unwrap()
+                    < state.stops.iter().position(|&n| n == "root").unwrap()
+            );
+            state.fail = None;
+        }
+        assert!(
+            units
+                .inner
+                .lock()
+                .units
+                .values()
+                .all(|u| u.state == super::State::Stopped)
+        );
+
+        units.start().await.unwrap();
+        assert!(units.is_running());
+        {
+            let state = state.lock();
+            assert_eq!(state.running.len(), 5);
+            assert_eq!(state.progress["root"], 2);
+            assert_eq!(state.progress["partial"], 2);
+            assert_eq!(state.progress["independent"], 2);
+            assert_eq!(state.progress["blocked"], 1);
+            assert_eq!(state.progress["transitive"], 1);
+        }
+        units.stop().await;
+        assert!(state.lock().running.is_empty());
+    }
+
+    #[async_test]
+    async fn failed_hot_add_leaves_previously_running_units_running(driver: DefaultDriver) {
+        let mut units = StateUnits::new();
+        let state = Arc::new(parking_lot::Mutex::new(StartupState::default()));
+        let make_unit = |name| StartupUnit {
+            name,
+            state: state.clone(),
+            gate: None,
+            entered: None,
+            finished: None,
+        };
+        let existing = units
+            .add("existing")
+            .spawn(&driver, |recv| run_unit(make_unit("existing"), recv))
+            .unwrap();
+        units.start().await.unwrap();
+        let _added = units
+            .add("added")
+            .depends_on(existing.handle())
+            .spawn(&driver, |recv| run_unit(make_unit("added"), recv))
+            .unwrap();
+        state.lock().fail = Some("added");
+        assert!(units.start_stopped_units().await.is_err());
+        assert!(units.is_running());
+        {
+            let mut state = state.lock();
+            assert_eq!(
+                state.running.iter().copied().collect::<Vec<_>>(),
+                ["existing"]
+            );
+            assert_eq!(state.stops, ["added"]);
+            state.fail = None;
+        }
+        units.start_stopped_units().await.unwrap();
+        assert_eq!(state.lock().progress["existing"], 1);
+        assert_eq!(state.lock().progress["added"], 2);
+        units.stop().await;
+    }
+
+    #[async_test]
+    async fn dropped_start_response_panics_without_rollback(driver: DefaultDriver) {
+        use futures::FutureExt;
+        use futures::StreamExt;
+        let mut units = StateUnits::new();
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let cleanup = rolled_back.clone();
+        let _unit = units
+            .add("broken")
+            .spawn(&driver, |mut recv| async move {
+                let super::StateRequest::Start(rpc) = recv.next().await.unwrap() else {
+                    panic!("expected start");
+                };
+                drop(rpc);
+                if let Some(super::StateRequest::Stop(rpc)) = recv.next().await {
+                    cleanup.store(true, Ordering::SeqCst);
+                    rpc.complete(());
+                }
+            })
+            .unwrap();
+        assert!(
+            std::panic::AssertUnwindSafe(units.start())
+                .catch_unwind()
+                .await
+                .is_err()
+        );
+        assert!(!rolled_back.load(Ordering::SeqCst));
+    }
+
+    #[async_test]
+    #[should_panic(expected = "UnitRecvError")]
+    async fn dropped_rollback_response_is_not_retryable(driver: DefaultDriver) {
+        use futures::StreamExt;
+        let mut units = StateUnits::new();
+        let _unit = units
+            .add("broken cleanup")
+            .spawn(&driver, |mut recv| async move {
+                let super::StateRequest::Start(rpc) = recv.next().await.unwrap() else {
+                    panic!("expected start");
+                };
+                rpc.handle_failable_sync(|()| anyhow::bail!("partial start"));
+                let super::StateRequest::Stop(rpc) = recv.next().await.unwrap() else {
+                    panic!("expected rollback stop");
+                };
+                drop(rpc);
+                let _ = recv.next().await;
+            })
+            .unwrap();
+        let _ = units.start().await;
+    }
+
+    #[derive(Default)]
     struct TestUnit {
         value: Arc<AtomicBool>,
         dep: Option<Arc<AtomicBool>>,
@@ -1105,7 +1425,9 @@ mod tests {
     struct SavedState(bool);
 
     impl StateUnit for TestUnit {
-        async fn start(&mut self) {}
+        async fn start(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
 
         async fn stop(&mut self) {}
 
@@ -1147,7 +1469,9 @@ mod tests {
     }
 
     impl StateUnit for TestUnitSetDep {
-        async fn start(&mut self) {}
+        async fn start(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
 
         async fn stop(&mut self) {}
 
@@ -1187,7 +1511,9 @@ mod tests {
     }
 
     impl StateUnit for FailingUnit {
-        async fn start(&mut self) {}
+        async fn start(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
         async fn stop(&mut self) {}
 
         async fn reset(&mut self) -> anyhow::Result<()> {
@@ -1245,7 +1571,7 @@ mod tests {
         let state = units.save().await.unwrap();
         units.restore(state).await.unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 2);
-        units.start().await;
+        units.start().await.unwrap();
         units.stop().await;
         let state = units.save().await.unwrap();
         assert!(units.restore(state).await.is_err());
@@ -1319,13 +1645,13 @@ mod tests {
             .add("b")
             .spawn(&driver, |recv| run_unit(TestUnit::default(), recv))
             .unwrap();
-        units.start().await;
+        units.start().await.unwrap();
 
         let _c = units
             .add("c")
             .spawn(&driver, |recv| run_unit(TestUnit::default(), recv));
         units.stop().await;
-        units.start().await;
+        units.start().await.unwrap();
 
         units.stop().await;
 
@@ -1373,7 +1699,7 @@ mod tests {
                 )
             })
             .unwrap();
-        units.start().await;
+        units.start().await.unwrap();
         units.stop().await;
 
         let state = units.save().await.unwrap();
@@ -1483,7 +1809,7 @@ mod tests {
             );
         }
 
-        units.start().await;
+        units.start().await.unwrap();
         units.stop().await;
 
         a.remove().await;
@@ -1493,7 +1819,7 @@ mod tests {
             assert!(inner.units[&c.handle().id.id].dependencies.is_empty());
         }
 
-        units.start().await;
+        units.start().await.unwrap();
         units.stop().await;
 
         // Removing the remaining unit leaves the set empty.
