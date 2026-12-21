@@ -3,13 +3,13 @@
 
 //! Petri adapter for the standalone fsbench payload.
 
-use crate::filesystem::Case;
-use crate::filesystem::Profile;
-use crate::filesystem::RunReport;
-use crate::filesystem::hash_file;
-use crate::filesystem::prepare;
 use crate::report::MetricResult;
 use anyhow::Context as _;
+use fsbench::Case;
+use fsbench::Profile;
+use fsbench::RunReport;
+use fsbench::hash_file;
+use fsbench::prepare;
 use petri::pipette::cmd;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -220,12 +220,14 @@ impl Config {
         fs_err::create_dir(&root)?;
         if self.case != Case::Small {
             prepare(
+                &state.driver,
                 &root,
                 self.fixture.as_deref().context("missing fixture")?,
                 &profile,
                 self.case,
                 Duration::from_secs(self.timeout_secs),
-            )?;
+            )
+            .await?;
         }
         fs_err::copy(&self.profile, root.join("profile.json"))?;
         let guest_root = if self.tools.is_some() {
