@@ -1422,6 +1422,73 @@ mod tests {
             Err((EfiStatus::NOT_FOUND, _))
         ));
     }
+
+    #[async_test]
+    async fn duplicate_signal_runtime_returns_access_denied_without_re_revoking_vsm() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use uefi_specs::hyperv::nvram::NvramCommand;
+        use uefi_specs::hyperv::nvram::NvramCommandDescriptor;
+        use uefi_specs::hyperv::nvram::NvramSignalRuntimeCommand;
+        use uefi_specs::hyperv::nvram::SignalRuntimeCommandFlags;
+
+        struct CountingVsmConfig(Arc<AtomicUsize>);
+        impl VsmConfig for CountingVsmConfig {
+            fn revoke_guest_vsm(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        async fn run_signal_runtime(
+            nvram: &mut NvramServices,
+            gm: &GuestMemory,
+            desc_addr: u64,
+            cmd: &NvramSignalRuntimeCommand,
+        ) -> EfiStatus {
+            gm.write_plain(
+                desc_addr,
+                &NvramCommandDescriptor {
+                    command: NvramCommand::SIGNAL_RUNTIME,
+                    status: EfiStatus::DEVICE_ERROR.into(),
+                },
+            )
+            .unwrap();
+            gm.write_plain(desc_addr + size_of::<NvramCommandDescriptor>() as u64, cmd)
+                .unwrap();
+            nvram.handle_command(gm, desc_addr).await;
+            EfiStatus::from(
+                gm.read_plain::<NvramCommandDescriptor>(desc_addr)
+                    .unwrap()
+                    .status,
+            )
+        }
+
+        let revocations = Arc::new(AtomicUsize::new(0));
+        let mut nvram = NvramServices {
+            vsm_config: Some(Box::new(CountingVsmConfig(revocations.clone()))),
+            services: NvramSpecServices::new(Box::new(InMemoryNvram::new())),
+        };
+        nvram.services.prepare_for_boot();
+
+        let gm = GuestMemory::allocate(64 * 1024);
+        let desc_addr = 0x1000;
+        let cmd = NvramSignalRuntimeCommand {
+            flags: SignalRuntimeCommandFlags::new().with_vsm_aware(false),
+        };
+
+        assert_eq!(
+            run_signal_runtime(&mut nvram, &gm, desc_addr, &cmd).await,
+            EfiStatus::SUCCESS
+        );
+        assert_eq!(revocations.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            run_signal_runtime(&mut nvram, &gm, desc_addr, &cmd).await,
+            EfiStatus::ACCESS_DENIED
+        );
+        assert_eq!(revocations.load(Ordering::SeqCst), 1);
+    }
 }
 
 impl NvramServices {

@@ -1961,4 +1961,95 @@ mod test {
         expected.extend_from_slice(&append_data);
         assert_eq!(data, Some(expected));
     }
+
+    #[async_test]
+    async fn setup_mode_empty_x509_signature_list_append_returns_invalid_parameter() {
+        use uefi_specs::uefi::nvram::EFI_VARIABLE_AUTHENTICATION_2;
+        use uefi_specs::uefi::nvram::signature_list::EFI_CERT_X509_GUID;
+        use uefi_specs::uefi::nvram::signature_list::EFI_SIGNATURE_LIST;
+        use uefi_specs::uefi::nvram::vars;
+        use uefi_specs::uefi::signing::EFI_CERT_TYPE_PKCS7_GUID;
+        use uefi_specs::uefi::signing::WIN_CERT_TYPE_EFI_GUID;
+        use uefi_specs::uefi::signing::WIN_CERTIFICATE;
+        use uefi_specs::uefi::signing::WIN_CERTIFICATE_UEFI_GUID;
+        use uefi_specs::uefi::time::EfiTimezone;
+        use zerocopy::IntoBytes;
+
+        let mut nvram = NvramSpecServices::new(InMemoryNvram::new());
+        nvram.prepare_for_boot();
+
+        // In SetupMode (no PK enrolled), store a signature list header with
+        // signature_list_size == 28 (header-only) and signature_size == 0.
+        let empty_x509_header = EFI_SIGNATURE_LIST {
+            signature_type: EFI_CERT_X509_GUID,
+            signature_list_size: size_of::<EFI_SIGNATURE_LIST>() as u32,
+            signature_header_size: 0,
+            signature_size: 0,
+        };
+        let empty_x509_bytes = empty_x509_header.as_bytes().to_vec();
+
+        let (db_vendor, db_name) = vars::DB();
+        let auth_attr = EfiVariableAttributes::DEFAULT_ATTRIBUTES
+            .with_time_based_authenticated_write_access(true);
+
+        // Wrap payload with a minimal EFI_VARIABLE_AUTHENTICATION_2 header
+        // (SetupMode skips signature verification and stores the raw payload).
+        let make_auth2 = |payload: &[u8]| {
+            let mut buf = Vec::new();
+            let auth = EFI_VARIABLE_AUTHENTICATION_2 {
+                timestamp: EFI_TIME {
+                    year: 2026,
+                    month: 1,
+                    day: 1,
+                    hour: 0,
+                    minute: 0,
+                    second: 0,
+                    pad1: 0,
+                    nanosecond: 0,
+                    timezone: EfiTimezone(0),
+                    daylight: 0.into(),
+                    pad2: 0,
+                },
+                auth_info: WIN_CERTIFICATE_UEFI_GUID {
+                    header: WIN_CERTIFICATE {
+                        length: size_of::<WIN_CERTIFICATE_UEFI_GUID>() as u32,
+                        revision: 0x0200,
+                        certificate_type: WIN_CERT_TYPE_EFI_GUID,
+                    },
+                    cert_type: EFI_CERT_TYPE_PKCS7_GUID,
+                },
+            };
+            buf.extend_from_slice(auth.as_bytes());
+            buf.extend_from_slice(payload);
+            buf
+        };
+
+        let initial_write = make_auth2(&empty_x509_bytes);
+        nvram
+            .set_variable_ucs2(db_vendor, db_name, auth_attr.into(), initial_write)
+            .await
+            .unwrap();
+
+        // Appending nonempty data to the empty X509 list must return
+        // INVALID_PARAMETER without panicking and leave stored data unchanged.
+        let append_write = make_auth2(&[0xAA; 32]);
+        let res = nvram
+            .set_variable_ucs2(
+                db_vendor,
+                db_name,
+                auth_attr.with_append_write(true).into(),
+                append_write,
+            )
+            .await;
+        assert!(matches!(
+            res,
+            Err((
+                EfiStatus::INVALID_PARAMETER,
+                Some(NvramError::SignatureList(_))
+            ))
+        ));
+
+        let (_, stored) = nvram.get_variable_ucs2(db_vendor, db_name).await.unwrap();
+        assert_eq!(stored, empty_x509_bytes);
+    }
 }
