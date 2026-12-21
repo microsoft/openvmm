@@ -1,0 +1,33 @@
+body {
+    font-family: monospace;
+    font-size: 14px;
+}
+
+table {
+    border-collapse: collapse;
+}
+
+th,
+td {
+    border: 1px solid #ddd;
+    padding: 6px 10px;
+    text-align: left;
+}
+
+th input {
+    box-sizing: border-box;
+    width: 0;
+    min-width: 100%;
+}
+
+button {
+    background: none;
+    border: none;
+    padding: 0 2px 0 2px;
+}
+
+.sortbutton {
+    float: right;
+    white-space: nowrap;
+    padding: 0 2px 4px 2px;
+}

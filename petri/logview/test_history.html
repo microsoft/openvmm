@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+
+<!-- Copyright (c) Microsoft Corporation. -->
+<!-- Licensed under the MIT License. -->
+
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>OpenVMM Test History</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="common.js"></script>
+    <script>
+        function getTestRuns(name, show) {
+            const url = `${baseUrl}/tests/${encodeURIComponent(show)}/${encodeURIComponent(name)}.json`;
+            fetch(url)
+                .then(response => response.text())
+                .then(data => {
+                    const test = JSON.parse(data);
+                    const testListBody = document.getElementById("testListBody");
+                    for (const run of test.runs) {
+                        const marker = run.status > 1 ? cross : run.status > 0 ? cross_unstable : check;
+                        let tr = node("tr", {},
+                            node("td", {}, marker),
+                            node("td", {}, run.time.toLocaleString()),
+                            node("td", {}, node("a", { href: `test.html?run=${run.id}_${run.attempt}&job=${encodeURIComponent(run.job)}&test=${encodeURIComponent(name)}` }, run.title)),
+                            node("td", {}, run.pipeline),
+                            node("td", {}, node("a", { href: `https://github.com/${run.fork}/openvmm` }, run.fork)),
+                            node("td", {}, node("a", { href: `https://github.com/${run.fork}/openvmm/tree/${run.branch}` }, run.branch)),
+                            node("td", {}, node("a", { href: `https://github.com/${run.fork}/openvmm/commit/${run.commit}` }, run.commit.substring(0,7))),
+                            node("td", {}, run.author),
+                            node("td", {}, node("a", { href: `https://github.com/microsoft/openvmm/actions/runs/${run.id}/attempts/${run.attempt}` }, `${run.id} #${run.attempt}`)),
+                            node("td", {}, run.pr == 0 ? "-" : node("a", { href: `https://github.com/microsoft/openvmm/pull/${run.pr}` }, run.pr)),
+                        );
+                        testListBody.append(tr);
+                    }
+                    if (test.runs.length === 0) {
+                        testListBody.textContent = "No tests.";
+                    }
+                    add_filter_options("testListBody");
+                    document.getElementById("testList").style.display = "block";
+                    document.getElementById("loading").style.display = "none";
+                })
+                .catch(error => console.error('Error fetching json:', error));
+        }
+
+
+        window.onload = function () {
+            const urlParams = new URLSearchParams(window.location.search);
+            var show = urlParams.get('show');
+            if (!show) {
+                show = "all"
+            }
+            const name = urlParams.get('test');
+            if (name) {
+                document.getElementById("testName").innerText = `${name} (${show})`;
+                add_sort_and_filter("testListBody");
+                getTestRuns(name, show);
+            } else {
+                document.getElementById("testName").innerText = "No Test Specified";
+            }
+        };
+    </script>
+</head>
+
+<body>
+    <h1 id="title">OpenVMM Test Results: <a href="index.html">Runs</a> <a href="tests.html">Tests</a></h1>
+    <h2 id="testName">Loading...</h2>
+    <h2 id="loading">Loading...</h2>
+    <div id="testList" style="display: none;">
+        <table>
+            <thead>
+                <tr>
+                    <th>Status</th>
+                    <th>Time</th>
+                    <th>Title</th>
+                    <th>Pipeline</th>
+                    <th>Fork</th>
+                    <th>Branch</th>
+                    <th>Commit</th>
+                    <th>Author</th>
+                    <th>Run</th>
+                    <th>PR</th>
+                </tr>
+            </thead>
+            <tbody id="testListBody">
+            </tbody>
+        </table>
+    </div>
+</body>
+
+</html>
