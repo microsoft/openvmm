@@ -46,6 +46,12 @@ function setup_windows_cross {
     export DLLTOOL_x86_64_pc_windows_msvc=$(tool "$tooldir" x86_64-llvm-dlltool)
     export MIDLRT_x86_64_pc_windows_msvc=$(tool "$tooldir" x86_64-midlrt.exe)
     export OPENVMM_WINDOWS_CROSS_TOOL="$tooldir/cross_tool.py"
+
+    # Used by CMake-based build scripts, such as the one for TPM 1.85.
+    export CMAKE_GENERATOR_aarch64_pc_windows_msvc=Ninja
+    export CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc="$tooldir/aarch64-toolchain.cmake"
+    export CMAKE_GENERATOR_x86_64_pc_windows_msvc=Ninja
+    export CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc="$tooldir/x86_64-toolchain.cmake"
 }
 
 # Check if this file was run directly instead of sourced, and fail with a

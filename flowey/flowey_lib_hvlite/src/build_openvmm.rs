@@ -13,7 +13,28 @@ use std::collections::BTreeSet;
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum OpenvmmFeature {
     Gdb,
+    /// All TPM versions.
     Tpm,
+    Tpm138,
+    Tpm185,
+}
+
+impl OpenvmmFeature {
+    /// The TPM feature to build for the given target, if any.
+    ///
+    /// TPM 1.38 requires OpenSSL, which isn't set up for Windows builds, so
+    /// Windows MSVC builds only include TPM 1.85 (backed by SymCrypt). The
+    /// prebuilt SymCrypt library is MSVC-only, so other Windows builds don't
+    /// include a TPM.
+    pub fn tpm_for_target(target: &target_lexicon::Triple) -> Option<Self> {
+        match (target.operating_system, target.environment) {
+            (target_lexicon::OperatingSystem::Windows, target_lexicon::Environment::Msvc) => {
+                Some(Self::Tpm185)
+            }
+            (target_lexicon::OperatingSystem::Windows, _) => None,
+            _ => Some(Self::Tpm),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -56,6 +77,7 @@ impl FlowNode for Node {
     type Request = Request;
 
     fn imports(ctx: &mut ImportCtx<'_>) {
+        ctx.import::<crate::init_openvmm_magicpath_symcrypt_windows::Node>();
         ctx.import::<crate::run_cargo_build::Node>();
         ctx.import::<flowey_lib_common::install_dist_pkg::Node>();
     }
@@ -91,6 +113,22 @@ impl FlowNode for Node {
             openvmm_bin,
         ) in requests
         {
+            let target = target.as_triple();
+            let mut pre_build_deps = pre_build_deps.clone();
+            // On Windows, TPM 1.85 links against the static SymCrypt library.
+            if matches!(
+                target.operating_system,
+                target_lexicon::OperatingSystem::Windows
+            ) && features
+                .iter()
+                .any(|f| matches!(f, OpenvmmFeature::Tpm | OpenvmmFeature::Tpm185))
+            {
+                let arch = crate::common::CommonArch::from_architecture(target.architecture)?;
+                pre_build_deps.push(ctx.reqv(|done| {
+                    crate::init_openvmm_magicpath_symcrypt_windows::Request { arch, done }
+                }));
+            }
+
             let output = ctx.reqv(|v| crate::run_cargo_build::Request {
                 crate_name: "openvmm".into(),
                 out_name: "openvmm".into(),
@@ -103,15 +141,17 @@ impl FlowNode for Node {
                             match f {
                                 OpenvmmFeature::Gdb => "gdb",
                                 OpenvmmFeature::Tpm => "tpm",
+                                OpenvmmFeature::Tpm138 => "tpm_1_38",
+                                OpenvmmFeature::Tpm185 => "tpm_1_85",
                             }
                             .into()
                         })
                         .collect(),
                 ),
-                target: target.as_triple(),
+                target,
                 no_split_dbg_info: false,
                 extra_env: None,
-                pre_build_deps: pre_build_deps.clone(),
+                pre_build_deps,
                 output: v,
             });
 

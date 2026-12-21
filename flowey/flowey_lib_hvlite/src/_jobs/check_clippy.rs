@@ -194,19 +194,19 @@ impl SimpleFlowNode for Node {
             }
         });
 
-        // On Windows & Mac we can't build with all features since the TPM
+        // On Windows & Mac we can't build with all features since TPM 1.38
         // requires OpenSSL for crypto, which isn't supported in CI on those
-        // platforms today.
+        // platforms today. On Windows, TPM 1.85 uses SymCrypt instead, so
+        // enable it.
         //
         // We don't add the CI feature here, as it's used purely to exclude
         // tests that can't run in CI. We still want those tests to be linted.
-        let features = if matches!(
-            target.operating_system,
-            target_lexicon::OperatingSystem::Windows | target_lexicon::OperatingSystem::Darwin(_)
-        ) {
-            CargoFeatureSet::None
-        } else {
-            CargoFeatureSet::All
+        let features = match target.operating_system {
+            target_lexicon::OperatingSystem::Windows => {
+                CargoFeatureSet::Specific(vec!["tpm_1_85".into(), "test_tpm_1_85".into()])
+            }
+            target_lexicon::OperatingSystem::Darwin(_) => CargoFeatureSet::None,
+            _ => CargoFeatureSet::All,
         };
 
         let mut reqs = vec![ctx.reqv(|v| flowey_lib_common::run_cargo_clippy::Request {

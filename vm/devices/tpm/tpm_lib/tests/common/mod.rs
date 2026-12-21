@@ -1955,7 +1955,7 @@ fn test_hash_sequence_start_sha1_multiple_objects() {
         &(AlgIdEnum::SHA as u16).to_be_bytes(),
     ]
     .concat();
-    let mut response = [0u8; 4096];
+    let mut response = vec![0u8; test_tpm::BUFFER_SIZE];
     let mut handles = Vec::new();
 
     // Keep the sequences live: flushing each immediately would only exercise

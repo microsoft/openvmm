@@ -100,7 +100,7 @@ impl SimpleFlowNode for Node {
                         --each-feature
                         --locked
                         --keep-going
-                        --exclude-features tpm
+                        --exclude-features tpm,tpm_1_38,tpm_1_85
                         check
                         --all-targets
                         --profile {profile}

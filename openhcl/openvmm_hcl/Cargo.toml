@@ -11,11 +11,9 @@ default = ["tpm"]
 
 # see the `underhill_entry` crate for more info on these features
 gdb = ["underhill_entry/gdb", "openvmm_hcl_resources/debug_worker"]
-tpm = [
-	"openvmm_hcl_resources/tpm",
-	"dep:ms-tpm-20-ref",
-	"dep:ms-tcg-tpm-sys",
-]
+tpm = ["tpm_1_38", "tpm_1_85"]
+tpm_1_38 = ["openvmm_hcl_resources/tpm_1_38", "dep:ms-tpm-20-ref"]
+tpm_1_85 = ["openvmm_hcl_resources/tpm_1_85", "dep:ms-tcg-tpm-sys"]
 mem-profile-tracing = ["underhill_entry/mem-profile-tracing"]
 
 # Enable mimalloc secure mode.

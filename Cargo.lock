@@ -5113,7 +5113,7 @@ dependencies = [
 [[package]]
 name = "ms-tcg-tpm-sys"
 version = "0.0.0"
-source = "git+https://github.com/microsoft/ms-tcg-tpm-sys.git?rev=b6f4be7296944a16060dbd52e299ab99c6bd3dbd#b6f4be7296944a16060dbd52e299ab99c6bd3dbd"
+source = "git+https://github.com/microsoft/ms-tcg-tpm-sys.git?rev=f350eb7fc7be9b0abdfbd9cf4f0af6b27f8b66f2#f350eb7fc7be9b0abdfbd9cf4f0af6b27f8b66f2"
 dependencies = [
  "bitfield-struct 0.13.0",
  "cmake",

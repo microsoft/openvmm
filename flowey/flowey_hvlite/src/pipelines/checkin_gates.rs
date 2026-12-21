@@ -739,7 +739,8 @@ impl IntoPipeline for CheckinGatesCli {
                             },
                             profile: CommonProfile::from_release(release),
                             // FIXME: this relies on openvmm default features
-                            features: [].into(),
+                            features: [flowey_lib_hvlite::build_openvmm::OpenvmmFeature::Tpm185]
+                                .into(),
                         },
                         openvmm,
                     }

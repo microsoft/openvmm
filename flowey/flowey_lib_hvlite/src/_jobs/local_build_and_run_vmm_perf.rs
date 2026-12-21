@@ -49,7 +49,9 @@ impl SimpleFlowNode for Node {
             params: crate::build_openvmm::OpenvmmBuildParams {
                 target: target.clone(),
                 profile,
-                features: [crate::build_openvmm::OpenvmmFeature::Tpm].into(),
+                features: crate::build_openvmm::OpenvmmFeature::tpm_for_target(&target.as_triple())
+                    .into_iter()
+                    .collect(),
             },
             openvmm: v,
         });

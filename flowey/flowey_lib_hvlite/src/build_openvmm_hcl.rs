@@ -14,7 +14,10 @@ use std::collections::BTreeSet;
 pub enum OpenvmmHclFeature {
     Gdb,
     MiSecure,
+    /// All TPM versions.
     Tpm,
+    Tpm138,
+    Tpm185,
     LocalOnlyCustom(String),
 }
 
@@ -129,6 +132,8 @@ impl FlowNode for Node {
                     OpenvmmHclFeature::Gdb => "gdb".into(),
                     OpenvmmHclFeature::MiSecure => "mi-secure".into(),
                     OpenvmmHclFeature::Tpm => "tpm".into(),
+                    OpenvmmHclFeature::Tpm138 => "tpm_1_38".into(),
+                    OpenvmmHclFeature::Tpm185 => "tpm_1_85".into(),
                     OpenvmmHclFeature::LocalOnlyCustom(s) => s,
                 })
                 .collect::<Vec<String>>();

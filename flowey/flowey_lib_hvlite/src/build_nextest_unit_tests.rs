@@ -216,8 +216,9 @@ impl FlowNode for Node {
                 }));
             }
 
-            // On Windows we can't run with all features since the TPM requires
-            // OpenSSL for crypto, which isn't supported in Windows CI today.
+            // On Windows we can't run with all features since TPM 1.38
+            // requires OpenSSL for crypto, which isn't supported in Windows CI
+            // today. TPM 1.85 uses SymCrypt on Windows, so test it.
             //
             // Adding the "ci" feature is also used to skip certain tests that
             // fail in CI.
@@ -225,7 +226,11 @@ impl FlowNode for Node {
                 target.operating_system,
                 target_lexicon::OperatingSystem::Windows
             ) {
-                CargoFeatureSet::Specific(vec!["ci".into()])
+                CargoFeatureSet::Specific(vec![
+                    "ci".into(),
+                    "tpm_1_85".into(),
+                    "test_tpm_1_85".into(),
+                ])
             } else {
                 CargoFeatureSet::All
             };

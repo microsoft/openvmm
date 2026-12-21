@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 flowey_request! {
     pub struct Request{
         pub arches: Vec<CommonArch>,
+        /// Also restore packages needed to cross compile Windows binaries
+        /// from Linux (WSL2).
+        pub windows_cross: bool,
         pub done: WriteVar<SideEffect>,
     }
 }
@@ -27,7 +30,11 @@ impl SimpleFlowNode for Node {
     }
 
     fn process_request(request: Self::Request, ctx: &mut NodeCtx<'_>) -> anyhow::Result<()> {
-        let Request { arches, done } = request;
+        let Request {
+            arches,
+            windows_cross,
+            done,
+        } = request;
 
         let mut deps = vec![
             ctx.reqv(crate::init_openvmm_magicpath_protoc::Request),
@@ -44,7 +51,7 @@ impl SimpleFlowNode for Node {
                     .into_side_effect(),
                 );
             }
-            if matches!(ctx.platform(), FlowPlatform::Windows) {
+            if matches!(ctx.platform(), FlowPlatform::Windows) || windows_cross {
                 deps.push(ctx.reqv(|done| {
                     crate::init_openvmm_magicpath_symcrypt_windows::Request { arch, done }
                 }));

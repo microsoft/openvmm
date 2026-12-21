@@ -7,8 +7,12 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-# Enable building with TPM device support.
-tpm = ["dep:tpm_device"]
+# Enable building with TPM device support for all TPM versions.
+tpm = ["tpm_1_38", "tpm_1_85"]
+# Enable building with TPM 1.38 device support.
+tpm_1_38 = ["dep:tpm_device", "tpm_device/tpm_1_38"]
+# Enable building with TPM 1.85 device support.
+tpm_1_85 = ["dep:tpm_device", "tpm_device/tpm_1_85"]
 vnc_worker = ["dep:vnc_worker", "dep:vmsocket"]
 debug_worker = ["dep:debug_worker", "dep:vmsocket"]
 
@@ -37,7 +41,7 @@ missing_dev.workspace = true
 serial_16550.workspace = true
 guest_watchdog.workspace = true
 ipmi_kcs.workspace = true
-tpm_device = { workspace = true, optional = true, features = ["tpm"] }
+tpm_device = { workspace = true, optional = true }
 vmgs_broker.workspace = true
 
 # VPCI devices

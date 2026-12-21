@@ -8,7 +8,11 @@ edition.workspace = true
 
 [features]
 # Use this feature to enable tests that pull in `ms-tpm-20-ref` and `ms-tcg-tpm-sys`.
-test_tpm = ["dep:ms-tpm-20-ref", "dep:ms-tcg-tpm-sys"]
+test_tpm = ["test_tpm_1_38", "test_tpm_1_85"]
+# Use this feature to enable tests that pull in `ms-tpm-20-ref`.
+test_tpm_1_38 = ["dep:ms-tpm-20-ref"]
+# Use this feature to enable tests that pull in `ms-tcg-tpm-sys`.
+test_tpm_1_85 = ["dep:ms-tcg-tpm-sys"]
 
 [dependencies]
 tpm_protocol.workspace = true
@@ -27,11 +31,11 @@ getrandom.workspace = true
 
 [[test]]
 name = "tpm_1_38"
-required-features = ["test_tpm"]
+required-features = ["test_tpm_1_38"]
 
 [[test]]
 name = "tpm_1_85"
-required-features = ["test_tpm"]
+required-features = ["test_tpm_1_85"]
 
 [lints]
 workspace = true
