@@ -119,7 +119,9 @@ impl<'a> PagedRange<'a> {
     ///
     /// Returns `None` if `offset` or `len` are out of bounds.
     pub const fn new(offset: usize, len: usize, gpns: &'a [u64]) -> Option<Self> {
-        let maxlen = gpns.len() * PAGE_SIZE;
+        let Some(maxlen) = gpns.len().checked_mul(PAGE_SIZE) else {
+            return None;
+        };
         if maxlen < offset || maxlen - offset < len {
             return None;
         }
@@ -249,21 +251,27 @@ impl<'a> PagedRange<'a> {
         } else {
             let start_page = self.start / PAGE_SIZE;
             let end_page = self.end.div_ceil(PAGE_SIZE);
-            let mut page = start_page + 1;
-            while page < end_page && self.gpns[page - 1] + 1 == self.gpns[page] {
-                page += 1;
-            }
-
-            let end = (page * PAGE_SIZE).min(self.end);
-
             let gpa = match crate::gpn_to_gpa(self.gpns[start_page]) {
                 Ok(gpa) => gpa,
                 Err(e) => return Some(Err(e)),
             };
+
+            let mut page = start_page + 1;
+            while page < end_page && self.gpns[page - 1].checked_add(1) == Some(self.gpns[page]) {
+                if let Err(e) = crate::gpn_to_gpa(self.gpns[page]) {
+                    return Some(Err(e));
+                }
+                page += 1;
+            }
+
+            let end = (page * PAGE_SIZE).min(self.end);
             let start_gpa = gpa + self.start as u64 % PAGE_SIZE64;
+            let Some(end_gpa) = start_gpa.checked_add((end - self.start) as u64) else {
+                return Some(Err(InvalidGpn(self.gpns[page - 1])));
+            };
             let range = AddressRange {
                 start: start_gpa,
-                end: start_gpa + (end - self.start) as u64,
+                end: end_gpa,
             };
             self.start = end;
             Some(Ok(range))
@@ -425,5 +433,70 @@ mod tests {
         .to_vec();
 
         assert_eq!(&r1.unwrap(), &r2);
+    }
+
+    #[test]
+    fn test_pop_front_range_rejects_gpn_and_gpa_overflow() {
+        // Adjacent invalid GPN coalesced onto the highest valid GPN must return InvalidGpn
+        // rather than overflowing or producing a wrapped AddressRange.
+        let max_gpn = u64::MAX / PAGE_SIZE64;
+        let gpns = [max_gpn, max_gpn + 1];
+        let mut range = PagedRange::new(0, 2 * PAGE_SIZE, &gpns).unwrap();
+        assert!(matches!(range.pop_front_range(), Some(Err(InvalidGpn(g))) if g == max_gpn + 1));
+
+        // u64::MAX followed by 0 must not overflow `gpns[page - 1] + 1`.
+        let gpns = [u64::MAX, 0];
+        let mut range = PagedRange::new(0, 2 * PAGE_SIZE, &gpns).unwrap();
+        assert!(matches!(
+            range.pop_front_range(),
+            Some(Err(InvalidGpn(u64::MAX)))
+        ));
+
+        // Full page at max_gpn has exclusive end 2^64, which overflows u64.
+        let gpns = [max_gpn];
+        let mut range = PagedRange::new(0, PAGE_SIZE, &gpns).unwrap();
+        assert!(matches!(range.pop_front_range(), Some(Err(InvalidGpn(g))) if g == max_gpn));
+
+        // Partial page at max_gpn up to u64::MAX (len = 4095) is representable!
+        let gpns = [max_gpn];
+        let mut range = PagedRange::new(0, PAGE_SIZE - 1, &gpns).unwrap();
+        assert_eq!(
+            range.pop_front_range().unwrap().unwrap(),
+            AddressRange {
+                start: max_gpn * PAGE_SIZE64,
+                end: u64::MAX,
+            }
+        );
+        assert!(range.pop_front_range().is_none());
+
+        // Coalesced [max_gpn - 1, max_gpn] with 4096 + 4095 succeeds; 4096 + 4096 fails.
+        let gpns = [max_gpn - 1, max_gpn];
+        let mut ok_range = PagedRange::new(0, 2 * PAGE_SIZE - 1, &gpns).unwrap();
+        assert_eq!(
+            ok_range.pop_front_range().unwrap().unwrap(),
+            AddressRange {
+                start: (max_gpn - 1) * PAGE_SIZE64,
+                end: u64::MAX,
+            }
+        );
+        let mut ovf_range = PagedRange::new(0, 2 * PAGE_SIZE, &gpns).unwrap();
+        assert!(matches!(ovf_range.pop_front_range(), Some(Err(InvalidGpn(g))) if g == max_gpn));
+
+        // Sibling method boundary checks (new, try_subrange, skip, truncate, try_split, gpns).
+        assert!(PagedRange::new(usize::MAX, 1, &[0]).is_none());
+        assert!(PagedRange::new(0, usize::MAX, &[0]).is_none());
+        let base = PagedRange::new(100, PAGE_SIZE, &[10, 20]).unwrap();
+        assert_eq!(base.len(), PAGE_SIZE);
+        assert_eq!(base.gpns(), &[10, 20]);
+        assert!(base.try_subrange(PAGE_SIZE, 1).is_none());
+        assert!(base.try_subrange(usize::MAX, 1).is_none());
+        assert!(base.try_split(PAGE_SIZE + 1).is_none());
+        let (left, mut right) = base.try_split(PAGE_SIZE - 100).unwrap();
+        assert_eq!(left.gpns(), &[10]);
+        assert_eq!(right.gpns(), &[20]);
+        right.skip(50);
+        right.truncate(25);
+        assert_eq!(right.len(), 25);
+        assert_eq!(right.offset(), 50);
     }
 }
