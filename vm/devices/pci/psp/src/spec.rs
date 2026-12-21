@@ -50,10 +50,33 @@ open_enum! {
     #[inspect(debug)]
     pub enum CommandStatus: u16 {
         SUCCESS = 0x0000,
+        INVALID_ADDRESS = 0x0009,
         INVALID_COMMAND = 0x0011,
         INVALID_PARAM = 0x0016,
         RB_MODE_EXITED = 0x001f,
     }
+}
+
+/// RING_BUFFER command buffer, AMD 55766 rev. 3.24, Table 40.
+#[derive(Clone, Copy, FromBytes)]
+#[repr(C)]
+pub struct RingBufferCommand {
+    pub low_commands: U64,
+    pub low_status: U64,
+    pub high_commands: U64,
+    pub high_status: U64,
+    pub low_size: u8,
+    pub high_size: u8,
+    pub low_threshold: U16,
+    pub high_threshold: U16,
+    pub flags: U16,
+}
+
+#[bitfield(u16)]
+pub struct RingBufferFlags {
+    pub interrupt_on_empty: bool,
+    #[bits(15)]
+    pub reserved: u16,
 }
 
 /// CmdResp, AMD SEV API (55766 rev. 3.24), Table 3.

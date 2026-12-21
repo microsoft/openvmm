@@ -41,6 +41,7 @@ pub mod resolver;
 mod ring;
 mod spec;
 use ring::Ring;
+use ring::RingSetup;
 use spec::BAR;
 use spec::BAR_SIZE;
 use spec::CommandAddress;
@@ -69,16 +70,13 @@ pub enum RingQueue {
     High,
 }
 
-/// Validated ring configuration and authorized ring page access.
-pub struct RingSetup {
-    /// Low-priority near-empty threshold in entries.
-    pub low_threshold: u16,
-    /// High-priority threshold, or `None` when the queue is disabled.
-    pub high_threshold: Option<u16>,
-    /// Request an interrupt when completion empties both queues.
-    pub interrupt_on_empty: bool,
-    /// Scoped access to the configured pages for the life of this ring.
-    pub memory: Box<dyn RingMemory>,
+/// System physical addresses of the two 4 KiB pages for one queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueuePages {
+    /// Descriptor page read by the PSP.
+    pub commands: u64,
+    /// Completion page written by the PSP.
+    pub status: u64,
 }
 
 /// A lease on ring pages. `Pending` always requires arranging a wake.
@@ -111,14 +109,25 @@ pub trait CommandBackend: Send {
     /// On `Pending`, arrange to wake `cx.waker()` when the request can progress.
     fn poll_execute(&mut self, cx: &mut Context<'_>, command: u32, address: u64) -> Poll<u16>;
 
-    /// Validate a RING_BUFFER command at a VM system physical address and
-    /// acquire its page lease. The device owns all queue and register state.
-    /// On `Pending`, arrange to wake `cx.waker()` and retry the same request.
-    fn poll_acquire_ring(
+    /// Check platform state and read the RING_BUFFER parameter block at a
+    /// system physical address. The device decodes the captured bytes.
+    /// On `Pending`, arrange to wake `cx.waker()` when the read can progress.
+    fn poll_read_ring_buffer(
         &mut self,
         _cx: &mut Context<'_>,
         _address: u64,
-    ) -> Poll<Result<RingSetup, u16>> {
+    ) -> Poll<Result<[u8; 40], u16>> {
+        Poll::Ready(Err(CommandStatus::INVALID_COMMAND.0))
+    }
+
+    /// Authorize and reserve both pages of each enabled queue as a unit.
+    /// On `Pending`, arrange to wake `cx.waker()` when acquisition can progress.
+    fn poll_acquire_ring(
+        &mut self,
+        _cx: &mut Context<'_>,
+        _low: QueuePages,
+        _high: Option<QueuePages>,
+    ) -> Poll<Result<Box<dyn RingMemory>, u16>> {
         Poll::Ready(Err(CommandStatus::INVALID_COMMAND.0))
     }
 
@@ -157,6 +166,8 @@ struct Command {
     id: CommandId,
     address: u64,
     ioc: bool,
+    #[inspect(skip)]
+    setup: Option<RingSetup>,
 }
 
 enum WriteAction {
@@ -226,6 +237,7 @@ impl Mailbox {
                     id: command.command_id(),
                     address: self.address.into_bits(),
                     ioc: CommandFlags::from_bits(command.payload()).interrupt_on_completion(),
+                    setup: None,
                 });
                 return WriteAction::Poll;
             }
@@ -256,17 +268,17 @@ impl Mailbox {
     }
 
     fn poll_command(&mut self, cx: &mut Context<'_>, backend: &mut dyn CommandBackend) -> bool {
-        let Some(command) = &self.pending else {
+        let Some(command) = &mut self.pending else {
             return false;
         };
         let status = if command.id == CommandId::RING_BUFFER {
-            match backend.poll_acquire_ring(cx, command.address) {
+            match Ring::poll_setup(cx, backend, command.address, &mut command.setup) {
                 Poll::Pending => return false,
-                Poll::Ready(Ok(setup)) => {
-                    self.ring = Some(Ring::new(setup));
+                Poll::Ready(Ok(ring)) => {
+                    self.ring = Some(ring);
                     CommandStatus::SUCCESS
                 }
-                Poll::Ready(Err(status)) => CommandStatus(status),
+                Poll::Ready(Err(status)) => status,
             }
         } else {
             let Poll::Ready(status) =
@@ -639,6 +651,11 @@ mod tests {
         memory: Arc<Mutex<TestRingMemory>>,
         block_execute: bool,
         execute_waiter: Option<Waker>,
+        config: Option<[u8; 40]>,
+        reads: usize,
+        acquire_waiter: Option<Waker>,
+        block_acquire: bool,
+        requested: Option<(QueuePages, Option<QueuePages>)>,
     }
 
     impl CommandBackend for RingBackend {
@@ -651,21 +668,109 @@ mod tests {
             Poll::Ready(if command == 0x3ff { 0x11 } else { 0 })
         }
 
-        fn poll_acquire_ring(
+        fn poll_read_ring_buffer(
             &mut self,
             _cx: &mut Context<'_>,
             address: u64,
-        ) -> Poll<Result<RingSetup, u16>> {
+        ) -> Poll<Result<[u8; 40], u16>> {
             assert_eq!(address, 0x1234);
-            Poll::Ready(Ok(RingSetup {
-                low_threshold: 2,
-                high_threshold: Some(2),
-                interrupt_on_empty: true,
-                memory: Box::new(TestRingLease(self.memory.clone())),
-            }))
+            self.reads += 1;
+            Poll::Ready(Ok(self.config.unwrap_or_else(ring_config)))
+        }
+
+        fn poll_acquire_ring(
+            &mut self,
+            cx: &mut Context<'_>,
+            low: QueuePages,
+            high: Option<QueuePages>,
+        ) -> Poll<Result<Box<dyn RingMemory>, u16>> {
+            self.requested = Some((low, high));
+            if self.block_acquire {
+                self.acquire_waiter = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(Box::new(TestRingLease(self.memory.clone()))))
         }
 
         fn reset(&mut self) {}
+    }
+
+    fn ring_config() -> [u8; 40] {
+        let mut bytes = [0; 40];
+        for (index, page) in [0x4000u64, 0x5000, 0x6000, 0x7000].into_iter().enumerate() {
+            bytes[index * 8..][..8].copy_from_slice(&page.to_le_bytes());
+        }
+        bytes[32..].copy_from_slice(&[1, 1, 2, 0, 2, 0, 1, 0]);
+        bytes
+    }
+
+    #[test]
+    fn invalid_ring_setup_fails_before_leasing_pages() {
+        for (offset, value, status) in [
+            (32, 0, 0x16),
+            (32, 2, 0x16),
+            (33, 2, 0x16),
+            (38, 2, 0x16),
+            (39, 1, 0x16),
+            (0, 1, 9),
+            (8, 1, 9),
+            (16, 1, 9),
+            (24, 1, 9),
+        ] {
+            let mut bytes = ring_config();
+            bytes[offset] = value;
+            let mut backend = RingBackend {
+                config: Some(bytes),
+                ..Default::default()
+            };
+            let mut mailbox = Mailbox::default();
+            mailbox.write(Reg::CMD_ADDR_LO, 0x1234);
+            mailbox.write_and_poll(Reg::CMD_RESP, 0x000f_0000, &mut backend);
+            assert_eq!(mailbox.read(Reg::CMD_RESP), 0x800f_0000 | status);
+            assert!(backend.requested.is_none());
+            assert!(mailbox.ring.is_none());
+        }
+    }
+
+    #[test]
+    fn ring_setup_ignores_disabled_high_queue_and_retains_snapshot_across_wait() {
+        let mut bytes = ring_config();
+        bytes[33] = 0;
+        bytes[16..32].fill(0xff);
+        bytes[36..38].fill(0xff);
+        let mut backend = RingBackend {
+            config: Some(bytes),
+            block_acquire: true,
+            ..Default::default()
+        };
+        let mut mailbox = Mailbox::default();
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        mailbox.write(Reg::CMD_ADDR_LO, 0x1234);
+        mailbox.write(Reg::CMD_RESP, 0x000f_0001);
+        assert!(!mailbox.poll(&mut cx, &mut backend));
+        assert_eq!(mailbox.read(Reg::CMD_RESP), 0x000f_0001);
+        assert_eq!(mailbox.read(Reg::INT_STATUS), 0);
+        backend.config = Some([0; 40]);
+        backend.block_acquire = false;
+        backend.acquire_waiter.take().unwrap().wake();
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert!(!mailbox.poll(&mut cx, &mut backend));
+        assert_eq!(backend.reads, 1);
+        assert_eq!(
+            backend.requested,
+            Some((
+                QueuePages {
+                    commands: 0x4000,
+                    status: 0x5000
+                },
+                None
+            ))
+        );
+        assert_eq!(mailbox.read(Reg::CMD_RESP), 0x800f_0000);
+        assert_eq!(mailbox.read(Reg::CMD_ADDR_LO), 0x800);
+        assert_eq!(mailbox.read(Reg::INT_STATUS), COMPLETE);
     }
 
     fn configured_ring(backend: &mut RingBackend) -> Mailbox {

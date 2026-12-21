@@ -2,11 +2,13 @@
 // Licensed under the MIT License.
 
 use crate::CommandBackend;
+use crate::QueuePages;
 use crate::RingMemory;
 use crate::RingQueue;
-use crate::RingSetup;
 use crate::spec::CommandId;
 use crate::spec::CommandStatus;
+use crate::spec::RingBufferCommand;
+use crate::spec::RingBufferFlags;
 use crate::spec::RingControl;
 use crate::spec::RingDescriptor;
 use crate::spec::RingFlags;
@@ -15,6 +17,44 @@ use crate::spec::RingStatus;
 use crate::spec::RingTail;
 use std::task::Context;
 use std::task::Poll;
+
+pub(crate) struct RingSetup {
+    low: QueuePages,
+    high: Option<QueuePages>,
+    low_threshold: u16,
+    high_threshold: Option<u16>,
+    interrupt_on_empty: bool,
+}
+
+impl RingSetup {
+    fn decode(bytes: [u8; 40]) -> Result<Self, CommandStatus> {
+        let cmd: RingBufferCommand = zerocopy::transmute!(bytes);
+        let flags = RingBufferFlags::from_bits(cmd.flags.get());
+        if cmd.low_size != 1 || cmd.high_size > 1 || flags.reserved() != 0 {
+            return Err(CommandStatus::INVALID_PARAM);
+        }
+        let low = QueuePages {
+            commands: cmd.low_commands.get(),
+            status: cmd.low_status.get(),
+        };
+        let high = (cmd.high_size == 1).then_some(QueuePages {
+            commands: cmd.high_commands.get(),
+            status: cmd.high_status.get(),
+        });
+        for pages in std::iter::once(low).chain(high) {
+            if !pages.commands.is_multiple_of(4096) || !pages.status.is_multiple_of(4096) {
+                return Err(CommandStatus::INVALID_ADDRESS);
+            }
+        }
+        Ok(Self {
+            low,
+            high,
+            low_threshold: cmd.low_threshold.get(),
+            high_threshold: high.map(|_| cmd.high_threshold.get()),
+            interrupt_on_empty: flags.interrupt_on_empty(),
+        })
+    }
+}
 
 pub(crate) struct Ring {
     memory: Box<dyn RingMemory>,
@@ -42,9 +82,24 @@ pub(crate) struct RingPoll {
 }
 
 impl Ring {
-    pub fn new(setup: RingSetup) -> Self {
-        Self {
-            memory: setup.memory,
+    pub fn poll_setup(
+        cx: &mut Context<'_>,
+        backend: &mut dyn CommandBackend,
+        address: u64,
+        setup: &mut Option<RingSetup>,
+    ) -> Poll<Result<Self, CommandStatus>> {
+        let setup = match setup {
+            Some(setup) => setup,
+            None => {
+                let bytes = std::task::ready!(backend.poll_read_ring_buffer(cx, address))
+                    .map_err(CommandStatus)?;
+                setup.insert(RingSetup::decode(bytes)?)
+            }
+        };
+        let memory = std::task::ready!(backend.poll_acquire_ring(cx, setup.low, setup.high))
+            .map_err(CommandStatus)?;
+        Poll::Ready(Ok(Self {
+            memory,
             low_threshold: setup.low_threshold,
             high_threshold: setup.high_threshold,
             interrupt_on_empty: setup.interrupt_on_empty,
@@ -56,7 +111,7 @@ impl Ring {
                 .with_high_running(setup.high_threshold.is_some()),
             tail: RingTail::new(),
             work: None,
-        }
+        }))
     }
 
     pub fn head(&self) -> u32 {
