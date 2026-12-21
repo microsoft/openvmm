@@ -56,7 +56,7 @@ const CORRUPT_FOOTER_CASES: [(usize, u8, FooterViolation); 6] = [
     (0, 0x00, FooterViolation::Cookie),
     (12, 0xff, FooterViolation::Version),
     (60, 0xff, FooterViolation::DiskType),
-    (55, 0x01, FooterViolation::DiskSize),
+    (54, 0x03, FooterViolation::DiskSize),
     (54, 0x10, FooterViolation::DiskSize),
     (100, 0x01, FooterViolation::Checksum),
 ];
