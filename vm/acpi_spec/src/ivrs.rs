@@ -58,10 +58,25 @@ pub const IVHD_SPECIAL_IOAPIC: u8 = 0x01;
 /// IVHD special device variety: HPET (§5.2.2.8, Table 96).
 pub const IVHD_SPECIAL_HPET: u8 = 0x02;
 
-/// DTE setting: INITPass, EIntPass, NMIPass for fixed interrupt passthrough.
-pub const IVHD_DTE_SETTING_INIT_PASS: u8 = 0x01;
-pub const IVHD_DTE_SETTING_EINT_PASS: u8 = 0x02;
-pub const IVHD_DTE_SETTING_NMI_PASS: u8 = 0x04;
+/// DTE setting applied to devices matched by an IVHD device entry
+/// (§5.2.2.7, Table 94).
+#[bitfield(u8)]
+pub struct IvhdDteSetting {
+    /// INITPass: pass through INIT interrupts.
+    pub init_pass: bool,
+    /// EIntPass: pass through ExtInt interrupts.
+    pub eint_pass: bool,
+    /// NMIPass: pass through NMI interrupts.
+    pub nmi_pass: bool,
+    _reserved: bool,
+    /// SysMgt: system management message handling.
+    #[bits(2)]
+    pub sys_mgt: u8,
+    /// Lint0Pass: pass through LINT0 interrupts.
+    pub lint0_pass: bool,
+    /// Lint1Pass: pass through LINT1 interrupts.
+    pub lint1_pass: bool,
+}
 
 /// IVinfo bitfield for the IVRS table header (AMD IOMMU spec §5.2.1, Table 84).
 #[bitfield(u32)]
@@ -217,42 +232,35 @@ pub struct IvhdDeviceEntry4 {
     pub entry_type: u8,
     /// DeviceID (BDF) for select/range entries. Zero for type 01h (all).
     pub device_id: u16_ne,
-    /// DTE setting applied to matching devices (§5.2.2.7, Table 94):
-    /// - Bit 0: INITPass
-    /// - Bit 1: EIntPass
-    /// - Bit 2: NMIPass
-    /// - Bit 3: Reserved
-    /// - Bits 5:4: SysMgt
-    /// - Bit 6: Lint0Pass
-    /// - Bit 7: Lint1Pass
+    /// DTE setting applied to matching devices. See [`IvhdDteSetting`].
     pub dte_setting: u8,
 }
 
 impl IvhdDeviceEntry4 {
     /// Create an "all devices" entry (type 01h).
-    pub fn all(dte_setting: u8) -> Self {
+    pub fn all(dte_setting: IvhdDteSetting) -> Self {
         Self {
             entry_type: IVHD_DEV_ALL,
             device_id: 0.into(),
-            dte_setting,
+            dte_setting: dte_setting.into_bits(),
         }
     }
 
     /// Create a "select" entry (type 02h) for a single device.
-    pub fn select(device_id: u16, dte_setting: u8) -> Self {
+    pub fn select(device_id: u16, dte_setting: IvhdDteSetting) -> Self {
         Self {
             entry_type: IVHD_DEV_SELECT,
             device_id: device_id.into(),
-            dte_setting,
+            dte_setting: dte_setting.into_bits(),
         }
     }
 
     /// Create a "start of range" entry (type 03h).
-    pub fn range_start(device_id: u16, dte_setting: u8) -> Self {
+    pub fn range_start(device_id: u16, dte_setting: IvhdDteSetting) -> Self {
         Self {
             entry_type: IVHD_DEV_RANGE_START,
             device_id: device_id.into(),
-            dte_setting,
+            dte_setting: dte_setting.into_bits(),
         }
     }
 
@@ -371,7 +379,7 @@ mod tests {
 
     #[test]
     fn test_ivhd_device_entry_all() {
-        let entry = IvhdDeviceEntry4::all(0);
+        let entry = IvhdDeviceEntry4::all(IvhdDteSetting::new());
         assert_eq!(entry.entry_type, IVHD_DEV_ALL);
         assert_eq!(entry.device_id.get(), 0);
         assert_eq!(entry.dte_setting, 0);
@@ -379,7 +387,13 @@ mod tests {
 
     #[test]
     fn test_ivhd_device_entry_select() {
-        let entry = IvhdDeviceEntry4::select(0x0108, 0x07);
+        let entry = IvhdDeviceEntry4::select(
+            0x0108,
+            IvhdDteSetting::new()
+                .with_init_pass(true)
+                .with_eint_pass(true)
+                .with_nmi_pass(true),
+        );
         assert_eq!(entry.entry_type, IVHD_DEV_SELECT);
         assert_eq!(entry.device_id.get(), 0x0108);
         assert_eq!(entry.dte_setting, 0x07);
@@ -387,7 +401,7 @@ mod tests {
 
     #[test]
     fn test_ivhd_device_entry_range() {
-        let start = IvhdDeviceEntry4::range_start(0x0001, 0);
+        let start = IvhdDeviceEntry4::range_start(0x0001, IvhdDteSetting::new());
         let end = IvhdDeviceEntry4::range_end(0xFFFF);
         assert_eq!(start.entry_type, IVHD_DEV_RANGE_START);
         assert_eq!(start.device_id.get(), 0x0001);
@@ -408,7 +422,7 @@ mod tests {
         let ivhd_total = size_of::<IvhdType11>() as u16 + dev_entries_size;
         let ivhd = IvhdType11::new(0x0002, 0x40, 0xFD00_0000, 0, 0).with_length(ivhd_total);
 
-        let range_start = IvhdDeviceEntry4::range_start(0x0001, 0);
+        let range_start = IvhdDeviceEntry4::range_start(0x0001, IvhdDteSetting::new());
         let range_end = IvhdDeviceEntry4::range_end(0xFFFF);
 
         // Serialize and verify offsets

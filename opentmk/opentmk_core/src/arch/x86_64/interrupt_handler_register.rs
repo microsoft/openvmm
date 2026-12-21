@@ -133,7 +133,7 @@ unsafe extern "sysv64" fn isr_handler(frame: *mut Frame) -> bool {
 
 /// Address of the entry stub for `vector`.
 fn isr_addr(vector: usize) -> VirtAddr {
-    VirtAddr::new(core::ptr::addr_of!(ISR0) as u64 + (vector * ISR_STUB_LEN) as u64)
+    VirtAddr::new((&raw const ISR0) as u64 + (vector * ISR_STUB_LEN) as u64)
 }
 
 /// Points every IDT entry at its assembly entry stub.

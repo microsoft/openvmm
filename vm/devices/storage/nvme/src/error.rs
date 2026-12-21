@@ -8,7 +8,7 @@ use std::error::Error;
 
 /// An NVMe error, consisting of a status code, whether its completion sets
 /// Do Not Retry, and an optional error source.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub struct NvmeError {
     status: spec::Status,
     dnr: bool,
@@ -34,12 +34,6 @@ impl NvmeError {
             dnr: true,
             source: None,
         }
-    }
-}
-
-impl Error for NvmeError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.source.as_ref().map(|x| x.as_ref() as _)
     }
 }
 

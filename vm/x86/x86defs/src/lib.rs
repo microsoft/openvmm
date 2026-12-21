@@ -25,49 +25,136 @@ use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
-pub const X64_CR0_PE: u64 = 0x0000000000000001; // protection enable
-pub const X64_CR0_MP: u64 = 0x0000000000000002; // math present
-pub const X64_CR0_EM: u64 = 0x0000000000000004; // emulate math coprocessor
-pub const X64_CR0_TS: u64 = 0x0000000000000008; // task switched
-pub const X64_CR0_ET: u64 = 0x0000000000000010; // extension type (80387)
-pub const X64_CR0_NE: u64 = 0x0000000000000020; // numeric error
-pub const X64_CR0_WP: u64 = 0x0000000000010000; // write protect
-pub const X64_CR0_AM: u64 = 0x0000000000040000; // alignment mask
-pub const X64_CR0_NW: u64 = 0x0000000020000000; // not write-through
-pub const X64_CR0_CD: u64 = 0x0000000040000000; // cache disable
-pub const X64_CR0_PG: u64 = 0x0000000080000000; // paging
+/// The CR0 control register.
+#[bitfield(u64)]
+#[derive(PartialEq, Eq)]
+pub struct Cr0 {
+    /// Protection enable.
+    pub pe: bool,
+    /// Monitor coprocessor.
+    pub mp: bool,
+    /// Emulate math coprocessor.
+    pub em: bool,
+    /// Task switched.
+    pub ts: bool,
+    /// Extension type (80387).
+    pub et: bool,
+    /// Numeric error.
+    pub ne: bool,
+    /// Reserved bits 6-15.
+    #[bits(10)]
+    pub reserved_6_15: u16,
+    /// Write protect.
+    pub wp: bool,
+    /// Reserved bit 17.
+    pub reserved_17: bool,
+    /// Alignment mask.
+    pub am: bool,
+    /// Reserved bits 19-28.
+    #[bits(10)]
+    pub reserved_19_28: u16,
+    /// Not write-through.
+    pub nw: bool,
+    /// Cache disable.
+    pub cd: bool,
+    /// Paging.
+    pub pg: bool,
+    /// Reserved bits 32-63.
+    pub reserved_high: u32,
+}
 
-/// Reserved bits in the low 32 of CR0 (bits 6-15, 17, 19-28).
-pub const X64_CR0_RSVDZ_MASK: u64 = 0x1FFA_FFC0;
+/// The CR4 control register.
+#[bitfield(u64)]
+#[derive(PartialEq, Eq)]
+pub struct Cr4 {
+    /// Virtual 8086 mode extensions.
+    pub vme: bool,
+    /// Protected mode virtual interrupts.
+    pub pvi: bool,
+    /// Time stamp disable.
+    pub tsd: bool,
+    /// Debugging extensions.
+    pub de: bool,
+    /// Page size extensions.
+    pub pse: bool,
+    /// Physical address extensions.
+    pub pae: bool,
+    /// Machine check enable.
+    pub mce: bool,
+    /// Page global enable.
+    pub pge: bool,
+    /// Performance counter enable.
+    pub pce: bool,
+    /// FXSAVE/FXRSTOR used by OS.
+    pub fxsr: bool,
+    /// Unmasked SIMD floating-point exceptions supported by OS.
+    pub xmmexcpt: bool,
+    /// User-mode instruction prevention.
+    pub umip: bool,
+    /// 5-level paging enabled.
+    pub la57: bool,
+    /// VMX enabled.
+    pub vmxe: bool,
+    /// SMX enabled.
+    pub smxe: bool,
+    _reserved15: bool,
+    /// RDFSBASE/RDGSBASE/WRFSBASE/WRGSBASE enabled by OS.
+    pub rwfsgs: bool,
+    /// PCID enabled by OS.
+    pub pcide: bool,
+    /// XSAVE enabled by OS.
+    pub osxsave: bool,
+    /// Key Locker enabled.
+    pub kl: bool,
+    /// Supervisor mode execution protection.
+    pub smep: bool,
+    /// Supervisor mode access protection.
+    pub smap: bool,
+    /// Protection keys for user-mode pages.
+    pub pke: bool,
+    /// CET enabled by OS.
+    pub cet: bool,
+    /// Protection keys for supervisor-mode pages.
+    pub pks: bool,
+    /// User interrupts enabled.
+    pub uintr: bool,
+    _reserved26: bool,
+    /// Linear address space separation.
+    pub lass: bool,
+    #[bits(4)]
+    _reserved28: u8,
+    /// Flexible return and event delivery.
+    pub fred: bool,
+    #[bits(31)]
+    _reserved33: u32,
+}
 
-pub const X64_CR4_VME: u64 = 0x0000000000000001; // Virtual 8086 mode extensions
-pub const X64_CR4_PVI: u64 = 0x0000000000000002; // Protected mode virtual interrupts
-pub const X64_CR4_TSD: u64 = 0x0000000000000004; // Time stamp disable
-pub const X64_CR4_DE: u64 = 0x0000000000000008; // Debugging extensions
-pub const X64_CR4_PSE: u64 = 0x0000000000000010; // Page size extensions
-pub const X64_CR4_PAE: u64 = 0x0000000000000020; // Physical address extensions
-pub const X64_CR4_MCE: u64 = 0x0000000000000040; // Machine check enable
-pub const X64_CR4_PGE: u64 = 0x0000000000000080; // Page global enable
-pub const X64_CR4_PCE: u64 = 0x0000000000000100; // Performance Counter Enable
-pub const X64_CR4_FXSR: u64 = 0x0000000000000200; // FXSR used by OS
-pub const X64_CR4_XMMEXCPT: u64 = 0x0000000000000400; // XMMI used by OS
-pub const X64_CR4_UMIP: u64 = 0x0000000000000800; // UMIP used by OS
-pub const X64_CR4_LA57: u64 = 0x0000000000001000; // 5-level paging enabled
-pub const X64_CR4_VMXE: u64 = 0x0000000000002000; // VMX enabled
-pub const X64_CR4_RWFSGS: u64 = 0x0000000000010000; // RDWRFSGS enabled by OS
-pub const X64_CR4_PCIDE: u64 = 0x0000000000020000; // PCID enabled by OS
-pub const X64_CR4_OSXSAVE: u64 = 0x0000000000040000; // XSAVE enabled by OS
-pub const X64_CR4_SMEP: u64 = 0x0000000000100000; // Supervisor Mode Execution Protection
-pub const X64_CR4_SMAP: u64 = 0x0000000000200000; // Supervisor Mode Access Protection
-pub const X64_CR4_CET: u64 = 0x0000000000800000; // CET enabled by OS
-
-pub const X64_EFER_SCE: u64 = 0x0000000000000001; // Syscall Enable
-pub const X64_EFER_LME: u64 = 0x0000000000000100; // Long Mode Enabled
-pub const X64_EFER_LMA: u64 = 0x0000000000000400; // Long Mode Active
-pub const X64_EFER_NXE: u64 = 0x0000000000000800; // No-execute Enable
-pub const X64_EFER_SVME: u64 = 0x0000000000001000; // SVM enable
-pub const X64_EFER_FFXSR: u64 = 0x0000000000004000; // Fast save/restore enabled
-pub const X64_EFER_TCE: u64 = 0x0000000000008000; // Translation Cache Extension enable
+/// The EFER (extended feature enable) MSR.
+#[bitfield(u64)]
+#[derive(PartialEq, Eq)]
+pub struct Efer {
+    /// Syscall enable.
+    pub sce: bool,
+    #[bits(7)]
+    _reserved1: u8,
+    /// Long mode enable.
+    pub lme: bool,
+    _reserved9: bool,
+    /// Long mode active.
+    pub lma: bool,
+    /// No-execute enable.
+    pub nxe: bool,
+    /// SVM enable.
+    pub svme: bool,
+    /// Long mode segment limit enable.
+    pub lmsle: bool,
+    /// Fast FXSAVE/FXRSTOR enable.
+    pub ffxsr: bool,
+    /// Translation cache extension enable.
+    pub tce: bool,
+    #[bits(48)]
+    _reserved16: u64,
+}
 
 pub const X86X_MSR_DEFAULT_PAT: u64 = 0x0007040600070406;
 pub const X64_EMPTY_DR7: u64 = 0x0000000000000400;
@@ -78,7 +165,7 @@ pub const USER_MODE_DPL: u8 = 3;
 /// `bits` effective virtual address bits (48 or 57): the top `64 - bits` bits
 /// must be a sign-extension of the highest used bit.
 pub fn is_canonical_address(v: u64, bits: u32) -> bool {
-    let high = (v as i64) >> (bits - 1);
+    let high = v.cast_signed() >> (bits - 1);
     high == 0 || high == -1
 }
 
@@ -341,8 +428,29 @@ pub const X86X_AMD_MSR_BU_CFG2: u32 = 0xc001102a;
 /// to access. Linux calls this `MSR_F15H_EX_CFG`.
 pub const X86X_AMD_MSR_EX_CFG: u32 = 0xc001102c;
 
-pub const DR6_BREAKPOINT_MASK: u64 = 0xf;
-pub const DR6_SINGLE_STEP: u64 = 0x4000;
+/// The DR6 debug status register.
+#[bitfield(u64)]
+#[derive(PartialEq, Eq)]
+pub struct Dr6 {
+    /// Breakpoint conditions detected (B0-B3), one bit per breakpoint.
+    #[bits(4)]
+    pub breakpoints: u8,
+    #[bits(7)]
+    _reserved4: u8,
+    /// Bus lock detected (active low).
+    pub bld: bool,
+    _reserved12: bool,
+    /// Debug register access detected.
+    pub bd: bool,
+    /// Single step.
+    pub bs: bool,
+    /// Task switch.
+    pub bt: bool,
+    /// Restricted transactional memory (active low).
+    pub rtm: bool,
+    #[bits(47)]
+    _reserved17: u64,
+}
 
 #[bitfield(u64, default = false)]
 #[derive(PartialEq)]

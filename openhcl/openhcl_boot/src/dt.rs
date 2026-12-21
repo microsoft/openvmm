@@ -60,16 +60,10 @@ mod aarch64 {
     pub const IRQ_TYPE_LEVEL_HIGH: u32 = 4;
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DtError {
-    // Field is stored solely for logging via debug, not actually dead.
-    Fdt(#[expect(dead_code)] fdt::builder::Error),
-}
-
-impl From<fdt::builder::Error> for DtError {
-    fn from(err: fdt::builder::Error) -> Self {
-        DtError::Fdt(err)
-    }
+    #[error("failed to build device tree")]
+    Fdt(#[from] fdt::builder::Error),
 }
 
 macro_rules! format_fixed {

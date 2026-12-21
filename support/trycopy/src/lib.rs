@@ -27,7 +27,8 @@
 //!
 //! 2. **Recovery descriptors**: Each faulting code region is annotated with a
 //!    `RecoveryDescriptor` stored in a special linker section. These
-//!    descriptors map instruction pointer ranges to recovery code.
+//!    descriptors map instruction pointer ranges to recovery code and describe
+//!    memory operands using the existing registers.
 //!
 //! 3. **Signal/exception handlers**: Global handlers for SIGSEGV/SIGBUS (Unix)
 //!    or vectored exception handlers (Windows) intercept access violations.
@@ -35,9 +36,13 @@
 //!    for a matching instruction pointer range and, if found, redirects
 //!    execution to the recovery code.
 //!
-//! 4. **Thread-local fault tracking**: The faulting address and fault details
-//!    are stored in thread-local storage, allowing the caller to determine
-//!    exactly where and why the access failed.
+//! 4. **Thread-local fault tracking**: The fault details and reconstructed
+//!    operand are stored in thread-local storage. When the OS omits the fault
+//!    address, the error identifies the faulting memory operand's start rather
+//!    than necessarily its first inaccessible byte.
+//!
+//! Recovery does not retry the operation or issue additional accesses to the
+//! operand. In particular, faulting volatile MMIO accesses are not replayed.
 //!
 //! # Initialization
 //!
@@ -100,6 +105,11 @@ use thiserror::Error;
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 
+#[cfg(target_arch = "aarch64")]
+use aarch64::recovery_register;
+#[cfg(target_arch = "x86_64")]
+use x86_64::recovery_register;
+
 /// Must be called before using [`try_copy`] or other `try_` functions with a
 /// memory buffer that could fault.
 pub fn initialize_try_copy() {
@@ -123,16 +133,17 @@ pub fn initialize_try_copy() {
 /// process will be terminated according to the platform's default behavior.
 ///
 /// # Safety
-/// `src` and `dest` must point to reserved addresses, which may or may not
-/// actually be backed. `dest` cannot point to memory that would violate Rust's
-/// aliasing rules.
+/// `src` and `dest` must each point to a reserved address range of
+/// `count * size_of::<T>()` bytes, which may or may not actually be backed.
+/// Writing to `dest` must not violate Rust's aliasing rules.
 ///
 /// Note that this creates a bitwise copy of the data, even if `T` is not
 /// `Copy`. The caller must ensure that subsequent uses of `src` or `dest` do
 /// not cause undefined behavior.
 pub unsafe fn try_copy<T>(src: *const T, dest: *mut T, count: usize) -> Result<(), MemoryError> {
     let len = count * size_of::<T>();
-    // SAFETY: guaranteed by caller.
+    // SAFETY: the caller guarantees that both `len`-byte ranges are reserved
+    // and that `dest` is writable.
     let ret = unsafe { try_memmove(dest.cast::<u8>(), src.cast::<u8>(), len) };
     match ret {
         Ok(()) => Ok(()),
@@ -158,14 +169,16 @@ pub unsafe fn try_copy<T>(src: *const T, dest: *mut T, count: usize) -> Result<(
 /// process will be terminated according to the platform's default behavior.
 ///
 /// # Safety
-/// `dest` must point to reserved addresses, which may or may not be backed.
-/// `dest` cannot point to memory that would violate Rust's aliasing rules.
+/// `dest` must point to a reserved address range of `count * size_of::<T>()`
+/// bytes, which may or may not be backed. Writing to `dest` must not violate
+/// Rust's aliasing rules.
 ///
 /// Note that if the written bytes are not a valid representation of `T`,
 /// subsequent uses of the memory may be undefined behavior.
 pub unsafe fn try_write_bytes<T>(dest: *mut T, val: u8, count: usize) -> Result<(), MemoryError> {
     let len = count * size_of::<T>();
-    // SAFETY: guaranteed by caller.
+    // SAFETY: the caller guarantees that the `len`-byte range is reserved and
+    // writable.
     let ret = unsafe { try_memset(dest.cast::<u8>(), val, len) };
     match ret {
         Ok(()) => Ok(()),
@@ -215,8 +228,9 @@ pub unsafe fn try_write_bytes<T>(dest: *mut T, val: u8, count: usize) -> Result<
 /// ```
 ///
 /// # Safety
-/// `dest` must point to a reserved address, which may or may not be backed.
-/// `dest` cannot point to memory that would violate Rust's aliasing rules.
+/// `dest` must point to a reserved address range of `size_of::<T>()` bytes,
+/// which may or may not be backed. Writing to `dest` must not violate Rust's
+/// aliasing rules.
 pub unsafe fn try_compare_exchange<T: Copy + IntoBytes + FromBytes>(
     dest: *mut T,
     mut current: T,
@@ -257,7 +271,12 @@ pub unsafe fn try_compare_exchange<T: Copy + IntoBytes + FromBytes>(
         });
     }
 
-    // SAFETY: guaranteed by caller
+    // SAFETY: the caller guarantees that the destination range is reserved and
+    // writable, and on x86_64, CMPXCHG16B support was checked above. Each arm
+    // reinterprets `T` as the unsigned integer of the same size: `T` is at
+    // least as aligned as that integer (checked at compile time), `T:
+    // IntoBytes` guarantees its bytes are initialized, and `T: FromBytes`
+    // makes any value written back through `&mut current` valid.
     let ret = unsafe {
         match size_of::<T>() {
             1 => try_cmpxchg8(
@@ -305,21 +324,26 @@ pub unsafe fn try_compare_exchange<T: Copy + IntoBytes + FromBytes>(
 /// Reads the value at `src` using one or more read instructions, failing if an
 /// access violation occurs.
 ///
-/// If `T` is 1, 2, 4, or 8 bytes in size, then exactly one read instruction is
-/// used.
+/// If `T` is 1, 2, 4, or 8 bytes in size, exactly one read instruction is used.
+/// Fault recovery does not retry the read or issue additional accesses.
 ///
 /// Returns `Ok(T)` if the read was successful, or `Err(MemoryError)` if the
 /// read was unsuccessful.
 ///
 /// # Safety
-/// `src` must point to a reserved address, which may or may not be backed.
+/// `src` must point to a reserved address range of `size_of::<T>()` bytes,
+/// which may or may not be backed. If the read succeeds, the bytes read must
+/// be a valid `T` (which is always the case if `T: FromBytes`).
 ///
 /// Note that this creates a bitwise copy of the data, even if `T` is not
 /// `Copy`. The caller must ensure that subsequent uses of the returned value
 /// do not cause undefined behavior.
 pub unsafe fn try_read_volatile<T>(src: *const T) -> Result<T, MemoryError> {
     let mut dest = MaybeUninit::<T>::uninit();
-    // SAFETY: guaranteed by caller
+    // SAFETY: the caller guarantees that the source range is reserved. Each
+    // `transmute_copy` reads exactly `size_of::<T>()` bytes from an integer of
+    // that size, and the caller guarantees those bytes are a valid `T`. The
+    // fallback copies into `dest`, a local buffer of `size_of::<T>()` bytes.
     let ret = unsafe {
         match size_of::<T>() {
             1 => try_read8(src.cast()).map(|v| {
@@ -339,7 +363,8 @@ pub unsafe fn try_read_volatile<T>(src: *const T) -> Result<T, MemoryError> {
     };
     match ret {
         Ok(()) => {
-            // SAFETY: dest was fully initialized by try_read.
+            // SAFETY: on success, all `size_of::<T>()` bytes of `dest` were
+            // written, and the caller guarantees they form a valid `T`.
             Ok(unsafe { dest.assume_init() })
         }
         Err(Fault) => {
@@ -356,21 +381,28 @@ pub unsafe fn try_read_volatile<T>(src: *const T) -> Result<T, MemoryError> {
 /// Writes `value` at `dest` using one or more write instructions, failing if an
 /// access violation occurs.
 ///
-/// If `T` is 1, 2, 4, or 8 bytes in size, then exactly one write instruction is
-/// used.
+/// If `T` is 1, 2, 4, or 8 bytes in size, exactly one write instruction is used.
+/// Fault recovery does not retry the write or issue additional accesses.
 ///
 /// Returns `Ok(())` if the write was successful, or `Err(MemoryError)` if the
 /// write was unsuccessful.
 ///
 /// # Safety
-/// `dest` must point to a reserved address, which may or may not be backed.
-/// `dest` cannot point to memory that would violate Rust's aliasing rules.
+/// `dest` must point to a reserved address range of `size_of::<T>()` bytes,
+/// which may or may not be backed. Writing to `dest` must not violate Rust's
+/// aliasing rules. If `size_of::<T>()` is 1, 2, 4, or 8, `value` must not
+/// contain uninitialized (e.g., padding) bytes (which is always the case if
+/// `T: IntoBytes`).
 ///
 /// Note that this creates a bitwise copy of the data, even if `T` is not
 /// `Copy`. The caller must ensure that subsequent uses of `dest` do not
 /// cause undefined behavior.
 pub unsafe fn try_write_volatile<T>(dest: *mut T, value: &T) -> Result<(), MemoryError> {
-    // SAFETY: guaranteed by caller
+    // SAFETY: the caller guarantees that the destination range is reserved
+    // and writable. Each `transmute_copy` reads exactly `size_of::<T>()`
+    // bytes from `value` as an integer of that size, and the caller
+    // guarantees those bytes are initialized. The fallback copies from
+    // `value`, which is valid for reads of `size_of::<T>()` bytes.
     let ret = unsafe {
         match size_of::<T>() {
             1 => try_write8(dest.cast(), std::mem::transmute_copy(value)),
@@ -409,6 +441,10 @@ pub enum MemoryErrorKind {
 }
 
 /// Error returned when a memory access fails.
+///
+/// The diagnostic access direction is best effort when the OS cannot
+/// disambiguate a two-operand copy; its buffer-relative offset is independent
+/// of which operand faulted.
 #[derive(Debug, Error)]
 #[error("failed to {} memory", if self.is_write { "write" } else { "read" })]
 pub struct MemoryError {
@@ -480,35 +516,44 @@ impl MemoryError {
 
     fn from_last_failure(src: Option<*const u8>, dest: *mut u8, len: usize) -> Self {
         let failure = LAST_ACCESS_FAILURE.get();
-        let (offset, is_write) = if failure.address.is_null() {
-            // In the case of a general protection fault (#GP) the provided
-            // address is zero.
-            //
-            // TODO: get the failure offset from the routine that actually
-            // faulted rather than relying on the kernel.
-            (0, src.is_none())
-        } else if let Some(src) = src
-            && failure.is_write == Some(false)
-            && (src..src.wrapping_add(len)).contains(&failure.address.cast_const())
-        {
-            // The address alone is ambiguous when the copy ranges overlap.
-            (failure.address as usize - src as usize, false)
-        } else if (dest..dest.wrapping_add(len)).contains(&failure.address) {
-            (failure.address as usize - dest as usize, true)
-        } else if let Some(src) = src {
-            if (src..src.wrapping_add(len)).contains(&failure.address.cast_const()) {
-                (failure.address as usize - src as usize, false)
+        let access = failure.access;
+        let locate = |address: usize, is_write: Option<bool>| {
+            let source_offset = src.and_then(|src| {
+                let offset = address.wrapping_sub(src.addr());
+                (offset < len).then_some((offset, false))
+            });
+            let offset = address.wrapping_sub(dest.addr());
+            let dest_offset = (offset < len).then_some((offset, true));
+            if is_write == Some(false) {
+                source_offset.or(dest_offset)
             } else {
-                panic!(
-                    "invalid failure address: {:p} src: {:p} dest: {:p} len: {:#x}",
-                    failure.address, src, dest, len
-                );
+                dest_offset.or(source_offset)
             }
+        };
+        let reported_address_is_valid = !failure.address.is_null()
+            && (failure.address.addr().wrapping_sub(access.address) < access.width
+                || matches!(access.kind, AccessKind::Copy)
+                    && failure.address.addr() == access.copy_dest);
+        let (offset, is_write) = if let Some(position) = reported_address_is_valid
+            .then(|| locate(failure.address.addr(), failure.is_write))
+            .flatten()
+        {
+            position
         } else {
-            panic!(
-                "invalid failure address: {:p} src: None dest: {:p} len: {:#x}",
-                failure.address, dest, len
-            );
+            // MOVSB's two operands have the same buffer-relative position.
+            // Choose the side exposed by the public operation (a large
+            // volatile write does not expose its temporary source buffer).
+            let (address, direction) = match access.kind {
+                AccessKind::Copy if src.is_none() => (access.copy_dest, Some(true)),
+                AccessKind::Read | AccessKind::Copy => (access.address, Some(false)),
+                AccessKind::Write | AccessKind::Atomic => (access.address, Some(true)),
+            };
+            locate(address, direction).unwrap_or_else(|| {
+                panic!(
+                    "invalid recovered address: {:#x} src: {src:?} dest: {dest:p} len: {len:#x}",
+                    address
+                )
+            })
         };
         let source = cfg_select! {
             windows => AccessError::AccessViolation,
@@ -529,6 +574,10 @@ impl MemoryError {
     }
 
     /// Returns the byte offset into the buffer at which the access failed.
+    ///
+    /// If the OS omits the address, this identifies the start of the faulting
+    /// memory operand, not necessarily its first inaccessible byte. Recovery
+    /// does not retry the access or issue additional accesses to locate that byte.
     pub fn offset(&self) -> usize {
         self.offset
     }
@@ -542,6 +591,7 @@ struct AccessFailure {
     address: *mut u8,
     /// None when the platform does not report an access direction.
     is_write: Option<bool>,
+    access: FaultingAccess,
     #[cfg(unix)]
     si_signo: i32,
     #[cfg(unix)]
@@ -557,6 +607,12 @@ impl AccessFailure {
         Self {
             address: std::ptr::null_mut(),
             is_write: None,
+            access: FaultingAccess {
+                address: 0,
+                width: 1,
+                kind: AccessKind::Read,
+                copy_dest: 0,
+            },
             #[cfg(unix)]
             si_signo: 0,
             #[cfg(unix)]
@@ -567,6 +623,25 @@ impl AccessFailure {
             esr: None,
         }
     }
+}
+
+#[derive(Copy, Clone)]
+#[repr(u8)]
+enum AccessKind {
+    Read = 0,
+    Write = 1,
+    Atomic = 2,
+    Copy = 3,
+}
+
+#[derive(Copy, Clone)]
+struct FaultingAccess {
+    /// Reconstructed operand address. Only compared, never dereferenced.
+    address: usize,
+    width: usize,
+    kind: AccessKind,
+    /// Destination address for copies. Only compared, never dereferenced.
+    copy_dest: usize,
 }
 
 thread_local! {
@@ -591,10 +666,15 @@ cfg_select! {
 /// This function installs global signal handlers. It must only be called once.
 #[cfg(unix)]
 unsafe fn install_signal_handlers() {
-    fn handle_signal(sig: i32, info: &libc::siginfo_t, ucontext: &mut libc::ucontext_t) {
+    // This must use the C ABI, since the kernel invokes it as an
+    // `SA_SIGINFO` handler. For such handlers, `info` and `ucontext` are
+    // always valid, exclusively owned by this invocation, and non-null.
+    extern "C" fn handle_signal(sig: i32, info: &libc::siginfo_t, ucontext: &mut libc::ucontext_t) {
         let ctx = cfg_select! {
             target_os = "linux" => &mut ucontext.uc_mcontext,
-            // SAFETY: mcontext is always valid.
+            // SAFETY: the kernel points `uc_mcontext` at the valid machine
+            // context saved for this signal, which is exclusively ours to
+            // modify until the handler returns.
             target_os = "macos" => unsafe { &mut *ucontext.uc_mcontext },
         };
 
@@ -628,6 +708,7 @@ unsafe fn install_signal_handlers() {
         let failure = AccessFailure {
             address,
             is_write,
+            access: AccessFailure::empty().access,
             si_signo: sig,
             si_code: info.si_code as u32,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -642,7 +723,10 @@ unsafe fn install_signal_handlers() {
         }
     }
 
-    // SAFETY: installing signal handlers as documented.
+    // SAFETY: `sigaction` is plain data for which all zeroes is valid (an
+    // empty `sa_mask`). `act` is a valid `SA_SIGINFO` action whose handler has
+    // the matching C signature and only recovers faults in registered recovery
+    // regions. The caller guarantees this is called once.
     unsafe {
         let act = libc::sigaction {
             sa_sigaction: handle_signal as *const () as usize,
@@ -679,9 +763,15 @@ where
         size: u32,
     }
 
-    // SAFETY: This is the `__reserved` field, which should be pub but...
+    // The kernel's 4096-byte `__reserved` area starts at byte 288, but the
+    // field is private in libc:
     // <https://github.com/rust-lang/libc/pull/4823>.
-    let data = unsafe { &*(&raw const ctx.pstate).add(2).cast::<[u8; 4096]>() };
+
+    // SAFETY: the last 4096 bytes of `*ctx` are its `__reserved` byte array,
+    // which the kernel provides as part of the signal frame. The pointer is
+    // derived from `ctx`, which covers the whole context, and the result is
+    // borrowed immutably for the lifetime of `ctx`.
+    let data = unsafe { &*(&raw const *ctx).byte_add(288).cast::<[u8; 4096]>() };
     let mut data = data.as_ref();
 
     loop {
@@ -689,8 +779,8 @@ where
         if header.size == 0 {
             break None;
         }
-        let (head, rest) = data.split_at(header.size as usize);
-        let this_data = &head[size_of::<Header>()..];
+        let (head, rest) = data.split_at_checked(header.size as usize)?;
+        let this_data = head.get(size_of::<Header>()..)?;
         data = rest;
         if header.magic == magic {
             break T::ref_from_bytes(this_data).ok();
@@ -710,7 +800,9 @@ unsafe fn install_signal_handlers() {
 
     extern "system" fn exception_handler(pointers_ptr: *mut EXCEPTION_POINTERS) -> i32 {
         let (pointers, record, context);
-        // SAFETY: pointers and its fields are always valid.
+        // SAFETY: Windows passes vectored exception handlers a valid
+        // `EXCEPTION_POINTERS` whose exception and context records are valid,
+        // distinct, and owned by this handler invocation until it returns.
         unsafe {
             pointers = &*pointers_ptr;
             record = &*pointers.ExceptionRecord;
@@ -727,6 +819,7 @@ unsafe fn install_signal_handlers() {
                 1 => Some(true),
                 _ => None,
             },
+            access: AccessFailure::empty().access,
         };
         let recovered = recover(context, failure);
         if recovered {
@@ -736,7 +829,10 @@ unsafe fn install_signal_handlers() {
         }
     }
 
-    // SAFETY: installing exception handler as documented.
+    // SAFETY: `exception_handler` has the required signature and only
+    // modifies the context for access violations in registered recovery
+    // regions, continuing the search otherwise. The caller guarantees this is
+    // called once, so the handler is not registered twice.
     let handle = unsafe { AddVectoredExceptionHandler(1, Some(exception_handler)) };
     if handle.is_null() {
         panic!("could not install vectored exception handler");
@@ -748,13 +844,29 @@ struct RecoveryDescriptor {
     /// Start of the faulting code region (relative to the address of this
     /// field).
     start: i32,
-    /// End of the faulting code region (relative to the address of this field).
-    end: i32,
     /// Recovery address (relative to the address of this field). If zero,
-    /// then the instruction pointer will be set to `end` and the result
+    /// then the instruction pointer will be set to the region end and the result
     /// register will be set to -1.
     recover: i32,
+    /// Register numbers are encoded by the assembler, without constraining
+    /// register allocation or executing any bookkeeping instructions.
+    base: u8,
+    /// 255 denotes an absent register, whose value is zero.
+    index: u8,
+    /// Narrow-read result, or the other address for a two-operand copy.
+    value: u8,
+    /// One of the numeric encodings in AccessKind.
+    kind: u8,
+    displacement: i8,
+    width: u8,
+    /// Length of the protected region. A u16 uses otherwise-required padding.
+    code_len: u16,
 }
+
+const _: () = {
+    assert!(size_of::<RecoveryDescriptor>() == 16);
+    assert!(align_of::<RecoveryDescriptor>() == 4);
+};
 
 /// Returns the recovery descriptor table, found by linker-defined symbols
 /// marking the start and end of the section.
@@ -794,7 +906,12 @@ fn recovery_table() -> &'static [RecoveryDescriptor] {
         ))
     };
 
-    // SAFETY: accessing the trycopy section as defined above.
+    // SAFETY: the section is a read-only, `'static` array of
+    // `RecoveryDescriptor`s: every entry is emitted by `recovery_descriptor!`
+    // as exactly 16 bytes at 4-byte alignment, matching the type's layout
+    // (checked at compile time), and all bit patterns are valid. The start and
+    // stop symbols bound the section, so the distance between them is a
+    // nonnegative multiple of the entry size.
     unsafe {
         std::slice::from_raw_parts(
             START_TRY_COPY.as_ptr(),
@@ -823,37 +940,44 @@ fn recovery_table() -> &'static [RecoveryDescriptor] {
         use windows_sys::Win32::System::Diagnostics::Debug::IMAGE_SECTION_HEADER;
         use windows_sys::Win32::System::SystemServices::IMAGE_DOS_HEADER;
 
+        // SAFETY: the linker defines `__ImageBase` at the start of the
+        // current module's image, which is always mapped, read-only, and
+        // begins with an `IMAGE_DOS_HEADER` (plain integer data).
         unsafe extern "C" {
             safe static __ImageBase: IMAGE_DOS_HEADER;
         }
 
         let dos_header = &__ImageBase;
-        let base_ptr = &raw const __ImageBase;
-        // SAFETY: the current module must have valid PE headers.
-        let pe = unsafe {
-            &*base_ptr
-                .byte_add(dos_header.e_lfanew as usize)
-                .cast::<IMAGE_NT_HEADERS64>()
-        };
+        let base_ptr = (&raw const __ImageBase).cast::<u8>();
+        let nt_headers = base_ptr
+            .wrapping_byte_add(dos_header.e_lfanew as usize)
+            .cast::<IMAGE_NT_HEADERS64>();
+        // SAFETY: the loaded module's headers are mapped and immutable, and
+        // `e_lfanew` locates its NT headers (plain integer data) at the 8-byte
+        // aligned offset the linker emits.
+        let pe = unsafe { &*nt_headers };
         let number_of_sections: usize = pe.FileHeader.NumberOfSections.into();
 
-        // SAFETY: the section table is laid out in memory according to the PE format.
-        let sections = unsafe {
-            let base = (&raw const pe.OptionalHeader)
-                .byte_add(pe.FileHeader.SizeOfOptionalHeader.into())
-                .cast::<IMAGE_SECTION_HEADER>();
-            std::slice::from_raw_parts(base, number_of_sections)
-        };
+        let sections_ptr = nt_headers
+            .wrapping_byte_add(
+                std::mem::offset_of!(IMAGE_NT_HEADERS64, OptionalHeader)
+                    + usize::from(pe.FileHeader.SizeOfOptionalHeader),
+            )
+            .cast::<IMAGE_SECTION_HEADER>();
+        // SAFETY: per the PE format, the mapped headers contain
+        // `NumberOfSections` section headers (plain integer data, 4-byte
+        // aligned) immediately after the optional header.
+        let sections = unsafe { std::slice::from_raw_parts(sections_ptr, number_of_sections) };
 
         sections.iter().find_map(|section| {
-            (section.Name == name).then_some({
-                // SAFETY: section data is valid according to the PE format.
-                unsafe {
-                    (
-                        base_ptr.byte_add(section.VirtualAddress as usize).cast(),
-                        section.Misc.VirtualSize as usize,
-                    )
-                }
+            (section.Name == name).then(|| {
+                // SAFETY: both views of the `Misc` union are `u32`s, so any
+                // bit pattern is valid. For images, it holds `VirtualSize`.
+                let len = unsafe { section.Misc.VirtualSize };
+                (
+                    base_ptr.wrapping_byte_add(section.VirtualAddress as usize),
+                    len as usize,
+                )
             })
         })
     }
@@ -872,7 +996,7 @@ fn recovery_table() -> &'static [RecoveryDescriptor] {
     }
 }
 
-fn recover(context: &mut Context, failure: AccessFailure) -> bool {
+fn recover(context: &mut Context, mut failure: AccessFailure) -> bool {
     let ip = get_context_ip(context);
 
     // Search for a matching recovery descriptor.
@@ -882,8 +1006,38 @@ fn recover(context: &mut Context, failure: AccessFailure) -> bool {
                 .addr()
                 .wrapping_add_signed(*addr as isize)
         };
-        let end = reloc(&r.end);
-        if ip >= reloc(&r.start) && ip < end {
+        let start = reloc(&r.start);
+        let end = start.wrapping_add(usize::from(r.code_len));
+        if ip >= start && ip < end {
+            let kind = match r.kind {
+                0 => AccessKind::Read,
+                1 => AccessKind::Write,
+                2 => AccessKind::Atomic,
+                3 => AccessKind::Copy,
+                _ => unreachable!("invalid recovery descriptor"),
+            };
+            failure.access = FaultingAccess {
+                address: get_context_register(context, r.base)
+                    .wrapping_add(get_context_register(context, r.index))
+                    .wrapping_add_signed(r.displacement as isize),
+                width: r.width as usize,
+                kind,
+                copy_dest: if matches!(kind, AccessKind::Copy) {
+                    get_context_register(context, r.value)
+                } else {
+                    0
+                },
+            };
+            failure.is_write = match kind {
+                AccessKind::Read => Some(false),
+                AccessKind::Write | AccessKind::Atomic => Some(true),
+                AccessKind::Copy => failure.is_write,
+            };
+            #[cfg(test)]
+            if OMIT_FAULT_ADDRESS.get() {
+                failure.address = std::ptr::null_mut();
+                failure.is_write = None;
+            }
             // Write the recovery info.
             //
             // Note that this is not generally guaranteed to be async signal safe,
@@ -894,7 +1048,12 @@ fn recover(context: &mut Context, failure: AccessFailure) -> bool {
             // Adjust the instruction pointer to the recovery address and write
             // the failure code.
             let (ip, result) = if r.recover == 0 {
-                (end, Some(-1))
+                let register = if matches!(kind, AccessKind::Read) && r.value != u8::MAX {
+                    r.value
+                } else {
+                    RESULT_REGISTER
+                };
+                (end, Some((register, -1)))
             } else {
                 (reloc(&r.recover), None)
             };
@@ -938,13 +1097,18 @@ macro_rules! recovery_section {
 ///
 /// If the third parameter is the special value ".", then instead of jumping to
 /// the recovery label, the instruction pointer will be set to the end of the
-/// code region, and the result register (rcx on x86_64, x0 on aarch64) will be
-/// set to -1 to indicate failure.
+/// code region and -1 will be written to the narrow-read result register, or
+/// otherwise to the status register (rcx on x86_64, x0 on aarch64).
+///
+/// The remaining fields describe `base + index + displacement`, the access
+/// width, its numeric [`AccessKind`], and a narrow-read result or the other
+/// address register for [`AccessKind::Copy`]. `"-"` means no register. All
+/// register encoding happens in the descriptor section, not in executable code.
 ///
 /// FUTURE: remove this extra result register behavior once Rust supports
 /// `label` with inline asm blocks that have outputs.
 macro_rules! recovery_descriptor {
-    ($start:tt, $stop:tt, $recover:tt) => {
+    ($start:tt, $stop:tt, $recover:tt, $base:tt, $index:tt, $displacement:expr, $width:expr, $kind:expr, $value:tt) => {
         concat!(
             ".pushsection ",
             crate::recovery_section!(),
@@ -954,23 +1118,61 @@ macro_rules! recovery_descriptor {
             $start,
             " - .\n",
             ".long ",
-            $stop,
-            " - .\n",
-            ".long ",
             $recover,
             " - .\n",
+            crate::recovery_register!($base),
+            crate::recovery_register!($index),
+            crate::recovery_register!($value),
+            ".byte ",
+            $kind,
+            "\n",
+            crate::recovery_i8!($displacement),
+            ".if (",
+            $width,
+            ") < 1\n.error \"invalid trycopy access width\"\n.endif\n",
+            ".if (",
+            $width,
+            ") > 255\n.error \"trycopy access width exceeds u8\"\n.endif\n",
+            ".byte ",
+            $width,
+            "\n",
+            ".short ",
+            $stop,
+            " - ",
+            $start,
+            "\n",
             ".popsection"
         )
     };
 }
 
+macro_rules! recovery_i8 {
+    ($value:expr) => {
+        concat!(
+            ".if (",
+            $value,
+            ") < -128\n.error \"trycopy displacement is below i8 minimum\"\n.endif\n",
+            ".if (",
+            $value,
+            ") > 127\n.error \"trycopy displacement exceeds i8 maximum\"\n.endif\n",
+            ".byte ",
+            $value,
+            "\n",
+        )
+    };
+}
+
 use recovery_descriptor;
+use recovery_i8;
 use recovery_section;
 
 #[cfg(test)]
-mod tests {
-    #![expect(clippy::undocumented_unsafe_blocks)]
+thread_local! {
+    static OMIT_FAULT_ADDRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
+#[cfg(test)]
+mod tests {
     use crate::AccessFailure;
     use crate::LAST_ACCESS_FAILURE;
     use crate::initialize_try_copy;
@@ -997,12 +1199,71 @@ mod tests {
     use zerocopy::FromBytes;
     use zerocopy::IntoBytes;
 
+    fn without_fault_address(f: impl FnOnce()) {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::OMIT_FAULT_ADDRESS.set(self.0);
+            }
+        }
+        let _restore = Restore(super::OMIT_FAULT_ADDRESS.replace(true));
+        f();
+    }
+
+    fn assert_fault_operand_contains(error: &super::MemoryError, inaccessible_offset: usize) {
+        let width = LAST_ACCESS_FAILURE.get().access.width;
+        assert!(error.offset() <= inaccessible_offset, "{error:?}");
+        assert!(
+            inaccessible_offset - error.offset() < width,
+            "{error:?}, width={width}, inaccessible_offset={inaccessible_offset}"
+        );
+    }
+
+    /// An address in the first page, which is never mapped.
+    const UNMAPPED: *mut u8 = std::ptr::without_provenance_mut(0x100);
+
+    /// Noncanonical with either 48- or 57-bit linear addresses.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const NONCANONICAL: *mut u8 = std::ptr::without_provenance_mut(0x0100_0000_0000_0000);
+
     struct GuardedMapping {
         ptr: *mut u8,
         page_size: usize,
     }
 
     impl GuardedMapping {
+        #[cfg(target_arch = "x86_64")]
+        fn make_middle_read_only(&self) {
+            // SAFETY: the middle page is part of this object's reservation,
+            // and no Rust references point into the mapping.
+            #[cfg(unix)]
+            unsafe {
+                assert_eq!(
+                    libc::mprotect(
+                        self.ptr.add(self.page_size).cast(),
+                        self.page_size,
+                        libc::PROT_READ,
+                    ),
+                    0
+                );
+            }
+            // SAFETY: the middle page is part of this object's reservation,
+            // and no Rust references point into the mapping.
+            #[cfg(windows)]
+            unsafe {
+                let mut old = 0;
+                assert_ne!(
+                    windows_sys::Win32::System::Memory::VirtualProtect(
+                        self.ptr.add(self.page_size).cast(),
+                        self.page_size,
+                        windows_sys::Win32::System::Memory::PAGE_READONLY,
+                        &mut old,
+                    ),
+                    0
+                );
+            }
+        }
+
         #[cfg(unix)]
         fn new() -> Self {
             initialize_try_copy();
@@ -1074,25 +1335,25 @@ mod tests {
     impl Drop for GuardedMapping {
         fn drop(&mut self) {
             #[cfg(unix)]
-            // SAFETY: this object owns the complete three-page reservation.
-            assert_eq!(
-                unsafe { libc::munmap(self.ptr.cast(), 3 * self.page_size) },
-                0
-            );
+            {
+                // SAFETY: this object owns the complete three-page reservation,
+                // and no Rust references point into it.
+                let ret = unsafe { libc::munmap(self.ptr.cast(), 3 * self.page_size) };
+                assert_eq!(ret, 0);
+            }
             #[cfg(windows)]
-            // SAFETY: this object owns the reservation, released in its entirety.
-            assert_ne!(
-                unsafe {
+            {
+                // SAFETY: this object owns the reservation, released in its
+                // entirety, and no Rust references point into it.
+                let ret = unsafe {
                     windows_sys::Win32::System::Memory::VirtualFree(
                         self.ptr.cast(),
                         0,
                         windows_sys::Win32::System::Memory::MEM_RELEASE,
                     )
-                },
-                0,
-                "{}",
-                std::io::Error::last_os_error()
-            );
+                };
+                assert_ne!(ret, 0, "{}", std::io::Error::last_os_error());
+            }
         }
     }
 
@@ -1151,9 +1412,15 @@ mod tests {
 
         initialize_try_copy();
         check(0x12u8);
+        check(0u8);
+        check(0x80u8);
+        check(u8::MAX);
         check(0x3456u16);
+        check(u16::MAX);
         check(0x789abcdeu32);
+        check(u32::MAX);
         check(0x0123456789abcdefu64);
+        check(u64::MAX);
         check(std::array::from_fn::<_, 17, _>(|i| i as u8));
     }
 
@@ -1181,6 +1448,160 @@ mod tests {
                     assert!(fill.is_write);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_copy_and_fill_without_fault_address() {
+        without_fault_address(|| {
+            let mapping = GuardedMapping::new();
+            for len in [1, 7, 8, 15, 16, 17, 31, 32, 33, 40, 63, 64, 65, 1031] {
+                for prefix in 0..len.min(80) {
+                    let mut buffer: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                    // SAFETY: the crossing range is within the reservation and
+                    // `buffer` is exclusively owned and does not overlap it.
+                    unsafe {
+                        let crossing = mapping.ptr.add(mapping.page_size - prefix);
+                        let error = try_copy(crossing, buffer.as_mut_ptr(), len).unwrap_err();
+                        assert_fault_operand_contains(&error, prefix);
+                        let error = try_copy(buffer.as_ptr(), crossing, len).unwrap_err();
+                        assert_fault_operand_contains(&error, prefix);
+                        for value in [0, 0x5f] {
+                            let error = try_write_bytes(crossing, value, len).unwrap_err();
+                            assert_fault_operand_contains(&error, prefix);
+                        }
+                    }
+                }
+            }
+            // The first page, rather than the second, can be inaccessible.
+            for prefix in 1..16 {
+                let mut buffer = [0xa5u8; 32];
+                // SAFETY: the crossing range is within the reservation and
+                // `buffer` is exclusively owned and does not overlap it.
+                unsafe {
+                    let crossing = mapping.ptr.add(2 * mapping.page_size - prefix);
+                    assert_eq!(
+                        try_copy(crossing, buffer.as_mut_ptr(), 32)
+                            .unwrap_err()
+                            .offset(),
+                        0
+                    );
+                    assert_eq!(
+                        try_copy(buffer.as_ptr(), crossing, 32)
+                            .unwrap_err()
+                            .offset(),
+                        0
+                    );
+                    assert_eq!(try_write_bytes(crossing, 0, 32).unwrap_err().offset(), 0);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_volatile_without_fault_address() {
+        without_fault_address(|| {
+            let mapping = GuardedMapping::new();
+            // SAFETY: every accessed range is within the reservation, with no
+            // Rust references into it.
+            unsafe {
+                for prefix in 0..8 {
+                    let crossing = mapping.ptr.add(mapping.page_size - prefix);
+                    let error = try_read_volatile::<u64>(crossing.cast()).unwrap_err();
+                    assert_eq!(error.offset(), 0);
+                    let value = 0x0123456789abcdefu64;
+                    let error = try_write_volatile(crossing.cast(), &value).unwrap_err();
+                    assert_eq!(error.offset(), 0);
+                }
+                let crossing = mapping.ptr.add(mapping.page_size - 113);
+                let error = try_read_volatile::<[u8; 1031]>(crossing.cast()).unwrap_err();
+                assert_fault_operand_contains(&error, 113);
+                let error = try_write_volatile(crossing.cast(), &[0x5fu8; 1031]).unwrap_err();
+                assert_fault_operand_contains(&error, 113);
+            }
+        });
+    }
+
+    #[test]
+    fn test_backward_copy_without_fault_address() {
+        without_fault_address(|| {
+            let mapping = GuardedMapping::new();
+            for len in [3, 65, 1031] {
+                // SAFETY: both overlapping ranges are within the reservation,
+                // with no Rust references into it.
+                unsafe {
+                    // Copy a valid suffix before the source reaches the guard.
+                    let src = mapping.ptr.add(2 * mapping.page_size - 2);
+                    let error = try_copy(src, src.add(1), len).unwrap_err();
+                    assert_eq!(error.offset(), 1);
+                }
+            }
+        });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_split_atomic_without_fault_address_does_not_write() {
+        without_fault_address(|| {
+            let mapping = GuardedMapping::new();
+            mapping.make_middle_read_only();
+            for prefix in 1..8 {
+                // SAFETY: the accessed ranges are within the reservation, and
+                // the slices only cover the accessible first page and are
+                // dropped before the next access.
+                unsafe {
+                    let crossing = mapping.ptr.add(mapping.page_size - prefix);
+                    // A failed comparison must still test write permission.
+                    std::slice::from_raw_parts_mut(crossing, prefix).fill(0xa5);
+                    let before = std::slice::from_raw_parts(crossing, prefix).to_vec();
+                    let error =
+                        try_compare_exchange(crossing.cast::<u64>(), 0, u64::MAX).unwrap_err();
+                    assert_eq!(error.offset(), 0);
+                    assert_eq!(std::slice::from_raw_parts(crossing, prefix), before);
+                }
+            }
+        });
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn test_general_protection_fault_recovers_operand() {
+        initialize_try_copy();
+        // These low-level routines use the noncanonical address only as an
+        // assembly memory operand.
+        let address = NONCANONICAL.cast::<u64>();
+        // SAFETY: a noncanonical address can never alias Rust memory, and the
+        // resulting #GP is recovered.
+        unsafe {
+            for width in [1, 2, 4, 8] {
+                match width {
+                    1 => try_read8(address.cast()).map(|_| ()),
+                    2 => try_read16(address.cast()).map(|_| ()),
+                    4 => try_read32(address.cast()).map(|_| ()),
+                    8 => try_read64(address).map(|_| ()),
+                    _ => unreachable!(),
+                }
+                .unwrap_err();
+                let failure = LAST_ACCESS_FAILURE.get();
+                assert_eq!(failure.trapno, 13);
+                assert!(failure.address.is_null());
+                assert_eq!(failure.access.address, address.addr());
+                let error = super::MemoryError::from_last_failure(
+                    Some(address.cast()),
+                    std::ptr::null_mut(),
+                    width,
+                );
+                assert_eq!(error.offset(), 0);
+                assert!(!error.is_write);
+            }
+
+            try_write64(address, 0x0123456789abcdef).unwrap_err();
+            let failure = LAST_ACCESS_FAILURE.get();
+            assert_eq!(failure.trapno, 13);
+            assert_eq!(failure.access.address, address.addr());
+            let error = super::MemoryError::from_last_failure(None, address.cast(), 8);
+            assert_eq!(error.offset(), 0);
+            assert!(error.is_write);
         }
     }
 
@@ -1368,21 +1789,22 @@ mod tests {
         let dest_addr = std::ptr::from_mut(&mut dest);
         let src = 0x5555_5555_5555_5555u64;
         let src_addr = std::ptr::from_ref(&src).cast::<()>();
-        let bad_addr_mut = 0x100 as *mut (); // Within 0..0x1000
+        let bad_addr_mut = UNMAPPED.cast::<()>();
         let bad_addr = bad_addr_mut.cast_const();
-        let nonsense_addr = !0u64 as *mut ();
+        let nonsense_addr = std::ptr::dangling_mut::<()>();
         let expected = if size != Size::Bit64 {
             dest.wrapping_shl(size as u32) | src.wrapping_shr(64 - (size as u32))
         } else {
             src
         };
-        #[cfg_attr(windows, expect(clippy::needless_update))]
         LAST_ACCESS_FAILURE.set(AccessFailure {
             address: nonsense_addr.cast(),
             is_write: None,
             ..AccessFailure::empty()
         });
 
+        // SAFETY: `src` and `dest` are live locals, and `dest` is only read
+        // (not written) directly while `dest_addr` is in use.
         let res = unsafe {
             match size {
                 Size::Bit8 => match primitive {
@@ -1441,6 +1863,8 @@ mod tests {
             "Fault address must not be set for {primitive:?} and {size:?}"
         );
 
+        // SAFETY: the bad address is in the never-mapped first page, so it
+        // cannot alias Rust memory, and the resulting fault is recovered.
         let res = unsafe {
             match size {
                 Size::Bit8 => match primitive {
@@ -1507,6 +1931,7 @@ mod tests {
             let dest = &mut dest[max - i..];
             let src = &src[max - i..];
             dest.fill(0);
+            // SAFETY: `src` and `dest` are distinct `i`-byte slices.
             unsafe {
                 try_memmove(dest.as_mut_ptr(), src.as_ptr(), i).unwrap();
             };
@@ -1523,6 +1948,7 @@ mod tests {
         // Reverse overlap
         {
             let mut buf = data.clone();
+            // SAFETY: both 255-byte ranges are within the 256-byte `buf`.
             unsafe { try_memmove(buf.as_mut_ptr(), buf.as_mut_ptr().add(1), 255).unwrap() };
             assert_eq!(&buf[0..255], &data[1..256]);
         }
@@ -1530,6 +1956,7 @@ mod tests {
         // Forward overlap
         {
             let mut buf = data.clone();
+            // SAFETY: both 255-byte ranges are within the 256-byte `buf`.
             unsafe { try_memmove(buf.as_mut_ptr().add(1), buf.as_mut_ptr(), 255).unwrap() };
             assert_eq!(&buf[1..256], &data[0..255]);
         }
@@ -1544,6 +1971,7 @@ mod tests {
                 0, 1, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 528, 1942, 4097,
             ] {
                 let mut buf = vec![0u8; n];
+                // SAFETY: `buf` is an exclusively owned `n`-byte buffer.
                 unsafe { try_memset(buf.as_mut_ptr(), c, n).unwrap() };
                 assert_eq!(buf, vec![c; n]);
             }
@@ -1556,6 +1984,9 @@ mod tests {
 
         let mut mapping = vec![0u64; 256];
         let base = mapping.as_mut_ptr().cast::<u8>();
+        // SAFETY: the in-bounds accesses are within the exclusively owned
+        // `mapping`. Address 0x1000 is in the never-mapped low 64KiB, so it
+        // cannot alias Rust memory, and the resulting fault is recovered.
         unsafe {
             assert_eq!(try_compare_exchange(base.add(8), 0, 1).unwrap().unwrap(), 1);
             assert_eq!(
@@ -1570,7 +2001,7 @@ mod tests {
                     .unwrap(),
                 2
             );
-            try_compare_exchange(0x1000 as *mut u8, 0, 2).unwrap_err();
+            try_compare_exchange(UNMAPPED, 0, 2).unwrap_err();
         }
     }
 }

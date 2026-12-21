@@ -542,7 +542,7 @@ where
 
     let (initrd_base, initrd_size) = ramdisk.unwrap_or((0, 0));
     // Shim parameters for locations are relative to the base of where the shim is loaded.
-    let calculate_shim_offset = |addr: u64| addr.wrapping_sub(shim_base_addr) as i64;
+    let calculate_shim_offset = |addr: u64| addr.wrapping_sub(shim_base_addr).cast_signed();
     let shim_params = ShimParamsRaw {
         kernel_entry_offset: calculate_shim_offset(kernel_entrypoint),
         cmdline_offset: calculate_shim_offset(cmdline_base),
@@ -700,7 +700,11 @@ where
 
     // Set CR0
     import_reg(X86Register::Cr0(
-        x86defs::X64_CR0_PG | x86defs::X64_CR0_PE | x86defs::X64_CR0_NE,
+        x86defs::Cr0::new()
+            .with_pg(true)
+            .with_pe(true)
+            .with_ne(true)
+            .into_bits(),
     ))?;
 
     // Set CR3 to point to page table
@@ -708,12 +712,20 @@ where
 
     // Set CR4
     import_reg(X86Register::Cr4(
-        x86defs::X64_CR4_PAE | x86defs::X64_CR4_MCE | x86defs::X64_CR4_OSXSAVE,
+        x86defs::Cr4::new()
+            .with_pae(true)
+            .with_mce(true)
+            .with_osxsave(true)
+            .into_bits(),
     ))?;
 
     // Set EFER to LMA, LME, and NXE for 64 bit mode.
     import_reg(X86Register::Efer(
-        x86defs::X64_EFER_LMA | x86defs::X64_EFER_LME | x86defs::X64_EFER_NXE,
+        x86defs::Efer::new()
+            .with_lma(true)
+            .with_lme(true)
+            .with_nxe(true)
+            .into_bits(),
     ))?;
 
     // Set PAT
@@ -848,7 +860,7 @@ where
 
         let (initrd_region, initrd_size) = match linux.load_info.initrd {
             Some(info) => {
-                if info.gpa % HV_PAGE_SIZE != 0 {
+                if !info.gpa.is_multiple_of(HV_PAGE_SIZE) {
                     return Err(Error::MemoryUnaligned(info.gpa));
                 }
                 (
@@ -917,20 +929,12 @@ where
         config_region_page_base + PARAVISOR_MEASURED_VTL2_CONFIG_ACCEPTED_MEMORY_PAGE_INDEX;
 
     importer.set_imported_regions_config_page(imported_region_base);
-
-    // Also announce the per-page expected-hashes region. The IGVM file
-    // loader populates it in finalize alongside the imported-regions page
-    // (both regions are derived from the same set of shared pages). See
-    // `openhcl_boot::verify_imported_regions_hash` diagnostic changes.
-    let expected_page_hashes_base =
-        config_region_page_base + PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_HASHES_PAGE_INDEX;
-    importer.set_expected_page_hashes_config_page(expected_page_hashes_base);
     Ok(())
 }
 
 /// Create a hypervisor SNP CPUID page with the default values.
 fn create_snp_cpuid_page() -> HV_PSP_CPUID_PAGE {
-    let mut cpuid_page = HV_PSP_CPUID_PAGE::default();
+    let mut cpuid_page = HV_PSP_CPUID_PAGE::new_zeroed();
 
     // TODO SNP: The list used here is based earlier Microsoft projects.
     // 1. ExtendedStateEnumeration should be part of BootPageAcceptance::CpuidExtendedStatePage,
@@ -1201,7 +1205,8 @@ where
     }
 
     // Shim parameters for locations are relative to the base of where the shim is loaded.
-    let calculate_shim_offset = |addr: u64| -> i64 { addr.wrapping_sub(shim_base_addr) as i64 };
+    let calculate_shim_offset =
+        |addr: u64| -> i64 { addr.wrapping_sub(shim_base_addr).cast_signed() };
     let shim_params = ShimParamsRaw {
         kernel_entry_offset: calculate_shim_offset(kernel_entry_point),
         cmdline_offset: calculate_shim_offset(cmdline_base),
@@ -1493,12 +1498,6 @@ where
         config_region_page_base + PARAVISOR_MEASURED_VTL2_CONFIG_ACCEPTED_MEMORY_PAGE_INDEX;
 
     importer.set_imported_regions_config_page(imported_region_base);
-
-    // Also announce the per-page expected-hashes region (see comments in
-    // the x86 sibling above).
-    let expected_page_hashes_base =
-        config_region_page_base + PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_HASHES_PAGE_INDEX;
-    importer.set_expected_page_hashes_config_page(expected_page_hashes_base);
 
     Ok(())
 }

@@ -29,6 +29,7 @@ impl SimpleFlowNode for Node {
         ctx.import::<crate::build_xtask::Node>();
         ctx.import::<crate::git_checkout_openvmm_repo::Node>();
         ctx.import::<crate::init_openvmm_magicpath_openhcl_sysroot::Node>();
+        ctx.import::<crate::init_openvmm_magicpath_symcrypt_windows::Node>();
         ctx.import::<crate::install_openvmm_rust_build_essential::Node>();
         ctx.import::<crate::init_cross_build::Node>();
         ctx.import::<flowey_lib_common::install_rust::Node>();
@@ -67,6 +68,17 @@ impl SimpleFlowNode for Node {
                 })
                 .into_side_effect(),
             );
+        }
+        if matches!(
+            target.operating_system,
+            target_lexicon::OperatingSystem::Windows
+        ) {
+            pre_build_deps.push(ctx.reqv(|done| {
+                crate::init_openvmm_magicpath_symcrypt_windows::Request {
+                    arch: sysroot_arch,
+                    done,
+                }
+            }));
         }
 
         ctx.req(flowey_lib_common::install_rust::Request::InstallTargetTriple(target.clone()));
@@ -242,7 +254,7 @@ impl SimpleFlowNode for Node {
             done: v,
         }));
 
-        // Then on linux test the openssl & symcrypt backends, and ensure that --all-features works properly.
+        // On Linux test OpenSSL and ensure that --all-features works properly.
         // We could test openssl on non-linux targets too, but setting up builds for them is a pain.
         if matches!(
             target.operating_system,
@@ -261,22 +273,36 @@ impl SimpleFlowNode for Node {
                 pre_build_deps: pre_build_deps.clone(),
                 done: v,
             }));
-            // Only test the symcrypt backend on musl targets with our prebuilt lib
-            if matches!(target.environment, target_lexicon::Environment::Musl) {
-                reqs.push(ctx.reqv(|v| flowey_lib_common::run_cargo_clippy::Request {
-                    in_folder: openvmm_repo_path.clone(),
-                    package: CargoPackage::Crate("crypto".into()),
-                    profile: profile.clone(),
-                    features: CargoFeatureSet::Specific(vec!["symcrypt".into()]),
-                    target: target.clone(),
-                    extra_env: None,
-                    exclude: ReadVar::from_static(None),
-                    keep_going: true,
-                    all_targets: true,
-                    pre_build_deps: pre_build_deps.clone(),
-                    done: v,
-                }));
-            }
+        }
+        // Test SymCrypt wherever we have prebuilt libraries.
+        if matches!(
+            target.operating_system,
+            target_lexicon::OperatingSystem::Windows
+        ) || matches!(
+            (target.operating_system, target.environment),
+            (
+                target_lexicon::OperatingSystem::Linux,
+                target_lexicon::Environment::Musl
+            )
+        ) {
+            reqs.push(ctx.reqv(|v| flowey_lib_common::run_cargo_clippy::Request {
+                in_folder: openvmm_repo_path.clone(),
+                package: CargoPackage::Crate("crypto".into()),
+                profile: profile.clone(),
+                features: CargoFeatureSet::Specific(vec!["symcrypt".into()]),
+                target: target.clone(),
+                extra_env: None,
+                exclude: ReadVar::from_static(None),
+                keep_going: true,
+                all_targets: true,
+                pre_build_deps: pre_build_deps.clone(),
+                done: v,
+            }));
+        }
+        if matches!(
+            target.operating_system,
+            target_lexicon::OperatingSystem::Linux
+        ) {
             reqs.push(ctx.reqv(|v| flowey_lib_common::run_cargo_clippy::Request {
                 in_folder: openvmm_repo_path.clone(),
                 package: CargoPackage::Crate("crypto".into()),

@@ -11,7 +11,6 @@ pipette_protocol.workspace = true
 
 mesh.workspace = true
 mesh_remote.workspace = true
-pal.workspace = true
 pal_async.workspace = true
 vmsocket.workspace = true
 

@@ -20,9 +20,11 @@ pub struct LockedMemory {
     pfns: Vec<u64>,
 }
 
-// SAFETY: The result of an mmap is safe to share amongst threads.
+// SAFETY: `Mapping` only stores the address and length of an anonymous mapping
+// that it exclusively owns; it provides no access to the memory itself, and
+// the mapping is only unmapped by `Drop`.
 unsafe impl Send for Mapping {}
-// SAFETY: The result of an mmap is safe to share amongst threads.
+// SAFETY: See the `Send` impl above.
 unsafe impl Sync for Mapping {}
 
 struct Mapping {
@@ -62,7 +64,7 @@ impl Mapping {
     fn pages(&self) -> anyhow::Result<Vec<u64>> {
         let mut pagemap = File::open("/proc/self/pagemap").context("failed to open pagemap")?;
         pagemap
-            .seek(SeekFrom::Start((8 * self.addr as usize / PAGE_SIZE) as u64))
+            .seek(SeekFrom::Start((8 * self.addr.addr() / PAGE_SIZE) as u64))
             .context("failed to seek")?;
         let n = self.len / PAGE_SIZE;
         let mut pfns = vec![0u64; n];
@@ -103,8 +105,10 @@ impl LockedMemory {
     }
 }
 
-// SAFETY: The stored mapping is valid for the lifetime of the LockedMemory.
-// It is only unmapped on drop.
+// SAFETY: The stored mapping is a non-null, readable and writable anonymous
+// mapping with a fixed address and length that is only unmapped when the
+// `LockedMemory` is dropped. It is private to this object, so it is only
+// accessed via `MemoryBlock`'s atomic accessors and by devices.
 unsafe impl MappedDmaTarget for LockedMemory {
     fn base(&self) -> *const u8 {
         self.mapping.addr.cast()

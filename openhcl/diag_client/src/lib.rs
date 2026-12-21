@@ -40,7 +40,6 @@ pub mod hyperv {
     use pal_async::timer::PolledTimer;
     use powershell_builder::PowerShellBuilder;
     use powershell_builder::RawVal;
-    use std::fs::File;
     use std::io::Write;
     use std::process::Command;
     use std::time::Duration;
@@ -151,7 +150,7 @@ pub mod hyperv {
     pub async fn open_serial_port(
         driver: &(impl Driver + ?Sized),
         port: ComPortAccessInfo<'_>,
-    ) -> anyhow::Result<File> {
+    ) -> anyhow::Result<fs_err::File> {
         let path = query_vm_com_port(port)?;
 
         let path = path.trim();
@@ -162,7 +161,7 @@ pub mod hyperv {
         let mut timer = None;
         let pipe = loop {
             match fs_err::OpenOptions::new().read(true).write(true).open(path) {
-                Ok(pipe) => break pipe.into(),
+                Ok(pipe) => break pipe,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     // The VM is not running. Wait a bit and try again.
                     timer
@@ -326,13 +325,9 @@ impl ConnectError {
         let kind = match err.kind() {
             ErrorKind::AddrNotAvailable => ConnectErrorKind::VmNotStarted,
             ErrorKind::TimedOut => ConnectErrorKind::ServerTimedOut,
-            _ => match err.raw_os_error() {
-                #[cfg(windows)]
-                Some(windows_sys::Win32::Networking::WinSock::WSAENETUNREACH) => {
-                    ConnectErrorKind::VmNotStarted
-                }
-                _ => ConnectErrorKind::Other,
-            },
+            #[cfg(windows)]
+            ErrorKind::NetworkUnreachable => ConnectErrorKind::VmNotStarted,
+            _ => ConnectErrorKind::Other,
         };
         Self {
             err: anyhow::Error::from(err).context("failed to connect"),

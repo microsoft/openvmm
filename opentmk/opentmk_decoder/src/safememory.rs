@@ -98,13 +98,13 @@ impl<T: SafeMemoryMap + ?Sized> SafeMemoryMap for &mut T {
 impl SafeMemoryMap for Vec<u8> {
     #[inline]
     fn partial_write_mem(&mut self, base: usize, val: &[u8]) -> usize {
-        let addr = self.as_ptr() as usize;
+        let addr = self.as_ptr().addr();
         SingleMap::from_slice(self, addr).partial_write_mem(base, val)
     }
 
     #[inline]
     fn partial_read_mem(&mut self, base: usize, val: &mut [u8]) -> usize {
-        let addr = self.as_ptr() as usize;
+        let addr = self.as_ptr().addr();
         SingleMap::from_slice(self, addr).partial_read_mem(base, val)
     }
 }
@@ -114,13 +114,13 @@ impl SafeMemoryMap for Vec<u8> {
 impl SafeMemoryMap for [u8] {
     #[inline]
     fn partial_write_mem(&mut self, base: usize, val: &[u8]) -> usize {
-        let addr = self.as_ptr() as usize;
+        let addr = self.as_ptr().addr();
         SingleMap::from_slice(self, addr).partial_write_mem(base, val)
     }
 
     #[inline]
     fn partial_read_mem(&mut self, base: usize, val: &mut [u8]) -> usize {
-        let addr = self.as_ptr() as usize;
+        let addr = self.as_ptr().addr();
         SingleMap::from_slice(self, addr).partial_read_mem(base, val)
     }
 }
@@ -239,7 +239,7 @@ mod test {
     #[test]
     fn test_round_trip_u8_slice() {
         let buf = &mut [0u8, 1, 2, 3];
-        let base = buf.as_ptr() as usize;
+        let base = buf.as_ptr().addr();
         buf.write_mem(base + 1, &[2]);
 
         let mut res = [0; 4];
@@ -250,7 +250,7 @@ mod test {
     #[test]
     fn test_round_trip_u8_slice2() {
         let buf = &mut [0u8, 1, 2, 3] as &mut [u8];
-        let base = buf.as_ptr() as usize;
+        let base = buf.as_ptr().addr();
         buf.write_mem(base + 1, &[2]);
 
         let mut res = [0; 4];

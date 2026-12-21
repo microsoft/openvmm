@@ -64,12 +64,6 @@ open_enum! {
     }
 }
 
-impl Default for BootDeviceStatus {
-    fn default() -> Self {
-        Self::BOOT_PENDING
-    }
-}
-
 impl BootDeviceStatus {
     pub fn get_boot_device_status_group(&self) -> u32 {
         self.0 & 0xFFFF0000

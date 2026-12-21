@@ -5,17 +5,12 @@
 
 use crate::Error;
 use crate::IdentityMapSize;
+use bitfield_struct::bitfield;
 use core::ops::RangeInclusive;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
-
-const X64_PTE_PRESENT: u64 = 1;
-const X64_PTE_READ_WRITE: u64 = 1 << 1;
-const X64_PTE_ACCESSED: u64 = 1 << 5;
-const X64_PTE_DIRTY: u64 = 1 << 6;
-const X64_PTE_LARGE_PAGE: u64 = 1 << 7;
 
 const PAGE_TABLE_ENTRY_COUNT: usize = 512;
 const PAGE_TABLE_ENTRY_SIZE: usize = 8;
@@ -54,12 +49,46 @@ const PAGE_TABLE_SIZE: usize = PAGE_TABLE_ENTRY_COUNT * PAGE_TABLE_ENTRY_SIZE;
 /// Maximum number of bytes needed to store an x64 identity map
 pub const PAGE_TABLE_MAX_BYTES: usize = PAGE_TABLE_MAX_COUNT * X64_PAGE_SIZE as usize;
 
-#[derive(Copy, Clone, PartialEq, Eq, IntoBytes, Immutable, KnownLayout, FromBytes)]
-#[repr(transparent)]
 /// An x64 page table entry
+#[bitfield(u64)]
+#[derive(PartialEq, Eq, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct PageTableEntry {
-    pub(crate) entry: u64,
+    /// The entry is present.
+    pub present: bool,
+    /// The mapped memory is writable.
+    pub read_write: bool,
+    /// The mapped memory is accessible from user mode.
+    pub user: bool,
+    /// Write-through caching.
+    pub write_through: bool,
+    /// Caching disabled.
+    pub cache_disable: bool,
+    /// The entry has been accessed.
+    pub accessed: bool,
+    /// The mapped page has been written.
+    pub dirty: bool,
+    /// The entry maps a large page (PDPT and PD entries only).
+    pub large_page: bool,
+    /// The mapping is global.
+    pub global: bool,
+    /// Available for software use.
+    #[bits(3)]
+    pub available0: u64,
+    /// The page frame number of the mapped page or next level page table.
+    #[bits(40)]
+    pub pfn: u64,
+    /// Available for software use.
+    #[bits(11)]
+    pub available1: u64,
+    /// Instruction fetches are not allowed.
+    pub no_execute: bool,
 }
+
+/// The default permissions for a mapping: present, accessed, read/write.
+const DEFAULT_PERMISSIONS: PageTableEntry = PageTableEntry::new()
+    .with_present(true)
+    .with_accessed(true)
+    .with_read_write(true);
 
 /// A memory range to be mapped in a page table, and the associated permissions
 /// The default permissions bits are present, R/W, executable
@@ -67,7 +96,7 @@ pub struct PageTableEntry {
 pub struct MappedRange {
     start: u64,
     end: u64,
-    permissions: u64,
+    permissions: PageTableEntry,
 }
 
 impl MappedRange {
@@ -76,7 +105,7 @@ impl MappedRange {
         Self {
             start,
             end,
-            permissions: X64_PTE_PRESENT | X64_PTE_ACCESSED | X64_PTE_READ_WRITE,
+            permissions: DEFAULT_PERMISSIONS,
         }
     }
 
@@ -92,18 +121,8 @@ impl MappedRange {
 
     /// Consumes a mapped range, and returns the range without the writable bit set
     pub fn read_only(mut self) -> Self {
-        self.permissions &= !X64_PTE_READ_WRITE;
+        self.permissions.set_read_write(false);
         self
-    }
-}
-
-impl core::fmt::Debug for PageTableEntry {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PageTableEntry")
-            .field("entry", &self.entry)
-            .field("is_present", &self.is_present())
-            .field("gpa", &self.gpa())
-            .finish()
     }
 }
 
@@ -170,72 +189,66 @@ impl EntryLevel {
 }
 
 impl PageTableEntry {
-    const VALID_BITS: u64 = 0x000f_ffff_ffff_f000;
+    /// Returns an entry of the given type, with the given permissions.
+    fn with_type(self, entry_type: PageTableEntryType) -> Self {
+        match entry_type {
+            PageTableEntryType::Leaf1GbPage(address) => {
+                // Must be 1GB aligned.
+                assert!(address.is_multiple_of(X64_1GB_PAGE_SIZE));
+                self.with_pfn(address >> X64_PAGE_SHIFT)
+                    .with_large_page(true)
+                    .with_dirty(true)
+            }
+            PageTableEntryType::Leaf2MbPage(address) => {
+                // Leaf entry, set like UEFI does for 2MB pages. Must be 2MB aligned.
+                assert!(address.is_multiple_of(X64_LARGE_PAGE_SIZE));
+                self.with_pfn(address >> X64_PAGE_SHIFT)
+                    .with_large_page(true)
+                    .with_dirty(true)
+            }
+            PageTableEntryType::Leaf4kPage(address) => {
+                // Must be 4K aligned.
+                assert!(address.is_multiple_of(X64_PAGE_SIZE));
+                self.with_pfn(address >> X64_PAGE_SHIFT).with_dirty(true)
+            }
+            PageTableEntryType::Pde(address) => {
+                // Points to another pagetable.
+                assert!(address.is_multiple_of(X64_PAGE_SIZE));
+                self.with_pfn(address >> X64_PAGE_SHIFT)
+            }
+        }
+    }
 
     /// Set an AMD64 PDE to either represent a leaf 2MB page or PDE.
     /// This sets the PTE to present, accessed, dirty, read write execute.
     pub fn set_entry(&mut self, entry_type: PageTableEntryType) {
-        self.entry = X64_PTE_PRESENT | X64_PTE_ACCESSED | X64_PTE_READ_WRITE;
-
-        match entry_type {
-            PageTableEntryType::Leaf1GbPage(address) => {
-                // Must be 1GB aligned.
-                assert!(address % X64_1GB_PAGE_SIZE == 0);
-                self.entry |= address;
-                self.entry |= X64_PTE_LARGE_PAGE | X64_PTE_DIRTY;
-            }
-            PageTableEntryType::Leaf2MbPage(address) => {
-                // Leaf entry, set like UEFI does for 2MB pages. Must be 2MB aligned.
-                assert!(address % X64_LARGE_PAGE_SIZE == 0);
-                self.entry |= address;
-                self.entry |= X64_PTE_LARGE_PAGE | X64_PTE_DIRTY;
-            }
-            PageTableEntryType::Leaf4kPage(address) => {
-                // Must be 4K aligned.
-                assert!(address % X64_PAGE_SIZE == 0);
-                self.entry |= address;
-                self.entry |= X64_PTE_DIRTY;
-            }
-            PageTableEntryType::Pde(address) => {
-                // Points to another pagetable.
-                assert!(address % X64_PAGE_SIZE == 0);
-                self.entry |= address;
-            }
-        }
+        *self = DEFAULT_PERMISSIONS.with_type(entry_type);
     }
 
     /// Checks if a page table entry is marked as present
     pub fn is_present(&self) -> bool {
-        self.entry & X64_PTE_PRESENT == X64_PTE_PRESENT
+        self.present()
     }
 
     /// Returns the GPA pointed to by a mapping, if it is present
     pub fn gpa(&self) -> Option<u64> {
-        if self.is_present() {
-            // bits 51 to 12 describe the gpa of the next page table
-            Some(self.entry & Self::VALID_BITS)
-        } else {
-            None
-        }
+        self.is_present().then(|| self.get_addr())
     }
 
     /// Clears the address in an entry, and replaces it with the provided address
     pub fn set_addr(&mut self, addr: u64) {
-        assert!(addr & !Self::VALID_BITS == 0);
-
-        // clear addr bits, set new addr
-        self.entry &= !Self::VALID_BITS;
-        self.entry |= addr;
+        assert_eq!(addr % X64_PAGE_SIZE, 0);
+        self.set_pfn(addr >> X64_PAGE_SHIFT);
     }
 
     /// Get the address pointed to by a page table entry, regardless of whether the entry is present
     pub fn get_addr(&self) -> u64 {
-        self.entry & Self::VALID_BITS
+        self.pfn() << X64_PAGE_SHIFT
     }
 
     /// Clear all bits of a page table entry
     pub fn clear(&mut self) {
-        self.entry = 0;
+        *self = Self::new();
     }
 }
 
@@ -335,10 +348,6 @@ pub struct PageTableBuilder<'a> {
 }
 
 impl PageTableBuilderInner {
-    fn get_addr_mask(&self) -> u64 {
-        X64_PTE_ADDRESS_MASK & !self.get_confidential_mask()
-    }
-
     fn get_confidential_mask(&self) -> u64 {
         if let Some(confidential_bit) = self.confidential_bit {
             1u64 << confidential_bit
@@ -347,47 +356,18 @@ impl PageTableBuilderInner {
         }
     }
 
-    fn build_pte(&self, entry_type: PageTableEntryType, permissions: u64) -> PageTableEntry {
-        let mut entry: u64 = permissions;
-
-        match entry_type {
-            PageTableEntryType::Leaf1GbPage(address) => {
-                // Must be 1GB aligned.
-                assert_eq!(address % X64_1GB_PAGE_SIZE, 0);
-                entry |= address;
-                entry |= X64_PTE_LARGE_PAGE | X64_PTE_DIRTY;
-            }
-            PageTableEntryType::Leaf2MbPage(address) => {
-                // Leaf entry, set like UEFI does for 2MB pages. Must be 2MB aligned.
-                assert_eq!(address % X64_LARGE_PAGE_SIZE, 0);
-                entry |= address;
-                entry |= X64_PTE_LARGE_PAGE | X64_PTE_DIRTY;
-            }
-            PageTableEntryType::Leaf4kPage(address) => {
-                // Must be 4K aligned.
-                assert_eq!(address % X64_PAGE_SIZE, 0);
-                entry |= address;
-                entry |= X64_PTE_DIRTY;
-            }
-            PageTableEntryType::Pde(address) => {
-                // Points to another pagetable.
-                assert_eq!(address % X64_PAGE_SIZE, 0);
-                entry |= address;
-            }
-        }
-
-        let mask = self.get_confidential_mask();
-        if self.confidential_bit.is_some() {
-            entry |= mask;
-        } else {
-            entry &= !mask;
-        }
-
-        PageTableEntry { entry }
+    fn build_pte(
+        &self,
+        entry_type: PageTableEntryType,
+        permissions: PageTableEntry,
+    ) -> PageTableEntry {
+        PageTableEntry::from_bits(
+            permissions.with_type(entry_type).into_bits() | self.get_confidential_mask(),
+        )
     }
 
     fn get_addr_from_pte(&self, pte: &PageTableEntry) -> u64 {
-        pte.entry & self.get_addr_mask()
+        pte.get_addr() & !self.get_confidential_mask()
     }
 }
 
@@ -461,7 +441,10 @@ impl<'a> PageTableBuilder<'a> {
         let (mut page_table_index, pml4_table_index) = (0, 0);
 
         // Allocate and link table
-        let mut link_tables = |start_va: u64, end_va: u64, permissions: u64| -> Result<(), Error> {
+        let mut link_tables = |start_va: u64,
+                               end_va: u64,
+                               permissions: PageTableEntry|
+         -> Result<(), Error> {
             let mut current_va = start_va;
             let mut get_or_insert_entry = |table_index: usize,
                                            entry_level: EntryLevel,
@@ -515,7 +498,7 @@ impl<'a> PageTableBuilder<'a> {
                         // the leaf entry
                         let new_entry = inner.build_pte(
                             PageTableEntryType::Pde(output_address),
-                            X64_PTE_PRESENT | X64_PTE_ACCESSED | X64_PTE_READ_WRITE,
+                            DEFAULT_PERMISSIONS,
                         );
 
                         #[cfg(feature = "tracing")]
@@ -659,7 +642,7 @@ impl<'a> IdentityMapBuilder<'a> {
         let set_entry = |entry: &mut PageTableEntry, entry_type| {
             entry.set_entry(entry_type);
             if let Some(bit_position) = params.confidential_bit {
-                entry.entry |= 1u64 << bit_position;
+                *entry = PageTableEntry::from_bits(entry.into_bits() | (1u64 << bit_position));
             }
         };
 
@@ -789,8 +772,8 @@ mod tests {
     use super::PAGE_TABLE_MAX_COUNT;
     use super::PageTable;
     use super::PageTableBuilder;
+    use super::PageTableEntry;
     use super::X64_1GB_PAGE_SIZE;
-    use super::X64_PTE_PRESENT;
     use super::align_up_to_large_page_size;
     use super::align_up_to_page_size;
     use super::calculate_pde_table_count;
@@ -965,7 +948,7 @@ mod tests {
         for entry in page_table.chunks_exact(8).map(|entry| {
             u64::from_ne_bytes(entry.try_into().expect("page table entry is eight bytes"))
         }) {
-            if entry & X64_PTE_PRESENT != 0 {
+            if PageTableEntry::from_bits(entry).present() {
                 assert_ne!(entry & (1 << C_BIT), 0);
             } else {
                 assert_eq!(entry, 0);

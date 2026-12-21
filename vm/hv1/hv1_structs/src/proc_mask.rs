@@ -80,8 +80,7 @@ impl Iterator for ProcessorSetIter<'_> {
 
     fn next(&mut self) -> Option<u32> {
         while self.mask == 0 {
-            self.mask = *self.masks.first()?;
-            self.masks = &self.masks[1..];
+            self.mask = *self.masks.split_off_first()?;
             self.bit = self.remaining_valid.trailing_zeros();
             self.remaining_valid &= !(1 << self.bit);
         }

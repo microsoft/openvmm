@@ -14,6 +14,7 @@ use static_assertions::const_assert_eq;
 use std::io;
 use thiserror::Error;
 use zerocopy::FromBytes;
+use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
@@ -225,7 +226,7 @@ impl Error {
 
 impl std::fmt::Debug for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_fmt(format_args!("Error({} ({}))", str_error(self.0), self.0))
+        write!(f, "Error({} ({}))", str_error(self.0), self.0)
     }
 }
 
@@ -321,7 +322,7 @@ pub struct StatExAttributes {
 }
 
 #[repr(C)]
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, FromZeros)]
 pub struct StatExTimestamp {
     pub seconds: i64,
     pub nanoseconds: u32,
@@ -347,7 +348,7 @@ impl From<Timespec> for StatExTimestamp {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, FromZeros)]
 pub struct StatEx {
     pub mask: StatExMask,
     pub block_size: u32,
@@ -455,7 +456,7 @@ impl From<StatEx> for Stat {
 }
 
 #[repr(C)]
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, FromBytes)]
 pub struct StatFs {
     pub fs_type: usize,
     pub block_size: usize,

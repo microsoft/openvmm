@@ -1048,11 +1048,14 @@ mod tests {
     use serial_core::debugger::DebuggerRelay;
     use std::collections::VecDeque;
     use std::io;
+    use std::io::Read as _;
     use std::sync::Arc;
     use std::task::Waker;
     use test_with_tracing::test;
     use vmcore::line_interrupt::LineInterrupt;
 
+    #[derive(InspectMut)]
+    #[inspect(skip)]
     struct MockBackend {
         state: Arc<Mutex<MockState>>,
     }
@@ -1090,12 +1093,6 @@ mod tests {
         }
     }
 
-    impl InspectMut for MockBackend {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
-        }
-    }
-
     impl SerialIo for MockBackend {
         fn is_connected(&self) -> bool {
             true
@@ -1123,9 +1120,7 @@ mod tests {
             }
 
             let n = buf.len().min(state.rx.len());
-            for (dst, src) in buf.iter_mut().zip(state.rx.drain(..n)) {
-                *dst = src;
-            }
+            state.rx.read_exact(&mut buf[..n])?;
             if let Some(waker) = state.wait_waker.take() {
                 waker.wake();
             }

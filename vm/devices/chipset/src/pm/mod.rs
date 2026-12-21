@@ -30,6 +30,7 @@
 
 pub mod resolver;
 
+use bitfield_struct::bitfield;
 use chipset_device::ChipsetDevice;
 use chipset_device::interrupt::LineInterruptTarget;
 use chipset_device::io::IoError;
@@ -76,16 +77,89 @@ open_enum! {
     }
 }
 
-const CONTROL_SCI_ENABLE_MASK: u16 = 0x0001; // Events should cause SCI =  not SMI
-const CONTROL_SUSPEND_ENABLE_MASK: u16 = 0x2000; // Enable the specified suspend type
-const CONTROL_SUSPEND_TYPE_MASK: u16 = 0x1C00; // Suspend type field
-const ENABLE_TIMER_OVERFLOW_MASK: u16 = 0x0001; // Timer overflow should interrupt
-const GLOBAL_CONTROL_BIOS_RLS_MASK: u32 = 0x00000002; // Generate SCI?
-const STATUS_DEVICE_MASK: u16 = 0x0010; // One device event flags is set
-const STATUS_GP_MASK: u16 = 0x0080; // One of the GP event flags is set
-const STATUS_PM_MASK: u16 = 0x0040; // One of the PM event flags is set
-const TIMER_OVERFLOW_MASK: u16 = 0x0001; // The PM timer overflowed
-const POWER_BUTTON_MASK: u16 = 1 << 8;
+/// PM1 status register ([`DynReg::STATUS`])
+#[bitfield(u16)]
+struct Pm1Status {
+    /// The PM timer overflowed
+    timer_overflow: bool,
+    #[bits(7)]
+    _reserved: u16,
+    power_button: bool,
+    #[bits(7)]
+    _reserved2: u16,
+}
+
+/// PM1 enable register ([`DynReg::RESUME_ENABLE`])
+#[bitfield(u16)]
+struct Pm1Enable {
+    /// Timer overflow should interrupt
+    timer_overflow: bool,
+    #[bits(7)]
+    _reserved: u16,
+    power_button: bool,
+    #[bits(7)]
+    _reserved2: u16,
+}
+
+/// PM1 control register ([`DynReg::CONTROL`])
+#[bitfield(u16)]
+struct Pm1Control {
+    /// Events should cause SCI, not SMI
+    sci_enable: bool,
+    #[bits(9)]
+    _reserved: u16,
+    #[bits(3)]
+    suspend_type: SuspendType,
+    /// Enable the specified suspend type
+    suspend_enable: bool,
+    #[bits(2)]
+    _reserved2: u16,
+}
+
+open_enum! {
+    /// Suspend types defined by our platform. The BIOS/firmware ACPI tables
+    /// must reflect these values to the guest.
+    enum SuspendType: u8 {
+        POWER_OFF = 0,
+        HIBERNATE = 1,
+    }
+}
+
+impl SuspendType {
+    const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    const fn into_bits(self) -> u8 {
+        self.0
+    }
+}
+
+/// Global status register ([`DynReg::GLOBAL_STATUS`])
+#[bitfield(u16)]
+struct GlobalStatus {
+    #[bits(4)]
+    _reserved: u16,
+    /// One of the device event flags is set
+    device: bool,
+    _reserved2: bool,
+    /// One of the PM event flags is set
+    pm: bool,
+    /// One of the GP event flags is set
+    gp: bool,
+    #[bits(8)]
+    _reserved3: u16,
+}
+
+/// Global control register ([`DynReg::GLOBAL_CONTROL`])
+#[bitfield(u32)]
+struct GlobalControl {
+    _reserved: bool,
+    /// BIOS release (generate SCI)
+    bios_release: bool,
+    #[bits(30)]
+    _reserved2: u32,
+}
 
 /// Value that initiates a system reset when written to [`DynReg::RESET`].
 pub const RESET_VALUE: u8 = acpi_spec::hyperv::RESET_VALUE;
@@ -170,23 +244,27 @@ impl PmState {
             DynReg::PROC_L3 => 0,
             // 0x18 - two-byte value
             DynReg::GLOBAL_STATUS => {
-                let mut value = self.global_status;
+                let mut value = GlobalStatus::from(self.global_status);
 
                 // Incorporate the summary status bits. It doesn't appear that
                 // the timer overflow status is paid attention to in this case.
-                if (self.status & !TIMER_OVERFLOW_MASK) != 0 {
-                    value |= STATUS_PM_MASK;
+                if Pm1Status::from(self.status)
+                    .with_timer_overflow(false)
+                    .into_bits()
+                    != 0
+                {
+                    value.set_pm(true);
                 }
 
                 if self.general_purpose_status != 0 {
-                    value |= STATUS_GP_MASK;
+                    value.set_gp(true);
                 }
 
                 if self.device_status != 0 {
-                    value |= STATUS_DEVICE_MASK;
+                    value.set_device(true);
                 }
 
-                value.into()
+                value.into_bits().into()
             }
             // 0x1C - four-byte value
             DynReg::DEVICE_STATUS => self.device_status,
@@ -230,17 +308,15 @@ impl PmState {
             // 0x04 - two-byte value
             DynReg::CONTROL => {
                 let value = value as u16;
-                if (value & CONTROL_SUSPEND_ENABLE_MASK) != 0 {
-                    // Get the suspend type, which is Bits[12:10] of the control register.
+                let control = Pm1Control::from(value);
+                if control.suspend_enable() {
                     // Our platform defines a suspend type of 0 as power off(S5) and a suspend
-                    // type of 1 as hibernate(S4); no other types are supported.The BIOS/firmware
-                    // ACPI tables must reflect these values to the guest.
+                    // type of 1 as hibernate(S4); no other types are supported.
                     //
                     // Any other values will be ignored.
-                    let suspend_type = (value & CONTROL_SUSPEND_TYPE_MASK) >> 10;
-                    match suspend_type {
-                        0 => (action)(PowerAction::PowerOff),
-                        1 => (action)(PowerAction::Hibernate),
+                    match control.suspend_type() {
+                        SuspendType::POWER_OFF => (action)(PowerAction::PowerOff),
+                        SuspendType::HIBERNATE => (action)(PowerAction::Hibernate),
                         _ => {}
                     }
                 }
@@ -287,7 +363,9 @@ impl PmState {
             // 0x28 - four-byte value
             DynReg::GLOBAL_CONTROL => {
                 // We don't support the BIOS release bit.
-                let value = value & !GLOBAL_CONTROL_BIOS_RLS_MASK;
+                let value = GlobalControl::from(value)
+                    .with_bios_release(false)
+                    .into_bits();
                 self.global_control &= !mask;
                 self.global_control |= value & 0x0701FFE7;
             }
@@ -445,7 +523,7 @@ impl PowerManagementDevice {
     fn enable_acpi_mode(&mut self, default_pio_dynamic: u16) {
         tracing::debug!("ACPI mode enabled");
         self.update_dynamic_pio_mappings(Some(default_pio_dynamic));
-        self.state.control = CONTROL_SCI_ENABLE_MASK;
+        self.state.control = Pm1Control::new().with_sci_enable(true).into_bits();
     }
 
     /// (used by the PIIX4 wrapper device)
@@ -462,7 +540,7 @@ impl PowerManagementDevice {
     /// reSearch query: `CheckInterruptAssertion`
     pub fn check_interrupt_assertion(&self) {
         // Check if any power events should cause an interrupt to be asserted.
-        let level = self.state.control & CONTROL_SCI_ENABLE_MASK != 0
+        let level = Pm1Control::from(self.state.control).sci_enable()
             && ((self.state.resume_enable & self.state.status != 0)
                 || (self.state.general_purpose_status & self.state.general_purpose_enable != 0));
 
@@ -493,13 +571,12 @@ impl PowerManagementDevice {
     /// See calling code in piix4_pm.rs for details on what this does.
     #[inline(always)]
     pub fn pcat_facp_acpi_enable(&mut self, enable: bool) {
-        if enable {
-            self.state.control |= CONTROL_SCI_ENABLE_MASK;
-            self.state.resume_enable |= ENABLE_TIMER_OVERFLOW_MASK;
-        } else {
-            self.state.control &= !CONTROL_SCI_ENABLE_MASK;
-            self.state.resume_enable &= !ENABLE_TIMER_OVERFLOW_MASK;
-        }
+        self.state.control = Pm1Control::from(self.state.control)
+            .with_sci_enable(enable)
+            .into_bits();
+        self.state.resume_enable = Pm1Enable::from(self.state.resume_enable)
+            .with_timer_overflow(enable)
+            .into_bits();
         self.check_interrupt_assertion();
     }
 
@@ -545,7 +622,9 @@ impl PollDevice for PowerManagementDevice {
         while let std::task::Poll::Ready(Some(PowerButtonRpc::Press(rpc))) =
             self.rt.power_button_recv.poll_next_unpin(cx)
         {
-            self.state.status |= POWER_BUTTON_MASK;
+            self.state.status = Pm1Status::from(self.state.status)
+                .with_power_button(true)
+                .into_bits();
             self.check_interrupt_assertion();
             rpc.complete(());
         }
@@ -843,7 +922,11 @@ mod saved_state {
             )
             .await;
 
-            write(&mut pm, DynReg::RESUME_ENABLE, ENABLE_TIMER_OVERFLOW_MASK);
+            write(
+                &mut pm,
+                DynReg::RESUME_ENABLE,
+                Pm1Enable::new().with_timer_overflow(true).into_bits(),
+            );
             let mut response = std::pin::pin!(send.call(PowerButtonRpc::Press, ()));
             assert!(futures::poll!(&mut response).is_pending());
             futures::future::poll_fn(|cx| {
@@ -855,17 +938,28 @@ mod saved_state {
             let mut status = [0; 2];
             pm.io_read(BASE + u16::from(DynReg::STATUS.0), &mut status)
                 .unwrap();
-            assert_eq!(u16::from_le_bytes(status), POWER_BUTTON_MASK);
+            assert_eq!(
+                u16::from_le_bytes(status),
+                Pm1Status::new().with_power_button(true).into_bits()
+            );
             assert!(
                 !target.is_high(0),
                 "timer enable must not enable the power button"
             );
 
-            write(&mut pm, DynReg::RESUME_ENABLE, POWER_BUTTON_MASK);
+            write(
+                &mut pm,
+                DynReg::RESUME_ENABLE,
+                Pm1Enable::new().with_power_button(true).into_bits(),
+            );
             assert!(target.is_high(0));
             write(&mut pm, DynReg::CONTROL, 0);
             assert!(!target.is_high(0));
-            write(&mut pm, DynReg::CONTROL, CONTROL_SCI_ENABLE_MASK);
+            write(
+                &mut pm,
+                DynReg::CONTROL,
+                Pm1Control::new().with_sci_enable(true).into_bits(),
+            );
             assert!(target.is_high(0));
 
             let saved = pm.save().unwrap();
@@ -878,9 +972,13 @@ mod saved_state {
             assert!(!target.is_high(0));
             pm.pcat_facp_acpi_enable(true);
             assert!(target.is_high(0));
-            write(&mut pm, DynReg::STATUS, POWER_BUTTON_MASK);
+            write(
+                &mut pm,
+                DynReg::STATUS,
+                Pm1Status::new().with_power_button(true).into_bits(),
+            );
             assert!(!target.is_high(0));
-            assert_eq!(pm.state.status & POWER_BUTTON_MASK, 0);
+            assert!(!Pm1Status::from(pm.state.status).power_button());
         }
 
         #[async_test]
@@ -913,7 +1011,11 @@ mod saved_state {
             )
             .await;
             pm.state.status = 1 << 5;
-            write(&mut pm, DynReg::RESUME_ENABLE, ENABLE_TIMER_OVERFLOW_MASK);
+            write(
+                &mut pm,
+                DynReg::RESUME_ENABLE,
+                Pm1Enable::new().with_timer_overflow(true).into_bits(),
+            );
             assert!(
                 !target.is_high(0),
                 "timer enable must not enable the global event"

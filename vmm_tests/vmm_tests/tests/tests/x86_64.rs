@@ -28,6 +28,7 @@ use petri::ProcessorTopology;
 use petri::openvmm::OpenVmmPetriBackend;
 use petri::pipette::cmd;
 use petri_artifacts_common::tags::OsFlavor;
+use petri_artifacts_vmm_test::artifacts::virtio_win::VIRTIO_WINDOWS_DRIVERS;
 use virtio_resources::VirtioPciDeviceHandle;
 use virtio_resources::net::VirtioNetHandle;
 use vm_resource::IntoResource;
@@ -630,6 +631,394 @@ async fn virtio_blk_device(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyho
     Ok(())
 }
 
+/// Create a Rust-VHDX file at `dir/name` with the given geometry and return a
+/// virtio-blk-capable disk resource backed by it. When `read_only` is set the
+/// disk is presented read-only to the guest.
+async fn vhdx_blk_disk_resource(
+    dir: &std::path::Path,
+    name: &str,
+    mut params: vhdx::CreateParams,
+    read_only: bool,
+) -> anyhow::Result<vm_resource::Resource<vm_resource::kind::DiskHandleKind>> {
+    use disk_backend_resources::LayeredDiskHandle;
+    use disk_backend_resources::layer::VhdxDiskLayerHandle;
+    use disklayer_vhdx::io::BlockingFile;
+
+    let path = dir.join(name);
+    {
+        let bf = BlockingFile::open(&path, false).context("create vhdx file")?;
+        vhdx::create(&bf, &mut params)
+            .await
+            .context("write vhdx format")?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .context("open vhdx file")?;
+    Ok(LayeredDiskHandle::single_layer(VhdxDiskLayerHandle { file, read_only }).into_resource())
+}
+
+/// Verify VHDX-backed virtio-blk production wiring, guest-visible metadata,
+/// direct I/O, and continued operation across VM save/restore.
+#[openvmm_test(unstable(
+    reason = "virtio-blk over virtio-mmio boot test fails frequently in CI; root cause unknown",
+    linux_direct_x64
+))]
+async fn virtio_blk_device_vhdx(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
+    use openvmm_defs::config::VirtioBus;
+    use virtio_resources::blk::VirtioBlkHandle;
+
+    let disk_size: u64 = 8 * 1024 * 1024;
+    let page83: Guid = "d7e5f3a1-1234-5678-9abc-def012345678"
+        .parse()
+        .context("parse page83 guid")?;
+
+    // GET_ID exposes the first 20 hex characters of the backend disk ID.
+    let disk_id: [u8; 16] = page83.into();
+    let expected_serial: String = disk_id[..10]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
+    let dir = tempfile::tempdir().context("create VHDX fixture directory")?;
+    let disk = vhdx_blk_disk_resource(
+        dir.path(),
+        "disk.vhdx",
+        vhdx::CreateParams {
+            disk_size,
+            logical_sector_size: 512,
+            physical_sector_size: 512,
+            disk_type: vhdx::DiskType::Dynamic,
+            page_83_data: page83,
+            ..Default::default()
+        },
+        false,
+    )
+    .await?;
+
+    let (mut vm, agent) = config
+        .modify_backend(move |b| {
+            b.with_custom_config(move |c| {
+                c.virtio_devices.push((
+                    VirtioBus::Mmio,
+                    VirtioBlkHandle {
+                        disk,
+                        read_only: false,
+                        serial: None,
+                        options: Default::default(),
+                    }
+                    .into_resource(),
+                ));
+            })
+        })
+        .run()
+        .await?;
+
+    let sh = agent.unix_shell();
+
+    let sectors: u64 = cmd!(sh, "cat /sys/block/vda/size")
+        .read()
+        .await
+        .context("discover VHDX-backed disk")?
+        .trim()
+        .parse()
+        .context("parse disk capacity")?;
+    assert_eq!(sectors, disk_size / 512, "unexpected disk capacity");
+
+    assert_eq!(
+        cmd!(sh, "blockdev --getss /dev/vda").read().await?.trim(),
+        "512",
+        "unexpected logical sector size"
+    );
+    assert_eq!(
+        cmd!(sh, "cat /sys/block/vda/queue/physical_block_size")
+            .read()
+            .await?
+            .trim(),
+        "512",
+        "unexpected physical sector size"
+    );
+
+    let serial = cmd!(sh, "cat /sys/block/vda/serial")
+        .read()
+        .await
+        .context("read VHDX-derived serial")?;
+    assert_eq!(
+        serial.trim(),
+        expected_serial,
+        "guest serial does not match the VHDX Page-83 identifier"
+    );
+
+    let pattern: Vec<u8> = (0u8..=250).cycle().take(4096).collect();
+    agent
+        .write_file("/tmp/vhdx_expected", pattern.as_slice())
+        .await
+        .context("copy expected data to guest")?;
+
+    let write_command = "dd if=/tmp/vhdx_expected of=/dev/vda bs=4096 count=1 \
+         oflag=direct conv=fsync,notrunc";
+    let verify_command = r#"set -eu
+dd if=/dev/vda of=/tmp/vhdx_actual bs=4096 count=1 iflag=direct,fullblock
+
+actual_bytes=$(wc -c < /tmp/vhdx_actual)
+if [ "$actual_bytes" -ne 4096 ]; then
+    printf 'Expected 4096 bytes, read %s\n' "$actual_bytes" >&2
+    exit 1
+fi
+
+cmp /tmp/vhdx_expected /tmp/vhdx_actual
+"#;
+
+    cmd!(sh, "sh -c {write_command}")
+        .run()
+        .await
+        .context("direct write and synchronization")?;
+    cmd!(sh, "sh -c {verify_command}")
+        .run()
+        .await
+        .context("compare complete direct-I/O readback")?;
+
+    drop(agent);
+    vm.backend().verify_save_restore().await?;
+
+    let agent = vm.backend().wait_for_agent(false).await?;
+    let sh = agent.unix_shell();
+
+    cmd!(sh, "sh -c {verify_command}")
+        .run()
+        .await
+        .context("verify original data after save/restore")?;
+
+    let new_pattern: Vec<u8> = pattern.iter().map(|byte| byte ^ 0xA5).collect();
+    agent
+        .write_file("/tmp/vhdx_expected", new_pattern.as_slice())
+        .await
+        .context("copy post-restore expected data to guest")?;
+
+    cmd!(sh, "sh -c {write_command}")
+        .run()
+        .await
+        .context("direct write and synchronization after save/restore")?;
+    cmd!(sh, "sh -c {verify_command}")
+        .run()
+        .await
+        .context("compare complete post-restore readback")?;
+
+    cmd!(sh, "rm /tmp/vhdx_expected /tmp/vhdx_actual")
+        .run()
+        .await?;
+
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+
+    dir.close().context("remove VHDX fixture directory")?;
+    Ok(())
+}
+
+async fn run_windows_vhdx_checks(
+    agent: &petri::pipette::PipetteClient,
+    phase: &str,
+) -> anyhow::Result<()> {
+    let script = include_str!("../../test_data/windows_vhdx_checks.ps1");
+    let command = format!("& {{\n{script}\n}} -Phase '{phase}'");
+    let sh = agent.windows_shell();
+    let output = cmd!(sh, "powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+        .read()
+        .await
+        .with_context(|| format!("Windows VHDX checks failed during {phase}"))?;
+    anyhow::ensure!(
+        output
+            .lines()
+            .any(|line| line.trim() == format!("VHDX_{phase}_OK")),
+        "Windows VHDX checks did not report completion during {phase}: {output}"
+    );
+    Ok(())
+}
+
+async fn run_windows_vhdx(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    virtio_win: petri::ResolvedArtifact<VIRTIO_WINDOWS_DRIVERS>,
+    discard: bool,
+) -> anyhow::Result<()> {
+    use disk_backend_resources::LayeredDiskHandle;
+    use disk_backend_resources::layer::VhdxDiskLayerHandle;
+    use disklayer_vhdx::io::BlockingFile;
+    use openvmm_defs::config::PcieDeviceConfig;
+    use serde::Serialize;
+    use virtio_resources::blk::VirtioBlkHandle;
+
+    const DISK_SIZE: u64 = 8 * 1024 * 1024;
+    const BLOCK_SIZE: u32 = 2 * 1024 * 1024;
+
+    #[derive(Serialize)]
+    struct ExpectedDisk {
+        name: &'static str,
+        serial: String,
+        size: u64,
+        logical: u32,
+        physical: u32,
+        read_only: bool,
+    }
+
+    let driver_dir = virtio_win.get().join("viostor/2k22/amd64");
+    let mut driver_files = Vec::new();
+    for name in ["viostor.inf", "viostor.sys", "viostor.cat"] {
+        let path = driver_dir.join(name);
+        driver_files.push((
+            name,
+            fs_err::File::open(&path).with_context(|| {
+                format!(
+                    "missing viostor driver {}; use a virtio-win artifact containing the Server 2022 x64 storage driver",
+                    path.display()
+                )
+            })?,
+        ));
+    }
+
+    let dir = tempfile::tempdir().context("create VHDX fixture directory")?;
+    let mut devices = Vec::new();
+    let mut expected = Vec::new();
+    for (index, (name, logical, physical, disk_type, read_only)) in [
+        ("dynamic", 512, 512, vhdx::DiskType::Dynamic, false), // Baseline I/O with dynamic backing.
+        ("fixed", 512, 512, vhdx::DiskType::Fixed, false),     // Same checks with fixed backing.
+        ("4kn", 4096, 4096, vhdx::DiskType::Dynamic, false), // Native 4 KiB sector alignment and I/O.
+        ("512e", 512, 4096, vhdx::DiskType::Dynamic, false), // 512-byte writes must preserve physical-sector neighbors.
+        ("readonly", 512, 512, vhdx::DiskType::Dynamic, true), // Writes must be rejected without changing data.
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let page83: Guid = format!("d7e5f3a{}-1234-5678-9abc-def012345678", index + 1)
+            .parse()
+            .context("parse fixture page-83 identifier")?;
+        let id: [u8; 16] = page83.into();
+        let serial = id[..10].iter().map(|byte| format!("{byte:02x}")).collect();
+        expected.push(ExpectedDisk {
+            name,
+            serial,
+            size: DISK_SIZE,
+            logical,
+            physical,
+            read_only,
+        });
+
+        let path = dir.path().join(format!("{name}.vhdx"));
+        {
+            let file = BlockingFile::open(&path, false).context("create VHDX file")?;
+            vhdx::create(
+                &file,
+                &mut vhdx::CreateParams {
+                    disk_size: DISK_SIZE,
+                    block_size: BLOCK_SIZE,
+                    logical_sector_size: logical,
+                    physical_sector_size: physical,
+                    disk_type,
+                    page_83_data: page83,
+                    ..Default::default()
+                },
+            )
+            .await
+            .context("create VHDX image")?;
+        }
+        let file = fs_err::OpenOptions::new()
+            .read(true)
+            .write(!read_only)
+            .open(&path)
+            .context("open VHDX backing file")?;
+        devices.push(PcieDeviceConfig {
+            port_name: format!("s0rc0rp{index}"),
+            resource: VirtioPciDeviceHandle(
+                VirtioBlkHandle {
+                    disk: LayeredDiskHandle::single_layer(VhdxDiskLayerHandle {
+                        file: file.into(),
+                        read_only,
+                    })
+                    .into_resource(),
+                    read_only,
+                    serial: None,
+                    options: Default::default(),
+                }
+                .into_resource(),
+            )
+            .into_resource(),
+        });
+    }
+
+    let (mut vm, agent) = config
+        .modify_backend(move |b| {
+            b.with_pcie_root_topology(1, 1, 5)
+                .with_custom_config(move |c| c.pcie_devices.extend(devices))
+        })
+        .run()
+        .await?;
+    let sh = agent.windows_shell();
+    cmd!(sh, "cmd.exe /c mkdir C:\\vhdx-test").run().await?;
+    for (name, file) in driver_files {
+        agent
+            .write_file(
+                &format!("C:/vhdx-test/{name}"),
+                futures::io::AllowStdIo::new(file),
+            )
+            .await
+            .context("copy viostor driver to guest")?;
+    }
+    cmd!(
+        sh,
+        "pnputil.exe /add-driver C:/vhdx-test/viostor.inf /install"
+    )
+    .run()
+    .await
+    .context("install viostor driver")?;
+    let manifest = serde_json::to_vec(&expected)?;
+    agent
+        .write_file("C:/vhdx-test/disks.json", manifest.as_slice())
+        .await?;
+
+    run_windows_vhdx_checks(&agent, if discard { "discard" } else { "write" }).await?;
+    if !discard {
+        drop(agent);
+        vm.backend().verify_save_restore().await?;
+        let agent = vm.backend().wait_for_agent(false).await?;
+        run_windows_vhdx_checks(&agent, "restore").await?;
+        agent.power_off().await?;
+    } else {
+        agent.power_off().await?;
+    }
+    vm.wait_for_clean_teardown().await?;
+    dir.close().context("remove VHDX fixtures")?;
+    Ok(())
+}
+
+/// Verify Windows VHDX-backed virtio-blk I/O across save/restore.
+#[vmm_test_with(
+    openvmm,
+    unstable(
+        reason = "Windows virtio-blk VHDX guest coverage is pending CI stability validation"
+    ),
+    requires(windows_partition_reset),
+    configs(uefi_x64(vhd(windows_datacenter_core_2022_x64))[VIRTIO_WINDOWS_DRIVERS])
+)]
+async fn virtio_blk_windows_vhdx(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    (virtio_win,): (petri::ResolvedArtifact<VIRTIO_WINDOWS_DRIVERS>,),
+) -> anyhow::Result<()> {
+    run_windows_vhdx(config, virtio_win, false).await
+}
+
+/// Verify Windows VHDX-backed virtio-blk discard and subsequent I/O.
+#[openvmm_test(unstable(
+    reason = "Windows virtio-blk VHDX guest coverage is pending CI stability validation",
+    uefi_x64(vhd(windows_datacenter_core_2022_x64))[VIRTIO_WINDOWS_DRIVERS]
+))]
+async fn virtio_blk_windows_vhdx_discard(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    (virtio_win,): (petri::ResolvedArtifact<VIRTIO_WINDOWS_DRIVERS>,),
+) -> anyhow::Result<()> {
+    run_windows_vhdx(config, virtio_win, true).await
+}
+
 /// Boot with a virtio-rng device on a PCIe root port and verify the guest can
 /// read entropy.
 #[openvmm_test(linux_direct_x64)]
@@ -721,11 +1110,7 @@ async fn virtio_pmem_device(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyh
     file.as_file().set_len(PMEM_SIZE)?;
     file.write_all(HOST_DATA)?;
     file.flush()?;
-    let path = file
-        .path()
-        .to_str()
-        .context("non-utf8 temp path")?
-        .to_owned();
+    let backing_file = file.reopen()?;
 
     let (vm, agent) = config
         .modify_backend(move |b| {
@@ -734,7 +1119,7 @@ async fn virtio_pmem_device(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyh
                     port_name: "s0rc0rp0".to_string(),
                     resource: VirtioPciDeviceHandle(
                         VirtioPmemHandle {
-                            path,
+                            file: backing_file,
                             read_only: false,
                         }
                         .into_resource(),
@@ -865,7 +1250,6 @@ async fn snapshot_save_to_disk(
     // vp_count and page_size are hardcoded to match the petri test defaults.
     // If those defaults change, update these values accordingly.
     let manifest = openvmm_helpers::snapshot::SnapshotManifest {
-        version: openvmm_helpers::snapshot::MANIFEST_VERSION,
         created_at: std::time::SystemTime::now().into(),
         openvmm_version: env!("CARGO_PKG_VERSION").to_string(),
         memory_size_bytes: mem_size,
@@ -873,6 +1257,7 @@ async fn snapshot_save_to_disk(
         page_size: 4096,
         architecture: "x86_64".to_string(),
         snapshot_id: Guid::new_random(),
+        ..Default::default()
     };
     openvmm_helpers::snapshot::write_snapshot(&snap_dir, &manifest, &saved_state_bytes, &mem_path)?;
 

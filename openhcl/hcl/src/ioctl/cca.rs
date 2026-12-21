@@ -35,6 +35,8 @@ use memory_range::MemoryRange;
 use sidecar_client::SidecarVp;
 use user_driver::memory::MemoryBlock;
 
+const RSI_PLANE_EXIT_INVALID: u64 = u64::MAX;
+
 #[derive(Debug, Error)]
 #[expect(missing_docs)]
 pub enum GetIpaStateError {
@@ -126,7 +128,9 @@ impl Cca {
 
     fn plane_run_mut(&mut self) -> &mut cca_rsi_plane_run {
         // SAFETY: the DMA allocation remains mapped for the lifetime of the backing
-        // and `&mut self` guarantees exclusive access to the mapped page contents.
+        // and is page-aligned and large enough (checked in `new`), and
+        // `cca_rsi_plane_run` is valid for any bit pattern. `&mut self`
+        // guarantees exclusive access to the mapped page contents.
         unsafe { &mut *self.plane_run.base().cast_mut().cast::<cca_rsi_plane_run>() }
     }
 
@@ -136,17 +140,29 @@ impl Cca {
 }
 
 impl ProcessorRunner<'_, Cca> {
+    /// Runs the CCA plane and returns whether the RMM produced a fresh plane
+    /// exit.
+    pub fn run_cca_plane(&mut self) -> Result<bool, Error> {
+        self.state.plane_run_mut().exit.exit_reason = RSI_PLANE_EXIT_INVALID;
+
+        let intercepted = self.run()?;
+
+        Ok(intercepted && self.state.plane_run_ref().exit.exit_reason != RSI_PLANE_EXIT_INVALID)
+    }
+
     /// Returns a reference to the current VTL's CPU context.
     pub fn cpu_context(&self) -> &u64 {
         // SAFETY: the cpu context will not be concurrently accessed by the
-        // hypervisor while this VP is in VTL2.
+        // hypervisor while this VP is in VTL2. The context field is suitably
+        // aligned and large enough for a `u64`.
         unsafe { &*(&raw mut (*self.run.get()).context).cast() }
     }
 
     /// Returns a mutable reference to the current VTL's CPU context.
     pub fn cpu_context_mut(&mut self) -> &mut u64 {
         // SAFETY: the cpu context will not be concurrently accessed by the
-        // hypervisor while this VP is in VTL2.
+        // hypervisor while this VP is in VTL2. The context field is suitably
+        // aligned and large enough for a `u64`.
         unsafe { &mut *(&raw mut (*self.run.get()).context).cast() }
     }
 
@@ -392,7 +408,6 @@ pub struct RsiRealmConfig {
     hash_algo: u64,
     #[expect(unused)]
     num_aux_planes: u64,
-    #[expect(unused)]
     gicv3_vtr: u64,
 }
 
@@ -400,6 +415,11 @@ impl RsiRealmConfig {
     /// Get the IPA width of the realm
     pub fn ipa_width(&self) -> u64 {
         self.ipa_width
+    }
+
+    /// Get the GICv3 virtual type register reported for the realm.
+    pub fn gicv3_vtr(&self) -> u64 {
+        self.gicv3_vtr
     }
 }
 
@@ -419,7 +439,8 @@ impl MshvVtl {
     pub fn get_realm_config(&self) -> Result<RsiRealmConfig, Error> {
         let mut config = mshv_realm_config::default();
 
-        // SAFETY: Calling hcl_realm_config ioctl with the correct arguments.
+        // SAFETY: the ioctl only writes `config`, which is valid for the
+        // duration of the call.
         unsafe {
             hcl_realm_config(self.file.as_raw_fd(), &mut config)
                 .map_err(|_| Error::InvalidRegisterValue)?;
@@ -442,7 +463,9 @@ impl MshvVtl {
             ..Default::default()
         };
 
-        // SAFETY: Calling hcl_rsi_sysreg_write ioctl with the correct arguments.
+        // SAFETY: the ioctl only reads `sysreg_write`, which is valid for the
+        // duration of the call. It writes a lower VTL system register, which
+        // does not affect this process's memory.
         unsafe {
             hcl_rsi_sysreg_write(self.file.as_raw_fd(), &sysreg_write)
                 .map_err(SetRegError::Ioctl)?;
@@ -463,7 +486,8 @@ impl MshvVtl {
             ..Default::default()
         };
 
-        // SAFETY: Calling hcl_rsi_sysreg_read ioctl with the correct arguments.
+        // SAFETY: the ioctl only reads and writes `sysreg_read`, which is
+        // valid for the duration of the call.
         unsafe {
             hcl_rsi_sysreg_read(self.file.as_raw_fd(), &mut sysreg_read)
                 .map_err(GetRegError::Ioctl)?;
@@ -487,7 +511,8 @@ impl MshvVtl {
             top_addr: range.end(),
         };
 
-        // SAFETY: Calling hcl_rsi_set_mem_perm ioctl with the correct arguments.
+        // SAFETY: the ioctl only reads `set_mem_perm`, which is valid for the
+        // duration of the call.
         unsafe {
             hcl_rsi_set_mem_perm(self.file.as_raw_fd(), &set_mem_perm)
                 .map_err(|_| HvError::InvalidRegisterValue)?;
@@ -502,7 +527,8 @@ impl MshvVtl {
             state: u64::MAX,
         };
 
-        // SAFETY: Calling hcl_rsi_ipa_state_read ioctl with the correct arguments.
+        // SAFETY: the ioctl only reads and writes `plane_state`, which is
+        // valid for the duration of the call.
         unsafe {
             hcl_rsi_ipa_state_read(self.file.as_raw_fd(), &mut plane_state)
                 .map_err(GetIpaStateError::Ioctl)?;

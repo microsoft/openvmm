@@ -30,7 +30,7 @@ impl ReferenceTime {
     /// Returns `None` if `start` is after `self`.
     pub fn since(&self, start: ReferenceTime) -> Option<Duration> {
         let diff_100ns = self.0.wrapping_sub(start.0);
-        if (diff_100ns as i64) < 0 {
+        if diff_100ns.cast_signed() < 0 {
             return None;
         }
         Some(Duration::from_nanos_u128(u128::from(diff_100ns) * 100))

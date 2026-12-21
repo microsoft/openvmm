@@ -17,16 +17,3 @@ pub struct VirtioConsoleConfig {
     pub cols: u16,
     pub rows: u16,
 }
-
-impl VirtioConsoleConfig {
-    pub fn read_u32(&self, offset: u16) -> u32 {
-        match offset {
-            // cols at bytes 0..2, rows at bytes 2..4 — both fit in one u32 read
-            0 => (self.cols as u32) | ((self.rows as u32) << 16),
-            _ => {
-                tracelimit::warn_ratelimited!(offset, "invalid config read offset");
-                0
-            }
-        }
-    }
-}

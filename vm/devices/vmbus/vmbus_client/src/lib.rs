@@ -1912,6 +1912,7 @@ mod tests {
     use pal_async::timer::PolledTimer;
     use protocol::TargetInfo;
     use std::fmt::Debug;
+    use std::io::Read as _;
     use std::task::ready;
     use std::time::Duration;
     use test_with_tracing::test;
@@ -2093,7 +2094,7 @@ mod tests {
                 // allow for reproducible tests.
                 let mut b = [0];
                 getrandom::fill(&mut b).unwrap();
-                if b[0] % 4 == 0 {
+                if b[0].is_multiple_of(4) {
                     self.deadline =
                         Some(pal_async::timer::Instant::now() + Duration::from_millis(10));
                 } else {
@@ -2132,7 +2133,7 @@ mod tests {
         fn poll_recv(
             &mut self,
             cx: &mut Context<'_>,
-            mut bufs: &mut [std::io::IoSliceMut<'_>],
+            bufs: &mut [std::io::IoSliceMut<'_>],
         ) -> Poll<std::io::Result<usize>> {
             let value = match self.msg_recv.poll_recv(cx) {
                 Poll::Ready(v) => v.unwrap(),
@@ -2144,17 +2145,7 @@ mod tests {
                     }
                 }
             };
-            let mut remaining = value.as_slice();
-            let mut total_size = 0;
-            while !remaining.is_empty() && !bufs.is_empty() {
-                let size = bufs[0].len().min(remaining.len());
-                bufs[0][..size].copy_from_slice(&remaining[..size]);
-                remaining = &remaining[size..];
-                bufs = &mut bufs[1..];
-                total_size += size;
-            }
-
-            Ok(total_size).into()
+            value.as_slice().read_vectored(bufs).into()
         }
     }
 

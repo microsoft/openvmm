@@ -13,23 +13,19 @@
 use crate::single_threaded::SingleThreaded;
 use core::arch::asm;
 use core::cell::Cell;
-use core::marker::PhantomData;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering;
 use core::sync::atomic::compiler_fence;
 use hvdef::HV_PAGE_SIZE;
 use memory_range::MemoryRange;
+use x86defs::LargePde;
+use x86defs::Pte;
 use x86defs::X64_LARGE_PAGE_SIZE;
 use x86defs::tdx::TDX_SHARED_GPA_BOUNDARY_ADDRESS_BIT;
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
-pub const X64_PTE_PRESENT: u64 = 1;
-pub const X64_PTE_READ_WRITE: u64 = 1 << 1;
-pub const X64_PTE_ACCESSED: u64 = 1 << 5;
-const X64_PTE_DIRTY: u64 = 1 << 6;
-const X64_PTE_LARGE_PAGE: u64 = 1 << 7;
 pub const X64_PTE_CONFIDENTIAL: u64 = 1 << 51;
 
 pub const PAGE_TABLE_ENTRY_COUNT: usize = 512;
@@ -37,6 +33,9 @@ pub const PAGE_TABLE_ENTRY_COUNT: usize = 512;
 pub const X64_PAGE_SHIFT: u64 = 12;
 pub const X64_PTE_BITS: u64 = 9;
 
+/// A page table entry. Entries are accessed atomically through shared
+/// references, since the processor may update them concurrently (e.g., to set
+/// the accessed and dirty bits).
 #[derive(Debug, IntoBytes, KnownLayout, FromBytes)]
 #[repr(transparent)]
 pub struct PageTableEntry {
@@ -48,7 +47,7 @@ pub enum PageTableEntryType {
 }
 
 impl PageTableEntry {
-    fn write_pte(&mut self, val: u64) {
+    fn write_pte(&self, val: u64) {
         self.entry.store(val, Ordering::SeqCst);
     }
 
@@ -58,57 +57,58 @@ impl PageTableEntry {
 
     /// Set an AMD64 PDE to either represent a leaf 2MB page or PDE.
     /// This sets the PTE to preset, accessed, dirty, read write execute.
-    pub fn set_entry(&mut self, entry_type: PageTableEntryType, confidential: bool) {
-        let mut entry: u64 = X64_PTE_PRESENT | X64_PTE_ACCESSED | X64_PTE_READ_WRITE;
-        if confidential {
-            entry |= X64_PTE_CONFIDENTIAL;
-        }
-
-        match entry_type {
+    pub fn set_entry(&self, entry_type: PageTableEntryType, confidential: bool) {
+        let mut entry = match entry_type {
             PageTableEntryType::Leaf2MbPage(address) => {
                 // Leaf entry, set like UEFI does for 2MB pages. Must be 2MB aligned.
-                assert!(address % X64_LARGE_PAGE_SIZE == 0);
-                entry |= address;
-                entry |= X64_PTE_LARGE_PAGE | X64_PTE_DIRTY;
+                assert!(address.is_multiple_of(X64_LARGE_PAGE_SIZE));
+                LargePde::from_bits(address)
+                    .with_present(true)
+                    .with_accessed(true)
+                    .with_read_write(true)
+                    .with_large_page(true)
+                    .with_dirty(true)
+                    .into_bits()
             }
+        };
+        if confidential {
+            entry |= X64_PTE_CONFIDENTIAL;
         }
 
         self.write_pte(entry);
     }
 
     pub fn is_present(&self) -> bool {
-        self.read_pte() & X64_PTE_PRESENT == X64_PTE_PRESENT
+        Pte::from_bits(self.read_pte()).present()
     }
 
     pub fn is_large_page(&self) -> bool {
-        self.read_pte() & X64_PTE_LARGE_PAGE == X64_PTE_LARGE_PAGE
+        LargePde::from_bits(self.read_pte()).large_page()
     }
 
     pub fn get_addr(&self) -> u64 {
-        const VALID_BITS: u64 = 0x000f_ffff_ffff_f000;
-
-        self.read_pte() & VALID_BITS & !X64_PTE_CONFIDENTIAL
+        Pte::from_bits(self.read_pte()).address() & !X64_PTE_CONFIDENTIAL
     }
 
-    pub fn clear(&mut self) {
+    pub fn clear(&self) {
         self.write_pte(0);
     }
 
     /// Check the TDX shared bit on a page table entry
-    pub fn tdx_is_shared(&mut self) -> bool {
+    pub fn tdx_is_shared(&self) -> bool {
         let val = self.read_pte();
         val & TDX_SHARED_GPA_BOUNDARY_ADDRESS_BIT == TDX_SHARED_GPA_BOUNDARY_ADDRESS_BIT
     }
 
     /// Set the TDX shared bit on a page table entry
-    pub fn tdx_set_shared(&mut self) {
+    pub fn tdx_set_shared(&self) {
         let mut val = self.read_pte();
         val |= TDX_SHARED_GPA_BOUNDARY_ADDRESS_BIT;
         self.write_pte(val);
     }
 
     /// Unset the TDX shared bit on a page table entry
-    pub fn tdx_set_private(&mut self) {
+    pub fn tdx_set_private(&self) {
         let mut val = self.read_pte();
         val &= !TDX_SHARED_GPA_BOUNDARY_ADDRESS_BIT;
         self.write_pte(val);
@@ -124,9 +124,9 @@ pub struct PageTable {
 impl PageTable {
     /// Treat this page table as a page table of a given level, and locate the
     /// entry corresponding to a va.
-    pub fn entry(&mut self, gva: u64, level: u8) -> &mut PageTableEntry {
+    pub fn entry(&self, gva: u64, level: u8) -> &PageTableEntry {
         let index = get_amd64_pte_index(gva, level as u64) as usize;
-        &mut self.entries[index]
+        &self.entries[index]
     }
 }
 
@@ -139,33 +139,43 @@ fn get_amd64_pte_index(gva: u64, page_map_level: u64) -> u64 {
 /// Local Map. Provides a VA region where arbitrary physical addresses can be
 /// mapped into the virtual address space on the current processor.
 pub struct LocalMap<'a> {
-    pte_ptr: *mut PageTableEntry,
+    pde: &'a PageTableEntry,
     va: u64,
-    _dummy: PhantomData<&'a ()>,
 }
 
 impl<'a> LocalMap<'a> {
     /// Maps in a contiguous page range into the local VA space.
     /// `range` specifies the address range to map.
     /// `confidential` indicates whether a confidential mapping is required.
-    pub fn map_pages<'b>(
+    ///
+    /// Panics if the range crosses a 2MB boundary.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the memory in `range` is not used by
+    /// anything else (in particular, by Rust code via the identity map) while
+    /// the returned mapping is live, and that it is accessible with the
+    /// requested `confidential` setting.
+    pub unsafe fn map_pages<'b>(
         &'b mut self,
         range: MemoryRange,
         confidential: bool,
-    ) -> LocalMapMapping<'a, 'b> {
+    ) -> LocalMapMapping<'b> {
         let offset = range.start() % X64_LARGE_PAGE_SIZE;
         assert!(offset + range.len() <= X64_LARGE_PAGE_SIZE, "{range}");
 
         let aligned_gpa = range.start() - offset;
-        let entry = self.local_map_entry();
-        assert!(!entry.is_present());
-        entry.set_entry(PageTableEntryType::Leaf2MbPage(aligned_gpa), confidential);
+        assert!(!self.pde.is_present());
+        self.pde
+            .set_entry(PageTableEntryType::Leaf2MbPage(aligned_gpa), confidential);
         let va = self.va + offset;
         // Prevent the compiler from moving any subsequent accesses to the local mapped pages to before
         // the mapping has actually been established in the page tables.
         compiler_fence(Ordering::SeqCst);
         // SAFETY: The va for the local map is part of the measured build. We've validated the range
         // is within bounds. We've checked that no entry is already present, so uniqueness is guaranteed.
+        // The mapping is removed only when the returned value is dropped, after this reference is
+        // dead, and the caller guarantees the memory is not otherwise in use.
         let buffer =
             unsafe { core::slice::from_raw_parts_mut(va as *mut u8, range.len() as usize) };
         LocalMapMapping {
@@ -173,19 +183,28 @@ impl<'a> LocalMap<'a> {
             local_map: self,
         }
     }
+}
 
-    fn local_map_entry(&self) -> &'a mut PageTableEntry {
-        // SAFETY: Called only once the local map has been initialized.
-        unsafe { &mut *self.pte_ptr }
+/// A live mapping created by [`LocalMap::map_pages`]. The mapping is removed
+/// when this is dropped.
+pub struct LocalMapMapping<'a> {
+    data: &'a mut [u8],
+    local_map: &'a LocalMap<'a>,
+}
+
+impl LocalMapMapping<'_> {
+    /// Returns the mapped memory.
+    pub fn data(&self) -> &[u8] {
+        self.data
+    }
+
+    /// Returns the mapped memory, mutably.
+    pub fn data_mut(&mut self) -> &mut [u8] {
+        self.data
     }
 }
 
-pub struct LocalMapMapping<'a, 'b> {
-    pub data: &'a mut [u8],
-    local_map: &'b mut LocalMap<'a>,
-}
-
-impl Drop for LocalMapMapping<'_, '_> {
+impl Drop for LocalMapMapping<'_> {
     fn drop(&mut self) {
         unmap_page_helper(self.local_map);
     }
@@ -194,12 +213,12 @@ impl Drop for LocalMapMapping<'_, '_> {
 fn unmap_page_helper(local_map: &LocalMap<'_>) {
     // All accesses to the local map must complete before clearing the PTE.
     compiler_fence(Ordering::SeqCst);
-    // SAFETY: Clearing the stored local map pde and issuing invlpg, which is a benign instruction.
-    // This routine must only be called once the local map has been initialized.
+    local_map.pde.clear();
+    let va = local_map.va;
+    // SAFETY: `invlpg` only invalidates the TLB entries for the local map VA,
+    // whose PDE was just cleared. No references to the local map VA region
+    // are live.
     unsafe {
-        let entry = &mut *local_map.pte_ptr;
-        entry.clear();
-        let va = local_map.va;
         asm!("invlpg [{0}]", in(reg) va);
     }
 }
@@ -208,10 +227,14 @@ fn unmap_page_helper(local_map: &LocalMap<'_>) {
 /// address.
 ///
 /// # Safety
-/// Caller ensures that the specified address is actually that of a page table.
-unsafe fn page_table_at_address(address: u64) -> &'static mut PageTable {
-    // SAFETY: Guaranteed by caller.
-    unsafe { &mut *(address as *mut u64).cast() }
+/// Caller ensures that the specified address is actually that of an identity
+/// mapped page table, which is only accessed through [`PageTable`] references
+/// (or by the processor) for the rest of the boot loader's execution.
+unsafe fn page_table_at_address(address: u64) -> &'static PageTable {
+    // SAFETY: Guaranteed by caller. Page tables are page aligned, and
+    // `PageTable` consists of atomics that are valid for any bit pattern and
+    // allow concurrent modification through shared references.
+    unsafe { &*(address as *const PageTable) }
 }
 
 /// Returns a reference to the PDE corresponding to a virtual address.
@@ -221,10 +244,14 @@ unsafe fn page_table_at_address(address: u64) -> &'static mut PageTable {
 /// This routine requires the caller to ensure that the VA is a valid one for which the paging
 /// hierarchy was configured by the file loader (the page directory must exist). If this is not
 /// true this routine will panic rather than corrupt the address space.
-unsafe fn get_pde_for_va(va: u64) -> &'static mut PageTableEntry {
+unsafe fn get_pde_for_va(va: u64) -> &'static PageTableEntry {
     let mut page_table_base: u64;
 
-    // SAFETY: See function comment.
+    // SAFETY: Reading CR3 has no side effects. CR3 points to the PML4 of the
+    // loader-built, identity-mapped page tables, which are only accessed
+    // through this module (or by the processor). The caller guarantees that
+    // the paging hierarchy for `va` exists, and each entry is checked to be
+    // present.
     unsafe {
         asm!("mov {0}, cr3", out(reg) page_table_base);
         let pml4 = page_table_at_address(page_table_base);
@@ -243,23 +270,25 @@ static LOCAL_MAP_INITIALIZED: SingleThreaded<Cell<bool>> = SingleThreaded(Cell::
 /// Initializes the local map. This function should only be called once.
 /// It returns a LocalMap structure with a static lifetime.
 /// `va` is the virtual address of the local map region. It must be 2MB aligned.
-pub fn init_local_map(va: u64) -> LocalMap<'static> {
+///
+/// # Safety
+///
+/// `va` must be the 2MB local map region reserved in the loader-built page
+/// tables, which must not be used by anything else.
+pub unsafe fn init_local_map(va: u64) -> LocalMap<'static> {
     assert!(va.is_multiple_of(X64_LARGE_PAGE_SIZE));
 
-    // SAFETY: The va for the local map is part of the measured build. This routine will only be
-    // called once. The boot shim is a single threaded environment, the contained assertion is
-    // sufficient to enforce that the routine is not called more than once.
+    // SAFETY: The caller guarantees that `va` is the local map region, whose
+    // paging hierarchy was built by the file loader. The boot shim is a single
+    // threaded environment, the contained assertion is sufficient to enforce
+    // that the routine is not called more than once.
     let local_map = unsafe {
         assert!(!LOCAL_MAP_INITIALIZED.get());
         LOCAL_MAP_INITIALIZED.set(true);
         let entry = get_pde_for_va(va);
         assert!(entry.is_present() && entry.is_large_page());
 
-        LocalMap {
-            pte_ptr: core::ptr::from_mut(entry),
-            va,
-            _dummy: PhantomData,
-        }
+        LocalMap { pde: entry, va }
     };
 
     unmap_page_helper(&local_map);
@@ -276,7 +305,9 @@ impl TdxHypercallPage {
     /// and that it is a large page
     ///
     /// # Safety
-    /// The caller ensures that the input is a virtual address with a valid page table
+    /// The caller ensures that the input is the virtual address of a 2MB,
+    /// identity-mapped page with a loader-built paging hierarchy, which has
+    /// been shared with the hypervisor and is reserved for hypercall I/O.
     pub unsafe fn new(va: u64) -> Self {
         // SAFETY: Caller has guaranteed the va is a valid pagetable mapping
         unsafe {
@@ -304,13 +335,15 @@ impl TdxHypercallPage {
     }
 }
 
-/// Set the shared bit in the PDE of a large page in the local map for a given VA.
+/// Set the shared bit in the PDE of a large page for a given VA.
 ///
 /// # Safety
-/// The va passed in is guaranteed by the type to be a present large page,
-/// the caller must ensure it is safe to share with the hypervisor
+/// The va must be that of a present 2MB page with a loader-built paging
+/// hierarchy, and the caller must ensure it is safe to share with the
+/// hypervisor (in particular, that it does not contain memory in use by Rust
+/// code).
 pub unsafe fn tdx_share_large_page(va: u64) {
-    // SAFETY: See above
+    // SAFETY: The caller guarantees that the paging hierarchy for `va` exists.
     unsafe {
         let entry = get_pde_for_va(va);
         entry.tdx_set_shared();

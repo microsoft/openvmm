@@ -3,9 +3,6 @@
 
 //! Hypercall infrastructure.
 
-// UNSAFETY: This module contains unsafe code to perform low-level operations such as invoking hypercalls
-#![expect(unsafe_code)]
-
 use core::mem::size_of;
 use core::sync::atomic::AtomicU16;
 use core::sync::atomic::Ordering;
@@ -156,11 +153,8 @@ impl HvCall {
         &mut self,
         partition_id: u64,
         target_vtl: Vtl,
+        flags: EnablePartitionVtlFlags,
     ) -> Result<(), hvdef::HvError> {
-        let flags: EnablePartitionVtlFlags = EnablePartitionVtlFlags::new()
-            .with_enable_mbec(false)
-            .with_enable_supervisor_shadow_stack(false);
-
         let header = hvdef::hypercall::EnablePartitionVtl {
             partition_id,
             target_vtl: target_vtl.into(),

@@ -43,6 +43,8 @@ cfg_select! {
         use aarch64defs::Vendor;
         use processor::cca::CcaBackedShared;
         use safe_intrinsics::read_cntfrq_el0;
+        use virt_support_gic::GicV3Model;
+        use virt_support_gic::GicV3ModelError;
     }
 }
 
@@ -117,8 +119,10 @@ use user_driver::DmaClient;
 use virt::IsolationType;
 use virt::PartitionCapabilities;
 use virt::VpIndex;
+#[cfg(guest_arch = "x86_64")]
+use virt::irqcon::ApicInterrupt;
+#[cfg(guest_arch = "x86_64")]
 use virt::irqcon::IoApicRouting;
-use virt::irqcon::MsiRequest;
 use virt::x86::apic_software_device::ApicSoftwareDevices;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::processor::ProcessorTopology;
@@ -156,6 +160,9 @@ pub enum Error {
     #[error("failed to create cpuid tables for cvm")]
     #[cfg(guest_arch = "x86_64")]
     CvmCpuid(#[source] cvm_cpuid::CpuidResultsError),
+    #[error("failed to create GICv3 model")]
+    #[cfg(guest_arch = "aarch64")]
+    GicV3Model(#[source] GicV3ModelError),
     #[error("failed to update hypercall msr")]
     UpdateHypercallMsr,
     #[error("failed to update reference tsc msr")]
@@ -190,6 +197,14 @@ pub enum Error {
     GetReg(#[source] hcl::ioctl::register::GetRegError),
     #[error("failed to set register")]
     SetReg(#[source] hcl::ioctl::register::SetRegError),
+    #[error(
+        "CCA realm reports {reported} GIC list registers, but the supported range is {minimum}..={maximum}"
+    )]
+    UnsupportedCcaGicListRegisterCount {
+        reported: usize,
+        minimum: usize,
+        maximum: usize,
+    },
 }
 
 /// Error revoking guest VSM.
@@ -208,6 +223,7 @@ pub struct UhPartition {
     #[inspect(flatten)]
     inner: Arc<UhPartitionInner>,
     // TODO: remove this extra indirection by refactoring some traits.
+    #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
     interrupt_targets: VtlArray<Arc<UhInterruptTarget>, 2>,
     #[inspect(skip)]
@@ -294,9 +310,10 @@ impl BackingShared {
                 backing_shared_params,
             )?),
             #[cfg(guest_arch = "aarch64")]
-            IsolationType::Cca => {
-                BackingShared::Cca(Box::new(CcaBackedShared::new(backing_shared_params)?))
-            }
+            IsolationType::Cca => BackingShared::Cca(Box::new(CcaBackedShared::new(
+                backing_shared_params,
+                partition_params.topology.virt_timer_ppi(),
+            )?)),
             _ => unreachable!(),
         })
     }
@@ -513,6 +530,9 @@ struct UhCvmPartitionState {
     #[cfg(guest_arch = "x86_64")]
     /// The emulated local APIC set.
     lapic: VtlArray<LocalApicSet, 2>,
+    #[cfg(guest_arch = "aarch64")]
+    #[inspect(skip)]
+    gic: Arc<GicV3Model>,
     /// The emulated hypervisor state.
     hv: GlobalHv<2>,
     /// Guest VSM state.
@@ -667,6 +687,25 @@ impl GetReferenceTime for TscReferenceTimeSource {
 
 impl virt::irqcon::ControlGic for UhPartitionInner {
     fn set_spi_irq(&self, irq_id: u32, high: bool) {
+        #[cfg(guest_arch = "aarch64")]
+        if self.isolation == IsolationType::Cca {
+            let Some(cvm) = self.backing_shared.cvm_state() else {
+                tracelimit::warn_ratelimited!(
+                    irq = irq_id,
+                    asserted = high,
+                    "failed to request CCA SPI without CVM state"
+                );
+                return;
+            };
+
+            for vp_index in cvm.gic.set_spi_irq(irq_id, high) {
+                if let Some(vp) = self.vp(vp_index) {
+                    vp.wake(GuestVtl::Vtl0, WakeReason::INTCON);
+                }
+            }
+            return;
+        }
+
         if let Err(err) = self.hcl.request_interrupt(
             hvdef::HvInterruptControl::new()
                 .with_arm64_asserted(high)
@@ -719,6 +758,15 @@ impl UhProcessorBox {
         self.partition
             .hcl
             .sidecar_base_cpu(self.vp_info.base.vp_index.index())
+    }
+
+    /// Returns the partition-owned GICv3 model, when this processor belongs to a CCA partition.
+    #[cfg(guest_arch = "aarch64")]
+    pub fn gic_v3_model(&self) -> Option<Arc<GicV3Model>> {
+        match &self.partition.backing_shared {
+            BackingShared::Cca(shared) => Some(Arc::clone(&shared.cvm.gic)),
+            _ => None,
+        }
     }
 
     /// Returns the processor object, bound to this thread.
@@ -852,7 +900,6 @@ impl WakeReason {
     const MESSAGE_QUEUES: Self = Self::new().with_message_queues(true);
     #[cfg(guest_arch = "x86_64")]
     const HV_START_ENABLE_VP_VTL: Self = Self::new().with_hv_start_enable_vtl_vp(true); // StartVp/EnableVpVtl handling
-    #[cfg(guest_arch = "x86_64")]
     const INTCON: Self = Self::new().with_intcon(true);
     #[cfg(guest_arch = "x86_64")]
     const UPDATE_PROXY_IRR_FILTER: Self = Self::new().with_update_proxy_irr_filter(true);
@@ -926,11 +973,6 @@ impl virt::Partition for UhPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
-        self.inner
-            .request_msi(vtl.try_into().expect("higher vtl not configured"), request)
-    }
-
     fn request_yield(&self, _vp_index: VpIndex) {
         unimplemented!()
     }
@@ -938,6 +980,18 @@ impl virt::Partition for UhPartition {
 
 #[cfg(guest_arch = "x86_64")]
 impl X86Partition for UhPartition {
+    fn request_apic_interrupt(&self, vtl: Vtl, request: ApicInterrupt) {
+        self.inner
+            .request_apic_interrupt(vtl.try_into().expect("higher vtl not configured"), request)
+    }
+
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
+        Arc::new(UhInterruptTarget {
+            partition: self.inner.clone(),
+            vtl: vtl.try_into().expect("higher vtl not configured"),
+        })
+    }
+
     fn ioapic_routing(&self) -> Arc<dyn IoApicRouting> {
         self.inner.clone()
     }
@@ -1338,10 +1392,18 @@ impl virt::Hv1 for UhPartition {
         })
     }
 
+    #[cfg(guest_arch = "x86_64")]
     fn new_virtual_device(
         &self,
     ) -> Option<&dyn virt::DeviceBuilder<Device = Self::Device, Error = Self::Error>> {
         self.inner.software_devices.is_some().then_some(self)
+    }
+
+    #[cfg(guest_arch = "aarch64")]
+    fn new_virtual_device(
+        &self,
+    ) -> Option<&dyn virt::DeviceBuilder<Device = Self::Device, Error = Self::Error>> {
+        None
     }
 
     fn synic(&self) -> anyhow::Result<Arc<dyn vmcore::synic::SynicPortAccess>> {
@@ -1358,6 +1420,7 @@ impl GetReferenceTime for UhPartitionInner {
     }
 }
 
+#[cfg(guest_arch = "x86_64")]
 impl virt::DeviceBuilder for UhPartition {
     fn build(&self, vtl: Vtl, device_id: u64) -> Result<Self::Device, Self::Error> {
         let vtl = GuestVtl::try_from(vtl).expect("higher vtl not configured");
@@ -1373,68 +1436,57 @@ impl virt::DeviceBuilder for UhPartition {
     }
 }
 
+#[cfg(guest_arch = "x86_64")]
 struct UhInterruptTarget {
     partition: Arc<UhPartitionInner>,
     vtl: GuestVtl,
 }
 
-impl pci_core::msi::SignalMsi for UhInterruptTarget {
-    fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-        self.partition
-            .request_msi(self.vtl, MsiRequest { address, data });
+#[cfg(guest_arch = "x86_64")]
+impl vmcore::apic::SignalApicInterrupt for UhInterruptTarget {
+    fn signal_apic_interrupt(&self, request: ApicInterrupt) {
+        self.partition.request_apic_interrupt(self.vtl, request);
     }
 }
 
 impl UhPartitionInner {
-    fn request_msi(&self, vtl: GuestVtl, request: MsiRequest) {
-        cfg_select! {
-            guest_arch = "x86_64" => {
-                if let Some(lapic) = self.lapic(vtl) {
-                    tracing::trace!(?request, "interrupt");
-                    lapic.request_interrupt(request.address, request.data, |vp_index| {
-                        self.vp(vp_index).unwrap().wake(vtl, WakeReason::INTCON)
-                    });
-                } else {
-                    let (address, data) = request.as_x86();
-                    if let Err(err) = self.hcl.request_interrupt(
-                        request.hv_x86_interrupt_control(),
-                        address.virt_destination().into(),
-                        data.vector().into(),
-                        vtl,
-                    ) {
-                        tracelimit::warn_ratelimited!(
-                            CVM_ALLOWED,
-                            error = &err as &dyn std::error::Error,
-                            address = request.address,
-                            data = request.data,
-                            "failed to request msi"
-                        );
-                    }
-                }
+    #[cfg(guest_arch = "x86_64")]
+    fn request_apic_interrupt(&self, vtl: GuestVtl, request: ApicInterrupt) {
+        let interrupt = request;
+        if let Some(lapic) = self.lapic(vtl) {
+            tracing::trace!(?request, "interrupt");
+            lapic.request_apic_interrupt(interrupt, |vp_index| {
+                self.vp(vp_index).unwrap().wake(vtl, WakeReason::INTCON)
+            });
+        } else {
+            if let Err(err) = self.hcl.request_interrupt(
+                virt::irqcon::hv_interrupt_control(interrupt),
+                interrupt.destination.into(),
+                interrupt.vector.into(),
+                vtl,
+            ) {
+                tracelimit::warn_ratelimited!(
+                    CVM_ALLOWED,
+                    error = &err as &dyn std::error::Error,
+                    ?request,
+                    "failed to request msi"
+                );
             }
-            guest_arch = "aarch64" => match self.isolation {
-                IsolationType::Cca => {
-                    tracelimit::warn_ratelimited!(
-                        ?vtl,
-                        ?request,
-                        "ignoring MSI request for CCA on aarch64: MSI routing is not implemented"
-                    );
-                }
-                _ => unimplemented!("MSI routing is not implemented on aarch64"),
-            },
         }
     }
 }
 
+#[cfg(guest_arch = "x86_64")]
 impl IoApicRouting for UhPartitionInner {
-    fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
+    fn set_irq_route(&self, irq: u8, request: Option<ApicInterrupt>) {
         self.irq_routes.set_irq_route(irq, request)
     }
 
     // The IO-APIC is always hooked up to VTL0.
     fn assert_irq(&self, irq: u8) {
-        self.irq_routes
-            .assert_irq(irq, |request| self.request_msi(GuestVtl::Vtl0, request))
+        self.irq_routes.assert_irq(irq, |request| {
+            self.request_apic_interrupt(GuestVtl::Vtl0, request)
+        })
     }
 }
 
@@ -2147,6 +2199,7 @@ impl<'a> UhProtoPartition<'a> {
             UhPartition {
                 synic_ports: Arc::new(virt::synic::SynicPorts::new(partition.clone())),
                 inner: partition.clone(),
+                #[cfg(guest_arch = "x86_64")]
                 interrupt_targets: VtlArray::from_fn(|vtl| {
                     Arc::new(UhInterruptTarget {
                         partition: partition.clone(),
@@ -2382,6 +2435,9 @@ impl UhProtoPartition<'_> {
                 .build()
         });
 
+        #[cfg(guest_arch = "aarch64")]
+        let gic = Arc::new(GicV3Model::new(params.topology).map_err(Error::GicV3Model)?);
+
         let tsc_frequency = get_tsc_frequency(params.isolation)?;
         let ref_time = ReferenceTimeSource::new(TscReferenceTimeSource::new(tsc_frequency));
 
@@ -2408,6 +2464,8 @@ impl UhProtoPartition<'_> {
             isolated_memory_protector: late_params.isolated_memory_protector,
             #[cfg(guest_arch = "x86_64")]
             lapic,
+            #[cfg(guest_arch = "aarch64")]
+            gic,
             hv,
             guest_vsm: RwLock::new(GuestVsmState::from_availability(guest_vsm_available)),
             access_vsm_privilege: guest_vsm_available,

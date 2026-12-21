@@ -6,9 +6,10 @@
 //! This module implements [`IrqFd`] and [`IrqFdRoute`] for mshv, allowing
 //! eventfds to be registered with the mshv kernel module for direct MSI
 //! injection into the guest without a userspace transition.
-
-// UNSAFETY: Calling mshv ioctls for irqfd and MSI routing.
-#![expect(unsafe_code)]
+//!
+//! On x86 the kernel MSI-routing ABI supports only 8-bit APIC destinations.
+//! Wider destinations require direct interrupt injection; this module does not
+//! provide a userspace event-delivery fallback.
 
 use crate::MshvPartitionInner;
 use anyhow::Context;
@@ -43,6 +44,14 @@ pub(crate) struct MsiRoute {
     address_lo: u32,
     address_hi: u32,
     data: u32,
+}
+
+#[cfg(guest_arch = "x86_64")]
+fn kernel_supports_msi_address(address: u64) -> bool {
+    address >> 32 == 0
+        && (vmcore::msi::MsiMessage { address, data: 0 })
+            .decode_x86()
+            .is_some_and(|interrupt| interrupt.destination <= u32::from(u8::MAX))
 }
 
 impl MshvPartitionInner {
@@ -112,21 +121,21 @@ impl MshvPartitionInner {
 
     /// Registers an eventfd as an irqfd for the given GSI.
     ///
-    /// # Safety
-    /// The caller must ensure that `event` outlives the irqfd registration
-    /// (i.e., until `unregister_irqfd` is called). The kernel holds a
-    /// reference to the underlying eventfd file descriptor.
-    unsafe fn register_irqfd(&self, event: &Event, gsi: u32) -> anyhow::Result<()> {
+    /// The kernel takes its own reference to the eventfd, so `event` may be
+    /// closed while registered; it must be passed to `unregister_irqfd` to
+    /// unregister it.
+    fn register_irqfd(&self, event: &Event, gsi: u32) -> anyhow::Result<()> {
         let irqfd_arg = mshv_user_irqfd {
             fd: event.as_fd().as_raw_fd(),
             resamplefd: 0,
             gsi,
             flags: 0,
         };
-        // SAFETY: `self.vmfd` is valid because it is owned by
-        // `MshvPartitionInner` which outlives this call. The `irqfd_arg`
-        // struct is properly initialized on the stack. The caller guarantees
-        // `event` will outlive the registration.
+        // SAFETY: `self.vmfd` is a live mshv partition fd owned by `self`, and
+        // `irqfd_arg` is a live, initialized mshv_user_irqfd for the kernel to
+        // read. The kernel validates `irqfd_arg.fd` and takes its own
+        // reference to the eventfd, so no process resources need to outlive
+        // the call.
         let ret = unsafe {
             libc::ioctl(
                 self.vmfd.as_raw_fd(),
@@ -142,20 +151,19 @@ impl MshvPartitionInner {
 
     /// Unregisters an eventfd from an irqfd for the given GSI.
     ///
-    /// # Safety
     /// Must be called with the same `event` that was passed to
     /// `register_irqfd`. After this call returns successfully, the kernel
     /// no longer holds a reference to the eventfd.
-    unsafe fn unregister_irqfd(&self, event: &Event, gsi: u32) -> anyhow::Result<()> {
+    fn unregister_irqfd(&self, event: &Event, gsi: u32) -> anyhow::Result<()> {
         let irqfd_arg = mshv_user_irqfd {
             fd: event.as_fd().as_raw_fd(),
             resamplefd: 0,
             gsi,
             flags: 1 << MSHV_IRQFD_BIT_DEASSIGN,
         };
-        // SAFETY: `self.vmfd` is valid because it is owned by
-        // `MshvPartitionInner` which outlives this call. The caller guarantees
-        // this is the same event passed to `register_irqfd`.
+        // SAFETY: `self.vmfd` is a live mshv partition fd owned by `self`, and
+        // `irqfd_arg` is a live, initialized mshv_user_irqfd for the kernel to
+        // read. Deassignment only drops the kernel's own references.
         let ret = unsafe {
             libc::ioctl(
                 self.vmfd.as_raw_fd(),
@@ -224,8 +232,7 @@ impl MshvIrqFdRoute {
     fn disarm(&self) {
         let mut armed = self.armed.lock();
         if *armed {
-            // SAFETY: `self.event` is the same event passed to `register_irqfd`.
-            if let Err(e) = unsafe { self.partition.unregister_irqfd(&self.event, self.gsi) } {
+            if let Err(e) = self.partition.unregister_irqfd(&self.event, self.gsi) {
                 tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to unregister irqfd");
                 return;
             }
@@ -240,6 +247,16 @@ impl IrqFdRoute for MshvIrqFdRoute {
     }
 
     fn enable(&self, address: u64, data: u32, _devid: Option<u32>) {
+        #[cfg(guest_arch = "x86_64")]
+        if !kernel_supports_msi_address(address) {
+            self.disable();
+            tracelimit::warn_ratelimited!(
+                address,
+                gsi = self.gsi,
+                "MSHV kernel irqfd routing cannot represent this APIC destination"
+            );
+            return;
+        }
         let mut armed = self.armed.lock();
         let route = MsiRoute {
             address_lo: address as u32,
@@ -250,10 +267,9 @@ impl IrqFdRoute for MshvIrqFdRoute {
             tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to set GSI route");
             return;
         }
+
         if !*armed {
-            // SAFETY: `self.event` is owned by this struct and will outlive
-            // the registration (unregistered in `disarm` or `Drop`).
-            if let Err(e) = unsafe { self.partition.register_irqfd(&self.event, self.gsi) } {
+            if let Err(e) = self.partition.register_irqfd(&self.event, self.gsi) {
                 tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to register irqfd");
                 return;
             }
@@ -322,4 +338,25 @@ fn set_msi_routing_ioctl(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, guest_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+    use x86defs::msi::MsiAddress;
+
+    #[test]
+    fn kernel_irqfd_routing_rejects_unrepresentable_destinations() {
+        for destination in [0, 0xff, 0x100, 0x7fff] {
+            let address = u64::from(
+                MsiAddress::new()
+                    .with_address(x86defs::msi::MSI_ADDRESS)
+                    .with_virt_destination(destination)
+                    .into_bits(),
+            );
+            assert_eq!(kernel_supports_msi_address(address), destination <= 0xff);
+            assert!(!kernel_supports_msi_address(address | (1 << 32)));
+        }
+    }
 }

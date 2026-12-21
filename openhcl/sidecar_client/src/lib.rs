@@ -39,8 +39,6 @@ use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::raw::c_void;
 use std::ptr::NonNull;
-use std::ptr::addr_of;
-use std::ptr::addr_of_mut;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Acquire;
@@ -429,7 +427,7 @@ impl<'a> SidecarVp<'a> {
     pub fn cpu_context(&self) -> *mut CpuContextX64 {
         // SAFETY: the command page pointer is valid so these pointer computations
         // are also valid.
-        unsafe { addr_of_mut!((*self.shmem.as_ptr()).command_page.cpu_context) }
+        unsafe { &raw mut (*self.shmem.as_ptr()).command_page.cpu_context }
     }
 
     /// Returns a pointer to the intercept message from the hypervisor.
@@ -438,7 +436,7 @@ impl<'a> SidecarVp<'a> {
     pub fn intercept_message(&self) -> *const HvMessage {
         // SAFETY: the command page pointer is valid so these pointer computations
         // are also valid.
-        unsafe { addr_of!((*self.shmem.as_ptr()).command_page.intercept_message) }
+        unsafe { &raw const (*self.shmem.as_ptr()).command_page.intercept_message }
     }
 
     /// Returns a pointer to the register page, mapped with the hypervisor.
@@ -450,7 +448,7 @@ impl<'a> SidecarVp<'a> {
     pub fn register_page(&self) -> *mut hvdef::HvX64RegisterPage {
         // SAFETY: the command page pointer is valid so these pointer computations
         // are also valid.
-        unsafe { addr_of_mut!((*self.shmem.as_ptr()).register_page) }
+        unsafe { &raw mut (*self.shmem.as_ptr()).register_page }
     }
 
     /// Tests that the VP is running in the sidecar kernel.

@@ -17,8 +17,8 @@ use std::io;
 use std::marker::PhantomData;
 use std::os::unix::prelude::*;
 use std::sync::Once;
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use thiserror::Error;
 
@@ -28,6 +28,8 @@ mod ioctl {
     use kvm_bindings::*;
     #[cfg(target_arch = "x86_64")]
     use nix::errno::Errno;
+    #[cfg(target_arch = "x86_64")]
+    use nix::ioctl_none;
     use nix::ioctl_read;
     use nix::ioctl_readwrite;
     use nix::ioctl_readwrite_bad;
@@ -98,6 +100,8 @@ mod ioctl {
     #[cfg(target_arch = "x86_64")]
     ioctl_write_ptr!(kvm_set_debugregs, KVMIO, 0xa2, kvm_debugregs);
     ioctl_write_ptr!(kvm_enable_cap, KVMIO, 0xa3, kvm_enable_cap);
+    #[cfg(target_arch = "x86_64")]
+    ioctl_none!(kvm_get_tsc_khz, KVMIO, 0xa3);
     #[cfg(target_arch = "x86_64")]
     ioctl_read!(kvm_get_xsave, KVMIO, 0xa4, kvm_xsave);
     #[cfg(target_arch = "x86_64")]
@@ -279,6 +283,8 @@ pub enum Error {
     CreateVCpu(#[source] nix::Error),
     #[error("GetRegs")]
     GetRegs(#[source] nix::Error),
+    #[error("GetTscFrequency")]
+    GetTscFrequency(#[source] nix::Error),
     #[error("GetSRegs")]
     GetSRegs(#[source] nix::Error),
     #[error("SetRegs")]
@@ -1527,6 +1533,19 @@ impl<'a> Processor<'a> {
         Ok(())
     }
 
+    /// Returns the vCPU's guest-visible TSC frequency in Hz.
+    /// Returns `None` if KVM cannot determine a reliable frequency because
+    /// the host TSC is unstable.
+    #[cfg(target_arch = "x86_64")]
+    pub fn tsc_frequency(&self) -> Result<Option<u64>> {
+        // SAFETY: KVM_GET_TSC_KHZ takes no argument and returns the frequency.
+        match unsafe { ioctl::kvm_get_tsc_khz(self.get().vcpu.as_raw_fd()) } {
+            Ok(khz) => Ok(Some(khz as u64 * 1000)),
+            Err(nix::errno::Errno::EIO) => Ok(None),
+            Err(err) => Err(Error::GetTscFrequency(err)),
+        }
+    }
+
     /// Configures the vCPU's machine-check capability register
     /// (`IA32_MCG_CAP`) via `KVM_X86_SETUP_MCE`.
     ///
@@ -1858,7 +1877,7 @@ impl<'a> VpRunner<'a> {
 
             // Swap the kvm_run structure pointer in so the signal handler can set
             // immediate_exit if the signal arrives just before the kvm_run ioctl.
-            match r.swap(vp.run_data.ptr as usize, Ordering::Relaxed) {
+            match r.swap(vp.run_data.ptr, Ordering::Relaxed) {
                 NO_KVM_RUN => {}
                 CANCEL_KVM_RUN => {
                     // A cancel request signal arrived before the swap. Set
@@ -1873,7 +1892,7 @@ impl<'a> VpRunner<'a> {
                     // will also use `set_immediate_exit`.
                     unsafe { set_immediate_exit(vp.run_data.ptr) };
                 }
-                state => unreachable!("unexpected state {:#x}", state),
+                state => unreachable!("unexpected state {state:p}"),
             }
 
             // SAFETY: Calling IOCTL as documented, with no special requirements.
@@ -2224,7 +2243,7 @@ pub fn init() {
                     _ => {
                         // SAFETY: other concurrent accesses to the structure are via
                         // `set_immediate_exit` or via atomic accesses in the kernel.
-                        unsafe { set_immediate_exit(rdata as *mut kvm_run) };
+                        unsafe { set_immediate_exit(rdata) };
                     }
                 }
             })
@@ -2243,11 +2262,11 @@ pub fn init() {
     });
 }
 
-const NO_KVM_RUN: usize = 0;
-const CANCEL_KVM_RUN: usize = 1;
+const NO_KVM_RUN: *mut kvm_run = std::ptr::null_mut();
+const CANCEL_KVM_RUN: *mut kvm_run = std::ptr::without_provenance_mut(1);
 
 thread_local! {
-    static CURRENT_KVM_RUN: AtomicUsize = const { AtomicUsize::new(NO_KVM_RUN) };
+    static CURRENT_KVM_RUN: AtomicPtr<kvm_run> = const { AtomicPtr::new(NO_KVM_RUN) };
 }
 
 /// Sets `rdata.immediate_exit` to 1 without constructing a mutable reference.
@@ -2261,8 +2280,7 @@ unsafe fn set_immediate_exit(rdata: *mut kvm_run) {
     // atomic store to carefully write without requiring a mutable
     // reference.
     unsafe {
-        (*(std::ptr::addr_of!((*rdata).immediate_exit).cast::<AtomicU8>()))
-            .store(1, Ordering::Relaxed);
+        (*(&raw const (*rdata).immediate_exit).cast::<AtomicU8>()).store(1, Ordering::Relaxed);
     }
 }
 

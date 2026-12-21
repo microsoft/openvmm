@@ -11,6 +11,7 @@
 
 pub mod blk;
 pub mod fs;
+pub mod mem;
 
 use bitfield_struct::bitfield;
 use inspect::Inspect;
@@ -110,7 +111,9 @@ open_enum::open_enum! {
     /// Virtio device type IDs as defined by the virtio specification.
     ///
     /// Reference: <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html> §5
+    #[derive(Default)]
     pub enum VirtioDeviceType: u16 {
+        INVALID = 0,
         NET = 1,
         BLK = 2,
         CONSOLE = 3,
@@ -118,6 +121,7 @@ open_enum::open_enum! {
         P9 = 9,
         RTC = 17,
         VSOCK = 19,
+        MEM = 24,
         FS = 26,
         PMEM = 27,
     }

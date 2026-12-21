@@ -32,6 +32,10 @@ AARCH64_UNDERHILL_LINUX_MUSL_SYMCRYPT_LIB_PATH = { value = ".packages/extracted/
 AARCH64_UNKNOWN_LINUX_MUSL_SYMCRYPT_LIB_PATH = { value = ".packages/extracted/aarch64-sysroot/lib", relative = true }
 AARCH64_UNDERHILL_LINUX_MUSL_SYMCRYPT_STATIC = "1"
 AARCH64_UNKNOWN_LINUX_MUSL_SYMCRYPT_STATIC = "1"
+X86_64_PC_WINDOWS_MSVC_SYMCRYPT_LIB_PATH = { value = ".packages/extracted/x86_64-symcrypt-windows/lib", relative = true }
+AARCH64_PC_WINDOWS_MSVC_SYMCRYPT_LIB_PATH = { value = ".packages/extracted/aarch64-symcrypt-windows/lib", relative = true }
+X86_64_PC_WINDOWS_MSVC_SYMCRYPT_STATIC = "1"
+AARCH64_PC_WINDOWS_MSVC_SYMCRYPT_STATIC = "1"
 
 # Tell ms-tpm-20-ref where to get the prebuilt libtpm.
 X86_64_UNDERHILL_LINUX_MUSL_TPM_LIB_DIR = { value = ".packages/extracted/x86_64-sysroot/tpm-oss-openssl/lib", relative = true }

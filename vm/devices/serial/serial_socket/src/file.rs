@@ -333,7 +333,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                resolved.0.as_io_mut().write_all(b"first").await.unwrap();
+                resolved.0.write_all(b"first").await.unwrap();
                 let mut expected = if append {
                     b"stale".to_vec()
                 } else {
@@ -353,7 +353,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                let mut io = resolved.0.into_io();
+                let mut io = resolved.0;
                 io.write_all(b"second").await.unwrap();
                 expected.extend_from_slice(b"second");
                 assert_eq!(std::fs::read(output.path()).unwrap(), expected);

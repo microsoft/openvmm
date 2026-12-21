@@ -19,6 +19,8 @@ pub mod switch;
 #[expect(missing_docs)]
 pub mod test_helpers;
 
+use bitfield_struct::bitfield;
+
 const PAGE_SIZE: usize = 4096;
 const PAGE_SIZE64: u64 = 4096;
 const PAGE_OFFSET_MASK: u64 = PAGE_SIZE64 - 1;
@@ -35,9 +37,22 @@ const DOWNSTREAM_SWITCH_PORT_DEVICE_ID: u16 =
 
 const MAX_FUNCTIONS_PER_BUS: usize = 256;
 
-const BDF_BUS_SHIFT: u16 = 8;
-const BDF_DEVICE_SHIFT: u16 = 3;
-const BDF_DEVICE_FUNCTION_MASK: u16 = 0x00FF;
+/// A PCI device and function number pair (devfn).
+#[bitfield(u8)]
+struct DevFn {
+    #[bits(3)]
+    function: u8,
+    #[bits(5)]
+    device: u8,
+}
+
+/// A PCI bus, device, and function number triple.
+#[bitfield(u16)]
+struct Bdf {
+    #[bits(8)]
+    devfn: DevFn,
+    bus: u8,
+}
 
 /// Error assigning devfns to a set of PCIe ports on a bus.
 #[derive(Debug, thiserror::Error)]
@@ -98,15 +113,20 @@ pub(crate) fn assign_port_devfns(
     ports: &[GenericPciePortDefinition],
     first_device: u8,
 ) -> Result<Vec<PortPlacement>, PortDevfnError> {
-    let start_devfn = first_device << BDF_DEVICE_SHIFT;
+    let start_devfn = DevFn::new()
+        .with_device_checked(first_device)
+        .ok()
+        .map(DevFn::into_bits);
     // 256-bit bitmap of devfns already assigned to a port, indexed so that the
     // device number selects the byte and the function selects the bit.
     let mut used = [0u8; 32];
     let is_used = |used: &[u8; 32], devfn: u8| {
-        used[(devfn >> BDF_DEVICE_SHIFT) as usize] & (1 << (devfn & 7)) != 0
+        let devfn = DevFn::from(devfn);
+        used[devfn.device() as usize] & (1 << devfn.function()) != 0
     };
     let set_used = |used: &mut [u8; 32], devfn: u8| {
-        used[(devfn >> BDF_DEVICE_SHIFT) as usize] |= 1 << (devfn & 7)
+        let devfn = DevFn::from(devfn);
+        used[devfn.device() as usize] |= 1 << devfn.function()
     };
 
     let mut placements = Vec::with_capacity(ports.len());
@@ -121,8 +141,8 @@ pub(crate) fn assign_port_devfns(
                 }
                 devfn
             }
-            None => (start_devfn..=u8::MAX)
-                .find(|d| !is_used(&used, *d))
+            None => start_devfn
+                .and_then(|start| (start..=u8::MAX).find(|d| !is_used(&used, *d)))
                 .ok_or_else(|| PortDevfnError::NoFreeDevfn {
                     name: def.name.clone(),
                 })?,
@@ -148,7 +168,7 @@ pub(crate) fn assign_port_devfns(
     // guarantees bit 0 is set for any populated device, so the bitmap byte is
     // exactly 1 iff function 0 is the device's only function.
     for placement in &mut placements {
-        let device_functions = used[(placement.devfn >> BDF_DEVICE_SHIFT) as usize];
+        let device_functions = used[DevFn::from(placement.devfn).device() as usize];
         placement.multi_function = device_functions > 1;
     }
 

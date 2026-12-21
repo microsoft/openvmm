@@ -184,8 +184,8 @@ mod windows {
         let eb = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()) };
 
         {
-            let an = ea as usize;
-            let bn = eb as usize;
+            let an = ea.addr();
+            let bn = eb.addr();
             std::thread::spawn(move || {
                 loop {
                     unsafe {
@@ -425,7 +425,7 @@ mod windows {
             .unwrap();
 
             let p = p.clone();
-            let event = event.map(|e| e as usize);
+            let event = event.map(|e| e.addr());
             std::thread::spawn(move || {
                 let vp = p.vp(0);
                 let mut runner = vp.runner();

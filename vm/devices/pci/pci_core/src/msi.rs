@@ -180,14 +180,6 @@ impl MsiTarget {
     }
 }
 
-impl std::fmt::Debug for MsiTarget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MsiTarget")
-            .field("default_rid", &self.default_rid)
-            .finish()
-    }
-}
-
 struct MsiTargetInner {
     signal_msi: Arc<dyn SignalMsi>,
     irqfd: Option<Arc<dyn IrqFd>>,
@@ -201,7 +193,7 @@ impl std::fmt::Debug for MsiTargetInner {
         } = self;
         f.debug_struct("MsiTargetInner")
             .field("has_irqfd", &irqfd.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

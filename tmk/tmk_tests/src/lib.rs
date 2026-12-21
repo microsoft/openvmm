@@ -70,7 +70,8 @@ fn host_tmks_core(
     (tmk_vmm, tmk): (ResolvedArtifact, ResolvedArtifact),
 ) -> anyhow::Result<()> {
     let (_, driver) = DefaultPool::spawn_on_thread("pool");
-    let (stdout, stdout_write) = pal_async::pipe::PolledPipe::pair(&driver)?;
+    let (stdout, stdout_write) = std::io::pipe()?;
+    let stdout = pal_async::pipe::PolledPipe::new(&driver, stdout)?;
     driver
         .spawn(
             "log",
@@ -90,7 +91,7 @@ fn host_tmks_core(
     let output = cmd
         .arg("--tmk")
         .arg(tmk)
-        .stdout(stdout_write.into_inner())
+        .stdout(stdout_write)
         .stderr(std::process::Stdio::piped())
         .output()
         .context("failed to launch tmk_vmm")?;

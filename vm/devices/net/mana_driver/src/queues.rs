@@ -34,6 +34,9 @@ use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
+/// Maximum queue ID representable in a 24-bit doorbell field.
+pub(crate) const MAX_QUEUE_ID: u32 = 0x00ff_ffff;
+
 /// An interface to write a doorbell value to signal the device.
 pub trait Doorbell: Send + Sync {
     /// Returns the maximum page number.
@@ -100,25 +103,24 @@ impl DoorbellPage {
 }
 
 /// An event queue.
+#[derive(Inspect)]
 pub struct CqEq<T> {
+    #[inspect(skip)]
     doorbell: DoorbellPage,
+    #[inspect(skip)]
     doorbell_addr: u32,
+    #[inspect(skip)]
     queue_type: GdmaQueueType,
+    #[inspect(skip)]
     mem: MemoryBlock,
     id: u32,
+    #[inspect(hex)]
     next: u32,
+    #[inspect(hex)]
     size: u32,
+    #[inspect(skip)]
     shift: u32,
     _phantom: PhantomData<fn() -> T>,
-}
-
-impl<T> Inspect for CqEq<T> {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        req.respond()
-            .field("id", self.id)
-            .hex("size", self.size)
-            .hex("next", self.next);
-    }
 }
 
 impl CqEq<Cqe> {
@@ -280,27 +282,25 @@ pub type Cq = CqEq<Cqe>;
 pub type Eq = CqEq<Eqe>;
 
 /// A work queue (send or receive).
+#[derive(Inspect)]
 pub struct Wq {
+    #[inspect(skip)]
     doorbell: DoorbellPage,
+    #[inspect(skip)]
     queue_type: GdmaQueueType,
+    #[inspect(skip)]
     doorbell_addr: u32,
+    #[inspect(skip)]
     mem: MemoryBlock,
     id: u32,
+    #[inspect(hex)]
     head: u32,
+    #[inspect(hex)]
     tail: u32,
+    #[inspect(hex, rename = "size", with = "|x| x + 1")]
     mask: u32,
+    #[inspect(rename = "uncommited")]
     uncommitted_count: u32,
-}
-
-impl Inspect for Wq {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        req.respond()
-            .field("id", self.id)
-            .hex("size", self.mask + 1)
-            .hex("head", self.head)
-            .hex("tail", self.tail)
-            .field("uncommited", self.uncommitted_count);
-    }
 }
 
 /// An error indicating the queue is full.

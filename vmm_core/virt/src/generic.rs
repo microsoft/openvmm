@@ -10,9 +10,9 @@ pub use vm_topology::processor::VpIndex;
 use crate::CpuidLeaf;
 use crate::PartitionCapabilities;
 use crate::io::CpuIo;
+use crate::irqcon::ApicInterrupt;
 use crate::irqcon::ControlGic;
 use crate::irqcon::IoApicRouting;
-use crate::irqcon::MsiRequest;
 use crate::irqfd::IrqFd;
 use crate::x86::DebugState;
 use crate::x86::HardwareBreakpoint;
@@ -43,6 +43,7 @@ use vmcore::vpci_msi::MapVpciInterrupt;
 use vmcore::vpci_msi::MsiAddressData;
 use vmcore::vpci_msi::RegisterInterruptError;
 use vmcore::vpci_msi::VpciInterruptParameters;
+use zerocopy::FromZeros;
 
 /// Platform capabilities detected from the hypervisor before partition
 /// creation. On x86 there are currently no pre-partition queries.
@@ -234,6 +235,14 @@ pub struct InitialPageImport {
     pub tag: &'static str,
 }
 
+/// A page-aligned SNP VMSA page.
+#[repr(C, align(4096))]
+#[derive(Eq, PartialEq, Debug, Clone, FromZeros)]
+pub struct SnpVmsaPage {
+    /// The full VMSA page, including any bytes after the save area.
+    pub data: [u8; 4096],
+}
+
 /// An opaque SNP virtual processor context.
 #[derive(Eq, PartialEq, Debug, Clone)]
 pub struct SnpVpContext {
@@ -242,7 +251,7 @@ pub struct SnpVpContext {
     /// The virtual processor described by the context.
     pub vp_index: VpIndex,
     /// The complete 4-KiB VMSA page.
-    pub page: Box<[u8; 4096]>,
+    pub page: Box<SnpVmsaPage>,
 }
 
 /// SNP ID block and authentication data supplied by an IGVM file.
@@ -441,6 +450,14 @@ pub trait ProtoPartition {
         false
     }
 
+    /// Whether this backend and isolation mode permit guest-memory locking.
+    ///
+    /// Select this before constructing any guest-memory views. Guest page
+    /// visibility changes do not change this capability.
+    fn supports_guest_memory_locking(&self) -> bool {
+        true
+    }
+
     /// Constructs the full partition.
     fn build(
         self,
@@ -562,24 +579,6 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
         None
     }
 
-    /// Requests an MSI for the specified VTL.
-    ///
-    /// On x86, the MSI format is the architectural APIC format.
-    ///
-    /// On ARM64, the MSI format is currently not defined, since we only support
-    /// Hyper-V-style VMs (which use synthetic MSIs via VPCI). In the future, we
-    /// may want to support either or both SPI- and ITS+LPI-based MSIs.
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest);
-
-    /// Returns an MSI interrupt target for this partition, which can be used to
-    /// create MSI interrupts.
-    ///
-    /// Not all partitions support this.
-    fn as_signal_msi(&self, vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
-        let _ = vtl;
-        None
-    }
-
     /// Returns an irqfd routing interface for this partition.
     ///
     /// irqfd allows the kernel to inject MSIs directly into the guest when an
@@ -601,6 +600,12 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
 
 /// X86-specific partition methods.
 pub trait X86Partition: Partition {
+    /// Delivers a resolved APIC interrupt to the specified VTL.
+    fn request_apic_interrupt(&self, vtl: Vtl, interrupt: ApicInterrupt);
+
+    /// Returns the resolved APIC interrupt target for the specified VTL.
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt>;
+
     /// Gets the IO-APIC routing control for VTL0.
     fn ioapic_routing(&self) -> Arc<dyn IoApicRouting>;
 
@@ -610,6 +615,12 @@ pub trait X86Partition: Partition {
 
 /// ARM64-specific partition methods.
 pub trait Aarch64Partition: Partition {
+    /// Returns a native MSI interrupt target, if supported.
+    fn as_signal_msi(&self, vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
+        let _ = vtl;
+        None
+    }
+
     /// Returns an interface for accessing the GIC interrupt controller for `vtl`.
     fn control_gic(&self, vtl: Vtl) -> Arc<dyn ControlGic>;
 }
@@ -939,6 +950,14 @@ impl From<VpStopped> for VpHaltReason {
 }
 
 pub trait PartitionMemoryMapper {
+    /// Whether this partition supports device-backed memory mappings.
+    ///
+    /// This capability is fixed for the partition's lifetime and independent
+    /// of guest-memory locking support.
+    fn supports_device_memory(&self) -> bool {
+        true
+    }
+
     /// Returns a memory mapper for the partition backing `vtl`.
     fn memory_mapper(&self, vtl: Vtl) -> Arc<dyn PartitionMemoryMap>;
 

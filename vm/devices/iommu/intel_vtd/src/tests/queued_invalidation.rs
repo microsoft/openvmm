@@ -732,9 +732,16 @@ fn test_route_retranslation_precedes_wait_and_can_reenter_state() {
         gm.write_at(0x80000, irte.as_bytes()).unwrap();
         write64(&mut dev, 0x0b8, 0x80000);
         write32(&mut dev, 0x018, (1 << 26) | (1 << 24) | (1 << 25));
-        let initial =
-            iommu_common::InterruptRemapper::remap_msi(&*shared, 0, 0xfee00010, 0).unwrap();
-        assert_eq!(initial.1 & 0xff, 0x45);
+        let initial = iommu_common::InterruptRemapper::resolve_msi(
+            &*shared,
+            0,
+            MsiMessage {
+                address: 0xfee00010,
+                data: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(initial.vector, 0x45);
         gm.write_at(
             0x80000,
             Irte {
@@ -757,10 +764,16 @@ fn test_route_retranslation_precedes_wait_and_can_reenter_state() {
                     assert!(!state.ics.iwc());
                     drop(state);
                     assert!(shared.state.try_write().is_some());
-                    let translated =
-                        iommu_common::InterruptRemapper::remap_msi(&*shared, 0, 0xfee00010, 0)
-                            .unwrap();
-                    assert_eq!(translated.1 & 0xff, 0x46);
+                    let translated = iommu_common::InterruptRemapper::resolve_msi(
+                        &*shared,
+                        0,
+                        MsiMessage {
+                            address: 0xfee00010,
+                            data: 0,
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(translated.vector, 0x46);
                     assert_eq!(gm.read_plain::<u32>(STATUS).unwrap(), 0);
                     assert!(msi.events.lock().is_empty());
                     gm.write_plain(STATUS + 4, &1u32).unwrap();

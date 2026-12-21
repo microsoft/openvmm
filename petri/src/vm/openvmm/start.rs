@@ -16,6 +16,8 @@ use mesh_process::Mesh;
 use mesh_process::ProcessConfig;
 use mesh_worker::WorkerHost;
 use openvmm_defs::config::DeviceVtl;
+use openvmm_defs::worker::RestoreKind;
+use openvmm_defs::worker::RestoreParameters;
 use pal_async::pipe::PolledPipe;
 use pal_async::task::Spawn;
 use petri_artifacts_common::tags::MachineArch;
@@ -36,20 +38,25 @@ impl PetriVmConfigOpenVmm {
     }
 
     /// Launch a fresh worker that restores from `saved_state`, mirroring
-    /// production `--restore-snapshot`. Exercises the path the in-process
-    /// pulse (`verify_save_restore`) cannot reach.
+    /// production `--restore`. Exercises the path the in-process
+    /// pulse (`verify_save_restore`) cannot reach. The restored VM is the VM
+    /// that was saved, not a clone of it.
     pub(crate) async fn run_restore(
         self,
         saved_state: &[u8],
     ) -> anyhow::Result<(PetriVmOpenVmm, PetriVmRuntimeConfig)> {
         let saved_state: ProtobufMessage = mesh::payload::decode(saved_state)
             .context("failed to decode serialized saved state")?;
-        self.run_core_inner(Some(saved_state)).await
+        self.run_core_inner(Some(RestoreParameters {
+            saved_state,
+            kind: RestoreKind::SameVm,
+        }))
+        .await
     }
 
     async fn run_core_inner(
         self,
-        saved_state: Option<ProtobufMessage>,
+        restore: Option<RestoreParameters>,
     ) -> anyhow::Result<(PetriVmOpenVmm, PetriVmRuntimeConfig)> {
         let has_guest_shares = !self.guest_shares.is_empty();
         let Self {
@@ -197,7 +204,7 @@ impl PetriVmConfigOpenVmm {
             );
         }
 
-        let (worker, halt_notif) = Worker::launch(&host, config, shared_memory, saved_state)
+        let (worker, halt_notif) = Worker::launch(&host, config, shared_memory, restore)
             .await
             .context("failed to launch vm worker")?;
 
@@ -294,15 +301,12 @@ impl PetriVmConfigOpenVmm {
     ) -> anyhow::Result<(WorkerHost, i32)> {
         // Copy the child's stderr to this process's, since internally this is
         // wrapped by the test harness.
-        let (stderr_read, stderr_write) = pal::pipe_pair()?;
+        let (stderr_read, stderr_write) = std::io::pipe()?;
+        let stderr_read = PolledPipe::new(&resources.driver, stderr_read)
+            .context("failed to create polled pipe")?;
         let task = resources.driver.spawn(
             "serial log",
-            crate::log_task(
-                log_file,
-                PolledPipe::new(&resources.driver, stderr_read)
-                    .context("failed to create polled pipe")?,
-                "openvmm stderr",
-            ),
+            crate::log_task(log_file, stderr_read, "openvmm stderr"),
         );
         resources.log_stream_tasks.push(task);
 
@@ -311,11 +315,25 @@ impl PetriVmConfigOpenVmm {
             .launch_host(
                 ProcessConfig::new("vmm")
                     .process_name(&resources.openvmm_path)
-                    .stderr(Some(stderr_write))
+                    .stderr(Some(pipe_to_file(stderr_write)))
                     .env(vmm_env),
                 openvmm_defs::entrypoint::MeshHostParams { runner },
             )
             .await?;
         Ok((host, pid))
     }
+}
+
+/// Converts an owned pipe end into a [`std::fs::File`], for APIs such as
+/// [`ProcessConfig::stderr`] that require one.
+#[cfg(unix)]
+fn pipe_to_file(pipe: impl Into<std::os::unix::io::OwnedFd>) -> std::fs::File {
+    std::fs::File::from(pipe.into())
+}
+
+/// Converts an owned pipe end into a [`std::fs::File`], for APIs such as
+/// [`ProcessConfig::stderr`] that require one.
+#[cfg(windows)]
+fn pipe_to_file(pipe: impl Into<std::os::windows::io::OwnedHandle>) -> std::fs::File {
+    std::fs::File::from(pipe.into())
 }

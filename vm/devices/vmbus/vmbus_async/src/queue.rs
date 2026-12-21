@@ -739,19 +739,14 @@ impl<M: RingMem> Future for Write<'_, '_, '_, M> {
 ///
 /// This is useful when you need to operate on external data packets or send or
 /// receive packets in batch. Otherwise, consider the `Channel` type.
+#[derive(Inspect)]
 pub struct Queue<M: RingMem> {
+    #[inspect(flatten)]
     core: Core<M>,
+    #[inspect(rename = "incoming_ring")]
     read: ReadState,
+    #[inspect(rename = "outgoing_ring")]
     write: WriteState,
-}
-
-impl<M: RingMem> Inspect for Queue<M> {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        req.respond()
-            .merge(&self.core)
-            .field("incoming_ring", &self.read)
-            .field("outgoing_ring", &self.write);
-    }
 }
 
 impl<M: RingMem> Queue<M> {

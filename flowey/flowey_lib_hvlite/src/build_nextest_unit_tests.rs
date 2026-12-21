@@ -75,6 +75,7 @@ impl FlowNode for Node {
         ctx.import::<crate::build_xtask::Node>();
         ctx.import::<crate::git_checkout_openvmm_repo::Node>();
         ctx.import::<crate::init_openvmm_magicpath_openhcl_sysroot::Node>();
+        ctx.import::<crate::init_openvmm_magicpath_symcrypt_windows::Node>();
         ctx.import::<crate::install_openvmm_rust_build_essential::Node>();
         ctx.import::<crate::run_cargo_nextest_run::Node>();
         ctx.import::<crate::init_cross_build::Node>();
@@ -203,6 +204,17 @@ impl FlowNode for Node {
                     .into_side_effect(),
                 );
             }
+            if matches!(
+                target.operating_system,
+                target_lexicon::OperatingSystem::Windows
+            ) {
+                pre_run_deps.push(ctx.reqv(|done| {
+                    crate::init_openvmm_magicpath_symcrypt_windows::Request {
+                        arch: sysroot_arch,
+                        done,
+                    }
+                }));
+            }
 
             // On Windows we can't run with all features since the TPM requires
             // OpenSSL for crypto, which isn't supported in Windows CI today.
@@ -238,8 +250,8 @@ impl FlowNode for Node {
 
             // crypto has non-additive features, so it gets its own runs to
             // ensure full coverage of different backends. Always test the
-            // native and pure-rust backends. On linux additionally test
-            // the openssl & symcrypt backends and --all-features fallback.
+            // native and pure-rust backends. Test SymCrypt on Windows and
+            // musl Linux, and OpenSSL and --all-features fallback on Linux.
             // We could test openssl on non-linux targets too, but setting up
             // builds for them is a pain. We could test Symcrypt on non-musl
             // linux targets too, but we don't currently have a prebuilt
@@ -254,13 +266,26 @@ impl FlowNode for Node {
             ) {
                 crypto_feature_sets
                     .push(("openssl", CargoFeatureSet::Specific(vec!["openssl".into()])));
-                // Only test the symcrypt backend on musl targets with our prebuilt lib
-                if matches!(target.environment, target_lexicon::Environment::Musl) {
-                    crypto_feature_sets.push((
-                        "symcrypt",
-                        CargoFeatureSet::Specific(vec!["symcrypt".into()]),
-                    ));
-                }
+            }
+            if matches!(
+                target.operating_system,
+                target_lexicon::OperatingSystem::Windows
+            ) || matches!(
+                (target.operating_system, target.environment),
+                (
+                    target_lexicon::OperatingSystem::Linux,
+                    target_lexicon::Environment::Musl
+                )
+            ) {
+                crypto_feature_sets.push((
+                    "symcrypt",
+                    CargoFeatureSet::Specific(vec!["symcrypt".into()]),
+                ));
+            }
+            if matches!(
+                target.operating_system,
+                target_lexicon::OperatingSystem::Linux
+            ) {
                 crypto_feature_sets.push(("all", CargoFeatureSet::All));
             }
             for (name, features) in crypto_feature_sets {

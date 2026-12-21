@@ -126,13 +126,15 @@ impl core::fmt::Display for GuestMemoryErrorInner {
 /// A memory access error returned by a [`GuestMemoryAccess`] trait method.
 ///
 /// [`GuestMemoryAccess`]: https://microsoft.github.io/openvmm/api/guestmem/trait.GuestMemoryAccess.html
-#[derive(Debug)]
+#[derive(Debug, Error)]
+#[error("error accessing guest memory at {gpa:#x}: {kind:?}")]
 pub struct GuestMemoryBackingError {
     #[doc(hidden)]
     pub gpa: u64,
     #[doc(hidden)]
     pub kind: GuestMemoryErrorKind,
     #[doc(hidden)]
+    #[source]
     pub err: Box<dyn core::error::Error + Send + Sync>,
 }
 
@@ -153,10 +155,13 @@ pub enum GuestMemoryErrorKind {
 }
 
 /// An error returned by a page fault handler in `GuestMemoryAccess::page_fault`.
+#[derive(Debug, Error)]
+#[error("page fault error: {kind:?}")]
 pub struct PageFaultError {
     #[doc(hidden)]
     pub kind: GuestMemoryErrorKind,
     #[doc(hidden)]
+    #[source]
     pub err: Box<dyn core::error::Error + Send + Sync>,
 }
 
@@ -296,20 +301,18 @@ pub trait MemoryWrite {
 
 impl MemoryRead for &'_ [u8] {
     fn read(&mut self, data: &mut [u8]) -> Result<&mut Self, AccessError> {
-        if self.len() < data.len() {
-            return Err(AccessError::OutOfRange(self.len(), data.len()));
-        }
-        let (source, rest) = self.split_at(data.len());
+        let len = self.len();
+        let source = self
+            .split_off(..data.len())
+            .ok_or(AccessError::OutOfRange(len, data.len()))?;
         data.copy_from_slice(source);
-        *self = rest;
         Ok(self)
     }
 
     fn skip(&mut self, len: usize) -> Result<&mut Self, AccessError> {
-        if self.len() < len {
-            return Err(AccessError::OutOfRange(self.len(), len));
-        }
-        *self = &self[len..];
+        let remaining = self.len();
+        self.split_off(..len)
+            .ok_or(AccessError::OutOfRange(remaining, len))?;
         Ok(self)
     }
 
@@ -320,22 +323,20 @@ impl MemoryRead for &'_ [u8] {
 
 impl MemoryWrite for &mut [u8] {
     fn write(&mut self, data: &[u8]) -> Result<(), AccessError> {
-        if self.len() < data.len() {
-            return Err(AccessError::OutOfRange(self.len(), data.len()));
-        }
-        let (dest, rest) = core::mem::take(self).split_at_mut(data.len());
+        let len = self.len();
+        let dest = self
+            .split_off_mut(..data.len())
+            .ok_or(AccessError::OutOfRange(len, data.len()))?;
         dest.copy_from_slice(data);
-        *self = rest;
         Ok(())
     }
 
     fn fill(&mut self, val: u8, len: usize) -> Result<(), AccessError> {
-        if self.len() < len {
-            return Err(AccessError::OutOfRange(self.len(), len));
-        }
-        let (dest, rest) = core::mem::take(self).split_at_mut(len);
+        let remaining = self.len();
+        let dest = self
+            .split_off_mut(..len)
+            .ok_or(AccessError::OutOfRange(remaining, len))?;
         dest.fill(val);
-        *self = rest;
         Ok(())
     }
 
@@ -398,5 +399,36 @@ impl<T: MemoryWrite> MemoryWrite for Limit<T> {
 
     fn len(&self) -> usize {
         self.len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+    use core::error::Error;
+    use test_with_tracing::test;
+
+    #[test]
+    fn backing_error_preserves_page_fault_source() {
+        let cause = gpn_to_gpa(u64::MAX).unwrap_err();
+        let message = cause.to_string();
+        let fault = PageFaultError::new(GuestMemoryErrorKind::OutOfRange, cause);
+        let backing = GuestMemoryBackingError::new(fault.kind, 0x1234, fault);
+        let error: &dyn Error = &backing;
+
+        assert_eq!(
+            error.to_string(),
+            "error accessing guest memory at 0x1234: OutOfRange"
+        );
+        let fault = error
+            .source()
+            .unwrap()
+            .downcast_ref::<PageFaultError>()
+            .unwrap();
+        assert_eq!(fault.kind, GuestMemoryErrorKind::OutOfRange);
+        let cause = fault.source().unwrap();
+        assert!(cause.is::<InvalidGpn>());
+        assert_eq!(cause.to_string(), message);
     }
 }

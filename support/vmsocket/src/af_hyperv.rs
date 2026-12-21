@@ -3,9 +3,6 @@
 
 //! AF_HYPERV support.
 
-// UNSAFETY: Creating and managing a raw socket.
-#![expect(unsafe_code)]
-
 use crate::VmListener;
 use crate::VmSocket;
 use crate::VmStream;
@@ -75,7 +72,9 @@ impl Address {
             ServiceId: self.service_id.into(),
         };
 
-        // SAFETY: initializing storage as documented.
+        // SAFETY: `storage` is zeroed, suitably aligned, and large enough for a
+        // `SOCKADDR_HV` (asserted below), and the written length matches the
+        // `SOCKADDR_HV`, whose family is AF_HYPERV.
         let (_, address) = unsafe {
             SockAddr::try_init(|storage, len| {
                 assert!(*len as usize >= size_of_val(&address));
@@ -94,7 +93,10 @@ impl Address {
         if (addr.len() as usize) < size_of::<SOCKADDR_HV>() {
             return None;
         }
-        // SAFETY: buffer is large enough.
+        // SAFETY: `as_ptr` points to a fully initialized `sockaddr_storage`
+        // owned by `addr`, which is larger and at least as aligned as
+        // `SOCKADDR_HV`, a plain-data type for which any bytes are valid. The
+        // length check above ensures the address actually holds one.
         let addr = unsafe { &*addr.as_ptr().cast::<SOCKADDR_HV>() };
         if addr.Family != AF_HYPERV {
             return None;
@@ -115,7 +117,9 @@ impl VmSocket {
     /// Sets the connection timeout for this socket.
     pub fn set_connect_timeout(&self, duration: Duration) -> io::Result<()> {
         let timeout = duration.as_millis().min(u32::MAX as u128) as u32;
-        // SAFETY: calling as documented
+        // SAFETY: The socket is kept open by `self`, and the option value
+        // points to `timeout`, an initialized `u32` of the given length that is
+        // only read during the call. WSAGetLastError has no preconditions.
         unsafe {
             if setsockopt(
                 self.as_socket().as_raw_socket() as _,
@@ -135,7 +139,9 @@ impl VmSocket {
     pub fn set_high_vtl(&self, high_vtl: bool) -> io::Result<()> {
         const HVSOCKET_HIGH_VTL: i32 = 8;
         let high_vtl: u32 = high_vtl.into();
-        // SAFETY: calling as documented
+        // SAFETY: The socket is kept open by `self`, and the option value
+        // points to `high_vtl`, an initialized `u32` of the given length that is
+        // only read during the call. WSAGetLastError has no preconditions.
         unsafe {
             if setsockopt(
                 self.as_socket().as_raw_socket() as _,
@@ -209,3 +215,37 @@ impl AsSocket for VmStream {
 os_resource!(VmSocket, OwnedSocket);
 os_resource!(VmStream, OwnedSocket);
 os_resource!(VmListener, OwnedSocket);
+
+#[cfg(test)]
+mod tests {
+    use super::Address;
+    use guid::Guid;
+    use socket2::SockAddr;
+    use windows_sys::Win32::Networking::WinSock::AF_HYPERV;
+
+    #[test]
+    fn sock_addr_round_trip() {
+        let vm_id: Guid = "c2d9f9bb-3f0b-4a2a-9c8e-2f1f6a3c4d5e".parse().unwrap();
+        let service_id: Guid = "a5b0cafe-0000-4000-8000-000000000001".parse().unwrap();
+        let addr = Address::new(vm_id, service_id).into_sock_addr();
+        assert_eq!(addr.family(), AF_HYPERV);
+        assert_eq!(
+            addr.len() as usize,
+            size_of::<windows_sys::Win32::System::Hypervisor::SOCKADDR_HV>()
+        );
+
+        let parsed = Address::try_from_sock_addr(&addr).unwrap();
+        assert_eq!(parsed.vm_id, vm_id);
+        assert_eq!(parsed.service_id, service_id);
+    }
+
+    #[test]
+    fn rejects_other_address_families() {
+        // Too short to hold a SOCKADDR_HV.
+        let ipv4 = SockAddr::from(std::net::SocketAddr::from(([127, 0, 0, 1], 80)));
+        assert!(Address::try_from_sock_addr(&ipv4).is_none());
+        // Long enough, but the wrong family.
+        let unix = SockAddr::unix("a".repeat(64)).unwrap();
+        assert!(Address::try_from_sock_addr(&unix).is_none());
+    }
+}

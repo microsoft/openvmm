@@ -296,7 +296,9 @@ impl Driver for VmTaskDriver {
     ) -> std::io::Result<
         pal_async::driver::PollImpl<dyn pal_async::windows::overlapped::IoOverlapped>,
     > {
-        // SAFETY: passthru from caller
+        // SAFETY: the caller guarantees that it exclusively owns `handle` and
+        // that `handle` outlives the returned handler, which is exactly the
+        // contract of the inner driver's method.
         unsafe { self.inner.driver().new_dyn_overlapped_file(handle) }
     }
 
@@ -310,7 +312,9 @@ impl Driver for VmTaskDriver {
         &self,
         sqe: pal_async::io_uring::Entry,
     ) -> Pin<Box<dyn Future<Output = std::io::Result<i32>> + Send + '_>> {
-        // SAFETY: passthru from caller
+        // SAFETY: the caller guarantees that all memory referenced by `sqe`
+        // remains valid for the lifetime of the returned future, which is
+        // exactly the future returned by the inner driver.
         unsafe { self.inner.driver().io_uring_submit(sqe) }
     }
 
@@ -343,14 +347,9 @@ impl<T: Driver + Spawn + Clone> SingleDriverBackend<T> {
 }
 
 /// The driver for [`SingleDriverBackend`].
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
+#[inspect(skip)]
 pub struct SingleDriver<T>(T);
-
-impl<T> Inspect for SingleDriver<T> {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        req.ignore();
-    }
-}
 
 impl<T: Driver + Spawn + Clone> BuildVmTaskDriver for SingleDriverBackend<T> {
     type Driver = SingleDriver<T>;
@@ -576,7 +575,9 @@ pub mod thread {
             pal_async::driver::PollImpl<dyn pal_async::windows::overlapped::IoOverlapped>,
         > {
             self.with_driver(|d| {
-                // SAFETY: passthru from caller
+                // SAFETY: the caller guarantees that it exclusively owns
+                // `handle` and that `handle` outlives the returned handler,
+                // which is exactly the contract of the inner driver's method.
                 unsafe { d.new_dyn_overlapped_file(handle) }
             })
         }
@@ -603,7 +604,10 @@ pub mod thread {
                 let driver =
                     CURRENT_DRIVER.with(|cell| cell.borrow(|weak| weak.and_then(|w| w.upgrade())));
                 let driver = driver.as_ref().unwrap_or(&self.default);
-                // SAFETY: passthru from caller
+                // SAFETY: the caller guarantees that all memory referenced by
+                // `sqe` remains valid for the lifetime of the future returned
+                // by this method. The submission future is awaited to
+                // completion within that future, so the memory outlives it.
                 unsafe {
                     driver
                         .io_uring_submitter()

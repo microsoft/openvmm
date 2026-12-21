@@ -5,6 +5,7 @@
 
 use super::Table;
 use crate::packed_nums::*;
+use bitfield_struct::bitfield;
 use core::mem::size_of;
 use static_assertions::const_assert_eq;
 use zerocopy::FromBytes;
@@ -26,9 +27,21 @@ pub const IORT_ITS_GROUP_REVISION: u8 = 1;
 pub const IORT_SMMUV3_REVISION: u8 = 5;
 
 pub const IORT_NODE_COHERENT: u32 = 0x00000001;
-pub const IORT_MEMORY_ACCESS_COHERENCY: u8 = 1 << 0;
-pub const IORT_MEMORY_ACCESS_ATTRIBUTES: u8 = 1 << 1;
-pub const IORT_ID_SINGLE_MAPPING: u32 = 1 << 0;
+
+#[bitfield(u8)]
+pub struct IortMemoryAccessFlags {
+    pub coherency: bool,
+    pub attributes: bool,
+    #[bits(6)]
+    _reserved: u8,
+}
+
+#[bitfield(u32)]
+pub struct IortIdMappingFlags {
+    pub single_mapping: bool,
+    #[bits(31)]
+    _reserved: u32,
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes, Unaligned)]
@@ -100,7 +113,10 @@ impl IortMemoryAccessProperties {
             cache_coherency: IORT_NODE_COHERENT.into(),
             hints: 0,
             reserved: 0.into(),
-            memory_flags: IORT_MEMORY_ACCESS_COHERENCY | IORT_MEMORY_ACCESS_ATTRIBUTES,
+            memory_flags: IortMemoryAccessFlags::new()
+                .with_coherency(true)
+                .with_attributes(true)
+                .into_bits(),
         }
     }
 }
@@ -167,14 +183,14 @@ impl IortIdMapping {
         id_count: u32,
         output_base: u32,
         output_reference: u32,
-        flags: u32,
+        flags: IortIdMappingFlags,
     ) -> Self {
         Self {
             input_base: input_base.into(),
             id_count: id_count.into(),
             output_base: output_base.into(),
             output_reference: output_reference.into(),
-            flags: flags.into(),
+            flags: flags.into_bits().into(),
         }
     }
 }
@@ -213,9 +229,17 @@ impl IortItsGroup {
 const_assert_eq!(size_of::<IortItsGroup>(), 20);
 
 /// SMMUv3 node flags.
-pub const IORT_SMMUV3_FLAG_COHACC: u32 = 1 << 0;
-/// `device_id_mapping_index` is valid (IORT rev E.e / node rev 5+).
-pub const IORT_SMMUV3_FLAG_DEVICEID_VALID: u32 = 1 << 4;
+#[bitfield(u32)]
+pub struct IortSmmuV3Flags {
+    /// COHACC override.
+    pub cohacc: bool,
+    #[bits(3)]
+    _reserved: u8,
+    /// `device_id_mapping_index` is valid (IORT rev E.e / node rev 5+).
+    pub device_id_valid: bool,
+    #[bits(27)]
+    _reserved2: u32,
+}
 
 /// SMMUv3 model: generic SMMU-v3.
 pub const IORT_SMMUV3_MODEL_GENERIC: u32 = 0;
@@ -264,7 +288,7 @@ impl IortSmmuV3 {
     ///
     /// `device_id_mapping_index` selects which ID mapping entry Linux uses
     /// for the SMMU's own MSI domain lookup. That mapping must have the
-    /// `IORT_ID_SINGLE_MAPPING` flag set. When set, the `DEVICEID_VALID`
+    /// [`IortIdMappingFlags::single_mapping`] flag set. When set, the `DEVICEID_VALID`
     /// flag is automatically added to the node flags.
     pub fn new_with_device_id_mapping(
         identifier: u32,
@@ -286,13 +310,11 @@ impl IortSmmuV3 {
         Self {
             header,
             base_address: base_address.into(),
-            flags: (IORT_SMMUV3_FLAG_COHACC
-                | if mapping_count > 0 {
-                    IORT_SMMUV3_FLAG_DEVICEID_VALID
-                } else {
-                    0
-                })
-            .into(),
+            flags: IortSmmuV3Flags::new()
+                .with_cohacc(true)
+                .with_device_id_valid(mapping_count > 0)
+                .into_bits()
+                .into(),
             reserved: 0.into(),
             vatos_address: 0.into(),
             model: IORT_SMMUV3_MODEL_GENERIC.into(),
@@ -312,12 +334,20 @@ const_assert_eq!(size_of::<IortSmmuV3>(), 68);
 
 pub const IORT_RMR_REVISION: u8 = 3;
 
-/// RMR flags: access privilege hint. When set, the OS may map the region
-/// with elevated privileges (e.g., supervisor mode).
-pub const IORT_RMR_ACCESS_PRIVILEGE: u32 = 1 << 0;
-/// RMR flags: remap permitted. When clear, the region MUST be identity-
-/// mapped (IOVA == physical address).
-pub const IORT_RMR_REMAP_PERMITTED: u32 = 1 << 1;
+/// RMR node flags.
+#[bitfield(u32)]
+pub struct IortRmrFlags {
+    /// Remap permitted. When clear, the region MUST be identity-mapped
+    /// (IOVA == physical address).
+    pub remap_permitted: bool,
+    /// Access privilege hint. When set, the OS may map the region with
+    /// elevated privileges (e.g., supervisor mode).
+    pub access_privilege: bool,
+    /// Memory access attributes of the region.
+    pub access_attributes: u8,
+    #[bits(22)]
+    _reserved: u32,
+}
 
 /// RMR node header. Followed by `rmr_count` [`IortRmrDescriptor`] entries,
 /// then `mapping_count` [`IortIdMapping`] entries.
@@ -334,7 +364,7 @@ impl IortRmr {
     /// Create an RMR node with the given number of RMR descriptors and
     /// ID mappings. The `length` field includes space for the trailing
     /// descriptors and mappings, which must be appended separately.
-    pub fn new(identifier: u32, flags: u32, rmr_count: u32, mapping_count: u32) -> Self {
+    pub fn new(identifier: u32, flags: IortRmrFlags, rmr_count: u32, mapping_count: u32) -> Self {
         let mut header = IortNodeHeader::new::<Self>(
             IORT_NODE_TYPE_RMR,
             IORT_RMR_REVISION,
@@ -365,7 +395,7 @@ impl IortRmr {
         };
         Self {
             header,
-            flags: flags.into(),
+            flags: flags.into_bits().into(),
             rmr_count: rmr_count.into(),
             rmr_offset: rmr_offset.into(),
         }

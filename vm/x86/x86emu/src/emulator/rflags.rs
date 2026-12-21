@@ -9,7 +9,7 @@ pub(super) fn update_flags_szp(flags: &mut RFlags, operand_size: usize, result: 
     // Check if the low bits are zero.
     let zero = result.wrapping_shl(op_shift) == 0;
     // Extract the sign bit.
-    let signed = (result.wrapping_shl(op_shift) as i64) < 0;
+    let signed = result.wrapping_shl(op_shift).cast_signed() < 0;
     // Cleverly count the number of ones (mod 2) in the low byte.
     let parity = (0x9669 >> ((result ^ (result >> 4)) & 0xf)) & 1 != 0;
 

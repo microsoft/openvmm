@@ -77,8 +77,9 @@ pub struct LineControlRegister {
     #[bits(4)]
     unused: u8,
     pub enable_fifos: bool, // UARTLCR_H_FIFO_ENABLE_MASK = 0x10;
-    #[bits(3)]
-    unused2: u8,
+    #[bits(2)]
+    pub word_length: u8, // UARTLCR_H_WLEN; 0b11 selects 8-bit words
+    unused2: bool,
 }
 
 #[derive(Inspect)]

@@ -39,8 +39,6 @@ use x86defs::apic::X2APIC_MSR_BASE;
 use x86defs::apic::X2APIC_MSR_END;
 use x86defs::apic::X2ApicLogicalId;
 use x86defs::apic::XApicClusterLogicalId;
-use x86defs::msi::MsiAddress;
-use x86defs::msi::MsiData;
 
 const NANOS_PER_TICK: u64 = 5; // 200Mhz
 const TIMER_FREQUENCY: u64 = 1_000_000_000 / NANOS_PER_TICK;
@@ -419,22 +417,22 @@ impl LocalApicSet {
         apic
     }
 
-    /// Requests a message-signaled interrupt.
-    ///
-    /// Calls `wake` for each processor that should be woken up for APIC
-    /// handling.
-    pub fn request_interrupt(&self, address: u64, data: u32, wake: impl FnMut(VpIndex)) {
-        let address = MsiAddress::from(address as u32);
-        let data = MsiData::from(data);
+    /// Delivers an interrupt after its APIC destination has been resolved.
+    /// Calls `wake` for each processor that should handle the interrupt.
+    pub fn request_apic_interrupt(
+        &self,
+        interrupt: vmcore::apic::ApicInterrupt,
+        wake: impl FnMut(VpIndex),
+    ) {
         self.global.request_interrupt(
             Destination::from_external(
-                address.destination_mode_logical(),
-                address.virt_destination().into(),
+                interrupt.logical,
+                interrupt.destination,
                 self.global.x2apic_capable,
             ),
-            DeliveryMode(data.delivery_mode()),
-            data.vector(),
-            data.trigger_mode_level(),
+            interrupt.delivery_mode,
+            interrupt.vector,
+            interrupt.level_triggered,
             wake,
         );
     }
@@ -817,6 +815,10 @@ impl<T: ApicClient> LocalApicAccess<'_, T> {
             }
             X2APIC_MSR_BASE..=X2APIC_MSR_END if self.apic.x2apic_enabled() => {
                 let register = ApicRegister((msr - X2APIC_MSR_BASE) as u8);
+                // Hardware raises #GP(0) if any reserved TPR bit (63:8) is set.
+                if register == ApicRegister::TPR && value > 0xff {
+                    return Err(MsrError::InvalidAccess);
+                }
                 if register == ApicRegister::ICR0 {
                     // ICR is a 64-bit register in X2APIC.
                     self.apic.icr = value & u64::from(ICR_X2APIC_MASK);
@@ -913,7 +915,7 @@ impl<T: ApicClient> LocalApicAccess<'_, T> {
     fn write_register(&mut self, register: ApicRegister, value: u32) -> bool {
         match register {
             ApicRegister::TPR => {
-                self.client.set_cr8(value >> 4);
+                self.client.set_cr8((value >> 4) & 0xf);
             }
             ApicRegister::EOI => {
                 if self.apic.x2apic_enabled() && value != 0 {
@@ -2033,6 +2035,8 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
     use vm_topology::processor::VpInfo;
+    use x86defs::msi::MsiAddress;
+    use x86defs::msi::MsiData;
 
     /// Minimal [`ApicClient`] for driving register accesses in tests.
     #[derive(Default)]
@@ -2351,8 +2355,6 @@ mod tests {
     }
 
     const LEVEL_VECTOR: u8 = 0x52;
-    const LVT_MASKED: u32 = 1 << 16;
-    const LVT_PERIODIC: u32 = 1 << 17;
 
     fn vp(vp_index: u32, apic_id: u32) -> X86VpInfo {
         X86VpInfo {
@@ -2456,9 +2458,13 @@ mod tests {
             .with_delivery_mode(mode.0)
             .with_trigger_mode_level(level);
         let mut woken = Vec::new();
-        set.request_interrupt(u32::from(address).into(), data.into(), |vp| {
-            woken.push(vp.index())
-        });
+        let interrupt = vmcore::msi::MsiMessage {
+            address: u32::from(address).into(),
+            data: data.into(),
+        }
+        .decode_x86()
+        .unwrap();
+        set.request_apic_interrupt(interrupt, |vp| woken.push(vp.index()));
         woken
     }
 
@@ -2584,14 +2590,14 @@ mod tests {
         for reg in lvts {
             assert_eq!(
                 read_reg(&mut apic, &mut client, reg),
-                0x40 | LVT_MASKED,
+                u32::from(Lvt::new().with_vector(0x40).with_masked(true)),
                 "{reg:?}"
             );
         }
         write_reg(&mut apic, &mut client, ApicRegister::LVT_ERROR, 0x41);
         assert_eq!(
             read_reg(&mut apic, &mut client, ApicRegister::LVT_ERROR),
-            0x41 | LVT_MASKED
+            u32::from(Lvt::new().with_vector(0x41).with_masked(true))
         );
         assert_eq!(fixed_msi(&set, 0, 0x60, false), [] as [u32; 0]);
     }
@@ -2734,6 +2740,45 @@ mod tests {
     }
 
     #[test]
+    fn decoded_interrupts_preserve_x2apic_destinations() {
+        let set = LocalApicSet::builder().x2apic_capable(true).build();
+        let mut client = TestClient::default();
+        let mut apics: Vec<_> = [1, 0x8001]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let mut apic = add_enabled(&set, i as u32, id, &mut client);
+                enter_x2apic(&mut apic, &mut client);
+                apic
+            })
+            .collect();
+        let mut interrupt = vmcore::apic::ApicInterrupt {
+            destination: 0x8001,
+            logical: false,
+            delivery_mode: DeliveryMode::FIXED,
+            vector: 0x70,
+            level_triggered: false,
+            asserted: true,
+        };
+        let mut wakes = Vec::new();
+        set.request_apic_interrupt(interrupt, |vp| wakes.push(vp.index()));
+        assert_eq!(wakes, [1]);
+        assert_eq!(deliver(&mut apics, &mut client, 0x70), [1]);
+
+        interrupt.vector = 0x71;
+        interrupt.logical = true;
+        interrupt.destination = 0x0800_0002; // x2APIC cluster 0x800, APIC bit 1.
+        set.request_apic_interrupt(interrupt, |_| {});
+        assert_eq!(deliver(&mut apics, &mut client, 0x71), [1]);
+
+        interrupt.vector = 0x72;
+        interrupt.logical = false;
+        interrupt.destination = u32::MAX;
+        set.request_apic_interrupt(interrupt, |_| {});
+        assert_eq!(deliver(&mut apics, &mut client, 0x72), [0, 1]);
+    }
+
+    #[test]
     fn special_delivery_modes_become_processor_work() {
         // Test: NMI, INIT assert, INIT de-assert, SIPI, and EXTINT IPIs, plus
         // LINT pulses with EXTINT, NMI, and masked LVT entries.
@@ -2800,7 +2845,10 @@ mod tests {
             &mut target,
             &mut client,
             ApicRegister::LVT_LINT1,
-            0x400 | LVT_MASKED,
+            Lvt::new()
+                .with_delivery_mode(DeliveryMode::NMI.0)
+                .with_masked(true)
+                .into(),
         );
         set.lint(VpIndex::new(1), 1, |_| panic!("masked lint woke a VP"));
         assert!(!target.flush().nmi);
@@ -2861,7 +2909,7 @@ mod tests {
         assert_eq!(read_reg(&mut apic, &mut client, ApicRegister::LDR), 0);
         assert_eq!(
             read_reg(&mut apic, &mut client, ApicRegister::LVT_TIMER),
-            LVT_MASKED
+            u32::from(Lvt::new().with_masked(true))
         );
 
         let set = LocalApicSet::builder().x2apic_capable(true).build();
@@ -3043,7 +3091,10 @@ mod tests {
             &mut apic,
             &mut client,
             ApicRegister::LVT_TIMER,
-            0x71 | LVT_PERIODIC,
+            Lvt::new()
+                .with_vector(0x71)
+                .with_timer_mode(TimerMode::PERIODIC.0)
+                .into(),
         );
         write_reg(&mut apic, &mut client, ApicRegister::TIMER_DCR, 0);
         write_reg(&mut apic, &mut client, ApicRegister::TIMER_ICR, 100);
@@ -3072,7 +3123,7 @@ mod tests {
             &mut apic,
             &mut client,
             ApicRegister::LVT_TIMER,
-            0x72 | LVT_MASKED,
+            Lvt::new().with_vector(0x72).with_masked(true).into(),
         );
         write_reg(&mut apic, &mut client, ApicRegister::TIMER_ICR, 10);
         client.now_100ns = 200;
@@ -3094,7 +3145,13 @@ mod tests {
         for (reg, value) in [
             (ApicRegister::DFR, 0x0fff_ffff),
             (ApicRegister::LDR, 0x0500_0000),
-            (ApicRegister::LVT_TIMER, 0x40 | LVT_PERIODIC),
+            (
+                ApicRegister::LVT_TIMER,
+                Lvt::new()
+                    .with_vector(0x40)
+                    .with_timer_mode(TimerMode::PERIODIC.0)
+                    .into(),
+            ),
             (ApicRegister::LVT_LINT0, 0x700),
             (ApicRegister::TIMER_DCR, 0x3),
             (ApicRegister::TIMER_ICR, 500),
@@ -3146,7 +3203,7 @@ mod tests {
         );
         assert_eq!(
             read_reg(&mut restored, &mut client, ApicRegister::LVT_LINT0),
-            LVT_MASKED
+            u32::from(Lvt::new().with_masked(true))
         );
         assert_eq!(pending(&mut restored, &mut client), None);
     }
@@ -3242,17 +3299,11 @@ mod tests {
         assert_eq!(pending(&mut apic, &mut client), Some(TEST_VECTOR));
     }
 
-    // IGNORED: MMIO passes reserved TPR bits to CR8, and the x2APIC TPR MSR
-    // does not reject writes with reserved bits set. The Hyper-V TPR MSR
-    // already rejects values above 0xff. Re-enable this test together with
-    // the fixes by removing #[ignore].
-    //
     // Test: A guest writes TPR with bits above bit 7 set, through xAPIC MMIO
-    //       and through the x2APIC TPR MSR.
+    //       and through the x2APIC TPR MSR, then writes valid x2APIC values.
     // Expected: MMIO ignores reserved bits; the x2APIC MSR write faults
-    //       without changing CR8.
+    //       without changing CR8; valid writes update only the priority.
     #[test]
-    #[ignore = "known bugs: MMIO passes reserved TPR bits to CR8; x2APIC accepts them"]
     fn tpr_writes_handle_reserved_bits_by_mode() {
         let set = LocalApicSet::builder().x2apic_capable(true).build();
         let mut client = TestClient::default();
@@ -3262,12 +3313,31 @@ mod tests {
         assert_eq!(read_reg(&mut apic, &mut client, ApicRegister::TPR), 0x30);
 
         enter_x2apic(&mut apic, &mut client);
-        assert!(matches!(
+        for value in [0x100, 0xffff_ff46, 0x1_0000_0046, 0x8000_0000_0000_0046] {
+            assert!(
+                matches!(
+                    apic.access(&mut client)
+                        .msr_write(ApicRegister::TPR.x2apic_msr(), value),
+                    Err(MsrError::InvalidAccess)
+                ),
+                "value: {value:#x}"
+            );
+            assert_eq!(client.cr8, 3, "value: {value:#x}");
+        }
+
+        for (value, priority) in [(0, 0), (0xf, 0), (0x10, 1), (0x46, 4), (0xff, 0xf)] {
             apic.access(&mut client)
-                .msr_write(ApicRegister::TPR.x2apic_msr(), 0xffff_ff46),
-            Err(MsrError::InvalidAccess)
-        ));
-        assert_eq!(client.cr8, 3);
+                .msr_write(ApicRegister::TPR.x2apic_msr(), value)
+                .unwrap();
+            assert_eq!(client.cr8, priority, "value: {value:#x}");
+            assert_eq!(
+                apic.access(&mut client)
+                    .msr_read(ApicRegister::TPR.x2apic_msr())
+                    .unwrap(),
+                u64::from(priority << 4),
+                "value: {value:#x}"
+            );
+        }
     }
 
     fn vectors(list: &[u8]) -> [u32; 8] {

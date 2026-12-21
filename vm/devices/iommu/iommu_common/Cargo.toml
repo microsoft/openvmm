@@ -11,6 +11,7 @@ guestmem.workspace = true
 parking_lot.workspace = true
 pci_core.workspace = true
 thiserror.workspace = true
+vmcore.workspace = true
 
 [lints]
 workspace = true

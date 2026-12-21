@@ -52,8 +52,7 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, VmbusSerialDeviceHandle>
                 },
             )
             .await?
-            .0
-            .into_io();
+            .0;
 
         Ok(SimpleDeviceWrapper::new(driver, Serial::new(port, io)).into())
     }

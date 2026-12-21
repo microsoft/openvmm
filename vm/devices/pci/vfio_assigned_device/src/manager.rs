@@ -11,7 +11,8 @@
 #![expect(unsafe_code)]
 
 use anyhow::Context as _;
-use inspect::{Inspect, InspectMut};
+use inspect::Inspect;
+use inspect::InspectMut;
 use membacking::DmaMapperClient;
 use mesh::rpc::FailableRpc;
 use mesh::rpc::RpcSend as _;

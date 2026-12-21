@@ -85,13 +85,21 @@ pub fn hvcall() -> core::cell::RefMut<'static, HvCall> {
 }
 
 impl HvCall {
-    fn input_page() -> &'static mut HvcallPage {
-        // SAFETY: `HVCALL` owns the input page.
+    fn input_page(&mut self) -> &mut HvcallPage {
+        // SAFETY: The only `HvCall` is the one in `HVCALL` (its fields are
+        // private), and the input page is only accessed through this method.
+        // Since this borrows that `HvCall` mutably, the returned reference is
+        // the only one to the page while it is live. The boot loader is
+        // single threaded.
         unsafe { &mut *HVCALL_INPUT.get() }
     }
 
-    fn output_page() -> &'static mut HvcallPage {
-        // SAFETY: `HVCALL` owns the output page.
+    fn output_page(&mut self) -> &mut HvcallPage {
+        // SAFETY: The only `HvCall` is the one in `HVCALL` (its fields are
+        // private), and the output page is only accessed through this method.
+        // Since this borrows that `HvCall` mutably, the returned reference is
+        // the only one to the page while it is live. The boot loader is
+        // single threaded.
         unsafe { &mut *HVCALL_OUTPUT.get() }
     }
 
@@ -100,7 +108,7 @@ impl HvCall {
     #[cfg(target_arch = "x86_64")]
     pub fn hypercall_page(&mut self) -> u64 {
         self.init_if_needed();
-        core::ptr::addr_of!(minimal_rt::arch::hypercall::HYPERCALL_PAGE) as u64
+        (&raw const minimal_rt::arch::hypercall::HYPERCALL_PAGE) as u64
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -177,12 +185,16 @@ impl HvCall {
         if let Some(tdx_io_page) = &self.tdx_io_page {
             return invoke_tdcall_hypercall(control, tdx_io_page);
         }
-        // SAFETY: Invoking hypercall per TLFS spec
+        // SAFETY: The input and output pages are page-aligned, identity-mapped
+        // statics owned by this `HvCall`, and no references to them are live
+        // during the call. The hypercalls issued through this method only
+        // access guest memory via these pages, and do not change memory in
+        // use by Rust code.
         unsafe {
             invoke_hypercall(
                 control,
-                Self::input_page().address(),
-                Self::output_page().address(),
+                self.input_page().address(),
+                self.output_page().address(),
             )
         }
     }
@@ -204,7 +216,7 @@ impl HvCall {
 
         // PANIC: Infallable, since the hypercall header is less than the size of a page
         header
-            .write_to_prefix(Self::input_page().buffer.as_mut_slice())
+            .write_to_prefix(self.input_page().buffer.as_mut_slice())
             .unwrap();
 
         let reg = hvdef::hypercall::HvRegisterAssoc {
@@ -214,7 +226,7 @@ impl HvCall {
         };
 
         // PANIC: Infallable, since the hypercall parameter (plus size of header above) is less than the size of a page
-        reg.write_to_prefix(&mut Self::input_page().buffer[HEADER_SIZE..])
+        reg.write_to_prefix(&mut self.input_page().buffer[HEADER_SIZE..])
             .unwrap();
 
         let output = self.dispatch_hvcall(hvdef::HypercallCode::HvCallSetVpRegisters, Some(1));
@@ -238,15 +250,15 @@ impl HvCall {
 
         // PANIC: Infallable, since the hypercall header is less than the size of a page
         header
-            .write_to_prefix(Self::input_page().buffer.as_mut_slice())
+            .write_to_prefix(self.input_page().buffer.as_mut_slice())
             .unwrap();
         // PANIC: Infallable, since the hypercall parameter (plus size of header above) is less than the size of a page
-        name.write_to_prefix(&mut Self::input_page().buffer[HEADER_SIZE..])
+        name.write_to_prefix(&mut self.input_page().buffer[HEADER_SIZE..])
             .unwrap();
 
         let output = self.dispatch_hvcall(hvdef::HypercallCode::HvCallGetVpRegisters, Some(1));
         output.result()?;
-        let value = hvdef::HvRegisterValue::read_from_prefix(&Self::output_page().buffer)
+        let value = hvdef::HvRegisterValue::read_from_prefix(&self.output_page().buffer)
             .unwrap()
             .0; // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
         Ok(value)
@@ -272,7 +284,7 @@ impl HvCall {
 
             // PANIC: Infallable, since the hypercall header is less than the size of a page
             header
-                .write_to_prefix(Self::input_page().buffer.as_mut_slice())
+                .write_to_prefix(self.input_page().buffer.as_mut_slice())
                 .unwrap();
 
             let mut input_offset = HEADER_SIZE;
@@ -280,7 +292,7 @@ impl HvCall {
                 let page_num = current_page + i as u64;
                 // PANIC: Infallable, since the hypercall parameter (plus size of header above) is less than the size of a page
                 page_num
-                    .write_to_prefix(&mut Self::input_page().buffer[input_offset..])
+                    .write_to_prefix(&mut self.input_page().buffer[input_offset..])
                     .unwrap();
                 input_offset += size_of::<u64>();
             }
@@ -313,7 +325,7 @@ impl HvCall {
 
         // PANIC: Infallable, since the hypercall header is less than the size of a page
         header
-            .write_to_prefix(Self::input_page().buffer.as_mut_slice())
+            .write_to_prefix(self.input_page().buffer.as_mut_slice())
             .unwrap();
 
         let output = self.dispatch_hvcall(hvdef::HypercallCode::HvCallEnableVpVtl, None);
@@ -353,7 +365,7 @@ impl HvCall {
 
             // PANIC: Infallable, since the hypercall header is less than the size of a page
             header
-                .write_to_prefix(Self::input_page().buffer.as_mut_slice())
+                .write_to_prefix(self.input_page().buffer.as_mut_slice())
                 .unwrap();
 
             let output =
@@ -391,12 +403,12 @@ impl HvCall {
         for hw_ids in hw_ids.chunks(MAX_PER_CALL) {
             // PANIC: Infallable, since the hypercall header is less than the size of a page
             header
-                .write_to_prefix(Self::input_page().buffer.as_mut_slice())
+                .write_to_prefix(self.input_page().buffer.as_mut_slice())
                 .unwrap();
             // PANIC: Infallable, since the hypercall parameters are chunked to be less
             // than the remaining size (after the header) of the input page.
             hw_ids
-                .write_to_prefix(&mut Self::input_page().buffer[HEADER_SIZE..])
+                .write_to_prefix(&mut self.input_page().buffer[HEADER_SIZE..])
                 .unwrap();
 
             // SAFETY: The input header and rep slice are the correct types for this hypercall.
@@ -408,7 +420,7 @@ impl HvCall {
 
             let n = r.elements_processed();
             output.extend(
-                <[u32]>::ref_from_bytes(&Self::output_page().buffer[..n * 4])
+                <[u32]>::ref_from_bytes(&self.output_page().buffer[..n * 4])
                     .unwrap()
                     .iter()
                     .copied(),

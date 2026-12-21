@@ -89,7 +89,7 @@ impl BlobDisk {
             return Err(ErrorInner::NotFixedVhd.into());
         }
         let disk_size = footer.current_size.get();
-        if disk_size > footer_offset || disk_size % (DEFAULT_SECTOR_SIZE as u64) != 0 {
+        if disk_size > footer_offset || !disk_size.is_multiple_of(DEFAULT_SECTOR_SIZE as u64) {
             return Err(ErrorInner::InvalidDiskSize(disk_size).into());
         }
 

@@ -39,6 +39,26 @@ fn pipe_offer_data_is_encoded_in_user_defined_data() {
 }
 
 #[test]
+fn test_guest_sends_host_to_guest_message() {
+    let mut env = TestEnv::new();
+    env.connect(Version::Win10, FeatureFlags::new());
+
+    let err = env
+        .try_send_message(in_msg(
+            protocol::MessageType::ALL_OFFERS_DELIVERED,
+            protocol::AllOffersDelivered {},
+        ))
+        .unwrap_err();
+
+    assert!(matches!(
+        err,
+        ChannelError::ParseError(protocol::ParseError::InvalidMessageType(
+            protocol::MessageType::ALL_OFFERS_DELIVERED
+        ))
+    ));
+}
+
+#[test]
 fn test_version_negotiation_not_supported() {
     let mut env = TestEnv::new();
 
@@ -2569,6 +2589,46 @@ fn test_reinitiate_contact() {
     );
 
     env.complete_connect();
+}
+
+#[test]
+fn test_gpadl_invalid_header() {
+    for (gpadl_id, count, len) in [(0, 1, 16), (1, 0, 16), (1, 1, 0)] {
+        let mut env = TestEnv::new();
+        env.offer(1);
+        env.connect(Version::Copper, FeatureFlags::new());
+        env.c().handle_request_offers().unwrap();
+        env.notifier.messages.clear();
+
+        let header = protocol::GpadlHeader {
+            channel_id: ChannelId(1),
+            gpadl_id: GpadlId(gpadl_id),
+            count,
+            len,
+        };
+        let range = [1u64, 0u64];
+        let range = &range.as_bytes()[..usize::from(len)];
+
+        assert!(matches!(
+            env.c().handle_gpadl_header_core(&header, range),
+            Err(ChannelError::InvalidGpadlHeader)
+        ));
+
+        env.c().handle_gpadl_header(&header, range);
+        env.notifier
+            .check_message(OutgoingMessage::new(&protocol::GpadlCreated {
+                channel_id: header.channel_id,
+                gpadl_id: header.gpadl_id,
+                status: protocol::STATUS_UNSUCCESSFUL,
+            }));
+
+        assert!(env.server.gpadls.is_empty());
+        assert!(env.server.incomplete_gpadls.is_empty());
+        assert!(matches!(
+            env.recv.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
 }
 
 #[test]

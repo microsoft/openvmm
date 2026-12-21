@@ -478,7 +478,8 @@ pub fn process_igvm_attest(
 mod tests {
     use super::*;
     use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hash;
+    use std::hash::Hasher;
     use test_with_tracing::test;
 
     // Mirror petri/src/vm/mod.rs::make_vm_safe_name, which is private, without

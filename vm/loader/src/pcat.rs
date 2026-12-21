@@ -45,7 +45,7 @@ pub fn load(
             return Err(Error::InvalidMaxRamBelow4gb);
         };
 
-        if (max_ram_below_4gb % HV_PAGE_SIZE != 0)
+        if !max_ram_below_4gb.is_multiple_of(HV_PAGE_SIZE)
             || (max_ram_below_4gb == 0)
             || (max_ram_below_4gb > FOUR_GB)
         {

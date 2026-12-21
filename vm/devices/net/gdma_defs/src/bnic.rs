@@ -65,7 +65,7 @@ pub struct ManaQueryDeviceCfgReq {
 }
 
 #[repr(C)]
-#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+#[derive(Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct ManaQueryDeviceCfgResp {
     pub pf_cap_flags1: BasicNicDriverFlags,
     pub pf_cap_flags2: u64,
@@ -79,23 +79,6 @@ pub struct ManaQueryDeviceCfgResp {
     pub adapter_mtu: u16,
     pub reserved2: u16,
     pub adapter_link_speed_mbps: u32,
-}
-
-impl std::fmt::Debug for ManaQueryDeviceCfgResp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ManaQueryDeviceCfgResp")
-            .field("pf_cap_flags1", &self.pf_cap_flags1)
-            .field("pf_cap_flags2", &self.pf_cap_flags2)
-            .field("pf_cap_flags3", &self.pf_cap_flags3)
-            .field("pf_cap_flags4", &self.pf_cap_flags4)
-            .field("max_num_vports", &self.max_num_vports)
-            .field("reserved", &self.reserved)
-            .field("max_num_eqs", &self.max_num_eqs)
-            .field("adapter_mtu", &self.adapter_mtu)
-            .field("reserved2", &self.reserved2)
-            .field("adapter_link_speed_mbps", &self.adapter_link_speed_mbps)
-            .finish()
-    }
 }
 
 impl ManaQueryDeviceCfgResp {
@@ -405,70 +388,79 @@ pub struct ManaTxOob {
     pub reserved4: u32,
 }
 
-pub const STATISTICS_FLAGS_IN_DISCARDS_NO_WQE: u64 = 0x0000000000000001;
-pub const STATISTICS_FLAGS_IN_ERRORS_RX_VPORT_DISABLED: u64 = 0x0000000000000002;
-pub const STATISTICS_FLAGS_HC_IN_OCTETS: u64 = 0x0000000000000004;
-pub const STATISTICS_FLAGS_HC_IN_UCAST_PACKETS: u64 = 0x0000000000000008;
-pub const STATISTICS_FLAGS_HC_IN_UCAST_OCTETS: u64 = 0x0000000000000010;
-pub const STATISTICS_FLAGS_HC_IN_MCAST_PACKETS: u64 = 0x0000000000000020;
-pub const STATISTICS_FLAGS_HC_IN_MCAST_OCTETS: u64 = 0x0000000000000040;
-pub const STATISTICS_FLAGS_HC_IN_BCAST_PACKETS: u64 = 0x0000000000000080;
-pub const STATISTICS_FLAGS_HC_IN_BCAST_OCTETS: u64 = 0x0000000000000100;
-pub const STATISTICS_FLAGS_OUT_ERRORS_GF_DISABLED: u64 = 0x0000000000000200;
-pub const STATISTICS_FLAGS_OUT_ERRORS_VPORT_DISABLED: u64 = 0x0000000000000400;
-pub const STATISTICS_FLAGS_OUT_ERRORS_INVALID_VPORT_OFFSET_PACKETS: u64 = 0x0000000000000800;
-pub const STATISTICS_FLAGS_OUT_ERRORS_VLAN_ENFORCEMENT: u64 = 0x0000000000001000;
-pub const STATISTICS_FLAGS_OUT_ERRORS_ETH_TYPE_ENFORCEMENT: u64 = 0x0000000000002000;
-pub const STATISTICS_FLAGS_OUT_ERRORS_SA_ENFORCEMENT: u64 = 0x0000000000004000;
-pub const STATISTICS_FLAGS_OUT_ERRORS_SQPDID_ENFORCEMENT: u64 = 0x0000000000008000;
-pub const STATISTICS_FLAGS_OUT_ERRORS_CQPDID_ENFORCEMENT: u64 = 0x0000000000010000;
-pub const STATISTICS_FLAGS_OUT_ERRORS_MTU_VIOLATION: u64 = 0x0000000000020000;
-pub const STATISTICS_FLAGS_OUT_ERRORS_INVALID_OOB: u64 = 0x0000000000040000;
-pub const STATISTICS_FLAGS_HC_OUT_OCTETS: u64 = 0x0000000000080000;
-pub const STATISTICS_FLAGS_HC_OUT_UCAST_PACKETS: u64 = 0x0000000000100000;
-pub const STATISTICS_FLAGS_HC_OUT_UCAST_OCTETS: u64 = 0x0000000000200000;
-pub const STATISTICS_FLAGS_HC_OUT_MCAST_PACKETS: u64 = 0x0000000000400000;
-pub const STATISTICS_FLAGS_HC_OUT_MCAST_OCTETS: u64 = 0x0000000000800000;
-pub const STATISTICS_FLAGS_HC_OUT_BCAST_PACKETS: u64 = 0x0000000001000000;
-pub const STATISTICS_FLAGS_HC_OUT_BCAST_OCTETS: u64 = 0x0000000002000000;
+#[bitfield(u64)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct ManaStatisticsFlags {
+    pub in_discards_no_wqe: bool,
+    pub in_errors_rx_vport_disabled: bool,
+    pub hc_in_octets: bool,
+    pub hc_in_ucast_packets: bool,
+    pub hc_in_ucast_octets: bool,
+    pub hc_in_mcast_packets: bool,
+    pub hc_in_mcast_octets: bool,
+    pub hc_in_bcast_packets: bool,
+    pub hc_in_bcast_octets: bool,
+    pub out_errors_gf_disabled: bool,
+    pub out_errors_vport_disabled: bool,
+    pub out_errors_invalid_vport_offset_packets: bool,
+    pub out_errors_vlan_enforcement: bool,
+    pub out_errors_eth_type_enforcement: bool,
+    pub out_errors_sa_enforcement: bool,
+    pub out_errors_sqpdid_enforcement: bool,
+    pub out_errors_cqpdid_enforcement: bool,
+    pub out_errors_mtu_violation: bool,
+    pub out_errors_invalid_oob: bool,
+    pub hc_out_octets: bool,
+    pub hc_out_ucast_packets: bool,
+    pub hc_out_ucast_octets: bool,
+    pub hc_out_mcast_packets: bool,
+    pub hc_out_mcast_octets: bool,
+    pub hc_out_bcast_packets: bool,
+    pub hc_out_bcast_octets: bool,
+    #[bits(38)]
+    _reserved: u64,
+}
 
-pub const STATISTICS_FLAGS_ALL: u64 = STATISTICS_FLAGS_IN_DISCARDS_NO_WQE
-    | STATISTICS_FLAGS_IN_ERRORS_RX_VPORT_DISABLED
-    | STATISTICS_FLAGS_HC_IN_OCTETS
-    | STATISTICS_FLAGS_HC_IN_UCAST_PACKETS
-    | STATISTICS_FLAGS_HC_IN_UCAST_OCTETS
-    | STATISTICS_FLAGS_HC_IN_MCAST_PACKETS
-    | STATISTICS_FLAGS_HC_IN_MCAST_OCTETS
-    | STATISTICS_FLAGS_HC_IN_BCAST_PACKETS
-    | STATISTICS_FLAGS_HC_IN_BCAST_OCTETS
-    | STATISTICS_FLAGS_OUT_ERRORS_GF_DISABLED
-    | STATISTICS_FLAGS_OUT_ERRORS_VPORT_DISABLED
-    | STATISTICS_FLAGS_OUT_ERRORS_INVALID_VPORT_OFFSET_PACKETS
-    | STATISTICS_FLAGS_OUT_ERRORS_VLAN_ENFORCEMENT
-    | STATISTICS_FLAGS_OUT_ERRORS_ETH_TYPE_ENFORCEMENT
-    | STATISTICS_FLAGS_OUT_ERRORS_SA_ENFORCEMENT
-    | STATISTICS_FLAGS_OUT_ERRORS_SQPDID_ENFORCEMENT
-    | STATISTICS_FLAGS_OUT_ERRORS_CQPDID_ENFORCEMENT
-    | STATISTICS_FLAGS_OUT_ERRORS_MTU_VIOLATION
-    | STATISTICS_FLAGS_OUT_ERRORS_INVALID_OOB
-    | STATISTICS_FLAGS_HC_OUT_OCTETS
-    | STATISTICS_FLAGS_HC_OUT_UCAST_PACKETS
-    | STATISTICS_FLAGS_HC_OUT_UCAST_OCTETS
-    | STATISTICS_FLAGS_HC_OUT_MCAST_PACKETS
-    | STATISTICS_FLAGS_HC_OUT_MCAST_OCTETS
-    | STATISTICS_FLAGS_HC_OUT_BCAST_PACKETS
-    | STATISTICS_FLAGS_HC_OUT_BCAST_OCTETS;
+impl ManaStatisticsFlags {
+    pub const ALL: Self = Self::new()
+        .with_in_discards_no_wqe(true)
+        .with_in_errors_rx_vport_disabled(true)
+        .with_hc_in_octets(true)
+        .with_hc_in_ucast_packets(true)
+        .with_hc_in_ucast_octets(true)
+        .with_hc_in_mcast_packets(true)
+        .with_hc_in_mcast_octets(true)
+        .with_hc_in_bcast_packets(true)
+        .with_hc_in_bcast_octets(true)
+        .with_out_errors_gf_disabled(true)
+        .with_out_errors_vport_disabled(true)
+        .with_out_errors_invalid_vport_offset_packets(true)
+        .with_out_errors_vlan_enforcement(true)
+        .with_out_errors_eth_type_enforcement(true)
+        .with_out_errors_sa_enforcement(true)
+        .with_out_errors_sqpdid_enforcement(true)
+        .with_out_errors_cqpdid_enforcement(true)
+        .with_out_errors_mtu_violation(true)
+        .with_out_errors_invalid_oob(true)
+        .with_hc_out_octets(true)
+        .with_hc_out_ucast_packets(true)
+        .with_hc_out_ucast_octets(true)
+        .with_hc_out_mcast_packets(true)
+        .with_hc_out_mcast_octets(true)
+        .with_hc_out_bcast_packets(true)
+        .with_hc_out_bcast_octets(true);
+}
 
 #[repr(C)]
 #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct ManaQueryStatisticsRequest {
-    pub requested_statistics: u64,
+    pub requested_statistics: ManaStatisticsFlags,
 }
 
 #[repr(C)]
 #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct ManaQueryStatisticsResponse {
-    pub reported_statistics: u64,
+    pub reported_statistics: ManaStatisticsFlags,
     // In discards/errors
     pub in_discards_no_wqe: u64,
     pub in_errors_rx_vport_disabled: u64,

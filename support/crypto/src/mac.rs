@@ -70,14 +70,20 @@ unsafe extern "C" {
 /// RAII wrapper for any CoreFoundation type. Released with `CFRelease` on
 /// drop. Null pointers are tolerated (drop is a no-op) so this can be
 /// constructed directly from the return value of CF/Security APIs.
+///
+/// Invariant: `.0` is null or a CF object reference owned by this value (a
+/// +1 reference from a `Create`/`Copy` function).
 pub(crate) struct CfHandle(pub(crate) CFTypeRef);
 
-// SAFETY: CoreFoundation immutable objects and Security.framework `SecKey`
-// objects are documented as thread-safe; CFRetain/CFRelease are also
-// thread-safe. The CF types wrapped by `CfHandle` in this crate are all in
-// that category.
+// SAFETY: CF objects are not tied to the thread that created them, and
+// CFRelease is thread-safe.
 unsafe impl Send for CfHandle {}
-// SAFETY: see above.
+// SAFETY: the objects this crate wraps are immutable CF objects (CFData,
+// CFString, CFNumber, CFDictionary, CFArray), `SecKey`s, and
+// `SecCertificate`s, which may be used concurrently from multiple threads.
+// The one mutable object, the PKCS#7 `CMSDecoder`, is only queried after it
+// has been finalized. (Security.framework does not document concurrent use of
+// a finalized decoder either way.)
 unsafe impl Sync for CfHandle {}
 
 impl Drop for CfHandle {
@@ -105,7 +111,7 @@ pub(crate) fn cf_data(bytes: &[u8], op: &'static str) -> Result<CfHandle, super:
 ///
 /// # Safety
 ///
-/// `data` must be a valid `CFDataRef`.
+/// `data` must be a valid `CFDataRef` that is not mutated during the call.
 pub(crate) unsafe fn cf_data_to_vec(data: CFDataRef) -> Vec<u8> {
     // SAFETY: per caller contract.
     let len = unsafe { CFDataGetLength(data) } as usize;
@@ -114,7 +120,9 @@ pub(crate) unsafe fn cf_data_to_vec(data: CFDataRef) -> Vec<u8> {
     if ptr.is_null() || len == 0 {
         return Vec::new();
     }
-    // SAFETY: ptr is valid for `len` bytes per CFDataGetBytePtr contract.
+    // SAFETY: CFDataGetBytePtr returns a pointer to the object's `len`
+    // contiguous bytes, which stay valid and unmodified while `data` is
+    // alive and not mutated (guaranteed for this call by the caller).
     unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
 }
 
@@ -134,7 +142,8 @@ pub(crate) unsafe fn cf_string_to_string(s: CFStringRef) -> String {
     let len = unsafe { CFStringGetLength(s) };
     let buf_size = len * 4 + 1;
     let mut buf = vec![0u8; buf_size as usize];
-    // SAFETY: buf is sized as required.
+    // SAFETY: `s` is a valid CFStringRef and `buf` is writable for
+    // `buf_size` bytes, the size passed to the API.
     let ok =
         unsafe { CFStringGetCString(s, buf.as_mut_ptr(), buf_size, K_CF_STRING_ENCODING_UTF8) };
     if ok == 0 {
@@ -201,14 +210,20 @@ pub(crate) fn cf_number(value: i32, op: &'static str) -> Result<CfHandle, super:
 /// Create an owned `CFDictionary` from `(key, value)` slices. Both keys
 /// and values must outlive the call; the dictionary takes its own
 /// references via `kCFTypeDictionary*CallBacks`.
-pub(crate) fn cf_dict(
+///
+/// # Safety
+///
+/// Every key and value must be a valid CF object reference.
+pub(crate) unsafe fn cf_dict(
     pairs: &[(CFTypeRef, CFTypeRef)],
     op: &'static str,
 ) -> Result<CfHandle, super::BackendError> {
     let keys: Vec<CFTypeRef> = pairs.iter().map(|(k, _)| *k).collect();
     let values: Vec<CFTypeRef> = pairs.iter().map(|(_, v)| *v).collect();
-    // SAFETY: keys/values point to valid CF objects; callback tables are
-    // standard CF symbols.
+    // SAFETY: `keys` and `values` each hold `pairs.len()` valid CF objects
+    // (per the caller's contract), which the dictionary retains via the
+    // standard CFType callback tables. kCFAllocatorDefault and the callback
+    // tables are immutable statics initialized by CoreFoundation.
     let dict = unsafe {
         CFDictionaryCreate(
             kCFAllocatorDefault,
@@ -229,7 +244,7 @@ pub(crate) fn cf_dict(
 ///
 /// Displays a human-readable message via `SecCopyErrorMessageString` when
 /// available, falling back to just the numeric code.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, thiserror::Error)]
 #[repr(transparent)]
 pub struct OsStatusCode(pub i32);
 
@@ -255,5 +270,3 @@ impl fmt::Display for OsStatusCode {
         }
     }
 }
-
-impl std::error::Error for OsStatusCode {}

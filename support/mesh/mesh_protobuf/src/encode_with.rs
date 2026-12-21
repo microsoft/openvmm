@@ -23,6 +23,7 @@ use core::ops::DerefMut;
 /// This type acts as `T` but encodes on a mesh channel as `U`. This is useful
 /// when `T` cannot be encoded directly via the derive macro but can be
 /// converted to a type that can be encoded directly.
+#[derive(Copy)]
 pub struct EncodeAs<T, U>(Inner<T, U>);
 
 pub struct EncodedMessage<E>(E);
@@ -96,14 +97,6 @@ impl<T: Clone, U> Clone for EncodeAs<T, U> {
             Inner::Unencoded(v) => Self(Inner::Unencoded(v.clone())),
             _ => unreachable!(),
         }
-    }
-}
-
-impl<T: Copy, U: Copy> Copy for EncodeAs<T, U> {}
-
-impl<T: Default, U> Default for Inner<T, U> {
-    fn default() -> Self {
-        Inner::Unencoded(Default::default())
     }
 }
 

@@ -30,13 +30,12 @@ struct IoRangesInner<T> {
     fallback_device: Option<Arc<CloseableMutex<dyn ChipsetDevice>>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub struct IoRangeConflict<T> {
     existing_dev_region: (Arc<str>, Arc<str>, RangeInclusive<T>),
     conflict_dev_region: (Arc<str>, Arc<str>, RangeInclusive<T>),
 }
 
-impl<T> std::error::Error for IoRangeConflict<T> where T: std::fmt::LowerHex + core::fmt::Debug {}
 impl<T> std::fmt::Display for IoRangeConflict<T>
 where
     T: std::fmt::LowerHex + core::fmt::Debug,

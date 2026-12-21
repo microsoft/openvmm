@@ -154,7 +154,7 @@ fn fill_additional_extended_state_enum_subleaves(pages: &mut [HvPspCpuidPage]) {
     };
 
     let additional_extended_state_leaves = ((u32::from(XSAVE_ADDITIONAL_SUBLEAF_MASK) as u64)
-        | xsave::XSAVE_SUPERVISOR_FEATURE_CET)
+        | xsave::XsaveFeatures::CET.into_bits())
         & mask;
 
     for i in 0..(MAX_EXTENDED_STATE_ENUMERATION_SUBLEAF + 1) {

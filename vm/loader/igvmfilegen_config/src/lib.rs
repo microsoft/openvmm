@@ -203,6 +203,9 @@ pub struct DevicePolicyConfig {
     /// When the relay runs. Defaults to off when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpci_relay: Option<product_policy::VpciRelayMode>,
+    /// Allow devices without TDISP attestation. Defaults to false when omitted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unattested_devices: bool,
 }
 
 impl Image {
@@ -488,32 +491,14 @@ mod parse {
 }
 
 /// Error returned when required resources are missing.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("missing resources: {0:?}")]
 pub struct MissingResourcesError(pub Vec<ResourceType>);
 
-impl std::fmt::Display for MissingResourcesError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "missing resources: {:?}", self.0)
-    }
-}
-
-impl std::error::Error for MissingResourcesError {}
-
 /// Error returned when a resource is not an absolute path.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("resource {0:?} path is not absolute: {1:?}")]
 pub struct AbsolutePathError(ResourceType, PathBuf);
-
-impl std::fmt::Display for AbsolutePathError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "resource {:?} path is not absolute: {:?}",
-            self.0, self.1
-        )
-    }
-}
-
-impl std::error::Error for AbsolutePathError {}
 
 impl Resources {
     /// Create a new set of resources. Returns an error if any of the paths are
@@ -1063,6 +1048,37 @@ mod test {
             }
         }
         assert!(checked > 0);
+    }
+
+    /// `allow_unattested_devices` lets the relay offer devices that nothing
+    /// attests, as a temporary measure for SIVMs. Only the SIVM product may
+    /// enable it, and only on VBS, as OpenHCL rejects it on SNP and TDX. This
+    /// catches the flag being copied into another manifest, such as a CVM
+    /// release one.
+    #[test]
+    fn only_sivm_allows_unattested_devices() {
+        let mut allowed = 0;
+        for (name, config) in in_tree_manifests() {
+            for guest in &config.guest_configs {
+                let Some((policy, Some(device_policy))) = openhcl_policies(&guest.image) else {
+                    continue;
+                };
+                if !device_policy.allow_unattested_devices {
+                    continue;
+                }
+                assert!(
+                    matches!(policy, ProductPolicy::Sivm(_)),
+                    "{name}: only the SIVM product may allow unattested devices"
+                );
+                assert!(
+                    matches!(guest.isolation_type, ConfigIsolationType::Vbs(_)),
+                    "{name}: {:?} must not allow unattested devices",
+                    guest.isolation_type
+                );
+                allowed += 1;
+            }
+        }
+        assert!(allowed > 0);
     }
 
     /// Developers test with the dev manifest, but the release manifest is what
