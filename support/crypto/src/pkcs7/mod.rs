@@ -443,7 +443,7 @@ mod tests {
 
         // 5. Multiple signers, zero signers, non-detached content, and self-signed
         // extra embedded certs in CMS SignedData.
-        #[cfg(all(not(openssl), not(windows)))]
+        #[cfg(not(openssl))]
         {
             use cms::content_info::ContentInfo;
             use cms::signed_data::SignedData;
