@@ -2,6 +2,11 @@
 // Licensed under the MIT License.
 
 //! Interfaces to read and write guest memory.
+//!
+//! Enable `write-observation` for one-shot notifications on armed pages.
+//! The backing owner manages its watches; guestmem only consumes notification
+//! bits after writes. This is independent of permission bitmaps and adds no
+//! observation work to reads.
 
 // UNSAFETY: This crate's whole purpose is manual memory mapping and management.
 #![expect(unsafe_code)]
@@ -9,6 +14,17 @@
 
 pub mod cached;
 pub mod ranges;
+#[cfg(feature = "write-observation")]
+mod write_notifier;
+
+#[cfg(feature = "write-observation")]
+pub use write_notifier::WriteBitmap;
+#[cfg(feature = "write-observation")]
+pub use write_notifier::WriteNotifier;
+#[cfg(feature = "write-observation")]
+pub use write_notifier::WriteNotifierError;
+#[cfg(feature = "write-observation")]
+pub use write_notifier::WriteObserver;
 
 use guestmem_core::ranges::PagedRange;
 use inspect::Inspect;
@@ -212,6 +228,11 @@ pub struct NonLockable<T>(pub T);
 // SAFETY: the owned backing keeps its mapping and bitmaps alive. Accesses are
 // forwarded unchanged, while default subranges retain this adapter.
 unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for NonLockable<T> {
+    #[cfg(feature = "write-observation")]
+    fn write_notifier(&self) -> Option<WriteNotifier> {
+        self.0.write_notifier()
+    }
+
     fn mapping(&self) -> Option<NonNull<u8>> {
         self.0.mapping()
     }
@@ -397,6 +418,11 @@ impl<T: ProvideShareableRegions> DynProvideShareableRegions for T {
 /// or `write_fallback`. This allows an implementation to have a fast path using
 /// the mapping, and a slow path using the fallback functions.
 ///
+/// Fault handlers and access fallbacks may run under [`rcu()`] and must not
+/// wait for that domain's grace period. Cached accesses run under RCU, as do
+/// ordinary accesses when the permission `bitmap` feature is enabled.
+/// The `write-observation` feature does not add an RCU scope.
+///
 /// # Safety
 ///
 /// The implementor must follow the contract documented on each method.
@@ -469,6 +495,19 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
         len: usize,
     ) -> Option<cached::CacheMapping> {
         let _ = (scope, address, len);
+        None
+    }
+
+    /// Returns the notification bitmap and callback captured at construction.
+    ///
+    /// Keep the notifier stable for the lifetime of this backing. Writes through
+    /// raw pointers or shared handles are not intercepted by this hook.
+    ///
+    /// The notifier translates backing-relative addresses into the observer's
+    /// address space. Construction panics if adding the notifier's offset to
+    /// [`Self::max_address`] exceeds its fixed bitmap extent.
+    #[cfg(feature = "write-observation")]
+    fn write_notifier(&self) -> Option<WriteNotifier> {
         None
     }
 
@@ -856,6 +895,11 @@ pub struct BitmapInfo {
 // SAFETY: every method is forwarded to the inner `T`, which upholds the
 // contract, and the `Arc` keeps `T` (and so its mapping) alive.
 unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
+    #[cfg(feature = "write-observation")]
+    fn write_notifier(&self) -> Option<WriteNotifier> {
+        self.as_ref().write_notifier()
+    }
+
     fn mapping(&self) -> Option<NonNull<u8>> {
         self.as_ref().mapping()
     }
@@ -987,6 +1031,8 @@ unsafe impl GuestMemoryAccess for sparse_mmap::SparseMapping {
 /// Default guest memory range type, enforcing access boundaries.
 struct GuestMemoryAccessRange {
     base: Arc<GuestMemoryInner>,
+    #[cfg(feature = "write-observation")]
+    write_notifier: Option<WriteNotifier>,
     offset: u64,
     len: u64,
     region: usize,
@@ -1028,6 +1074,11 @@ impl GuestMemoryAccessRange {
 // backing's, which `base` keeps alive. All other methods translate the address
 // and forward to the base backing.
 unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
+    #[cfg(feature = "write-observation")]
+    fn write_notifier(&self) -> Option<WriteNotifier> {
+        self.write_notifier.clone()
+    }
+
     // A mapped subrange must not regain locking denied by its parent.
     fn supports_kernel_lock(&self) -> bool {
         self.lockable && self.base.supports_kernel_lock
@@ -1081,6 +1132,13 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
             self.base.debug_name.clone(),
             GuestMemoryAccessRange {
                 base: self.base.clone(),
+                #[cfg(feature = "write-observation")]
+                write_notifier: self
+                    .write_notifier
+                    .as_ref()
+                    .map(|tracker| tracker.with_offset(offset))
+                    .transpose()
+                    .map_err(|err| GuestMemoryBackingError::other(offset, err))?,
                 offset: address,
                 len,
                 region: self.region,
@@ -1184,11 +1242,20 @@ fn create_memory_subrange(
     len: u64,
     _allow_preemptive_locking: bool,
 ) -> Result<GuestMemory, GuestMemoryBackingError> {
-    let (_, _, region) = base.region(offset, len)?;
+    let (_memory_region, _offset_in_region, region) = base.region(offset, len)?;
+    #[cfg(feature = "write-observation")]
+    let write_notifier = _memory_region
+        .write_notifier
+        .as_ref()
+        .map(|tracker| tracker.with_offset(_offset_in_region))
+        .transpose()
+        .map_err(|err| GuestMemoryBackingError::other(offset, err))?;
     Ok(GuestMemory::new(
         base.debug_name.clone(),
         GuestMemoryAccessRange {
             base,
+            #[cfg(feature = "write-observation")]
+            write_notifier,
             offset,
             len,
             region,
@@ -1354,6 +1421,12 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
 
 /// A wrapper around a `GuestMemoryAccess` that provides methods for safely
 /// reading and writing guest memory.
+///
+/// With `write-observation`, a backing can attach a `WriteNotifier`. A nonempty
+/// write through this view that consumes an armed page bit notifies the observer
+/// after the attempt, even on failure. Observed views reject page locks,
+/// sharing, raw mappings and IOVAs because these interfaces permit writes
+/// that bypass notification.
 // NOTE: this type uses `inspect(skip)`, as it end up being a dependency of
 // _many_ objects, and littering the inspect graph with references to the same
 // node would be silly.
@@ -1371,6 +1444,8 @@ struct GuestMemoryInner<T: ?Sized = dyn DynGuestMemoryAccess> {
     /// Cached backing capabilities for hot zero-copy paths.
     supports_kernel_lock: bool,
     supports_user_lock: bool,
+    #[cfg(feature = "write-observation")]
+    observed: bool,
     imp: T,
 }
 
@@ -1385,6 +1460,8 @@ impl<T: ?Sized> Debug for GuestMemoryInner<T> {
 
 #[derive(Debug, Clone, Default)]
 struct MemoryRegion {
+    #[cfg(feature = "write-observation")]
+    write_notifier: Option<WriteNotifier>,
     mapping: Option<SendPtrU8>,
     cache: Option<cached::CacheBacking>,
     #[cfg(feature = "bitmap")]
@@ -1437,14 +1514,23 @@ impl MemoryRegion {
             let bitmap_start = bitmap_info.map_or(0, |bi| bi.bit_offset);
             (bitmaps, bitmap_start)
         };
+        let len = imp.max_address();
+        #[cfg(feature = "write-observation")]
+        let write_notifier = imp.write_notifier().inspect(|notifier| {
+            notifier
+                .validate_end(len)
+                .expect("write notifier must cover the entire backing");
+        });
         Self {
+            #[cfg(feature = "write-observation")]
+            write_notifier,
             mapping: imp.mapping().map(SendPtrU8),
             cache: imp.cache_backing(),
             #[cfg(feature = "bitmap")]
             bitmaps,
             #[cfg(feature = "bitmap")]
             bitmap_start,
-            len: imp.max_address(),
+            len,
             base_iova: imp.base_iova(),
         }
     }
@@ -1547,9 +1633,10 @@ pub enum MultiRegionError {
     BackingTooLarge { backing_size: u64, region_size: u64 },
 }
 
-/// The RCU domain for cached and bitmap-checked memory access.
+/// The RCU domain for cached and permission-bitmap-checked access.
 /// Backings must synchronize this domain before retiring mappings admitted
 /// through those paths. See [`GuestMemoryAccess`] for the backing contract.
+/// Write observation alone does not make ordinary accesses readers of this domain.
 ///
 /// This is currently the global domain, but this is reexported here to make
 /// calling code clearer.
@@ -1564,6 +1651,10 @@ impl GuestMemory {
     ///
     /// `debug_name` is used to specify which guest memory is being accessed in
     /// error messages.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the backing's write notifier cannot translate its entire range.
     pub fn new(debug_name: impl Into<Arc<str>>, imp: impl GuestMemoryAccess) -> Self {
         // Install signal handlers on unix if a mapping is present.
         //
@@ -1577,8 +1668,12 @@ impl GuestMemory {
 
     fn new_inner(debug_name: Arc<str>, imp: impl GuestMemoryAccess, allocated: bool) -> Self {
         let regions = vec![MemoryRegion::new(&imp)];
-        let supports_kernel_lock = imp.supports_kernel_lock();
-        let supports_user_lock = imp.supports_user_lock();
+        #[cfg(feature = "write-observation")]
+        let observed = regions[0].write_notifier.is_some();
+        #[cfg(not(feature = "write-observation"))]
+        let observed = false;
+        let supports_kernel_lock = !observed && imp.supports_kernel_lock();
+        let supports_user_lock = !observed && imp.supports_user_lock();
         Self {
             inner: Arc::new(GuestMemoryInner {
                 imp,
@@ -1592,6 +1687,8 @@ impl GuestMemory {
                 allocated,
                 supports_kernel_lock,
                 supports_user_lock,
+                #[cfg(feature = "write-observation")]
+                observed,
             }),
         }
     }
@@ -1611,6 +1708,10 @@ impl GuestMemory {
     /// A region's mapping cannot fully fill the region. This is necessary to
     /// avoid callers expecting to be able to access a memory range that spans
     /// two regions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a backing's write notifier cannot translate its entire range.
     pub fn new_multi_region(
         debug_name: impl Into<Arc<str>>,
         region_size: u64,
@@ -1662,14 +1763,20 @@ impl GuestMemory {
         };
 
         imps.resize_with(region_count, || None);
-        let supports_kernel_lock = imps
-            .iter()
-            .flatten()
-            .all(GuestMemoryAccess::supports_kernel_lock);
-        let supports_user_lock = imps
-            .iter()
-            .flatten()
-            .all(GuestMemoryAccess::supports_user_lock);
+        #[cfg(feature = "write-observation")]
+        let observed = regions.iter().any(|region| region.write_notifier.is_some());
+        #[cfg(not(feature = "write-observation"))]
+        let observed = false;
+        let supports_kernel_lock = !observed
+            && imps
+                .iter()
+                .flatten()
+                .all(GuestMemoryAccess::supports_kernel_lock);
+        let supports_user_lock = !observed
+            && imps
+                .iter()
+                .flatten()
+                .all(GuestMemoryAccess::supports_user_lock);
         let imp = MultiRegionGuestMemoryAccess { imps, region_def };
 
         let inner = GuestMemoryInner {
@@ -1680,6 +1787,8 @@ impl GuestMemory {
             allocated: false,
             supports_kernel_lock,
             supports_user_lock,
+            #[cfg(feature = "write-observation")]
+            observed,
         };
 
         Ok(Self {
@@ -1747,6 +1856,7 @@ impl GuestMemory {
         GuestMemory::new("empty", Empty)
     }
 
+    #[cold]
     fn wrap_err(
         &self,
         gpa_len: Option<(u64, u64)>,
@@ -1778,6 +1888,16 @@ impl GuestMemory {
     ) -> Result<GuestMemory, GuestMemoryError> {
         self.with_op(Some((offset, len)), GuestMemoryOperation::Subrange, || {
             let allow_preemptive_locking = allow_preemptive_locking && self.supports_kernel_lock();
+            // Preserve the notifier even if a custom subrange omits it.
+            #[cfg(feature = "write-observation")]
+            if self.inner.observed {
+                return create_memory_subrange(
+                    self.inner.clone(),
+                    offset,
+                    len,
+                    allow_preemptive_locking,
+                );
+            }
             if let Some(guest_memory) =
                 self.inner
                     .imp
@@ -1788,6 +1908,30 @@ impl GuestMemory {
                 create_memory_subrange(self.inner.clone(), offset, len, allow_preemptive_locking)
             }
         })
+    }
+
+    /// Arm one-shot callbacks for pages overlapping this guest-memory range.
+    ///
+    /// The backing owner must install its invalidation state before this call,
+    /// then read the bytes and check that state afterward.
+    #[cfg(feature = "write-observation")]
+    pub fn arm_write_notifications(&self, range: Range<u64>) -> Result<(), WriteNotifierError> {
+        let len = range
+            .end
+            .checked_sub(range.start)
+            .ok_or(WriteNotifierError::InvalidRange)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let (region, offset, _) = self
+            .inner
+            .region(range.start, len)
+            .map_err(|_| WriteNotifierError::OutOfRange)?;
+        let notifier = region
+            .write_notifier
+            .as_ref()
+            .ok_or(WriteNotifierError::Unobserved)?;
+        notifier.arm(offset..offset + len)
     }
 
     /// Returns a subrange where pages from the subrange can be locked.
@@ -1803,7 +1947,7 @@ impl GuestMemory {
     /// Returns the mapping for all of guest memory.
     ///
     /// Returns `None` if there is more than one region or if the memory is not
-    /// mapped or usermode locking is unsupported.
+    /// mapped, usermode locking is unsupported, or writes are observed.
     pub fn full_mapping(&self) -> Option<(*mut u8, usize)> {
         if !self.inner.supports_user_lock {
             return None;
@@ -1823,14 +1967,24 @@ impl GuestMemory {
 
     /// Gets the IO address for DMAing to `gpa` from a user-mode driver not
     /// going through an IOMMU.
+    /// Returns `None` when writes are observed, since DMA bypasses notification.
     pub fn iova(&self, gpa: u64) -> Option<u64> {
+        #[cfg(feature = "write-observation")]
+        if self.inner.observed {
+            return None;
+        }
         let (region, offset, _) = self.inner.region(gpa, 1).ok()?;
         Some(region.base_iova? + offset)
     }
 
     /// Returns a sharing object if this memory supports
     /// file-based sharing. See [`GuestMemorySharing`].
+    /// Returns `None` when writes are observed, since shared writes bypass notification.
     pub fn sharing(&self) -> Option<GuestMemorySharing> {
+        #[cfg(feature = "write-observation")]
+        if self.inner.observed {
+            return None;
+        }
         self.inner.imp.sharing()
     }
 
@@ -1842,6 +1996,7 @@ impl GuestMemory {
     /// copying path when it returns `false`. This is authoritative: when it
     /// returns `false`, [`lock_kernel_gpns`](Self::lock_kernel_gpns) and
     /// [`lock_range`](Self::lock_range) fail with a `NotLockable` error.
+    /// Observed memory also rejects locks, even if its backing supports them.
     pub fn supports_kernel_lock(&self) -> bool {
         self.inner.supports_kernel_lock
     }
@@ -1851,17 +2006,18 @@ impl GuestMemory {
         self.inner.supports_user_lock
     }
 
-    /// Gets a pointer to the VA range for `gpa..gpa+len`.
+    /// Gets a pointer to a previously resolved VA range.
     ///
-    /// Returns `Ok(None)` if there is no mapping. Returns `Err(_)` if the
-    /// memory is out of range.
+    /// `region` and `offset` must come from resolving `gpa..gpa+len` with
+    /// `GuestMemoryInner::region`. Returns `Ok(None)` if there is no mapping.
     fn mapping_range(
         &self,
+        region: &MemoryRegion,
+        offset: u64,
         access_type: AccessType,
         gpa: u64,
         len: usize,
     ) -> Result<Option<*mut u8>, GuestMemoryBackingError> {
-        let (region, offset, _) = self.inner.region(gpa, len as u64)?;
         if let Some(SendPtrU8(ptr)) = region.mapping {
             loop {
                 // SAFETY: `region()` checked that `offset + len` is inside the
@@ -1901,9 +2057,8 @@ impl GuestMemory {
     /// If there is no mapping for the memory, or if the fault handler requests
     /// it, call `fallback` instead. `fallback` will not be called unless `gpa`
     /// and `len` are in range.
-    fn run_on_mapping<T, P>(
+    fn run_on_mapping<const WRITE: bool, T, P>(
         &self,
-        access_type: AccessType,
         gpa: u64,
         len: usize,
         mut param: P,
@@ -1911,48 +2066,63 @@ impl GuestMemory {
         fallback: impl FnOnce(&mut P) -> Result<T, GuestMemoryBackingError>,
     ) -> Result<T, GuestMemoryBackingError> {
         let op = || {
-            let Some(mapping) = self.mapping_range(access_type, gpa, len)? else {
-                return fallback(&mut param);
+            let access_type = if WRITE {
+                AccessType::Write
+            } else {
+                AccessType::Read
             };
+            let (region, offset, _) = self.inner.region(gpa, len as u64)?;
+            let result = (|| {
+                let Some(mapping) = self.mapping_range(region, offset, access_type, gpa, len)?
+                else {
+                    return fallback(&mut param);
+                };
 
-            // Try until the fault fails to resolve.
-            loop {
-                match f(&mut param, mapping) {
-                    Ok(t) => return Ok(t),
-                    Err(fault) => match fault.kind() {
-                        trycopy::MemoryErrorKind::UnalignedAtomicAccess
-                        | trycopy::MemoryErrorKind::UnsupportedAtomicAccess => {
-                            return Err(GuestMemoryBackingError::other(gpa, fault));
-                        }
-                        trycopy::MemoryErrorKind::AccessViolation => {
-                            match self.inner.imp.page_fault(
-                                gpa + fault.offset() as u64,
-                                len - fault.offset(),
-                                access_type == AccessType::Write,
-                                false,
-                            ) {
-                                PageFaultAction::Fail(err) => {
-                                    return Err(GuestMemoryBackingError::new(
-                                        err.kind,
-                                        gpa + fault.offset() as u64,
-                                        err.err,
-                                    ));
-                                }
-                                PageFaultAction::Retry => {}
-                                PageFaultAction::Fallback => return fallback(&mut param),
+                // Try until the fault fails to resolve.
+                loop {
+                    match f(&mut param, mapping) {
+                        Ok(t) => return Ok(t),
+                        Err(fault) => match fault.kind() {
+                            trycopy::MemoryErrorKind::UnalignedAtomicAccess
+                            | trycopy::MemoryErrorKind::UnsupportedAtomicAccess => {
+                                return Err(GuestMemoryBackingError::other(gpa, fault));
                             }
-                        }
-                    },
+                            trycopy::MemoryErrorKind::AccessViolation => {
+                                match self.inner.imp.page_fault(
+                                    gpa + fault.offset() as u64,
+                                    len - fault.offset(),
+                                    WRITE,
+                                    false,
+                                ) {
+                                    PageFaultAction::Fail(err) => {
+                                        return Err(GuestMemoryBackingError::new(
+                                            err.kind,
+                                            gpa + fault.offset() as u64,
+                                            err.err,
+                                        ));
+                                    }
+                                    PageFaultAction::Retry => {}
+                                    PageFaultAction::Fallback => return fallback(&mut param),
+                                }
+                            }
+                        },
+                    }
                 }
+            })();
+            #[cfg(feature = "write-observation")]
+            if WRITE && let Some(notifier) = &region.write_notifier {
+                notifier.notify_write_in_range(offset, len);
             }
+            result
         };
-        // If the `bitmap` feature is enabled, run the function in an RCU
-        // critical section. This will allow callers to flush concurrent
-        // accesses after bitmap updates.
         #[cfg(feature = "bitmap")]
-        return rcu().run(op);
+        {
+            rcu().run(op)
+        }
         #[cfg(not(feature = "bitmap"))]
-        op()
+        {
+            op()
+        }
     }
 
     /// # Safety
@@ -1967,8 +2137,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        self.run_on_mapping(
-            AccessType::Write,
+        self.run_on_mapping::<true, _, _>(
             gpa,
             len,
             (),
@@ -2023,8 +2192,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        self.run_on_mapping(
-            AccessType::Write,
+        self.run_on_mapping::<true, _, _>(
             gpa,
             len,
             (),
@@ -2049,8 +2217,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        self.run_on_mapping(
-            AccessType::Read,
+        self.run_on_mapping::<false, _, _>(
             gpa,
             len,
             (),
@@ -2111,8 +2278,7 @@ impl GuestMemory {
         // Note that this is const, so the match below will compile out.
         let len = size_of::<T>();
         self.with_op(Some((gpa, len as u64)), GuestMemoryOperation::Write, || {
-            self.run_on_mapping(
-                AccessType::Write,
+            self.run_on_mapping::<true, _, _>(
                 gpa,
                 len,
                 (),
@@ -2157,8 +2323,7 @@ impl GuestMemory {
             GuestMemoryOperation::CompareExchange,
             || {
                 // Assume that if write is allowed, then read is allowed.
-                self.run_on_mapping(
-                    AccessType::Write,
+                self.run_on_mapping::<true, _, _>(
                     gpa,
                     len,
                     (),
@@ -2210,8 +2375,7 @@ impl GuestMemory {
         gpa: u64,
     ) -> Result<T, GuestMemoryBackingError> {
         let len = size_of::<T>();
-        self.run_on_mapping(
-            AccessType::Read,
+        self.run_on_mapping::<false, _, _>(
             gpa,
             len,
             (),
@@ -2291,8 +2455,7 @@ impl GuestMemory {
     /// [`GuestMemory::supports_kernel_lock`]. A non-mapping backing therefore fails
     /// with a clear error rather than silently taking an unsupported path.
     fn probe_mapped_page_writable(&self, gpa: u64) -> Result<(), GuestMemoryBackingError> {
-        self.run_on_mapping(
-            AccessType::Write,
+        self.run_on_mapping::<true, _, _>(
             gpa,
             1,
             (),
@@ -2410,7 +2573,11 @@ impl GuestMemory {
         gpa: u64,
         len: usize,
     ) -> &[AtomicU8] {
-        let addr = self.mapping_range(access, gpa, len).unwrap().unwrap();
+        let (region, offset, _) = self.inner.region(gpa, len as u64).unwrap();
+        let addr = self
+            .mapping_range(region, offset, access, gpa, len)
+            .unwrap()
+            .unwrap();
         // SAFETY: `mapping_range` checked that `addr..addr+len` is within the
         // backing's reserved VA range, which lives as long as `self`, and is
         // never referenced by non-atomic Rust references. The caller has
