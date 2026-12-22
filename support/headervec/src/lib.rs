@@ -593,4 +593,42 @@ mod tests {
         v.push_tail(());
         v.extend_tail_from_slice(&[(); usize::MAX]);
     }
+
+    const INLINE_TAIL_CAP: usize = 2;
+    const INITIAL_CAPACITIES: [usize; 2] = [INLINE_TAIL_CAP, 8];
+    const INITIAL_HEAD: u32 = 17;
+    const UPDATED_HEAD: u32 = 23;
+    const INITIAL_TAIL: [u64; INLINE_TAIL_CAP] = [0x1122, 0x3344];
+    const RESERVED_EXTRA_LEN: usize = 17;
+    const ADDED_TAIL_START: u64 = 100;
+
+    // Test: Reserve more entries after changing a populated request header.
+    // Expected: Reservation preserves submitted bytes and entries; only a
+    //   subsequent append adds entries to the visible request.
+    #[test]
+    fn reserving_a_populated_tail_preserves_the_request() {
+        let total_len = INITIAL_TAIL.len() + RESERVED_EXTRA_LEN;
+        for capacity in INITIAL_CAPACITIES {
+            let mut request =
+                HeaderVec::<u32, u64, INLINE_TAIL_CAP>::with_capacity(INITIAL_HEAD, capacity);
+            request.extend_tail_from_slice(&INITIAL_TAIL);
+            request.head = UPDATED_HEAD;
+            let submitted_size = request.total_byte_len();
+
+            request.reserve_tail(0);
+            request.reserve_tail(RESERVED_EXTRA_LEN);
+            assert_eq!(request.head, UPDATED_HEAD);
+            assert_eq!(&request.tail, &INITIAL_TAIL);
+            assert_eq!(request.total_byte_len(), submitted_size);
+            assert!(request.tail_capacity() >= total_len);
+
+            let added: Vec<_> =
+                (ADDED_TAIL_START..ADDED_TAIL_START + RESERVED_EXTRA_LEN as u64).collect();
+            request.extend_tail_from_slice(&added);
+            assert_eq!(request.head, UPDATED_HEAD);
+            assert_eq!(&request.tail[..INITIAL_TAIL.len()], &INITIAL_TAIL);
+            assert_eq!(&request.tail[INITIAL_TAIL.len()..], added.as_slice());
+            assert_eq!(request.tail.len(), total_len);
+        }
+    }
 }
