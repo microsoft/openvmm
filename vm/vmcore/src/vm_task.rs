@@ -400,6 +400,19 @@ pub mod thread {
         static CURRENT_DRIVER: LoanCell<WeakDefaultDriver> = const { LoanCell::new() };
     }
 
+    /// Returns whether the current thread is one that [`ThreadDriverBackend`]
+    /// spawned for a driver with a target VP.
+    ///
+    /// Such a thread runs only the tasks and IO of the driver that it was built
+    /// for, such as one device queue's, so blocking it stalls only that driver.
+    /// Code whose blocking work cannot run concurrently anyway, such as IO on a
+    /// handle that the kernel serializes, can then run it inline rather than
+    /// hand it to another thread. On any other thread, including the backend's
+    /// default driver's, blocking would stall unrelated tasks.
+    pub fn is_dedicated_thread() -> bool {
+        CURRENT_DRIVER.with(|cell| cell.is_lent())
+    }
+
     /// A backend for [`VmTaskDriverSource`](super::VmTaskDriverSource) based on
     /// individual threads.
     ///
@@ -883,6 +896,29 @@ pub mod thread {
             assert_dedicated_driver(&views, "completion wake");
             drop(task);
             assert_thread_exits(&exited);
+        }
+
+        /// Only the threads that `build` dedicates to a target VP are
+        /// dedicated: the default driver's thread runs every untargeted driver's
+        /// tasks, and other threads run no driver's.
+        #[test]
+        fn only_target_vp_threads_are_dedicated() {
+            assert!(!super::is_dedicated_thread(), "a thread without a pool");
+            DefaultPool::run_with(async |driver| {
+                let backend = ThreadDriverBackend::new(driver);
+                let probe = |driver: &ThreadDriver| {
+                    driver
+                        .inner
+                        .spawn("probe", async { super::is_dedicated_thread() })
+                };
+                let untargeted = backend.build("untargeted".into(), None, false);
+                let targeted = backend.build(POOL_NAME.into(), Some(0), false);
+                assert!(
+                    !probe(&untargeted).await,
+                    "the default driver's thread is shared"
+                );
+                assert!(probe(&targeted).await, "a target VP's thread is dedicated");
+            });
         }
     }
 }
