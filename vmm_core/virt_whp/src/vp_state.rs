@@ -36,10 +36,9 @@ impl WhpVpRef<'_> {
         let names = regs.names().map(|name| hv_register_to_whp(name).unwrap());
         let mut values = [HvRegisterValue::new_zeroed(); N];
         regs.get_values(values.iter_mut());
+        let values = values.map(|v| WHV_REGISTER_VALUE(v.as_u128().into()));
         self.whp(vtl)
-            .set_registers(&names, unsafe {
-                std::mem::transmute::<&[HvRegisterValue], &[WHV_REGISTER_VALUE]>(&values[..])
-            })
+            .set_registers(&names, &values)
             .for_op("set registers")?;
         Ok(())
     }
@@ -53,15 +52,11 @@ impl WhpVpRef<'_> {
     {
         let mut regs = T::default();
         let names = regs.names().map(|name| hv_register_to_whp(name).unwrap());
-        let mut values = [HvRegisterValue::new_zeroed(); N];
+        let mut values = [WHV_REGISTER_VALUE::new_zeroed(); N];
         self.whp(vtl)
-            .get_registers(&names, unsafe {
-                std::mem::transmute::<&mut [HvRegisterValue], &mut [WHV_REGISTER_VALUE]>(
-                    &mut values[..],
-                )
-            })
+            .get_registers(&names, &mut values)
             .for_op("get registers")?;
-        regs.set_values(values.into_iter());
+        regs.set_values(values.into_iter().map(|v| u128::from(v.0).into()));
         Ok(regs)
     }
 }

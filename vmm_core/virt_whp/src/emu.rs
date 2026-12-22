@@ -15,6 +15,7 @@ use virt_support_x86emu::emulate::emulate_translate_gva;
 use virt_support_x86emu::translate::TranslationRegisters;
 use x86defs::RFlags;
 use x86defs::SegmentRegister;
+use zerocopy::FromZeros;
 
 pub(crate) enum WhpVpRefEmulation<'a> {
     MemoryAccessContext(&'a whp::abi::WHV_MEMORY_ACCESS_CONTEXT),
@@ -113,7 +114,7 @@ impl<T: CpuIo> virt_support_x86emu::emulate::EmulatorSupport for WhpEmulationSta
     fn xmm(&mut self, reg: usize) -> u128 {
         assert!(reg < 16);
         let reg = whp::abi::WHV_REGISTER_NAME(whp::abi::WHvX64RegisterXmm0.0 + reg as u32);
-        let mut value = [Default::default()];
+        let mut value = [whp::abi::WHV_REGISTER_VALUE::new_zeroed()];
         let _ = self.vp.current_whp().get_registers(&[reg], &mut value);
         value[0].0.into()
     }

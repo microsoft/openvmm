@@ -96,6 +96,11 @@ mod inspect_helpers {
 }
 
 /// Struct tracking map_range calls.
+///
+/// Invariant: `data` points to `size` bytes of memory in `process` (or in the
+/// current process if `None`) that the caller of [`MemoryMapper::map_range`]
+/// guaranteed to remain valid until the range is unmapped with
+/// [`MemoryMapper::unmap_range`].
 #[derive(Debug, Inspect)]
 pub struct DeferredMapping {
     #[inspect(skip)]
@@ -110,11 +115,13 @@ pub struct DeferredMapping {
     exec: bool,
 }
 
-// SAFETY: data is Send because the raw pointer is safe to send to different
-// threads.
+// SAFETY: `data` is never dereferenced by this process; it is only passed to
+// the hypervisor as the source address of a mapping, and the memory it
+// describes remains valid regardless of which thread holds the mapping. The
+// other fields are `Send`.
 unsafe impl Send for DeferredMapping {}
-// SAFETY: data is Sync because the raw pointer is safe to use on different
-// threads.
+// SAFETY: as above, `&DeferredMapping` only allows reading the address, not
+// accessing the memory behind it. The other fields are `Sync`.
 unsafe impl Sync for DeferredMapping {}
 
 #[derive(Debug, Inspect)]
@@ -129,6 +136,12 @@ impl VtlMemoryMapper {
         }
     }
 
+    /// Maps a previously deferred mapping.
+    ///
+    /// # Safety
+    /// `mapping` must still uphold the [`DeferredMapping`] invariant, i.e. it
+    /// must not have been unmapped by the caller of
+    /// [`MemoryMapper::map_range`].
     unsafe fn map_deferred_internal(
         &self,
         partition: &dyn SimpleMemoryMap,
@@ -152,8 +165,9 @@ impl VtlMemoryMapper {
             "map_deferred_internal"
         );
         let process = process.as_ref().map(|owned| owned.as_handle());
-        // SAFETY: The caller must guarantee these values are a valid mapping
-        // call.
+        // SAFETY: the caller guarantees that the `DeferredMapping` invariant
+        // still holds, so `data` describes `size` bytes that remain valid
+        // until unmapped.
         unsafe { partition.map_range(process, *data, *size, *addr, *writable, *exec) }
     }
 }
@@ -161,7 +175,11 @@ impl VtlMemoryMapper {
 /// Map a subset of this range allowing any ranges that overlap with
 /// `allowed_ranges`. Returns a [`RangeMap`] representing ranges that were part
 /// of this mapping call that were not mapped.
-fn map_subset(
+///
+/// # Safety
+/// The caller must uphold the requirements of [`MemoryMapper::map_range`] for
+/// `data`, `size`, and `process`.
+unsafe fn map_subset(
     partition: &dyn SimpleMemoryMap,
     process: Option<BorrowedHandle<'_>>,
     data: *mut u8,
@@ -188,13 +206,16 @@ fn map_subset(
 
             let offset = (allowed_base - addr) as usize;
             let len = (allowed_end - allowed_base) as usize;
-            // SAFETY: We assert that this range is within the
-            // original map call, by validating that offset and len
-            // are within the original arguments.
+            // SAFETY: the asserts below ensure this is a subrange of the
+            // original mapping, which the caller guarantees remains valid
+            // until unmapped.
             unsafe {
                 assert!(offset < size);
                 assert!(len <= (size - offset));
-                let allowed_data = data.add(offset);
+                // `data` may be an address in another process, so use wrapping
+                // arithmetic rather than assuming it is in bounds of a local
+                // allocation.
+                let allowed_data = data.wrapping_add(offset);
 
                 tracing::trace!(allowed_base, len, "mapping allowed range");
                 partition.map_range(process, allowed_data, len, allowed_base, writable, exec)?
@@ -237,18 +258,21 @@ impl MemoryMapper for VtlMemoryMapper {
                 deferred,
                 mapped_ranges,
             } => {
-                let to_defer = map_subset(
-                    partition,
-                    process,
-                    data,
-                    size,
-                    addr,
-                    writable,
-                    exec,
-                    allowed_ranges
-                        .iter()
-                        .map(|range| range.start()..=(range.end() - 1)),
-                )?;
+                // SAFETY: the caller upholds the requirements of `map_range`.
+                let to_defer = unsafe {
+                    map_subset(
+                        partition,
+                        process,
+                        data,
+                        size,
+                        addr,
+                        writable,
+                        exec,
+                        allowed_ranges
+                            .iter()
+                            .map(|range| range.start()..=(range.end() - 1)),
+                    )
+                }?;
 
                 for (defer, _) in to_defer.iter() {
                     // Calculate the subset of the original mapping call.
@@ -256,14 +280,12 @@ impl MemoryMapper for VtlMemoryMapper {
                     let len = (defer.end() - defer.start() + 1) as usize;
                     tracing::trace!(addr, offset, len, "deferring mapping");
 
-                    // SAFETY: We assert that this deferred range is within the
-                    // original map call, by validating that offset and len are
-                    // within the original arguments.
-                    let deferred_data = unsafe {
-                        assert!(offset < size);
-                        assert!(len <= (size - offset));
-                        data.add(offset)
-                    };
+                    // Ensure this deferred range is within the original map
+                    // call so that it upholds the `DeferredMapping` invariant.
+                    assert!(offset < size);
+                    assert!(len <= (size - offset));
+                    // `data` may be an address in another process.
+                    let deferred_data = data.wrapping_add(offset);
 
                     // TODO: Since we keep map calls in order and do not support
                     // unmap calls while deferred, this correctly handles later
@@ -356,16 +378,19 @@ impl MemoryMapper for VtlMemoryMapper {
             } => {
                 let total_range_inclusive = addr..=(addr + size as u64 - 1);
 
-                map_subset(
-                    partition,
-                    process,
-                    data,
-                    size,
-                    addr,
-                    writable,
-                    exec,
-                    current_vis.iter().map(|(range, _vis)| range),
-                )?;
+                // SAFETY: the caller upholds the requirements of `map_range`.
+                unsafe {
+                    map_subset(
+                        partition,
+                        process,
+                        data,
+                        size,
+                        addr,
+                        writable,
+                        exec,
+                        current_vis.iter().map(|(range, _vis)| range),
+                    )
+                }?;
 
                 // Track the new range as mapping the address space, for future
                 // acceptance calls.
@@ -647,7 +672,8 @@ impl MemoryMapper for VtlMemoryMapper {
                     unsafe {
                         assert!(offset < range.size);
                         assert!(mapping_size <= (range.size - offset));
-                        let data = range.data.add(offset);
+                        // `range.data` may be an address in another process.
+                        let data = range.data.wrapping_add(offset);
                         let process = range.process.as_ref().map(|owned| owned.as_handle());
 
                         partition.map_range(
@@ -840,7 +866,8 @@ impl MemoryMapper for VtlMemoryMapper {
                     unsafe {
                         assert!(offset < mapping.size);
                         assert!(len <= (mapping.size - offset));
-                        let mapping_data = mapping.data.add(offset);
+                        // `mapping.data` may be an address in another process.
+                        let mapping_data = mapping.data.wrapping_add(offset);
 
                         tracing::trace!(offset, mapping_base, len, "accepting range");
                         let process = mapping.process.as_ref().map(|owned| owned.as_handle());

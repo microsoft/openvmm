@@ -187,26 +187,63 @@ impl RegisterName for RegisterSegment {
 
 impl RegisterValue for abi::WHV_X64_SEGMENT_REGISTER {
     fn as_abi(&self) -> abi::WHV_REGISTER_VALUE {
-        // SAFETY: any bit pattern is a valid `Self`.
-        unsafe { std::mem::transmute(*self) }
+        let v: u128 = zerocopy::transmute!(*self);
+        abi::WHV_REGISTER_VALUE(v.into())
     }
 
     fn from_abi(value: &abi::WHV_REGISTER_VALUE) -> Self {
-        // SAFETY: `Self` is safe to cast to a set of bytes, and any bit pattern
-        // is a valid `WHV_UINT128`.
-        unsafe { std::mem::transmute(value.0) }
+        let v: u128 = value.0.into();
+        zerocopy::transmute!(v)
     }
 }
 
 impl RegisterValue for abi::WHV_X64_TABLE_REGISTER {
     fn as_abi(&self) -> abi::WHV_REGISTER_VALUE {
-        // SAFETY: any bit pattern is a valid `Self`.
-        unsafe { std::mem::transmute(*self) }
+        let v: u128 = zerocopy::transmute!(*self);
+        abi::WHV_REGISTER_VALUE(v.into())
     }
 
     fn from_abi(value: &abi::WHV_REGISTER_VALUE) -> Self {
-        // SAFETY: `Self` is safe to cast to a set of bytes, and any bit pattern
-        // is a valid `WHV_UINT128`.
-        unsafe { std::mem::transmute(value.0) }
+        let v: u128 = value.0.into();
+        zerocopy::transmute!(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::RegisterValue;
+    use crate::abi;
+
+    #[test]
+    fn segment_register_abi_layout() {
+        let seg = abi::WHV_X64_SEGMENT_REGISTER {
+            Base: 0x1122_3344_5566_7788,
+            Limit: 0x99aa_bbcc,
+            Selector: 0xddee,
+            Attributes: 0xc09b,
+        };
+        let v: u128 = seg.as_abi().0.into();
+        assert_eq!(v, 0xc09b_ddee_99aa_bbcc_1122_3344_5566_7788);
+        let back = abi::WHV_X64_SEGMENT_REGISTER::from_abi(&seg.as_abi());
+        assert_eq!(
+            (back.Base, back.Limit, back.Selector, back.Attributes),
+            (seg.Base, seg.Limit, seg.Selector, seg.Attributes)
+        );
+    }
+
+    #[test]
+    fn table_register_abi_layout() {
+        let table = abi::WHV_X64_TABLE_REGISTER {
+            Pad: [0x0102, 0x0304, 0x0506],
+            Limit: 0x0fff,
+            Base: 0xffff_8000_1234_5000,
+        };
+        let v: u128 = table.as_abi().0.into();
+        assert_eq!(v, 0xffff_8000_1234_5000_0fff_0506_0304_0102);
+        let back = abi::WHV_X64_TABLE_REGISTER::from_abi(&table.as_abi());
+        assert_eq!(
+            (back.Pad, back.Limit, back.Base),
+            (table.Pad, table.Limit, table.Base)
+        );
     }
 }
