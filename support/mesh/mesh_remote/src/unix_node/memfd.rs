@@ -3,7 +3,7 @@
 
 //! Support for building shared memory buffers via memfd.
 
-// UNSAFETY: libc calls to manipulate memfd objects.
+// UNSAFETY: create and seal memfds, then borrow slices over owned mmap ranges.
 #![expect(unsafe_code)]
 
 use std::fs::File;
@@ -23,49 +23,64 @@ pub struct MemfdBuilder {
 
 const SEALS: i32 = libc::F_SEAL_SEAL | libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK;
 
+enum Access {
+    Build,
+    Sealed,
+}
+
+fn map(file: &File, len: usize, access: Access) -> io::Result<*mut u8> {
+    if len == 0 || len > isize::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid mapping length",
+        ));
+    }
+    let (prot, flags) = match access {
+        Access::Build => {
+            file.set_len(len as u64)?;
+            (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED)
+        }
+        Access::Sealed => (libc::PROT_READ, libc::MAP_PRIVATE),
+    };
+    // SAFETY: `file` stays open throughout the call. Without MAP_FIXED the
+    // kernel chooses a fresh range, not overlapping any existing allocation.
+    let mapping = unsafe { libc::mmap(null_mut(), len, prot, flags, file.as_raw_fd(), 0) };
+    if mapping == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    if mapping.is_null() {
+        // SAFETY: this successful mapping is ours, but a Rust slice cannot
+        // start at address zero.
+        unsafe { libc::munmap(mapping, len) };
+        return Err(io::Error::other("null memfd mapping"));
+    }
+    Ok(mapping.cast())
+}
+
 impl MemfdBuilder {
     /// Makes a new memfd of the specified size.
     pub fn new(len: usize) -> io::Result<Self> {
-        if len == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "mapping size cannot be 0",
-            ));
-        }
-        let len = (len + 4095) & !4095;
-        // SAFETY: the name is a valid NUL-terminated string, the flags are
-        // valid for `memfd_create`, and on success the new fd is owned by
-        // nothing else.
-        let file = unsafe {
-            let fd = libc::memfd_create(
+        let len = len.checked_next_multiple_of(4096).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "mapping length overflow")
+        })?;
+        // SAFETY: the name is a valid NUL-terminated string.
+        let fd = unsafe {
+            libc::memfd_create(
                 c"mesh".as_ptr(),
                 libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-            );
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            File::from_raw_fd(fd)
+            )
         };
-        file.set_len(len as u64)?;
-        // SAFETY: mapping the fd created above.
-        unsafe {
-            let mapping = libc::mmap(
-                null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            );
-            if mapping == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self {
-                file: Some(file),
-                mapping: mapping.cast(),
-                len,
-            })
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
         }
+        // SAFETY: memfd_create returned a fresh descriptor owned by this call.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let mapping = map(&file, len, Access::Build)?;
+        Ok(Self {
+            file: Some(file),
+            mapping,
+            len,
+        })
     }
 
     fn unmap(&mut self) {
@@ -100,16 +115,16 @@ impl Deref for MemfdBuilder {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: this object has exclusive access to the mapping and its
-        // underlying memfd object.
+        // SAFETY: `map` returned a non-null, slice-sized range over the
+        // zero-filled file. The builder owns both until it is consumed.
         unsafe { std::slice::from_raw_parts(self.mapping, self.len) }
     }
 }
 
 impl DerefMut for MemfdBuilder {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: this object has exclusive access to the mapping and its
-        // underlying memfd object.
+        // SAFETY: as in `deref`, and the mutable borrow gives exclusive
+        // access to the writable mapping.
         unsafe { std::slice::from_raw_parts_mut(self.mapping, self.len) }
     }
 }
@@ -134,25 +149,10 @@ impl SealedMemfd {
         if seals & SEALS != SEALS {
             return Err(io::Error::other("memfd is not sealed"));
         }
-        let len = file.metadata()?.len() as usize;
-        // SAFETY: mapping a valid fd.
-        unsafe {
-            let mapping = libc::mmap(
-                null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE, // MAP_SHARED is blocked by the kernel for sealed memfds
-                file.as_raw_fd(),
-                0,
-            );
-            if mapping == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self {
-                mapping: mapping.cast_const().cast(),
-                len,
-            })
-        }
+        let len = usize::try_from(file.metadata()?.len())
+            .map_err(|_| io::Error::other("memfd is too large"))?;
+        let mapping = map(&file, len, Access::Sealed)?;
+        Ok(Self { mapping, len })
     }
 
     fn unmap(&mut self) {
@@ -187,8 +187,10 @@ mod tests {
     use test_with_tracing::test;
 
     #[test]
-    fn zero_len_rejected() {
+    fn invalid_len_rejected() {
         assert!(MemfdBuilder::new(0).is_err());
+        assert!(MemfdBuilder::new(usize::MAX).is_err());
+        assert!(MemfdBuilder::new(isize::MAX as usize).is_err());
     }
 
     #[test]

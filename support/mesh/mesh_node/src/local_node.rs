@@ -49,22 +49,33 @@ use zerocopy::Unalign;
 /// Most code should use a higher-level channel returned by
 /// `mesh_channel::channel()`, which uses this type internally.
 pub struct Port {
-    inner: Arc<PortInner>,
+    // Taken only when consuming the port without closing it in Drop.
+    inner: Option<Arc<PortInner>>,
 }
 
 impl Debug for Port {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Debug::fmt(&self.inner.id, f)
+        Debug::fmt(&self.inner().id, f)
     }
 }
 
 impl Drop for Port {
     fn drop(&mut self) {
-        self.inner.close(None);
+        if let Some(inner) = &self.inner {
+            inner.close(None);
+        }
     }
 }
 
 impl Port {
+    fn inner(&self) -> &Arc<PortInner> {
+        self.inner.as_ref().unwrap()
+    }
+
+    fn into_inner(mut self) -> Arc<PortInner> {
+        self.inner.take().unwrap()
+    }
+
     /// Creates a new bidirectional channel, returning a pair of ports.
     pub fn new_pair() -> (Self, Self) {
         let left_addr = Address {
@@ -81,10 +92,12 @@ impl Port {
         );
         let right = Self::new(
             right_addr.port,
-            PortInnerState::new(PortActivity::Peered(PortRef::LocalPort(left.inner.clone()))),
+            PortInnerState::new(PortActivity::Peered(PortRef::LocalPort(
+                left.inner().clone(),
+            ))),
         );
-        left.inner.state.lock().activity =
-            PortActivity::Peered(PortRef::LocalPort(right.inner.clone()));
+        left.inner().state.lock().activity =
+            PortActivity::Peered(PortRef::LocalPort(right.inner().clone()));
         tracing::trace!(left = ?left_addr.port, right = ?right_addr.port, "new port pair");
         (left, right)
     }
@@ -92,10 +105,10 @@ impl Port {
     /// Creates a new port with `id` and initial state `state`.
     fn new(id: PortId, state: PortInnerState) -> Self {
         Self {
-            inner: Arc::new(PortInner {
+            inner: Some(Arc::new(PortInner {
                 id,
                 state: Mutex::new(state),
-            }),
+            })),
         }
     }
 
@@ -105,7 +118,7 @@ impl Port {
     /// been closed or failed, then the relevant handler methods will be called
     /// directly on this thread.
     pub fn set_handler<T: HandlePortEvent>(self, handler: T) -> PortWithHandler<T> {
-        self.inner.set_handler(Box::new(handler));
+        self.inner().set_handler(Box::new(handler));
         PortWithHandler {
             raw: self,
             _phantom: PhantomData,
@@ -123,13 +136,14 @@ impl Port {
     fn repeer_if_done(&self, state: &mut PortInnerState) -> Option<Self> {
         if matches!(state.activity, PortActivity::Done) {
             let new_id = PortId::new();
-            let mut peer_state =
-                PortInnerState::new(PortActivity::Peered(PortRef::LocalPort(self.inner.clone())));
+            let mut peer_state = PortInnerState::new(PortActivity::Peered(PortRef::LocalPort(
+                self.inner().clone(),
+            )));
             // Continue this peer from the last sequence number.
             peer_state.next_local_seq = state.event_queue.next_peer_seq;
             let peer_port = Self::new(new_id, peer_state);
             state.set_activity(PortActivity::Peered(PortRef::LocalPort(
-                peer_port.inner.clone(),
+                peer_port.inner().clone(),
             )));
             Some(peer_port)
         } else {
@@ -142,14 +156,14 @@ impl Port {
     fn prepare_to_send(self, remote_node: &Arc<RemoteNode>) -> protocol::ResourceData {
         let old_address = Address {
             node: remote_node.local_node.id,
-            port: self.inner.id,
+            port: self.inner().id,
         };
 
         let port_id = PortId::new();
         let target = PortRef::RemotePort(remote_node.clone(), port_id);
 
         // Ensure the port is associated with this mesh.
-        let mut state = PortInner::associate(&self.inner, &remote_node.local_node);
+        let mut state = PortInner::associate(self.inner(), &remote_node.local_node);
 
         // Save a local sequence number for the ChangePeer message.
         let next_local_seq = state.next_local_seq + Wrapping(1);
@@ -209,7 +223,7 @@ impl Port {
     /// Bridges two channels together so that the peer of `self` is connected
     /// directly to the peer of `other`.
     pub fn bridge(self, other: Self) {
-        tracing::trace!(left = ?self.inner.id, right = ?other.inner.id, "bridging ports");
+        tracing::trace!(left = ?self.inner().id, right = ?other.inner().id, "bridging ports");
 
         let get_peer_info = |state: &PortInnerState| {
             match &state.activity {
@@ -257,7 +271,8 @@ impl Port {
         let (_this_repeer, _other_repeer);
         let mut pending_events = PendingEvents::new();
         {
-            let (mut this_state, mut other_state) = PortInner::lock_two(&self.inner, &other.inner);
+            let (mut this_state, mut other_state) =
+                PortInner::lock_two(self.inner(), other.inner());
             // Ensure both ports have peers by creating local synthetic ports,
             // effectively reopening the ports. These new peers will be closed
             // at function end, re-closing the ports after the bridge.
@@ -266,13 +281,13 @@ impl Port {
             let this_peer_info = get_peer_info(&this_state);
             let other_peer_info = get_peer_info(&other_state);
             start_proxy(
-                &self.inner,
+                self.inner(),
                 &mut this_state,
                 other_peer_info,
                 &mut pending_events,
             );
             start_proxy(
-                &other.inner,
+                other.inner(),
                 &mut other_state,
                 this_peer_info,
                 &mut pending_events,
@@ -286,7 +301,7 @@ impl Port {
 
     /// Sends a message to the peer.
     pub fn send(&self, message: Message<'_>) {
-        self.inner.send(message);
+        self.inner().send(message);
     }
 
     /// Sends a message to the peer and closes the port in one operation.
@@ -327,7 +342,7 @@ impl Port {
     }
 
     pub fn is_closed(&self) -> Result<bool, NodeError> {
-        match &self.inner.state.lock().activity {
+        match &self.inner().state.lock().activity {
             PortActivity::Done => Ok(true),
             PortActivity::Failed(err) => Err(err.clone()),
             _ => Ok(false),
@@ -338,7 +353,7 @@ impl Port {
     fn fail(self, err: NodeError) {
         let mut pending_events = PendingEvents::new();
         {
-            let mut state = self.inner.state.lock();
+            let mut state = self.inner().state.lock();
             state.fail(&mut pending_events, err);
         }
         pending_events.process();
@@ -373,37 +388,6 @@ impl<T: Default + HandlePortEvent> From<Port> for PortWithHandler<T> {
     }
 }
 
-/// Scoped unsafe code with a safe interface.
-mod unsafe_code {
-    // UNSAFETY: needed to destructure objects that have `Drop` implementations.
-    #![expect(unsafe_code)]
-
-    use super::Port;
-    use super::PortInner;
-    use super::PortWithHandler;
-    use std::mem::ManuallyDrop;
-    use std::sync::Arc;
-
-    impl Port {
-        pub(super) fn into_inner(self) -> Arc<PortInner> {
-            let Self { ref inner } = *ManuallyDrop::new(self);
-            // SAFETY: copying from a field that won't be dropped.
-            unsafe { <*const _>::read(inner) }
-        }
-    }
-
-    impl<T> PortWithHandler<T> {
-        pub(super) fn into_port_preserve_handler(self) -> Port {
-            let Self {
-                ref raw,
-                _phantom: _,
-            } = *ManuallyDrop::new(self);
-            // SAFETY: copying from a field that won't be dropped.
-            unsafe { <*const _>::read(raw) }
-        }
-    }
-}
-
 impl<T: HandlePortEvent> PortWithHandler<T> {
     /// Sends a message to the opposite endpoint.
     pub fn send(&self, message: Message<'_>) {
@@ -415,13 +399,13 @@ impl<T: HandlePortEvent> PortWithHandler<T> {
     }
 
     pub fn remove_handler(self) -> (Port, T) {
-        let port = self.into_port_preserve_handler();
-        let handler = port.inner.drain_queue().unwrap() as Box<dyn Any>;
+        let port = self.raw;
+        let handler = port.inner().drain_queue().unwrap() as Box<dyn Any>;
         (port, *handler.downcast().unwrap())
     }
 
     pub fn with_handler<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        let mut state = self.raw.inner.state.lock();
+        let mut state = self.raw.inner().state.lock();
         let handler = state.handler.as_mut().unwrap().as_mut() as &mut dyn Any;
         f(handler.downcast_mut().unwrap())
     }
@@ -431,7 +415,7 @@ impl<T: HandlePortEvent> PortWithHandler<T> {
         f: impl FnOnce(&mut PortControl<'_, 'a>, &mut T) -> R,
     ) -> R {
         let mut pending_events = PendingEvents::new();
-        let mut guard = self.raw.inner.state.lock();
+        let mut guard = self.raw.inner().state.lock();
         let state = &mut *guard;
         let peer_and_seq = match &state.activity {
             PortActivity::Peered(peer) => Some((peer, &mut state.next_local_seq)),
@@ -1945,10 +1929,10 @@ impl LocalNode {
 
         let port = Port::new(id, PortInnerState::new(activity));
         {
-            let mut state = PortInner::associate(&port.inner, &self.inner);
+            let mut state = PortInner::associate(port.inner(), &self.inner);
             if let Err(err) = peer_node.node_status() {
                 state.set_activity(PortActivity::Failed(err));
-                port.inner.disassociate(&mut state);
+                port.inner().disassociate(&mut state);
             }
         }
         port
@@ -2155,10 +2139,10 @@ impl LocalNode {
             // which locks each of this node's ports in turn. If this port
             // were already locked, this thread would deadlock on itself.
             let source = self.get_remote(old_address.node);
-            let mut state = PortInner::associate(&port.inner, &self.inner);
+            let mut state = PortInner::associate(port.inner(), &self.inner);
             if let Err(err) = peer.node_status().and_then(|()| source.node_status()) {
                 state.set_activity(PortActivity::Failed(err));
-                port.inner.disassociate(&mut state);
+                port.inner().disassociate(&mut state);
             } else {
                 drop(state);
                 source.event(
@@ -2676,7 +2660,7 @@ pub mod tests {
                     // Neither the port nor the node may be locked while sending.
                     assert!(event.remote_node.state.try_write().is_some());
                     let port = self.port.get().unwrap();
-                    assert!(port.raw.inner.state.try_lock().is_some());
+                    assert!(port.raw.inner().state.try_lock().is_some());
                     port.with_port_and_handler(|control, _| {
                         control.respond(Message::new((bmsg(b"def"),)));
                     });

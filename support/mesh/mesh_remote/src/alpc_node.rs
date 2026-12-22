@@ -4,7 +4,7 @@
 //! Windows ALPC-based mesh node implementation.
 
 #![cfg(windows)]
-// UNSAFETY: Needed to implement the Buffer trait.
+// UNSAFETY: Commit initialized bytes to ALPC message buffers.
 #![expect(unsafe_code)]
 
 use crate::common::InvitationAddress;
@@ -1192,6 +1192,8 @@ impl SendEvent for Connection {
     }
 }
 
+// The Arc keeps the same port alive across moves and clones while
+// `PolledWait` is registered. Only shared access is exposed.
 #[derive(Debug, Clone)]
 struct AlpcPort(Arc<alpc::Port>);
 
