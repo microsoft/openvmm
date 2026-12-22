@@ -32,6 +32,11 @@ service VM {
     // Cancellation stops waiting but an accepted target may still take effect.
     rpc ResizeRAM(ResizeRAMRequest) returns (google.protobuf.Empty);
 
+    // Sets balloon occupancy, not total RAM. Success acknowledges acceptance.
+    rpc SetBalloon(SetBalloonRequest) returns (google.protobuf.Empty);
+    // Returns cached state; refresh requests do not wait for a guest sample.
+    rpc QueryBalloon(QueryBalloonRequest) returns (BalloonState);
+
     // SaveVM captures the VM's memory, device state, and processor state into
     // a new snapshot directory and returns a unique snapshot ID, which is also
     // stored in the snapshot manifest. The current implementation hard-links
@@ -137,6 +142,42 @@ message ResizeRAMRequest {
     // Total target in bytes. Must be between startup and maximum RAM, with
     // dynamic capacity aligned to the selected technology's granularity.
     uint64 memory_bytes = 2;
+}
+
+message SetBalloonRequest {
+    uint64 target_bytes = 1;
+}
+
+message QueryBalloonRequest {
+    bool refresh_statistics = 1;
+}
+
+message BalloonState {
+    uint64 target_bytes = 1;
+    uint64 actual_bytes = 2;
+    // UNIX milliseconds; zero before the first guest sample.
+    uint64 last_update = 3;
+    message Counter {
+        uint32 tag = 1;
+        uint64 value = 2;
+    }
+    // Unsupported guest counters are omitted.
+    repeated Counter statistics = 4;
+}
+
+message BalloonConfig {
+    enum Transport {
+        TRANSPORT_UNSPECIFIED = 0;
+        TRANSPORT_PCI = 1;
+        TRANSPORT_MMIO = 2;
+        TRANSPORT_PCIE = 3;
+    }
+    uint64 initial_bytes = 1;
+    bool deflate_on_oom = 2;
+    bool free_page_reporting = 3;
+    Transport transport = 4;
+    // Required only for TRANSPORT_PCIE.
+    string pcie_port = 5;
 }
 
 message DirectBoot {
@@ -918,6 +959,8 @@ message VMConfig {
     // Enable the guest watchdog device. Timeout behavior is configured
     // separately by guest_power_actions.watchdog.
     bool guest_watchdog = 22;
+    // Boot-only, Linux hosts. Incompatible with RAM growth and reclaim-unsafe backing.
+    BalloonConfig balloon = 23;
 }
 
 // WindowsOptions contains virtual machine configurations that are only present on a Windows host.
@@ -1088,6 +1131,7 @@ message CapabilitiesVMResponse {
         VMNic = 4;
         Memory = 5;
         Processor = 6;
+        RESOURCE_BALLOON = 7;
     }
 
     message SupportedResource {

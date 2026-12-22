@@ -122,3 +122,10 @@ pub enum RamControlHandleKind {}
 impl ResourceKind for RamControlHandleKind {
     const NAME: &'static str = "ram_control";
 }
+
+/// Resource kind for discarding pages of manager-owned RAM.
+pub enum BalloonMemoryHandleKind {}
+
+impl ResourceKind for BalloonMemoryHandleKind {
+    const NAME: &'static str = "balloon_memory";
+}

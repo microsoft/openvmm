@@ -55,6 +55,7 @@ pub struct Config {
     pub vga_firmware: Option<RomFileLocation>,
     pub vtl2_gfx: bool,
     pub virtio_devices: Vec<(VirtioBus, Resource<VirtioDeviceHandle>)>,
+    pub balloon: Option<BalloonConfig>,
     #[cfg(windows)]
     pub vpci_resources: Vec<virt_whp::device::DeviceHandle>,
     pub vmgs: Option<VmgsResource>,
@@ -633,6 +634,29 @@ pub enum PcatBootDevice {
 pub enum VirtioBus {
     Mmio,
     Pci,
+}
+
+/// Boot-only balloon configuration.
+#[derive(Debug, Clone, MeshPayload)]
+pub struct BalloonConfig {
+    pub initial_size: u64,
+    pub deflate_on_oom: bool,
+    pub free_page_reporting: bool,
+    pub attachment: BalloonAttachment,
+}
+
+#[derive(Debug, Clone, MeshPayload)]
+pub enum BalloonAttachment {
+    Pci,
+    Mmio,
+    Pcie(String),
+}
+
+#[derive(MeshPayload)]
+pub struct BalloonMemoryHandle;
+
+impl vm_resource::ResourceId<vm_resource::kind::BalloonMemoryHandleKind> for BalloonMemoryHandle {
+    const ID: &'static str = "openvmm-balloon";
 }
 
 /// Policy for the partition when mapping VTL0 memory late.
