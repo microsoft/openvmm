@@ -131,10 +131,10 @@ complete frame no larger than `ETH_MAX_MTU` plus the Ethernet VLAN header. Its
 read buffer is sized to exactly that contract rather than adding truncation
 detection or recovery for frames the kernel must not produce; correctness
 depends on that size guarantee. A missing vnet header, invalid checksum or GSO
-metadata, or an unexpected offload is an internal kernel or configuration
-violation and fails fast rather than being handled as a recoverable packet
-error. The Ethernet frame contents remain untrusted input and are forwarded to
-the guest without protocol parsing.
+metadata, or an unexpected offload other than the stale ones described below is
+an internal kernel or configuration violation and fails fast rather than being
+handled as a recoverable packet error. The Ethernet frame contents remain
+untrusted input and are forwarded to the guest without protocol parsing.
 
 TAP offloads are reset when the endpoint attaches because a persistent device
 can retain state from an earlier user. Packets already queued before that reset
@@ -147,8 +147,16 @@ drops a matching stale packet without completing a frontend buffer, then retries
 the oldest buffer with the next frame. Unfinished recovery is preserved across
 another queue recreation. The recovery window closes only after a successful
 read is followed by a read that reaches `EAGAIN`; an initial asynchronous
-`Pending` does not prove that the queue drained. Steady-state and other vnet
-metadata violations still fail fast.
+`Pending` does not prove that the queue drained.
+
+Reaching `EAGAIN` does not prove that no packet built under the earlier offloads
+is still on its way: changing the TAP offloads does not wait for transmits
+already in progress, and a GSO packet validated under the old offloads is queued
+to the TAP one segment at a time. A checksum or TCP segmentation offload that
+the current configuration does not enable is therefore also dropped after the
+window closed, and counted in the queue's `rx_late_stale_offload_drops` inspect
+value. ECN, other GSO types, and the other vnet metadata violations still fail
+fast.
 
 Virtio-net receive GSO is disabled by default. Advertising guest TCP
 segmentation offload without mergeable receive buffers causes Linux guests to

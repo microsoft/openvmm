@@ -228,6 +228,7 @@ struct TapQueue {
     enabled_rx_offloads: RxOffloadSupport,
     stale_offload_recovery: StaleOffloadRecovery,
     read_since_pending: bool,
+    rx_late_stale_offload_drops: u64,
 }
 
 struct Inner {
@@ -245,7 +246,10 @@ impl Inner {
 
 impl InspectMut for TapQueue {
     fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.respond();
+        req.respond().counter(
+            "rx_late_stale_offload_drops",
+            self.rx_late_stale_offload_drops,
+        );
     }
 }
 
@@ -282,6 +286,7 @@ impl TapQueue {
             enabled_rx_offloads,
             stale_offload_recovery,
             read_since_pending: false,
+            rx_late_stale_offload_drops: 0,
         })
     }
 }
@@ -321,12 +326,17 @@ impl Queue for TapQueue {
                         // The kernel's offset counts the tag.
                         hdr.csum_start = hdr.csum_start.saturating_sub(VLAN_TAG_LEN);
                     }
-                    let Some(mut rx_meta) = parse_vnet_hdr_for_queue(
+                    let mut rx_meta = match parse_vnet_hdr_for_queue(
                         &hdr,
                         self.enabled_rx_offloads,
                         &self.stale_offload_recovery,
-                    ) else {
-                        continue;
+                    ) {
+                        Ok(rx_meta) => rx_meta,
+                        Err(StaleFrame::InWindow) => continue,
+                        Err(StaleFrame::Late) => {
+                            self.rx_late_stale_offload_drops += 1;
+                            continue;
+                        }
                     };
                     // Stripped here because the capacity check has to judge the frame the
                     // guest gets: with the tag, a full-size frame does not fit an MTU buffer.
@@ -686,6 +696,21 @@ enum InvalidRxMetadata {
     UnexpectedEcn,
 }
 
+/// Why a packet with vnet metadata the current offloads do not allow is dropped.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum StaleFrame {
+    /// The packet arrived while the recovery window was open.
+    InWindow,
+    /// The packet arrived after the recovery window closed.
+    ///
+    /// An empty read does not prove that no packet built under the previous
+    /// offloads is still in flight: `TUNSETOFFLOAD` does not wait for transmits
+    /// already in progress, and a GSO packet validated under the old offloads is
+    /// queued to the TAP one segment at a time. The packet cannot be delivered
+    /// as is (VIRTIO 1.2 5.1.6.4.1), so it is dropped.
+    Late,
+}
+
 #[derive(Debug, Copy, Clone, Default)]
 struct StaleOffloadRecovery {
     inherited: bool,
@@ -749,15 +774,28 @@ fn parse_vnet_hdr_for_queue(
     hdr: &VirtioNetHdr,
     support: RxOffloadSupport,
     recovery: &StaleOffloadRecovery,
-) -> Option<RxMetadata> {
+) -> Result<RxMetadata, StaleFrame> {
     match parse_vnet_hdr(hdr, support) {
-        Ok(metadata) => Some(metadata),
+        Ok(metadata) => Ok(metadata),
         Err(reason) if recovery.permits(&reason) => {
             tracelimit::warn_ratelimited!(
                 ?reason,
                 "dropping TAP packet queued before RX offload reconfiguration"
             );
-            None
+            Err(StaleFrame::InWindow)
+        }
+        // Only offloads that get_queues programs can be stale here. ECN and other
+        // GSO types can only come from an earlier user of the device, which the
+        // inherited recovery window covers.
+        Err(
+            reason @ (InvalidRxMetadata::UnsupportedChecksumOffload
+            | InvalidRxMetadata::UnsupportedGsoOffload(_)),
+        ) => {
+            tracelimit::warn_ratelimited!(
+                ?reason,
+                "dropping TAP packet built under earlier RX offloads after recovery closed"
+            );
+            Err(StaleFrame::Late)
         }
         Err(reason) => {
             panic!("TAP returned invalid vnet metadata: {reason:?}");
@@ -1138,7 +1176,7 @@ mod tests {
             csum_offset: 16,
             ..Default::default()
         };
-        assert!(
+        assert_eq!(
             parse_vnet_hdr_for_queue(
                 &stale_hdr,
                 RxOffloadSupport {
@@ -1149,7 +1187,8 @@ mod tests {
                 },
                 &recovery,
             )
-            .is_none()
+            .err(),
+            Some(StaleFrame::InWindow)
         );
         assert_eq!(inner.rx_free.front().map(|id| id.0), Some(rx.0));
         assert!(inner.rx_ready.is_empty());
@@ -1168,7 +1207,7 @@ mod tests {
                 },
                 &recovery,
             )
-            .is_some()
+            .is_ok()
         );
         inner.complete_rx(rx);
         assert!(inner.rx_free.is_empty());
@@ -1235,8 +1274,14 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(parse_vnet_hdr_for_queue(&ecn, support, &recovery).is_none());
-        assert!(parse_vnet_hdr_for_queue(&udp_gso, support, &recovery).is_none());
+        assert_eq!(
+            parse_vnet_hdr_for_queue(&ecn, support, &recovery).err(),
+            Some(StaleFrame::InWindow)
+        );
+        assert_eq!(
+            parse_vnet_hdr_for_queue(&udp_gso, support, &recovery).err(),
+            Some(StaleFrame::InWindow)
+        );
     }
 
     #[test]
@@ -1273,15 +1318,72 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "TAP returned invalid vnet metadata")]
-    fn steady_state_offload_mismatch_fails_fast() {
-        let hdr = VirtioNetHdr {
+    fn late_offload_mismatch_is_dropped() {
+        let partial = VirtioNetHdr {
             flags: VirtioNetHdrFlags::new().with_needs_csum(true),
             csum_start: 34,
             csum_offset: 16,
             ..Default::default()
         };
-        parse_vnet_hdr_for_queue(&hdr, Default::default(), &StaleOffloadRecovery::default());
+        let tcp = |protocol| VirtioNetHdr {
+            gso_type: VirtioNetHdrGso::new().with_protocol(protocol),
+            hdr_len: 54,
+            gso_size: 1460,
+            ..partial
+        };
+        let checksum_only = RxOffloadSupport {
+            checksum: true,
+            ..Default::default()
+        };
+        let tso_only = RxOffloadSupport {
+            tcpv4_gso: true,
+            tcpv6_gso: true,
+            ..Default::default()
+        };
+        for (hdr, support) in [
+            (partial, RxOffloadSupport::default()),
+            (tcp(VirtioNetHdrGsoProtocol::TCPV4), checksum_only),
+            (tcp(VirtioNetHdrGsoProtocol::TCPV6), checksum_only),
+            (tcp(VirtioNetHdrGsoProtocol::TCPV4), tso_only),
+        ] {
+            assert_eq!(
+                parse_vnet_hdr_for_queue(&hdr, support, &StaleOffloadRecovery::default()).err(),
+                Some(StaleFrame::Late),
+                "{hdr:?} with {support:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "TAP returned invalid vnet metadata: UnsupportedGsoProtocol")]
+    fn late_unsupported_gso_protocol_fails_fast() {
+        let hdr = VirtioNetHdr {
+            flags: VirtioNetHdrFlags::new().with_needs_csum(true),
+            gso_type: VirtioNetHdrGso::new().with_protocol(VirtioNetHdrGsoProtocol::UDP_L4),
+            hdr_len: 42,
+            gso_size: 1452,
+            csum_start: 34,
+            csum_offset: 6,
+            ..Default::default()
+        };
+        let _ = parse_vnet_hdr_for_queue(&hdr, all_rx_offloads(), &StaleOffloadRecovery::default());
+    }
+
+    #[test]
+    #[should_panic(expected = "TAP returned invalid vnet metadata: UnexpectedEcn")]
+    fn late_ecn_fails_fast() {
+        let hdr = VirtioNetHdr {
+            flags: VirtioNetHdrFlags::new().with_needs_csum(true),
+            gso_type: VirtioNetHdrGso::new()
+                .with_protocol(VirtioNetHdrGsoProtocol::TCPV4)
+                .with_ecn(true),
+            hdr_len: 54,
+            gso_size: 1460,
+            csum_start: 34,
+            csum_offset: 16,
+            ..Default::default()
+        };
+        let _ = parse_vnet_hdr_for_queue(&hdr, all_rx_offloads(), &StaleOffloadRecovery::default());
     }
 
     #[test]
