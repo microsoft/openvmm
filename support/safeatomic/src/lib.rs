@@ -223,6 +223,20 @@ mod tests {
     use core::sync::atomic::Ordering::Relaxed;
     use test_with_tracing::test;
 
+    #[test]
+    fn concurrent_byte_accesses() {
+        let bytes = [const { AtomicU8::new(0) }; 8];
+        std::thread::scope(|scope| {
+            scope.spawn(|| bytes.atomic_write(&[1; 8]));
+            scope.spawn(|| bytes.atomic_fill(2));
+            let mut read = [0; 8];
+            bytes.atomic_read(&mut read);
+            assert!(read.iter().all(|&b| b <= 2));
+        });
+        let result = bytes.atomic_read_obj::<[u8; 8]>();
+        assert!(result.iter().all(|&b| b == 1 || b == 2));
+    }
+
     // Test: Read, overwrite, and fill an interior atomic-byte view of native
     //       integer storage.
     // Expected: Object and byte reads preserve exact values, mutations affect
