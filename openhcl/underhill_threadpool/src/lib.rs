@@ -651,7 +651,7 @@ impl Spawn for ThreadpoolDriver {
 impl FdReadyDriver for ThreadpoolDriver {
     type FdReady = FdReady<Self>;
 
-    fn new_fd_ready(&self, fd: RawFd) -> io::Result<Self::FdReady> {
+    unsafe fn new_fd_ready(&self, fd: RawFd) -> io::Result<Self::FdReady> {
         Ok(FdReady::new(self.clone(), fd))
     }
 }
@@ -659,7 +659,7 @@ impl FdReadyDriver for ThreadpoolDriver {
 impl WaitDriver for ThreadpoolDriver {
     type Wait = FdWait<Self>;
 
-    fn new_wait(&self, fd: RawFd, read_size: usize) -> io::Result<Self::Wait> {
+    unsafe fn new_wait(&self, fd: RawFd, read_size: usize) -> io::Result<Self::Wait> {
         Ok(FdWait::new(self.clone(), fd, read_size))
     }
 }
@@ -755,7 +755,7 @@ impl Schedule for RetargetableDriverInner {
 impl FdReadyDriver for RetargetableDriver {
     type FdReady = FdReady<Self>;
 
-    fn new_fd_ready(&self, fd: RawFd) -> io::Result<Self::FdReady> {
+    unsafe fn new_fd_ready(&self, fd: RawFd) -> io::Result<Self::FdReady> {
         Ok(FdReady::new(self.clone(), fd))
     }
 }
@@ -763,7 +763,7 @@ impl FdReadyDriver for RetargetableDriver {
 impl WaitDriver for RetargetableDriver {
     type Wait = FdWait<Self>;
 
-    fn new_wait(&self, fd: RawFd, read_size: usize) -> io::Result<Self::Wait> {
+    unsafe fn new_wait(&self, fd: RawFd, read_size: usize) -> io::Result<Self::Wait> {
         Ok(FdWait::new(self.clone(), fd, read_size))
     }
 }

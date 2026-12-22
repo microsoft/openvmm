@@ -142,16 +142,15 @@ impl DerefMut for TestChild {
 
 impl Drop for TestChild {
     fn drop(&mut self) {
-        let child = self.0.get_mut();
         // `kill` reports success for an already-reaped child, so ask `try_wait`
         // whether the process is actually gone rather than relying on that.
-        if let Ok(Some(_)) = child.try_wait() {
+        if let Ok(Some(_)) = self.0.try_wait() {
             return;
         }
         ::tracing::warn!(
             "killing test child process which was still running at the end of the test"
         );
-        if let Err(err) = child.kill() {
+        if let Err(err) = self.0.kill() {
             ::tracing::warn!(
                 error = &err as &dyn std::error::Error,
                 "failed to kill test child process"
@@ -160,6 +159,6 @@ impl Drop for TestChild {
         }
         // Reap the process so it doesn't linger as a zombie. It was just
         // killed, so this returns promptly.
-        let _ = child.wait();
+        let _ = self.0.wait_blocking();
     }
 }

@@ -418,7 +418,7 @@ impl FdReadyOp {
 impl FdReadyDriver for EpollDriver {
     type FdReady = FdReady;
 
-    fn new_fd_ready(&self, fd: RawFd) -> io::Result<Self::FdReady> {
+    unsafe fn new_fd_ready(&self, fd: RawFd) -> io::Result<Self::FdReady> {
         let op = Arc::new(FdReadyOp {
             inner: Mutex::new(FdReadyInner {
                 interests: PollInterestSet::default(),
@@ -491,8 +491,10 @@ impl PollFdReady for FdReady {
 impl WaitDriver for EpollDriver {
     type Wait = FdWait<FdReady>;
 
-    fn new_wait(&self, fd: RawFd, read_size: usize) -> io::Result<Self::Wait> {
-        Ok(FdWait::new(fd, self.new_fd_ready(fd)?, read_size))
+    unsafe fn new_wait(&self, fd: RawFd, read_size: usize) -> io::Result<Self::Wait> {
+        // SAFETY: the caller guarantees that `fd` remains open until the
+        // returned object, which owns the fd ready object, is dropped.
+        Ok(FdWait::new(fd, unsafe { self.new_fd_ready(fd) }?, read_size))
     }
 }
 

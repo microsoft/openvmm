@@ -100,7 +100,10 @@ impl PolledPipe {
         }
 
         let event = Event::new();
-        let wait = driver.new_dyn_wait(event.as_handle().as_raw_handle())?;
+        // SAFETY: `event` is stored in the returned object after `wait`, so it
+        // stays open until `wait` is dropped. On early return, `wait` is
+        // declared after `event` and is dropped first.
+        let wait = unsafe { driver.new_dyn_wait(event.as_handle().as_raw_handle())? };
         let mut event_control = PipeEventControl::new();
 
         let mut mode = PIPE_NOWAIT;

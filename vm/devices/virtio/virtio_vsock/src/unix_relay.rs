@@ -75,7 +75,11 @@ impl RelaySocket {
             windows => sock_ref.as_raw_socket(),
         };
 
-        let poll = driver.new_dyn_socket_ready(fd)?;
+        // SAFETY: `stream` is moved into `RelaySocketInner`, which is only
+        // shared behind an `Arc` and never replaces or closes it. `poll` is
+        // declared before `socket` there, so the registration is dropped
+        // before the socket is closed.
+        let poll = unsafe { driver.new_dyn_socket_ready(fd)? };
 
         Ok(Self {
             inner: Arc::new(RelaySocketInner {

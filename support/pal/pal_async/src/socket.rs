@@ -17,6 +17,7 @@ use super::interest::InterestSlot;
 use super::interest::PollEvents;
 use crate::driver::Driver;
 use crate::driver::PollImpl;
+use crate::stable_io_handle::StableIoHandle;
 use futures::AsyncRead;
 use futures::AsyncWrite;
 use parking_lot::Mutex;
@@ -40,19 +41,35 @@ pub trait SocketReadyDriver: Unpin {
     type SocketReady: 'static + PollSocketReady;
 
     /// Creates a new object for polling socket readiness.
+    ///
+    /// Prefer [`PolledSocket`], which owns the socket.
+    ///
+    /// # Safety
+    ///
+    /// `socket` must remain open and refer to the same socket until the
+    /// returned object is dropped.
     #[cfg(windows)]
-    fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady>;
+    unsafe fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady>;
     /// Creates a new object for polling socket readiness.
+    ///
+    /// Prefer [`PolledSocket`], which owns the socket.
+    ///
+    /// # Safety
+    ///
+    /// `socket` must remain open and refer to the same socket until the
+    /// returned object is dropped. See [`fd::FdReadyDriver::new_fd_ready`].
     #[cfg(unix)]
-    fn new_socket_ready(&self, socket: RawFd) -> io::Result<Self::SocketReady>;
+    unsafe fn new_socket_ready(&self, socket: RawFd) -> io::Result<Self::SocketReady>;
 }
 
 #[cfg(unix)]
 impl<T: fd::FdReadyDriver> SocketReadyDriver for T {
     type SocketReady = <Self as fd::FdReadyDriver>::FdReady;
 
-    fn new_socket_ready(&self, socket: RawFd) -> io::Result<Self::SocketReady> {
-        self.new_fd_ready(socket)
+    unsafe fn new_socket_ready(&self, socket: RawFd) -> io::Result<Self::SocketReady> {
+        // SAFETY: `new_fd_ready` has the same contract as this function, which
+        // the caller upholds.
+        unsafe { self.new_fd_ready(socket) }
     }
 }
 
@@ -94,36 +111,70 @@ pub struct PolledSocket<T> {
 }
 
 /// Trait implemented by socket types.
-pub trait AsSockRef: Unpin {
+///
+/// The standard descriptor trait is a supertrait so `SockRef` always borrows
+/// the same socket that readiness registration uses.
+#[cfg(unix)]
+pub trait AsSockRef: Unpin + AsFd {
     /// Returns a socket reference.
     fn as_sock_ref(&self) -> socket2::SockRef<'_>;
 }
 
+/// Trait implemented by socket types.
+///
+/// The standard socket trait is a supertrait so `SockRef` always borrows the
+/// same socket that readiness registration uses.
+#[cfg(windows)]
+pub trait AsSockRef: Unpin + AsSocket {
+    /// Returns a socket reference.
+    fn as_sock_ref(&self) -> socket2::SockRef<'_>;
+}
+
+#[cfg(unix)]
 impl<T: Unpin> AsSockRef for T
 where
-    for<'a> &'a T: Into<socket2::SockRef<'a>>,
+    T: AsFd,
 {
     fn as_sock_ref(&self) -> socket2::SockRef<'_> {
-        self.into()
+        socket2::SockRef::from(self)
+    }
+}
+
+#[cfg(windows)]
+impl<T: Unpin> AsSockRef for T
+where
+    T: AsSocket,
+{
+    fn as_sock_ref(&self) -> socket2::SockRef<'_> {
+        socket2::SockRef::from(self)
     }
 }
 
 impl<T: AsSockRef> PolledSocket<T> {
     /// Creates a new polled socket.
-    pub fn new(driver: &(impl ?Sized + Driver), socket: T) -> io::Result<Self> {
+    ///
+    /// `T` must implement [`StableIoHandle`] so that the registered socket
+    /// cannot be closed or replaced while this object is alive.
+    pub fn new(driver: &(impl ?Sized + Driver), socket: T) -> io::Result<Self>
+    where
+        T: StableIoHandle,
+    {
         let sock_ref = socket.as_sock_ref();
         sock_ref.set_nonblocking(true)?;
         let fd = cfg_select! {
             windows => sock_ref.as_raw_socket(),
             unix => sock_ref.as_raw_fd(),
         };
-        Ok(Self {
-            poll: driver.new_dyn_socket_ready(fd)?,
-            socket,
-        })
+        // SAFETY: `self` owns `socket` and provides no way to replace or close
+        // it while `poll` is alive, and `T: StableIoHandle` guarantees that
+        // `socket` does not close or replace it either. `poll` is declared
+        // first so it is dropped before `socket`; `into_inner` moves the
+        // socket out to the caller after dropping `poll`.
+        let poll = unsafe { driver.new_dyn_socket_ready(fd)? };
+        Ok(Self { poll, socket })
     }
 
-    /// Extracts the inner socket.
+    /// Extracts the inner socket, dropping its readiness registration.
     pub fn into_inner(self) -> T {
         let sock_ref = self.socket.as_sock_ref();
         sock_ref.set_nonblocking(false).unwrap();
@@ -170,21 +221,16 @@ impl<T: AsSockRef> PolledSocket<T> {
 
 impl<T> PolledSocket<T> {
     /// Gets a reference to the inner socket.
+    //
+    // There is intentionally no `get_mut`. With `&mut T`, safe code could
+    // replace the socket (e.g. with `std::mem::replace`), closing the fd that
+    // `poll` is registered on while the registration is still live. That
+    // violates the safety contract of `new_dyn_socket_ready` and can cause a
+    // use-after-free in the epoll backend if the fd number is reused. Do not
+    // add one; use `get()` (most socket operations work on `&T`) or
+    // `poll_io`.
     pub fn get(&self) -> &T {
         &self.socket
-    }
-
-    /// Gets a mutable reference to the inner socket.
-    pub fn get_mut(&mut self) -> &mut T {
-        &mut self.socket
-    }
-
-    /// Converts the inner socket type.
-    pub fn convert<T2: From<T>>(self) -> PolledSocket<T2> {
-        PolledSocket {
-            socket: T2::from(self.socket),
-            poll: self.poll,
-        }
     }
 }
 
@@ -298,10 +344,10 @@ fn is_connect_incomplete_error(err: &io::Error) -> bool {
     false
 }
 
-impl PolledSocket<socket2::Socket> {
-    /// Connects the socket to address `addr`.
-    pub async fn connect(&mut self, addr: &socket2::SockAddr) -> io::Result<()> {
-        match self.socket.connect(addr) {
+impl<T: AsSockRef> PolledSocket<T> {
+    async fn connect_inner(&mut self, addr: &socket2::SockAddr) -> io::Result<()> {
+        let socket = self.socket.as_sock_ref();
+        match socket.connect(addr) {
             Ok(()) => Ok(()),
             Err(err) if is_connect_incomplete_error(&err) => {
                 self.poll.clear_socket_ready(InterestSlot::Write);
@@ -310,13 +356,20 @@ impl PolledSocket<socket2::Socket> {
                         .poll_socket_ready(cx, InterestSlot::Write, PollEvents::OUT)
                 })
                 .await;
-                if let Some(err) = self.socket.take_error()? {
+                if let Some(err) = socket.take_error()? {
                     return Err(err);
                 }
                 Ok(())
             }
             Err(err) => Err(err),
         }
+    }
+}
+
+impl PolledSocket<socket2::Socket> {
+    /// Connects the socket to address `addr`.
+    pub async fn connect(&mut self, addr: &socket2::SockAddr) -> io::Result<()> {
+        self.connect_inner(addr).await
     }
 }
 
@@ -327,11 +380,11 @@ impl PolledSocket<UnixStream> {
         addr: impl AsRef<Path>,
     ) -> io::Result<Self> {
         let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-        let mut socket = PolledSocket::new(driver, socket)?;
+        let mut socket = Self::new(driver, socket.into())?;
         socket
-            .connect(&socket2::SockAddr::unix(addr.as_ref())?)
+            .connect_inner(&socket2::SockAddr::unix(addr.as_ref())?)
             .await?;
-        Ok(socket.convert())
+        Ok(socket)
     }
 }
 
@@ -347,9 +400,9 @@ impl PolledSocket<std::net::TcpStream> {
         };
         let socket =
             socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-        let mut socket = PolledSocket::new(driver, socket)?;
-        socket.connect(&addr.into()).await?;
-        Ok(socket.convert())
+        let mut socket = Self::new(driver, socket.into())?;
+        socket.connect_inner(&addr.into()).await?;
+        Ok(socket)
     }
 }
 
@@ -413,9 +466,9 @@ impl<T: AsSockRef + Write> AsyncWrite for PolledSocket<T> {
 }
 
 /// Trait for listening sockets.
-pub trait Listener: AsSockRef {
+pub trait Listener: AsSockRef + StableIoHandle {
     /// The socket type.
-    type Socket: AsSockRef + Read + Write + Into<socket2::Socket>;
+    type Socket: AsSockRef + Read + Write + Into<socket2::Socket> + StableIoHandle;
     /// The socket address type.
     type Address: Debug;
 
@@ -429,6 +482,7 @@ impl<'a, T> Listener for &'a T
 where
     T: Listener,
     &'a T: AsSockRef,
+    &'a T: StableIoHandle,
 {
     type Socket = T::Socket;
     type Address = T::Address;

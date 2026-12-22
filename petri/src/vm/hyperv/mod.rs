@@ -556,9 +556,8 @@ impl PetriVmRuntime for HyperVPetriRuntime {
                 .set_high_vtl(set_high_vtl)
                 .context("failed to set socket for VTL0")?;
 
-            let mut socket = PolledSocket::new(&driver, socket)
-                .context("failed to create polled client socket")?
-                .convert();
+            let mut socket = PolledSocket::new(&driver, socket.into())
+                .context("failed to create polled client socket")?;
             socket
                 .connect(&VmAddress::hyperv_vsock(*vm.vmid(), pipette_client::PIPETTE_PORT).into())
                 .await

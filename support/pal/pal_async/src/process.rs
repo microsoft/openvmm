@@ -48,13 +48,17 @@ impl<C> PolledChild<C> {
     }
 
     /// Gets a reference to the inner child.
+    //
+    // There is intentionally no generic `get_mut`. For child types that own
+    // the fd registered with the driver (such as `pal::unix::process::Child`,
+    // which owns its pidfd), `&mut C` would let safe code replace the child,
+    // closing the registered fd while the registration is still live. That
+    // violates the safety contract of `new_dyn_fd_ready` and can cause a
+    // use-after-free in the epoll backend if the fd number is reused. Only
+    // add `get_mut` for child types whose registered fd is owned separately
+    // (see `PolledChild<std::process::Child>`).
     pub fn get(&self) -> &C {
         &self.child
-    }
-
-    /// Gets a mutable reference to the inner child.
-    pub fn get_mut(&mut self) -> &mut C {
-        &mut self.child
     }
 }
 
@@ -89,6 +93,21 @@ impl PolledChild<std::process::Child> {
         Self::new_inner(driver, child)
     }
 
+    /// Sends a kill signal to the child.
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    /// Checks whether the child has exited and, if so, returns its exit status.
+    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Waits for the child process to exit, blocking the current thread.
+    pub fn wait_blocking(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.child.wait()
+    }
+
     /// Polls for the child process to exit.
     pub fn poll_wait(
         &mut self,
@@ -115,6 +134,13 @@ impl PolledChild<pal::unix::process::Child> {
         child: pal::unix::process::Child,
     ) -> io::Result<Self> {
         Self::new_inner(driver, child)
+    }
+
+    /// Reaps the child process if it has exited. Otherwise returns `Ok(None)`.
+    ///
+    /// See [`pal::unix::process::Child::try_wait`].
+    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
     }
 
     /// Polls for the child process to exit.
@@ -162,7 +188,10 @@ impl PolledProcess {
         use std::os::windows::prelude::*;
 
         let handle = process.as_handle().as_raw_handle();
-        let wait = driver.new_dyn_wait(handle)?;
+        // SAFETY: `self` owns `process`, which owns the handle, and provides
+        // no way to close or replace it. `wait` is declared first so it is
+        // dropped before `process`.
+        let wait = unsafe { driver.new_dyn_wait(handle)? };
         Ok(Self {
             wait: Some(HandleProcessWait::new(wait)),
             process,
@@ -236,7 +265,10 @@ mod linux {
                 return Ok(Self::exited(child));
             }
             let pidfd = pidfd_open(child.id() as i32)?;
-            let fd_ready = driver.new_dyn_fd_ready(pidfd.as_fd().as_raw_fd())?;
+            // SAFETY: `pidfd` is stored in `_owned_pidfd`, which is never
+            // exposed and is declared after `wait`, so it outlives the
+            // registration.
+            let fd_ready = unsafe { driver.new_dyn_fd_ready(pidfd.as_fd().as_raw_fd())? };
             Ok(Self {
                 wait: Some(FdProcessWait::new(fd_ready)),
                 _owned_pidfd: Some(pidfd),
@@ -250,7 +282,11 @@ mod linux {
             driver: &(impl ?Sized + Driver),
             child: pal::unix::process::Child,
         ) -> io::Result<Self> {
-            let fd_ready = driver.new_dyn_fd_ready(child.as_fd().as_raw_fd())?;
+            // SAFETY: the pidfd is owned by `child`, which is declared after
+            // `wait` and is never exposed mutably, so it outlives the
+            // registration. `into_inner` moves `child` out to the caller, so
+            // the registration is dropped while the pidfd is still open.
+            let fd_ready = unsafe { driver.new_dyn_fd_ready(child.as_fd().as_raw_fd())? };
             Ok(Self {
                 wait: Some(FdProcessWait::new(fd_ready)),
                 _owned_pidfd: None,
@@ -316,7 +352,11 @@ mod windows {
             child: std::process::Child,
         ) -> io::Result<Self> {
             let handle = child.as_handle().as_raw_handle();
-            let wait = driver.new_dyn_wait(handle)?;
+            // SAFETY: `self` owns `child`, which owns the process handle, and
+            // exposes no mutable access to it; `kill`, `try_wait` and
+            // `wait_blocking` do not close the handle. `wait` is declared
+            // first so it is dropped before `child`.
+            let wait = unsafe { driver.new_dyn_wait(handle)? };
             Ok(Self {
                 wait: Some(HandleProcessWait::new(wait)),
                 child,

@@ -155,9 +155,8 @@ async fn connect_client(driver: &DefaultDriver) -> PolledSocket<Socket> {
         socket
             .set_connect_timeout(Duration::from_secs(5))
             .context("failed to set socket timeout")?;
-        let mut socket = PolledSocket::new(driver, socket)
-            .context("failed to create polled client socket")?
-            .convert();
+        let mut socket = PolledSocket::new(driver, Socket::from(socket))
+            .context("failed to create polled client socket")?;
         socket
             .connect(&VmAddress::vsock_host(pipette_protocol::PIPETTE_PORT).into())
             .await

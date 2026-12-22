@@ -150,28 +150,34 @@ pub(crate) mod tests {
         }
 
         /// Delegates descriptor readiness to the real driver.
-        fn new_dyn_fd_ready(
+        unsafe fn new_dyn_fd_ready(
             &self,
             fd: std::os::fd::RawFd,
         ) -> io::Result<PollImpl<dyn pal_async::fd::PollFdReady>> {
-            self.inner.new_dyn_fd_ready(fd)
+            // SAFETY: forwarding to the same method with the same contract, which
+            // the caller upholds.
+            unsafe { self.inner.new_dyn_fd_ready(fd) }
         }
 
         /// Delegates socket readiness to the real driver.
-        fn new_dyn_socket_ready(
+        unsafe fn new_dyn_socket_ready(
             &self,
             socket: std::os::fd::RawFd,
         ) -> io::Result<PollImpl<dyn pal_async::socket::PollSocketReady>> {
-            self.inner.new_dyn_socket_ready(socket)
+            // SAFETY: forwarding to the same method with the same contract, which
+            // the caller upholds.
+            unsafe { self.inner.new_dyn_socket_ready(socket) }
         }
 
         /// Delegates waits to the real driver.
-        fn new_dyn_wait(
+        unsafe fn new_dyn_wait(
             &self,
             fd: std::os::fd::RawFd,
             read_size: usize,
         ) -> io::Result<PollImpl<dyn pal_async::wait::PollWait>> {
-            self.inner.new_dyn_wait(fd, read_size)
+            // SAFETY: forwarding to the same method with the same contract, which
+            // the caller upholds.
+            unsafe { self.inner.new_dyn_wait(fd, read_size) }
         }
 
         /// Can hide one opcode to exercise setup fallback.
