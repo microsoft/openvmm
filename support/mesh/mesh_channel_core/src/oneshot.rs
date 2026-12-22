@@ -70,13 +70,16 @@ pub fn oneshot<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
             state: Mutex::new(SlotState::Waiting(None)),
             receiver: Default::default(),
         });
-        (OneshotSenderCore(slot.clone()), OneshotReceiverCore(slot))
+        (
+            OneshotSenderCore(Some(slot.clone())),
+            OneshotReceiverCore(slot),
+        )
     }
 
     let (sender, receiver) = oneshot_core();
     (
         OneshotSender(sender, PhantomData),
-        OneshotReceiver(ManuallyDrop::new(receiver), PhantomData),
+        OneshotReceiver(Some(receiver), PhantomData),
     )
 }
 
@@ -149,23 +152,23 @@ struct Slot {
 }
 
 #[derive(Debug)]
-struct OneshotSenderCore(Arc<Slot>);
+struct OneshotSenderCore(Option<Arc<Slot>>);
 
 impl Drop for OneshotSenderCore {
     fn drop(&mut self) {
-        self.close();
+        if let Some(slot) = self.0.take() {
+            Self::close(&slot);
+        }
     }
 }
 
 impl OneshotSenderCore {
-    fn into_slot(self) -> Arc<Slot> {
-        let Self(ref slot) = *ManuallyDrop::new(self);
-        // SAFETY: `slot` is not dropped.
-        unsafe { <*const _>::read(slot) }
+    fn into_slot(mut self) -> Arc<Slot> {
+        self.0.take().unwrap()
     }
 
-    fn close(&self) {
-        let mut state = self.0.state.lock();
+    fn close(slot: &Slot) {
+        let mut state = slot.state.lock();
         match std::mem::replace(&mut *state, SlotState::Done) {
             SlotState::Waiting(waker) => {
                 drop(state);
@@ -185,7 +188,7 @@ impl OneshotSenderCore {
     }
 
     fn is_closed(&self) -> bool {
-        match &*self.0.state.lock() {
+        match &*self.0.as_ref().unwrap().state.lock() {
             SlotState::Done => true,
             SlotState::Sent(_) | SlotState::Failed(_) => true,
             SlotState::Waiting(_) => false,
@@ -267,7 +270,7 @@ impl OneshotSenderCore {
                 state: Mutex::new(SlotState::ReceiverRemote(port, send)),
                 receiver: Default::default(),
             });
-            OneshotSenderCore(slot)
+            OneshotSenderCore(Some(slot))
         }
         from_port(port, send_message::<T>)
     }
@@ -280,10 +283,7 @@ impl OneshotSenderCore {
 // Note that the `PhantomData` here is necessary to ensure `Send/Sync` traits
 // are only implemented when `T` is `Send`, since the `OneshotReceiverCore` is
 // always `Send+Sync`. This behavior is verified in the unit tests.
-pub struct OneshotReceiver<T>(
-    ManuallyDrop<OneshotReceiverCore>,
-    PhantomData<Arc<Mutex<T>>>,
-);
+pub struct OneshotReceiver<T>(Option<OneshotReceiverCore>, PhantomData<Arc<Mutex<T>>>);
 
 impl<T> Debug for OneshotReceiver<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -293,25 +293,25 @@ impl<T> Debug for OneshotReceiver<T> {
 
 impl<T> OneshotReceiver<T> {
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
-        // SAFETY: the slot is of type `T`.
-        let v = unsafe { ready!(self.0.poll_recv(cx))? };
+        let core = self.0.as_mut().unwrap();
+        // SAFETY: the slot is of type `T` and the typed endpoints can only
+        // cross threads if `T` is `Send`.
+        let v = ready!(unsafe { core.poll_recv(cx) })?;
         Ok(*v).into()
     }
 
-    fn into_core(self) -> OneshotReceiverCore {
-        let Self(ref core, _) = *ManuallyDrop::new(self);
-        // SAFETY: `core` is not dropped.
-        unsafe { <*const _>::read(&**core) }
+    fn into_core(mut self) -> OneshotReceiverCore {
+        self.0.take().unwrap()
     }
 }
 
 impl<T> Drop for OneshotReceiver<T> {
     fn drop(&mut self) {
-        // SAFETY: the core is not dropped and will never be used again.
-        let core = unsafe { ManuallyDrop::take(&mut self.0) };
-        // SAFETY: the slot is of type `T`, and `OneshotReceiver<T>` is only
-        // `Send`/`Sync` if `T` is `Send`.
-        unsafe { core.drop::<T>() };
+        if let Some(core) = self.0.take() {
+            // SAFETY: the slot is of type `T`, and `OneshotReceiver<T>` is
+            // only `Send`/`Sync` if `T` is `Send`.
+            unsafe { core.drop::<T>() };
+        }
     }
 }
 
@@ -338,10 +338,7 @@ impl<T: MeshField> From<OneshotReceiver<T>> for Port {
 
 impl<T: MeshField> From<Port> for OneshotReceiver<T> {
     fn from(port: Port) -> Self {
-        Self(
-            ManuallyDrop::new(OneshotReceiverCore::from_port::<T>(port)),
-            PhantomData,
-        )
+        Self(Some(OneshotReceiverCore::from_port::<T>(port)), PhantomData)
     }
 }
 
@@ -557,12 +554,10 @@ type DecodeFn = fn(Message<'_>) -> Result<BoxedValue, ChannelError>;
 #[derive(Debug)]
 struct BoxedValue(NonNull<()>);
 
-// SAFETY: `BoxedValue` is `Send` and `Sync` even though the underlying element
-// types may not be. It is the caller's responsibility to ensure that they don't
-// send or share this across threads when it shouldn't be.
+// SAFETY: moving the opaque pointer cannot access or drop the pointee.
+// Recovering or dropping it requires an unsafe call whose contract obliges
+// the caller to preserve the erased type's threading restrictions.
 unsafe impl Send for BoxedValue {}
-/// SAFETY: see above.
-unsafe impl Sync for BoxedValue {}
 
 impl BoxedValue {
     fn new<T>(value: Box<T>) -> Self {
@@ -574,7 +569,8 @@ impl BoxedValue {
     /// the value has not been sent across threads unless `T` is `Send`.
     #[expect(clippy::unnecessary_box_returns)]
     unsafe fn cast<T>(self) -> Box<T> {
-        // SAFETY: the caller ensures that `T` is the correct type of the value.
+        // SAFETY: `new` leaks a Box of precisely the caller's `T`. Consuming
+        // this non-Clone owner reclaims the allocation exactly once.
         unsafe { Box::from_raw(self.0.cast::<T>().as_ptr()) }
     }
 

@@ -56,7 +56,7 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
         // Count the initial sender up front to avoid the extra lock acquisition
         // in SenderCore::new.
         let receiver = ReceiverCore::new(vtable, 1);
-        let sender = SenderCore(ManuallyDrop::new(receiver.queue.0.clone()));
+        let sender = SenderCore(Some(receiver.queue.0.clone()));
         (sender, receiver)
     }
     let (sender, receiver) = channel_core(const { &ElementVtable::new::<T>() });
@@ -131,7 +131,8 @@ impl MessagePtr {
     }
 
     /// # Safety
-    /// The caller must ensure that `self` is a valid owned `T`.
+    /// The pointer must be aligned and point to an initialized `T` owned by
+    /// the caller. The storage must not be read or dropped again after the move.
     unsafe fn read<T>(self) -> T {
         // SAFETY: The caller guarantees `self` is a valid owned `T`.
         unsafe { self.0.cast::<T>().read() }
@@ -149,11 +150,11 @@ unsafe fn send_message<T: MeshField>(port: &Port, message: MessagePtr) {
 }
 
 #[derive(Debug)]
-struct SenderCore(ManuallyDrop<Arc<Queue>>);
+struct SenderCore(Option<Arc<Queue>>);
 
 impl Clone for SenderCore {
     fn clone(&self) -> Self {
-        Self::new(Arc::clone(&self.0))
+        Self::new(self.queue().clone())
     }
 }
 
@@ -162,7 +163,11 @@ impl SenderCore {
         if let QueueAccess::Local(mut local) = queue.access() {
             local.senders += 1;
         }
-        Self(ManuallyDrop::new(queue))
+        Self(Some(queue))
+    }
+
+    fn queue(&self) -> &Arc<Queue> {
+        self.0.as_ref().unwrap()
     }
 
     /// Sends `message`.
@@ -211,7 +216,7 @@ impl SenderCore {
         // SAFETY: `message` is an initialized `T`, which the caller guarantees
         // is the queue's element type, and ownership passes to `send` if it
         // returns true.
-        let sent = unsafe { send(&self.0, MessagePtr::new(&mut message)) };
+        let sent = unsafe { send(self.queue(), MessagePtr::new(&mut message)) };
         if !sent {
             // SAFETY: `message` was not dropped.
             unsafe { message.assume_init_drop() };
@@ -219,22 +224,20 @@ impl SenderCore {
     }
 
     fn is_closed(&self) -> bool {
-        match self.0.access() {
+        match self.queue().access() {
             QueueAccess::Local(local) => local.receiver_gone,
             QueueAccess::Remote(remote) => remote.port.is_closed().unwrap_or(true),
         }
     }
 
-    fn into_queue(self) -> Arc<Queue> {
-        let Self(ref queue) = *ManuallyDrop::new(self);
-        // SAFETY: copying from a field that won't be dropped.
-        unsafe { <*const _>::read(&**queue) }
+    fn into_queue(mut self) -> Arc<Queue> {
+        self.0.take().unwrap()
     }
 
     /// Creates a new queue with element type `T` for sending to `port`.
     fn from_port<T: MeshField>(port: Port) -> Self {
         fn from_port(port: Port, vtable: &'static ElementVtable, send: SendFn) -> SenderCore {
-            SenderCore(ManuallyDrop::new(Arc::new(Queue {
+            SenderCore(Some(Arc::new(Queue {
                 local: Mutex::new(LocalQueue {
                     remote: true,
                     ..LocalQueue::new(vtable, 0)
@@ -299,8 +302,10 @@ impl SenderCore {
 
 impl Drop for SenderCore {
     fn drop(&mut self) {
-        // SAFETY: the queue won't be referenced after this.
-        let queue = unsafe { ManuallyDrop::take(&mut self.0) };
+        let Some(queue) = self.0.take() else {
+            // Transferred to into_port, which accounts for this sender.
+            return;
+        };
         let waker = match queue.access() {
             QueueAccess::Local(mut local) => {
                 // Publish closure before releasing the lock, so the receiver cannot
@@ -466,7 +471,8 @@ impl<T> Future for Recv<'_, T> {
     type Output = Result<T, RecvError>;
 
     fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: there are no actual pinning invariants.
+        // SAFETY: polling only reborrows the receiver. Neither the pinned
+        // future nor any of its fields are moved.
         let this = unsafe { self.get_unchecked_mut() };
         this.0.poll_recv(cx)
     }
@@ -915,7 +921,8 @@ impl RemotePortHandler {
     /// Parses a message into a `T` or a `Port`.
     ///
     /// # Safety
-    /// The caller must ensure that `p` is valid for writing a `T`.
+    /// `p` must be aligned and exclusively writable for a `T`. On `Ok(None)`
+    /// ownership of the newly written value passes to the caller.
     unsafe fn parse<T: MeshField>(
         message: Message<'_>,
         p: *mut (),
@@ -949,7 +956,8 @@ impl HandlePortEvent for RemotePortHandler {
         let port = r.map_err(HandleMessageError::new)?;
         match port {
             None => {
-                // SAFETY: `p` has been written to.
+                // SAFETY: `parse` returned `Ok(None)`, transferring the
+                // initialized value of the queue's element type to the queue.
                 unsafe { p.commit() };
             }
             Some(port) => {
