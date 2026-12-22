@@ -277,4 +277,86 @@ mod tests {
 
         assert_eq!(triggered, vec![49]);
     }
+
+    const TRIGGER_GROUP_OFFSET: u32 = offset_of!(HvMonitorPage, trigger_group) as u32 * 8;
+    const TRIGGER_GROUP_STRIDE_BITS: u32 = size_of::<hvdef::HvMonitorTriggerGroup>() as u32 * 8;
+    const TRIGGER_GROUP_COUNT: u32 = MAX_MONITORS as u32 / u32::BITS;
+    const MONITOR_GPA: u64 = HV_PAGE_SIZE * 2;
+    const UNTOUCHED_BYTE: u8 = 0xa5;
+    const UNUSED_WRITE_BYTE: u8 = 0xff;
+    const READ_OFFSET: u64 = 0x20;
+    const READ_BUF_LEN: usize = 16;
+    const CONN_ID_BASE: u32 = 1000;
+    const REUSED_CONN_ID: u32 = 42;
+    const UNREGISTERED_BIT_OFFSET: u32 = 5;
+    const GUARD_CONN_ID: u32 = 7;
+    const SMALL_PAGE_LEN: usize = size_of::<HvMonitorPageSmall>();
+    const INVALID_MONITOR_BITS: [u32; 3] = [
+        TRIGGER_GROUP_OFFSET - 1,
+        TRIGGER_GROUP_OFFSET + TRIGGER_GROUP_COUNT * TRIGGER_GROUP_STRIDE_BITS,
+        TRIGGER_GROUP_OFFSET + UNREGISTERED_BIT_OFFSET,
+    ];
+
+    fn trigger_group_bit(group: u32, bit_in_group: u32) -> u32 {
+        TRIGGER_GROUP_OFFSET + group * TRIGGER_GROUP_STRIDE_BITS + bit_in_group
+    }
+
+    // Test: Signal the first/last pending bit of every monitor group,
+    //       surrounding reserved bits, and a dropped/reused registration.
+    // Expected: Only registered pending bits return their exact connection ID;
+    //           armed/reserved/out-of-range bits do not signal; dropping a
+    //           guard unregisters its ID.
+    #[test_with_tracing::test]
+    fn direct_bit_signaling_respects_group_boundaries_and_registration_lifetime() {
+        let monitor = MonitorPage::new();
+        let mut registrations = Vec::new();
+        for group in 0..TRIGGER_GROUP_COUNT {
+            for trigger in [0, u32::BITS - 1] {
+                let index = group * u32::BITS + trigger;
+                let conn = CONN_ID_BASE + index;
+                registrations.push(monitor.register_monitor(MonitorId(index as u8), conn));
+                let bit = trigger_group_bit(group, trigger);
+                assert_eq!(monitor.write_bit(bit), Some(conn));
+            }
+            for armed in [u32::BITS, TRIGGER_GROUP_STRIDE_BITS - 1] {
+                assert_eq!(monitor.write_bit(trigger_group_bit(group, armed)), None);
+            }
+        }
+        for invalid in INVALID_MONITOR_BITS {
+            assert_eq!(monitor.write_bit(invalid), None);
+        }
+        drop(registrations);
+        assert_eq!(monitor.write_bit(TRIGGER_GROUP_OFFSET), None);
+        let _reused = monitor.register_monitor(MonitorId(0), REUSED_CONN_ID);
+        let got = monitor.write_bit(TRIGGER_GROUP_OFFSET);
+        assert_eq!(got, Some(REUSED_CONN_ID));
+    }
+
+    // Test: Read a configured monitor page and neighboring pages, and write to
+    //       unused or overlong ranges within the page.
+    // Expected: Matching reads are zero-filled, nonmatching buffers stay
+    //           untouched, and unused writes are handled without signaling a
+    //           monitor.
+    #[test_with_tracing::test]
+    fn monitor_read_and_unused_write_ranges_preserve_handling_boundaries() {
+        let monitor = MonitorPage::new();
+        assert_eq!(monitor.gpa(), None);
+        monitor.set_gpa(Some(MONITOR_GPA));
+        assert_eq!(monitor.gpa(), Some(MONITOR_GPA));
+        let _guard = monitor.register_monitor(MonitorId(0), GUARD_CONN_ID);
+        let mut bytes = [UNTOUCHED_BYTE; READ_BUF_LEN];
+        assert!(!monitor.check_read(MONITOR_GPA - HV_PAGE_SIZE, &mut bytes));
+        assert_eq!(bytes, [UNTOUCHED_BYTE; READ_BUF_LEN]);
+        assert!(monitor.check_read(MONITOR_GPA + READ_OFFSET, &mut bytes));
+        assert_eq!(bytes, [0; READ_BUF_LEN]);
+        let no_signal = |id| panic!("unexpected signal for connection {id}");
+        let end = MONITOR_GPA + SMALL_PAGE_LEN as u64;
+        assert!(monitor.check_write(end, &[UNUSED_WRITE_BYTE], no_signal));
+        assert!(monitor.check_write(end - 1, &[UNUSED_WRITE_BYTE; 2], no_signal));
+        assert!(!monitor.check_write(MONITOR_GPA + HV_PAGE_SIZE, &[UNUSED_WRITE_BYTE], no_signal));
+        assert_eq!(monitor.set_gpa(None), Some(MONITOR_GPA));
+        bytes.fill(UNTOUCHED_BYTE);
+        assert!(!monitor.check_read(MONITOR_GPA, &mut bytes));
+        assert_eq!(bytes, [UNTOUCHED_BYTE; READ_BUF_LEN]);
+    }
 }

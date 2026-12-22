@@ -1036,13 +1036,25 @@ impl VmTimerPeriodic {
 
 #[cfg(test)]
 mod tests {
+    use super::SavedState;
+    use super::TimeKeeperIsGone;
+    use super::TimeState;
+    use super::Timestamp;
     use super::VmTime;
+    use super::VmTimeAccess;
     use super::VmTimeKeeper;
+    use super::VmTimerPeriodic;
     use futures::FutureExt;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
+    use pal_async::timer::Instant;
     use pal_async::timer::PolledTimer;
     use std::future::poll_fn;
+    use std::sync::Arc;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Wake;
+    use std::task::Waker;
     use std::time::Duration;
     use test_with_tracing::test;
 
@@ -1339,5 +1351,359 @@ mod tests {
         keeper.reset().await;
         assert_eq!(acc1.now(), zero);
         assert_eq!(acc2.now(), zero);
+    }
+
+    const NS_PER_TICK: u64 = 100;
+    const INITIAL_GUEST_100NS: u64 = 123;
+    const GUEST_START_100NS: u64 = 900;
+    const EARLIER_GUEST_100NS: u64 = 800;
+    const HOST_START_NS: u64 = 5_000_000_000;
+    const HOST_ADVANCE_TICKS: u64 = 12;
+    const HOST_SUBTICK_REMAINDER_NS: u64 = 99;
+    const HOST_AFTER_START_NS: u64 =
+        HOST_START_NS + HOST_ADVANCE_TICKS * NS_PER_TICK + HOST_SUBTICK_REMAINDER_NS;
+    const HOST_LARGE_BACKWARD_NS: u64 = 2_000_000_000;
+    const EARLY_TIMEOUT_100NS: u64 = 100_000;
+    const LATE_TIMEOUT_100NS: u64 = 400_000;
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+    const STOPPED_BASE_100NS: u64 = 1000;
+    const EARLIER_DEADLINE_100NS: u64 = 1100;
+    const INITIAL_DEADLINE_100NS: u64 = 1200;
+    const LATER_DEADLINE_100NS: u64 = 1300;
+    const PAST_DEADLINE_100NS: u64 = 900;
+    const PERIODIC_START_100NS: u64 = 100;
+    const PERIODIC_RESTORE_100NS: u64 = 145;
+    const SHORT_PERIOD_NS: u64 = 1000;
+    const RESTART_PERIOD_NS: u64 = 2000;
+    const RESTART_DEADLINE_100NS: u64 = PERIODIC_RESTORE_100NS + RESTART_PERIOD_NS / NS_PER_TICK;
+    const SUB_TICK_START_100NS: u64 = 50;
+    const SUB_TICK_ADD_NS: u64 = 199;
+
+    fn poll_periodic_once(timer: &mut VmTimerPeriodic) -> Option<VmTime> {
+        poll_fn(|cx| timer.poll_timeout(cx)).now_or_never()
+    }
+
+    fn poll_timeout_once(access: &mut VmTimeAccess) -> Option<VmTime> {
+        poll_fn(|cx| access.poll_timeout(cx)).now_or_never()
+    }
+
+    // Test: Compare VM times across zero and the 64-bit wrap boundary, and add
+    //       a sub-2-tick duration.
+    // Expected: Ordering, min/max, subtraction, and addition use relative
+    //           modular time, and sub-100ns remainders truncate.
+    #[test]
+    fn modular_time_arithmetic_preserves_wrap_order_and_tick_resolution() {
+        const SAMPLE_TICKS: u64 = 7;
+        const WRAP_PRE_OFFSET: u64 = 3;
+        for (earlier, later) in [
+            (0, SAMPLE_TICKS),
+            (u64::MAX - WRAP_PRE_OFFSET, WRAP_PRE_OFFSET),
+        ] {
+            let earlier = VmTime::from_100ns(earlier);
+            let later = VmTime::from_100ns(later);
+            let delta = Duration::from_nanos(SAMPLE_TICKS * NS_PER_TICK);
+            assert!(earlier.is_before(later));
+            assert!(later.is_after(earlier));
+            assert_eq!(earlier.min(later), earlier);
+            assert_eq!(later.min(earlier), earlier);
+            assert_eq!(earlier.max(later), later);
+            assert_eq!(later.max(earlier), later);
+            assert_eq!(later.checked_sub(earlier), Some(delta));
+            assert_eq!(earlier.checked_sub(later), None);
+            assert_eq!(earlier.wrapping_add(delta), later);
+            assert!(!earlier.is_before(earlier));
+            assert!(!earlier.is_after(earlier));
+        }
+        let truncated = VmTime::from_100ns(SUB_TICK_START_100NS)
+            .wrapping_add(Duration::from_nanos(SUB_TICK_ADD_NS));
+        assert_eq!(truncated.as_100ns(), SUB_TICK_START_100NS + 1);
+    }
+
+    // Test: Restore a stopped keeper shared by two time sources.
+    // Expected: Every source sees the restored time and the stopped clock has
+    //           no host mapping.
+    #[async_test]
+    async fn keeper_restore_updates_all_stopped_sources(driver: DefaultDriver) {
+        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(INITIAL_GUEST_100NS));
+        let first = keeper.builder().build(&driver).await.unwrap();
+        let second = first.builder().build(&driver).await.unwrap();
+        let first = first.access("first");
+        let second = second.access("second");
+        assert_eq!(keeper.save().vmtime.as_100ns(), INITIAL_GUEST_100NS);
+        assert_eq!(first.now().as_100ns(), INITIAL_GUEST_100NS);
+        assert!(
+            first
+                .host_time(VmTime::from_100ns(INITIAL_GUEST_100NS))
+                .is_none()
+        );
+        keeper
+            .restore(SavedState::from_vmtime(VmTime::from_100ns(
+                GUEST_START_100NS,
+            )))
+            .await;
+        assert_eq!(keeper.save().vmtime.as_100ns(), GUEST_START_100NS);
+        assert_eq!(first.now().as_100ns(), GUEST_START_100NS);
+        assert_eq!(second.now().as_100ns(), GUEST_START_100NS);
+    }
+
+    // Test: Start and stop a keeper after restoring it while two time sources
+    //       remain attached.
+    // Expected: Earlier guest times map to the resume point and stopped sources
+    //           agree without a host mapping.
+    #[async_test]
+    async fn keeper_host_mapping_tracks_resume_and_stop(driver: DefaultDriver) {
+        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(INITIAL_GUEST_100NS));
+        let first = keeper.builder().build(&driver).await.unwrap();
+        let second = first.builder().build(&driver).await.unwrap();
+        let first = first.access("first");
+        let second = second.access("second");
+        keeper
+            .restore(SavedState::from_vmtime(VmTime::from_100ns(
+                GUEST_START_100NS,
+            )))
+            .await;
+        keeper.start().await;
+        let resume = first
+            .host_time(VmTime::from_100ns(GUEST_START_100NS))
+            .unwrap();
+        assert_eq!(
+            first.host_time(VmTime::from_100ns(EARLIER_GUEST_100NS)),
+            Some(resume)
+        );
+        let next_tick = first
+            .host_time(VmTime::from_100ns(GUEST_START_100NS + 1))
+            .unwrap();
+        assert_eq!(next_tick.as_nanos() - resume.as_nanos(), NS_PER_TICK);
+        keeper.stop().await;
+        assert_eq!(first.now(), second.now());
+        assert!(!first.now().is_before(VmTime::from_100ns(GUEST_START_100NS)));
+        assert!(second.host_time(second.now()).is_none());
+    }
+
+    // Test: Sample a started clock with host timestamps before and after its
+    //       recorded start, including a large backward jump.
+    // Expected: Earlier samples clamp to the start timestamp instead of
+    //           underflowing VM time; later samples advance by complete 100-ns
+    //           ticks.
+    #[test]
+    fn host_samples_before_start_clamp_without_wrapping_the_guest_clock() {
+        let start = Timestamp::new(
+            VmTime::from_100ns(GUEST_START_100NS),
+            Instant::from_nanos(HOST_START_NS),
+        );
+        let state = TimeState::Started(start);
+        for now in [
+            HOST_START_NS - NS_PER_TICK,
+            HOST_START_NS - HOST_LARGE_BACKWARD_NS,
+        ] {
+            let timestamp = state.now(Instant::from_nanos(now));
+            assert_eq!(timestamp.vmtime, start.vmtime);
+            assert_eq!(timestamp.os_time(), start.os_time());
+        }
+        let later = state.now(Instant::from_nanos(HOST_AFTER_START_NS));
+        assert_eq!(
+            later.vmtime.as_100ns(),
+            GUEST_START_100NS + HOST_ADVANCE_TICKS
+        );
+        assert_eq!(later.os_time(), Instant::from_nanos(HOST_AFTER_START_NS));
+    }
+
+    struct ChannelWake(mesh::Sender<()>);
+
+    impl Wake for ChannelWake {
+        fn wake(self: Arc<Self>) {
+            self.0.send(());
+        }
+    }
+
+    fn register_timeout_waiter(
+        access: &mut VmTimeAccess,
+        deadline: VmTime,
+    ) -> (Waker, mesh::Receiver<()>) {
+        let (send, recv) = mesh::channel();
+        let waker = Waker::from(Arc::new(ChannelWake(send)));
+        access.set_timeout(deadline);
+        assert_eq!(
+            access.poll_timeout(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        );
+        (waker, recv)
+    }
+
+    async fn await_timeout_wake(
+        driver: &DefaultDriver,
+        wakes: &mut mesh::Receiver<()>,
+        access: &mut VmTimeAccess,
+        waker: &Waker,
+        deadline: VmTime,
+    ) {
+        let mut timer = PolledTimer::new(driver);
+        let mut timeout = timer.sleep(WAIT_TIMEOUT).fuse();
+        let now = loop {
+            futures::select! {
+                _ = timeout => panic!("timeout did not wake within {WAIT_TIMEOUT:?}"),
+                wake = wakes.recv().fuse() => wake.unwrap(),
+            }
+            if let Poll::Ready(now) = access.poll_timeout(&mut Context::from_waker(waker)) {
+                break now;
+            }
+        };
+        assert!(now.is_after(deadline));
+        assert_eq!(access.get_timeout(), None);
+    }
+
+    // Test: Register two stopped-clock waiters with distinct wakers and
+    //       different deadlines, then start the shared clock and await each
+    //       independently.
+    // Expected: Waking the early waiter rearms the keeper for the later
+    //           waiter without repolling it, neither expires early, and both
+    //           one-shot timeouts are consumed.
+    #[async_test]
+    async fn running_clock_rearms_and_completes_each_registered_timeout(driver: DefaultDriver) {
+        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let source = keeper.builder().build(&driver).await.unwrap();
+        let mut early = source.access("early");
+        let mut late = source.access("late");
+        let early_deadline = VmTime::from_100ns(EARLY_TIMEOUT_100NS);
+        let late_deadline = VmTime::from_100ns(LATE_TIMEOUT_100NS);
+        let (early_waker, mut early_wakes) = register_timeout_waiter(&mut early, early_deadline);
+        let (late_waker, mut late_wakes) = register_timeout_waiter(&mut late, late_deadline);
+        keeper.start().await;
+        await_timeout_wake(
+            &driver,
+            &mut early_wakes,
+            &mut early,
+            &early_waker,
+            early_deadline,
+        )
+        .await;
+        await_timeout_wake(
+            &driver,
+            &mut late_wakes,
+            &mut late,
+            &late_waker,
+            late_deadline,
+        )
+        .await;
+        keeper.stop().await;
+    }
+
+    // Test: Shorten but never extend an existing timeout, then cancel it while
+    //       waiting and advance the shared clock past the cancelled deadline.
+    // Expected: The earliest deadline wins and cancellation clears the waiter
+    //           in TimerState so its waker is never fired.
+    #[async_test]
+    async fn timeout_shortening_and_cancellation_preserve_the_earliest_deadline(
+        driver: DefaultDriver,
+    ) {
+        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(STOPPED_BASE_100NS));
+        let source = keeper.builder().build(&driver).await.unwrap();
+        let mut access = source.access("timeout");
+        let initial = VmTime::from_100ns(INITIAL_DEADLINE_100NS);
+        let earlier = VmTime::from_100ns(EARLIER_DEADLINE_100NS);
+        let later = VmTime::from_100ns(LATER_DEADLINE_100NS);
+        access.set_timeout_if_before(initial);
+        access.set_timeout_if_before(later);
+        assert_eq!(access.get_timeout(), Some(initial));
+        access.set_timeout_if_before(earlier);
+        assert_eq!(access.get_timeout(), Some(earlier));
+        let (send, mut cancelled_wakes) = mesh::channel();
+        let waker = Waker::from(Arc::new(ChannelWake(send)));
+        assert_eq!(
+            access.poll_timeout(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        );
+        access.cancel_timeout();
+        access.cancel_timeout();
+        assert_eq!(access.get_timeout(), None);
+
+        let mut control = source.access("control");
+        let (ctrl_waker, mut ctrl_wakes) = register_timeout_waiter(&mut control, later);
+        keeper.start().await;
+        await_timeout_wake(&driver, &mut ctrl_wakes, &mut control, &ctrl_waker, later).await;
+        assert!(cancelled_wakes.try_recv().is_err());
+        keeper.stop().await;
+        assert_eq!(poll_timeout_once(&mut access), None);
+    }
+
+    // Test: Request an already-due timeout on a stopped clock.
+    // Expected: Polling completes immediately with current guest time and
+    //           consumes the timeout.
+    #[async_test]
+    async fn already_due_timeout_completes_and_consumes_its_deadline(driver: DefaultDriver) {
+        let base = VmTime::from_100ns(STOPPED_BASE_100NS);
+        let keeper = VmTimeKeeper::new(&driver, base);
+        let source = keeper.builder().build(&driver).await.unwrap();
+        let mut access = source.access("timeout");
+        access.set_timeout(VmTime::from_100ns(PAST_DEADLINE_100NS));
+        assert_eq!(poll_timeout_once(&mut access), Some(base));
+        assert_eq!(access.get_timeout(), None);
+    }
+
+    // Test: Start a periodic timer on a stopped clock and restore beyond
+    //       several periods.
+    // Expected: One poll reports the current due time, catches up, and does not
+    //           redeliver after cancellation.
+    #[async_test]
+    async fn periodic_timer_catches_up_without_redelivery(driver: DefaultDriver) {
+        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(PERIODIC_START_100NS));
+        let source = keeper.builder().build(&driver).await.unwrap();
+        let mut timer = VmTimerPeriodic::new(source.access("periodic"));
+        assert!(!timer.is_running());
+        assert_eq!(poll_periodic_once(&mut timer), None);
+        timer.start(Duration::from_nanos(SHORT_PERIOD_NS));
+        assert!(timer.is_running());
+        assert_eq!(poll_periodic_once(&mut timer), None);
+        let restored = VmTime::from_100ns(PERIODIC_RESTORE_100NS);
+        keeper.restore(SavedState::from_vmtime(restored)).await;
+        assert_eq!(poll_periodic_once(&mut timer), Some(restored));
+        assert_eq!(poll_periodic_once(&mut timer), None);
+        timer.cancel();
+        assert!(!timer.is_running());
+        assert_eq!(poll_periodic_once(&mut timer), None);
+    }
+
+    // Test: Cancel and restart a periodic timer on a stopped clock, then
+    //       restore around its new deadline.
+    // Expected: The restarted timer stays pending through its deadline and
+    //           expires only after it.
+    #[async_test]
+    async fn periodic_timer_restart_waits_for_its_new_deadline(driver: DefaultDriver) {
+        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(PERIODIC_RESTORE_100NS));
+        let source = keeper.builder().build(&driver).await.unwrap();
+        let mut timer = VmTimerPeriodic::new(source.access("periodic"));
+        timer.start(Duration::from_nanos(SHORT_PERIOD_NS));
+        timer.cancel();
+        assert!(!timer.is_running());
+        assert_eq!(poll_periodic_once(&mut timer), None);
+        timer.start(Duration::from_nanos(RESTART_PERIOD_NS));
+        assert!(timer.is_running());
+        let after_deadline = RESTART_DEADLINE_100NS + 1;
+        for (guest_time, expected) in [
+            (RESTART_DEADLINE_100NS - 1, None),
+            (RESTART_DEADLINE_100NS, None),
+            (after_deadline, Some(VmTime::from_100ns(after_deadline))),
+        ] {
+            keeper
+                .restore(SavedState::from_vmtime(VmTime::from_100ns(guest_time)))
+                .await;
+            assert_eq!(poll_periodic_once(&mut timer), expected);
+        }
+        timer.cancel();
+    }
+
+    // Test: Retain a time-source builder after its owning keeper has been
+    //       dropped.
+    // Expected: Building a new source returns TimeKeeperIsGone rather than
+    //           hanging or constructing a disconnected clock.
+    #[async_test]
+    async fn building_after_keeper_drop_returns_the_public_lifetime_error(driver: DefaultDriver) {
+        let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let builder = keeper.builder().clone();
+        drop(keeper);
+        assert!(matches!(
+            builder.build(&driver).await,
+            Err(TimeKeeperIsGone)
+        ));
     }
 }

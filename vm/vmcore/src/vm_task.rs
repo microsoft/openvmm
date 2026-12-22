@@ -892,3 +892,305 @@ pub mod thread {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pal_async::DefaultDriver;
+    use pal_async::DefaultPool;
+    use parking_lot::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use test_with_tracing::test;
+
+    const INITIAL_TARGET_VP: u32 = 7;
+    const RETARGET_VP: u32 = 11;
+    const SINGLE_TARGET_VP: u32 = 9;
+    const SINGLE_RETARGET_VP: u32 = 12;
+    const DEDICATED_TARGET_VP: u32 = 3;
+    const DEDICATED_RETARGET_VP: u32 = 4;
+    #[cfg(unix)]
+    const IO_TARGET_VP: u32 = 5;
+    #[cfg(unix)]
+    const SOCKET_PAYLOAD: &[u8] = b"socket-payload";
+    #[cfg(unix)]
+    const FD_PAYLOAD: &[u8] = b"fd-payload";
+
+    #[derive(Default)]
+    struct Recorded {
+        builds: Vec<(String, Option<u32>, bool)>,
+        current: usize,
+        retargets: Vec<u32>,
+        waits: usize,
+    }
+
+    struct RecordingBackend {
+        driver: DefaultDriver,
+        recorded: Arc<Mutex<Recorded>>,
+        ready: Arc<AtomicBool>,
+    }
+
+    struct RecordingDriver {
+        driver: DefaultDriver,
+        recorded: Arc<Mutex<Recorded>>,
+        ready: Arc<AtomicBool>,
+    }
+
+    impl Inspect for RecordingDriver {
+        fn inspect(&self, req: inspect::Request<'_>) {
+            req.ignore();
+        }
+    }
+
+    impl BuildVmTaskDriver for RecordingBackend {
+        type Driver = RecordingDriver;
+        type CurrentDriver = RecordingDriver;
+
+        fn build(&self, name: String, target_vp: Option<u32>, run_on_target: bool) -> Self::Driver {
+            self.recorded
+                .lock()
+                .builds
+                .push((name, target_vp, run_on_target));
+            RecordingDriver {
+                driver: self.driver.clone(),
+                recorded: self.recorded.clone(),
+                ready: self.ready.clone(),
+            }
+        }
+
+        fn build_current(&self) -> Self::CurrentDriver {
+            self.recorded.lock().current += 1;
+            RecordingDriver {
+                driver: self.driver.clone(),
+                recorded: self.recorded.clone(),
+                ready: self.ready.clone(),
+            }
+        }
+    }
+
+    impl TargetedDriver for RecordingDriver {
+        fn spawner(&self) -> &dyn Spawn {
+            &self.driver
+        }
+        fn driver(&self) -> &dyn Driver {
+            &self.driver
+        }
+        fn retarget_vp(&self, target_vp: u32) {
+            self.recorded.lock().retargets.push(target_vp);
+        }
+        fn is_target_vp_ready(&self) -> bool {
+            self.ready.load(Ordering::SeqCst)
+        }
+        async fn wait_target_vp_ready(&self) {
+            self.recorded.lock().waits += 1;
+            self.ready.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // Test: Build default, custom-targeted, and current drivers through a
+    //       recording backend.
+    // Expected: Names and scheduling hints reach the backend unchanged and
+    //           current dispatch uses its own constructor.
+    #[test]
+    fn builder_policy_and_current_paths_forward_hints_to_the_backend() {
+        let pool = DefaultPool::new();
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let source = VmTaskDriverSource::new(RecordingBackend {
+            driver: pool.driver(),
+            recorded: recorded.clone(),
+            ready: Arc::new(AtomicBool::new(false)),
+        });
+        let _simple = source.simple();
+        let _configured = source
+            .builder()
+            .target_vp(INITIAL_TARGET_VP)
+            .run_on_target(true)
+            .build("device-queue");
+        let _current = source.current();
+        assert_eq!(
+            recorded.lock().builds,
+            [
+                ("".to_owned(), None, false),
+                ("device-queue".to_owned(), Some(INITIAL_TARGET_VP), true)
+            ]
+        );
+        assert_eq!(recorded.lock().current, 1);
+    }
+
+    // Test: Retarget and await readiness through a clone of a configured task
+    //       driver.
+    // Expected: Readiness and retargeting reach the same backend as the
+    //           original handle.
+    #[test]
+    fn cloned_driver_controls_share_readiness_and_retargeting() {
+        let mut pool = DefaultPool::new();
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let source = VmTaskDriverSource::new(RecordingBackend {
+            driver: pool.driver(),
+            recorded: recorded.clone(),
+            ready: Arc::new(AtomicBool::new(false)),
+        });
+        let driver = source
+            .builder()
+            .target_vp(INITIAL_TARGET_VP)
+            .run_on_target(true)
+            .build("device-queue");
+        let cloned = driver.clone();
+        assert!(!driver.is_target_vp_ready());
+        cloned.retarget_vp(RETARGET_VP);
+        pool.run_until(cloned.wait_target_vp_ready());
+        assert!(driver.is_target_vp_ready());
+        assert_eq!(recorded.lock().retargets, [RETARGET_VP]);
+        assert_eq!(recorded.lock().waits, 1);
+        #[cfg(unix)]
+        pool.run_until(exercise_io(driver));
+    }
+
+    // Test: Use a single-driver backend despite target/run-on-target hints,
+    //       including its current-driver path.
+    // Expected: Tasks execute on the caller's pool, default readiness completes
+    //           immediately, and retargeting does not move execution to another
+    //           thread.
+    #[test]
+    fn single_driver_backend_keeps_tasks_on_the_supplied_executor() {
+        let mut pool = DefaultPool::new();
+        let source = VmTaskDriverSource::new(SingleDriverBackend::new(pool.driver()));
+        let driver = source
+            .builder()
+            .target_vp(SINGLE_TARGET_VP)
+            .run_on_target(true)
+            .build("ignored-name");
+        driver.retarget_vp(SINGLE_RETARGET_VP);
+        assert!(driver.is_target_vp_ready());
+        pool.run_until(driver.wait_target_vp_ready());
+        let expected = std::thread::current().id();
+        let current = source.current();
+        for (name, handle) in [("thread-id", driver), ("current-thread-id", current)] {
+            let observed =
+                pool.run_until(handle.spawn(name, async { std::thread::current().id() }));
+            assert_eq!(observed, expected);
+        }
+    }
+
+    // Test: Spawn through current() and a fixed handle outside a dedicated
+    //       pool.
+    // Expected: Both tasks run on the supplied fallback executor.
+    #[test]
+    fn current_and_fixed_drivers_use_the_default_pool_outside_a_dedicated_task() {
+        let mut pool = DefaultPool::new();
+        let source = VmTaskDriverSource::new(thread::ThreadDriverBackend::new(pool.driver()));
+        let current = source.current();
+        let expected = std::thread::current().id();
+        assert_eq!(
+            pool.run_until(current.spawn("fallback-thread", async { std::thread::current().id() })),
+            expected
+        );
+        let fixed = source.simple();
+        assert_eq!(
+            pool.run_until(fixed.spawn("fixed-default", async { std::thread::current().id() })),
+            expected
+        );
+    }
+
+    // Test: Spawn through current() inside a task targeted to a dedicated pool.
+    // Expected: The nested task runs on the active dedicated pool instead of
+    //           the fallback executor.
+    #[test]
+    fn current_driver_uses_the_active_dedicated_pool() {
+        let pool = DefaultPool::new();
+        let source = VmTaskDriverSource::new(thread::ThreadDriverBackend::new(pool.driver()));
+        let current = source.current();
+        let dedicated = source
+            .builder()
+            .target_vp(DEDICATED_TARGET_VP)
+            .build("vmcore-dedicated-probe");
+        dedicated.retarget_vp(DEDICATED_RETARGET_VP);
+        let observed = futures::executor::block_on(dedicated.spawn("outer", async move {
+            current
+                .spawn("inner", async {
+                    std::thread::current().name().map(str::to_owned)
+                })
+                .await
+        }));
+        assert_eq!(observed.as_deref(), Some("vmcore-dedicated-probe"));
+    }
+
+    #[cfg(unix)]
+    async fn exercise_io(driver: VmTaskDriver) {
+        use futures::AsyncReadExt;
+        use futures::FutureExt;
+        use pal_async::interest::InterestSlot;
+        use pal_async::interest::PollEvents;
+        use pal_async::socket::PolledSocket;
+        use pal_async::timer::PolledTimer;
+        use pal_async::wait::PolledWait;
+        use std::future::poll_fn;
+        use std::io::Read;
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        let mut timer = PolledTimer::new(&driver);
+        let start = Instant::now();
+        timer.sleep(Duration::from_millis(1)).await;
+        assert!(start.elapsed() >= Duration::from_millis(1));
+        let event = pal_event::Event::new();
+        let mut wait = PolledWait::new(&driver, event.clone()).unwrap();
+        assert!(wait.wait().now_or_never().is_none());
+        event.signal();
+        wait.wait().await.unwrap();
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let mut socket = PolledSocket::new(&driver, reader).unwrap();
+        writer.write_all(SOCKET_PAYLOAD).unwrap();
+        let mut socket_bytes = [0; SOCKET_PAYLOAD.len()];
+        AsyncReadExt::read_exact(&mut socket, &mut socket_bytes)
+            .await
+            .unwrap();
+        assert_eq!(&socket_bytes, SOCKET_PAYLOAD);
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let mut ready = driver.new_dyn_fd_ready(reader.as_raw_fd()).unwrap();
+        assert!(
+            poll_fn(|cx| ready.poll_fd_ready(cx, InterestSlot::Read, PollEvents::IN))
+                .now_or_never()
+                .is_none()
+        );
+        writer.write_all(FD_PAYLOAD).unwrap();
+        let events =
+            poll_fn(|cx| ready.poll_fd_ready(cx, InterestSlot::Read, PollEvents::IN)).await;
+        assert!(events.has_in());
+        let mut fd_bytes = [0; FD_PAYLOAD.len()];
+        Read::read_exact(&mut reader, &mut fd_bytes).unwrap();
+        assert_eq!(&fd_bytes, FD_PAYLOAD);
+        #[cfg(target_os = "linux")]
+        assert!(!driver.io_uring_probe(u8::MAX));
+    }
+
+    // Test: Run timers, event waits, socket reads, and fd-readiness operations
+    //       through each native task-driver dispatch path.
+    // Expected: Exact payloads and readiness reach the supplied executor,
+    //           timers do not fire early, and current() also drives IO on the
+    //           active dedicated thread.
+    #[cfg(unix)]
+    #[test]
+    fn io_forwarding_works_for_fixed_single_current_and_dedicated_dispatch() {
+        let mut pool = DefaultPool::new();
+        let single = VmTaskDriverSource::new(SingleDriverBackend::new(pool.driver()));
+        let threaded = VmTaskDriverSource::new(thread::ThreadDriverBackend::new(pool.driver()));
+        for driver in [
+            single.simple(),
+            single.current(),
+            threaded.simple(),
+            threaded.current(),
+        ] {
+            pool.run_until(exercise_io(driver));
+        }
+        let current = threaded.current();
+        let dedicated = threaded
+            .builder()
+            .target_vp(IO_TARGET_VP)
+            .build("vmcore-io-probe");
+        futures::executor::block_on(dedicated.spawn("current-io", exercise_io(current)));
+    }
+}

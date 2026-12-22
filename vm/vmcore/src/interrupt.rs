@@ -288,6 +288,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use test_with_tracing::test;
 
     #[test]
     fn test_interrupt_event() {
@@ -449,5 +450,59 @@ mod tests {
                 .await;
         }
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    // Test: Signal a callback interrupt through its proxy, then drop the
+    //       interrupt and proxy.
+    // Expected: Each signal delivers once and dropping the owners stops further
+    //           deliveries.
+    #[async_test]
+    async fn proxy_teardown_stops_deliveries_after_drop(driver: DefaultDriver) {
+        let (delivered, mut deliveries) = mesh::channel();
+        let interrupt = Interrupt::from_fn(move || {
+            delivered.send(());
+        });
+        let (event, proxy) = interrupt.event_or_proxy(&driver).unwrap();
+        assert!(proxy.is_some());
+        for _ in 0..2 {
+            event.signal();
+            deliveries.recv().await.unwrap();
+        }
+        drop(interrupt);
+        drop(proxy);
+        assert!(deliveries.recv().await.is_err());
+        event.signal();
+        assert!(deliveries.recv().await.is_err());
+    }
+
+    // Test: Serialize event-backed and callback-backed interrupts and decode a
+    //       message with no interrupt event.
+    // Expected: Decoded event handles retain the original signal identity,
+    //           while local callbacks and absent events cannot cross the
+    //           serialized boundary.
+    #[test]
+    fn serialized_interrupts_preserve_event_identity_and_reject_missing_events() {
+        let event = Event::new();
+        let encoded = mesh::payload::SerializedMessage::<mesh::resource::Resource>::from_message(
+            Interrupt::from_event(event.clone()),
+        );
+        let decoded: Interrupt = encoded.into_message().unwrap();
+        decoded.deliver();
+        assert!(event.try_wait());
+        assert!(!event.try_wait());
+        decoded.clone().deliver();
+        assert!(event.try_wait());
+        for encoded in [
+            mesh::payload::SerializedMessage::<mesh::resource::Resource>::from_message(
+                Interrupt::from_fn(|| {}),
+            ),
+            mesh::payload::SerializedMessage::default(),
+        ] {
+            let result: Result<Interrupt, _> = encoded.into_message();
+            assert!(
+                result.is_err(),
+                "interrupt without an event must not decode"
+            );
+        }
     }
 }

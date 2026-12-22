@@ -81,4 +81,31 @@ mod tests {
             }
         }
     }
+
+    const INVALID_PREFIX_DESTINATION: u16 = 0x123;
+    const INVALID_PREFIX_VECTOR: u8 = 0x42;
+    const MAX_ADDRESS_PREFIX: u16 = 0xfff;
+
+    // Test: Decode x86 MSI messages whose 12-bit address prefix differs from
+    //       MSI_ADDRESS while carrying otherwise valid destination and data.
+    // Expected: decode_x86 returns None for every non-MSI address prefix.
+    #[test]
+    fn invalid_x86_msi_address_prefix_is_rejected() {
+        let data = MsiData::new()
+            .with_vector(INVALID_PREFIX_VECTOR)
+            .with_delivery_mode(DeliveryMode::FIXED.0)
+            .into_bits();
+        let valid = x86defs::msi::MSI_ADDRESS;
+        for prefix in [0, valid - 1, valid + 1, MAX_ADDRESS_PREFIX] {
+            let address = MsiAddress::new()
+                .with_address(prefix)
+                .with_virt_destination(INVALID_PREFIX_DESTINATION)
+                .into_bits();
+            let request = MsiMessage {
+                address: u64::from(address),
+                data,
+            };
+            assert_eq!(request.decode_x86(), None);
+        }
+    }
 }
