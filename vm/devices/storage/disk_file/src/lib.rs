@@ -309,15 +309,22 @@ impl DiskIo for FileDisk {
 
 #[cfg(test)]
 mod tests {
-    use super::FileDisk;
-    use super::Metadata;
+    use super::*;
     use disk_backend::Disk;
     use disk_backend::DiskError;
     use disk_backend::DiskIo;
     use guestmem::GuestMemory;
+    use pal_async::DefaultDriver;
     use pal_async::async_test;
     use scsi_buffers::OwnedRequestBuffers;
+    use std::io::Read;
+    use std::io::Seek;
+    use std::io::SeekFrom;
+    use std::io::Write;
+    use std::path::Path;
     use test_with_tracing::test;
+    use vmcore::vm_task::SingleDriverBackend;
+    use vmcore::vm_task::VmTaskDriverSource;
 
     const SECTOR_SIZE: usize = 512;
     const DISK_SIZE: u64 = 1024 * 1024;
@@ -580,25 +587,6 @@ mod tests {
         memory.read_at(0, &mut actual).unwrap();
         assert_eq!(actual, [0x42; SECTOR_SIZE]);
     }
-}
-
-#[cfg(test)]
-mod contract_tests {
-    use super::*;
-    use disk_backend::Disk;
-    use guestmem::GuestMemory;
-    use pal_async::DefaultDriver;
-    use pal_async::async_test;
-    use scsi_buffers::OwnedRequestBuffers;
-    use std::io::Read;
-    use std::io::Seek;
-    use std::io::SeekFrom;
-    use std::io::Write;
-    use std::path::Path;
-    use test_with_tracing::test;
-    use vmcore::vm_task::SingleDriverBackend;
-    use vmcore::vm_task::VmTaskDriverSource;
-
     const SECTOR_512: usize = 512;
     const TWO_SECTORS_512: usize = SECTOR_512 * 2;
     const SECTOR_4K: usize = 4096;
