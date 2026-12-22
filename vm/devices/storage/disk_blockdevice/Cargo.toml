@@ -23,6 +23,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 event-listener.workspace = true
 fs-err.workspace = true
+parking_lot.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zerocopy.workspace = true
