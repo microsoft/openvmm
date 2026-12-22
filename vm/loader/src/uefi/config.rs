@@ -140,6 +140,7 @@ blobtypes! {
     VpciInstanceFilter,
     Gic,
     X64TimerInformation,
+    Arm64Interrupts,
 }
 
 /// Config structure types.
@@ -196,6 +197,7 @@ pub enum BlobStructureType {
     Iort = 0x27,
     PcieBarApertures = 0x28,
     X64TimerInformation = 0x29,
+    Arm64Interrupts = 0x2A,
 }
 
 //
@@ -426,6 +428,49 @@ pub struct X64TimerInformation {
     pub reserved: u32,
 }
 
+/// ARM64 timer and virtual GIC interrupt assignments passed to firmware.
+#[repr(C)]
+#[derive(Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct Arm64Interrupts {
+    cntp: u8,
+    cntv: u8,
+    cnthv: u8,
+    cnthp: u8,
+    gic_maintenance: u8,
+    reserved: [u8; 3],
+}
+
+impl Arm64Interrupts {
+    /// Returns the firmware record when the topology uses the nested VBSA profile.
+    pub fn for_topology(
+        topology: &vm_topology::processor::ProcessorTopology<
+            vm_topology::processor::aarch64::Aarch64Topology,
+        >,
+    ) -> Option<Self> {
+        Self::for_profile(
+            topology.arm64_interrupt_profile(),
+            topology.virt_timer_ppi(),
+        )
+    }
+
+    /// Returns the firmware record for a nested VBSA profile and its EL1 virtual timer.
+    pub fn for_profile(
+        profile: vm_topology::processor::aarch64::Arm64InterruptProfile,
+        virt_timer_ppi: u32,
+    ) -> Option<Self> {
+        use vm_topology::processor::aarch64::Arm64InterruptProfile;
+
+        (profile == Arm64InterruptProfile::Vbsa).then_some(Self {
+            cntp: profile.cntp(),
+            cntv: virt_timer_ppi as u8,
+            cnthv: profile.cnthv(),
+            cnthp: profile.cnthp(),
+            gic_maintenance: profile.gic_maintenance(),
+            reserved: [0; 3],
+        })
+    }
+}
+
 #[repr(C)]
 #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct NvdimmCount {
@@ -471,6 +516,36 @@ pub struct PcieBarApertureEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm64_interrupt_record() {
+        use vm_topology::processor::TopologyBuilder;
+        use vm_topology::processor::aarch64::Aarch64PlatformConfig;
+        use vm_topology::processor::aarch64::Arm64InterruptProfile;
+        use vm_topology::processor::aarch64::GicMsiController;
+        use vm_topology::processor::aarch64::GicVersion;
+
+        let mut builder = TopologyBuilder::new_aarch64(Aarch64PlatformConfig {
+            gic_distributor_base: 0,
+            gic_version: GicVersion::V3 {
+                redistributors_base: 0x10000,
+            },
+            gic_msi: GicMsiController::None,
+            pmu_gsiv: None,
+            virt_timer_ppi: 20,
+            gic_nr_irqs: 64,
+        });
+        assert!(Arm64Interrupts::for_topology(&builder.build(1).unwrap()).is_none());
+        builder.arm64_interrupt_profile(Arm64InterruptProfile::Vbsa);
+        let record = Arm64Interrupts::for_topology(&builder.build(1).unwrap()).unwrap();
+        let mut blob = Blob::new();
+        blob.add(&record);
+        let bytes = blob.complete();
+        assert_eq!(
+            &bytes[size_of::<Header>() + size_of::<StructureCount>()..],
+            &[0x2a, 0, 0, 0, 16, 0, 0, 0, 19, 20, 28, 26, 25, 0, 0, 0],
+        );
+    }
 
     fn read<T>(bytes: &[u8]) -> T
     where

@@ -54,6 +54,10 @@ impl virt::Hypervisor for LinuxMshv {
     type Partition = MshvPartition;
     type Error = Error;
 
+    fn recognizes_nested_virt(&self) -> bool {
+        true
+    }
+
     fn platform_info(&self) -> virt::PlatformInfo {
         virt::PlatformInfo {
             platform_gsiv: None,
@@ -85,7 +89,7 @@ impl virt::Hypervisor for LinuxMshv {
                 .get_host_partition_property(property.0)
                 .map_err(|e| ErrorInner::GetPartitionProperty(e.into()))?;
         }
-        let create_args = partition_create_args(processor_features);
+        let create_args = partition_create_args(processor_features, config.nested_virt);
 
         let vmfd = create_vm_with_retry(&self.mshv, &create_args)?;
 
@@ -153,6 +157,29 @@ impl virt::Hypervisor for LinuxMshv {
             .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
         }
 
+        let interrupts = config.processor_topology.arm64_interrupt_profile();
+        if config.nested_virt
+            && interrupts == vm_topology::processor::aarch64::Arm64InterruptProfile::Vbsa
+        {
+            for (property, intid) in [
+                (
+                    HvPartitionPropertyCode::GicPpiMaintenanceInterrupt,
+                    interrupts.gic_maintenance(),
+                ),
+                (
+                    HvPartitionPropertyCode::GicPpiOverflowInterruptFromCnthv,
+                    interrupts.cnthv(),
+                ),
+                (
+                    HvPartitionPropertyCode::GicPpiOverflowInterruptFromCnthp,
+                    interrupts.cnthp(),
+                ),
+            ] {
+                vmfd.set_partition_property(property.0, u64::from(intid))
+                    .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
+            }
+        }
+
         vmfd.initialize()
             .map_err(|e| ErrorInner::CreateVMInitFailed(e.into()))?;
 
@@ -163,10 +190,18 @@ impl virt::Hypervisor for LinuxMshv {
     }
 }
 
-fn partition_create_args(processor_features: [u64; 2]) -> mshv_bindings::mshv_create_partition_v2 {
+fn partition_create_args(
+    processor_features: [u64; 2],
+    nested_virt: bool,
+) -> mshv_bindings::mshv_create_partition_v2 {
+    let mut pt_flags = (1 << mshv_bindings::MSHV_PT_BIT_GPA_SUPER_PAGES)
+        | (1 << mshv_bindings::MSHV_PT_BIT_CPU_AND_XSAVE_FEATURES);
+    if nested_virt {
+        pt_flags |= 1 << mshv_bindings::MSHV_PT_BIT_NESTED_VIRTUALIZATION;
+    }
+
     mshv_bindings::mshv_create_partition_v2 {
-        pt_flags: (1 << mshv_bindings::MSHV_PT_BIT_GPA_SUPER_PAGES)
-            | (1 << mshv_bindings::MSHV_PT_BIT_CPU_AND_XSAVE_FEATURES),
+        pt_flags,
         pt_isolation: mshv_bindings::MSHV_PT_ISOLATION_NONE as u64,
         pt_num_cpu_fbanks: mshv_bindings::MSHV_NUM_CPU_FEATURES_BANKS as u16,
         // The ioctl takes disabled features, while the host reports enabled ones.
@@ -755,7 +790,7 @@ mod tests {
     #[test]
     fn partition_creation_uses_explicit_host_features() {
         let host_features = [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210];
-        let args = partition_create_args(host_features);
+        let args = partition_create_args(host_features, false);
         let num_banks = args.pt_num_cpu_fbanks;
         let disabled_features = args.pt_cpu_fbanks;
 
@@ -765,5 +800,11 @@ mod tests {
         );
         assert_eq!(num_banks, 2);
         assert_eq!(disabled_features, host_features.map(|features| !features));
+        let nested = partition_create_args(host_features, true);
+        let nested_flag = 1 << mshv_bindings::MSHV_PT_BIT_NESTED_VIRTUALIZATION;
+        let flags = args.pt_flags;
+        let nested_flags = nested.pt_flags;
+        assert_eq!(flags & nested_flag, 0);
+        assert_eq!(nested_flags, flags | nested_flag);
     }
 }

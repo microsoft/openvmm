@@ -19,6 +19,7 @@ use aarch64defs::MpidrEl1;
 #[non_exhaustive]
 pub struct Aarch64Topology {
     platform: Aarch64PlatformConfig,
+    interrupt_profile: Arm64InterruptProfile,
 }
 
 impl ArchTopology for Aarch64Topology {
@@ -77,6 +78,7 @@ const AFF0_PER_GROUP: u32 = 16;
 /// Aarch64-specific [`TopologyBuilder`] state.
 pub struct Aarch64TopologyBuilderState {
     platform: Aarch64PlatformConfig,
+    interrupt_profile: Arm64InterruptProfile,
 }
 
 /// GIC version and version-specific addressing for the virtual machine.
@@ -97,6 +99,49 @@ pub enum GicVersion {
         #[cfg_attr(feature = "inspect", inspect(hex))]
         redistributors_base: u64,
     },
+}
+
+/// Hyper-V ARM64 timer and virtual GIC interrupt assignments.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "inspect", derive(inspect::Inspect))]
+#[cfg_attr(feature = "inspect", inspect(external_tag))]
+pub enum Arm64InterruptProfile {
+    /// Legacy Hyper-V interrupt assignments.
+    #[default]
+    Legacy,
+    /// Hyper-V interrupt assignments aligned with VBSA for EL2.
+    Vbsa,
+}
+
+impl Arm64InterruptProfile {
+    /// The non-secure EL1 physical timer interrupt ID.
+    pub const fn cntp(self) -> u8 {
+        19
+    }
+
+    /// The non-secure EL2 virtual timer interrupt ID, or zero if absent.
+    pub const fn cnthv(self) -> u8 {
+        match self {
+            Self::Legacy => 0,
+            Self::Vbsa => 28,
+        }
+    }
+
+    /// The non-secure EL2 physical timer interrupt ID.
+    pub const fn cnthp(self) -> u8 {
+        match self {
+            Self::Legacy => 21,
+            Self::Vbsa => 26,
+        }
+    }
+
+    /// The virtual GIC maintenance interrupt ID, or zero if absent.
+    pub const fn gic_maintenance(self) -> u8 {
+        match self {
+            Self::Legacy => 0,
+            Self::Vbsa => 25,
+        }
+    }
 }
 
 /// ARM64 platform interrupt and GIC configuration.
@@ -196,8 +241,16 @@ impl TopologyBuilder<Aarch64Topology> {
         Self {
             vps_per_socket: 1,
             smt_enabled: false,
-            arch: Aarch64TopologyBuilderState { platform },
+            arch: Aarch64TopologyBuilderState {
+                platform,
+                interrupt_profile: Arm64InterruptProfile::default(),
+            },
         }
+    }
+
+    /// Selects the platform interrupt assignments.
+    pub fn arm64_interrupt_profile(&mut self, profile: Arm64InterruptProfile) {
+        self.arch.interrupt_profile = profile;
     }
 
     /// Builds a processor topology with `proc_count` processors.
@@ -295,12 +348,18 @@ impl TopologyBuilder<Aarch64Topology> {
             vps_per_socket: self.vps_per_socket,
             arch: Aarch64Topology {
                 platform: self.arch.platform,
+                interrupt_profile: self.arch.interrupt_profile,
             },
         })
     }
 }
 
 impl ProcessorTopology<Aarch64Topology> {
+    /// Returns the platform interrupt assignments.
+    pub fn arm64_interrupt_profile(&self) -> Arm64InterruptProfile {
+        self.arch.interrupt_profile
+    }
+
     /// Returns the GIC version and version-specific addresses.
     pub fn gic_version(&self) -> GicVersion {
         self.arch.platform.gic_version
@@ -335,6 +394,31 @@ impl ProcessorTopology<Aarch64Topology> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm64_interrupt_profiles() {
+        let mut builder = builder();
+        for (selected, expected) in [
+            (None, [19, 0, 21, 0]),
+            (Some(Arm64InterruptProfile::Vbsa), [19, 28, 26, 25]),
+        ] {
+            if let Some(selected) = selected {
+                builder.arm64_interrupt_profile(selected);
+            }
+            let topology = builder.build(1).unwrap();
+            let profile = topology.arm64_interrupt_profile();
+            assert_eq!(topology.virt_timer_ppi(), 20);
+            assert_eq!(
+                [
+                    profile.cntp(),
+                    profile.cnthv(),
+                    profile.cnthp(),
+                    profile.gic_maintenance()
+                ],
+                expected,
+            );
+        }
+    }
 
     fn platform() -> Aarch64PlatformConfig {
         Aarch64PlatformConfig {

@@ -139,11 +139,10 @@ describes the source definitions.
   SNP GHCB CPUID requests so they are forwarded to OpenVMM. The default is
   offloading enabled. This diagnostic parameter is meaningful only with
   `--isolation snp`.
-* `--nested-virt`: Expose hardware virtualization (VMX/SVM) to the guest so it
-  can run its own hypervisor (Hyper-V, KVM, etc.). Only supported on `x86_64`,
-  and only by backends that support nested virtualization (currently WHP,
-  KVM, and MSHV); requesting it with a backend that does not support it fails
-  early.
+* `--nested-virt`: Expose hardware virtualization to the guest so it can run
+  its own hypervisor. Supported by WHP, KVM, and MSHV on `x86_64`, and by
+  MSHV on ARM64. On ARM64, nested guests require GICv3 and ACPI. UEFI guests
+  also require `mu_msvm` firmware that supports the VBSA interrupt record.
   The host must expose virtualization extensions to the VM running OpenVMM.
   When enabled, a guest may detect nested virtualization and turn on features
   such as Virtual Secure Mode (VSM), which can hurt performance and interfere
