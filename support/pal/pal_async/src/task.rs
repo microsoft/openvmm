@@ -258,11 +258,13 @@ impl<Fut: Future> Future for TaskFuture<'_, Fut> {
         self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        // SAFETY: projecting this type for pinned access to the future. The
-        // future will not be moved or dropped.
+        // SAFETY: only project the fields, never move the pinned future.
+        // Reading `self.metadata` through Pin's Deref would reborrow the
+        // entire future, including any outstanding self-references.
         let this = unsafe { self.get_unchecked_mut() };
         this.metadata.run();
-        // SAFETY: the future is pinned since `self` is pinned.
+        // SAFETY: `future` is structurally pinned: `TaskFuture` is Unpin
+        // only if `Fut` is, and its Drop implementation never moves `future`.
         let future = unsafe { Pin::new_unchecked(&mut this.future) };
         let r = CURRENT_TASK.with(|task| task.lend(this.metadata, || future.poll(cx)));
         if r.is_pending() {

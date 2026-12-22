@@ -33,11 +33,21 @@ impl<const N: usize> Inner<N> {
     }
 
     /// Wakes any wakers that have been set.
-    fn wake(&self) {
+    fn wake_all(&self) {
         let wakers = std::mem::replace(&mut *self.wakers.lock(), [(); N].map(|_| None));
         for waker in wakers.into_iter().flatten() {
             waker.wake();
         }
+    }
+}
+
+impl<const N: usize> std::task::Wake for Inner<N> {
+    fn wake(self: Arc<Self>) {
+        self.wake_all();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wake_all();
     }
 }
 
@@ -72,7 +82,8 @@ impl<const N: usize> MultiWaker<N> {
         };
         // SAFETY:
         // - waker_ref and its contents are valid for the duration of the call.
-        // - The waker is only used for the duration of the call.
+        // - Only a borrow escapes to `f`; `ref_clone` returns an owned
+        //   Arc-backed waker with no references to this stack frame.
         // - Ref is Send + Sync, enforced by a test.
         // - All functions passed in the vtable expect a pointer to a Ref.
         // - All functions passed in the vtable perform only thread-safe operations.
@@ -95,16 +106,7 @@ unsafe fn ref_clone<const N: usize>(ptr: *const ()) -> RawWaker {
     // pointer is valid and pointing to a Ref.
     let thing: &Ref<'_, '_, N> = unsafe { &*(ptr.cast()) };
     thing.inner.set(thing.index, thing.cx_waker);
-    let waker = thing.inner.clone();
-    RawWaker::new(
-        Arc::into_raw(waker).cast(),
-        &RawWakerVTable::new(
-            val_clone::<N>,
-            val_wake::<N>,
-            val_wake_by_ref::<N>,
-            val_drop::<N>,
-        ),
-    )
+    RawWaker::from(thing.inner.clone())
 }
 
 /// # Safety
@@ -114,60 +116,11 @@ unsafe fn ref_wake<const N: usize>(ptr: *const ()) {
     // SAFETY: This function is only called through our own waker, which guarantees that the
     // pointer is valid and pointing to a Ref.
     let thing: &Ref<'_, '_, N> = unsafe { &*(ptr.cast()) };
-    thing.inner.wake();
+    thing.inner.wake_all();
     thing.cx_waker.wake_by_ref();
 }
 
 fn ref_drop(_: *const ()) {}
-
-/// # Safety
-///
-/// The caller must guarantee that the pointer is valid and pointing to a Arc<Inner>.
-unsafe fn val_drop<const N: usize>(ptr: *const ()) {
-    // SAFETY: This function is only called through our own waker, which guarantees that the
-    // pointer is valid and pointing to a Arc<Inner>.
-    unsafe { Arc::decrement_strong_count(ptr.cast::<Inner<N>>()) };
-}
-
-/// # Safety
-///
-/// The caller must guarantee that the pointer is valid and pointing to a Arc<Inner>.
-unsafe fn val_wake_by_ref<const N: usize>(ptr: *const ()) {
-    // SAFETY: This function is only called through our own waker, which guarantees that the
-    // pointer is valid and pointing to a Arc<Inner>.
-    let waker = unsafe { &*ptr.cast::<Inner<N>>() };
-    waker.wake();
-}
-
-/// # Safety
-///
-/// The caller must guarantee that the pointer is valid and pointing to a Arc<Inner>.
-unsafe fn val_wake<const N: usize>(ptr: *const ()) {
-    // SAFETY: This function is only called through our own waker, which guarantees that the
-    // pointer is valid and pointing to a Arc<Inner>.
-    let waker = unsafe { Arc::from_raw(ptr.cast::<Inner<N>>()) };
-    waker.wake();
-}
-
-/// # Safety
-///
-/// The caller must guarantee that the pointer is valid and pointing to a Arc<Inner>.
-unsafe fn val_clone<const N: usize>(ptr: *const ()) -> RawWaker {
-    // SAFETY: This function is only called through our own waker, which guarantees that the
-    // pointer is valid and pointing to a Arc<Inner>.
-    unsafe {
-        Arc::increment_strong_count(ptr.cast::<Inner<N>>());
-    }
-    RawWaker::new(
-        ptr,
-        &RawWakerVTable::new(
-            val_clone::<N>,
-            val_wake::<N>,
-            val_wake_by_ref::<N>,
-            val_drop::<N>,
-        ),
-    )
-}
 
 #[cfg(test)]
 mod tests {

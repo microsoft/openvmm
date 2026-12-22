@@ -194,7 +194,7 @@ impl IoBackend for EpollBackend {
         // Set up thread-local state for on-thread io-uring access.
         // The io-uring may not be initialized yet (it's lazy), so we
         // use a null pointer initially and update it on first use.
-        let uring_thread_state = EpollUringThreadState::new(std::ptr::null());
+        let uring_thread_state = EpollUringThreadState::new();
 
         EPOLL_URING_STATE.with(|cell| {
             cell.lend(&uring_thread_state, || {
@@ -492,7 +492,8 @@ impl WaitDriver for EpollDriver {
     type Wait = FdWait<FdReady>;
 
     fn new_wait(&self, fd: RawFd, read_size: usize) -> io::Result<Self::Wait> {
-        Ok(FdWait::new(fd, self.new_fd_ready(fd)?, read_size))
+        let ready = self.new_fd_ready(fd)?;
+        Ok(FdWait::new(fd, ready, read_size))
     }
 }
 
