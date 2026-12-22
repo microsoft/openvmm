@@ -152,11 +152,12 @@ read is followed by a read that reaches `EAGAIN`; an initial asynchronous
 Reaching `EAGAIN` does not prove that no packet built under the earlier offloads
 is still on its way: changing the TAP offloads does not wait for transmits
 already in progress, and a GSO packet validated under the old offloads is queued
-to the TAP one segment at a time. A checksum or TCP segmentation offload that
-the current configuration does not enable is therefore also dropped after the
-window closed, and counted in the queue's `rx_late_stale_offload_drops` inspect
-value. ECN, other GSO types, and the other vnet metadata violations still fail
-fast.
+to the TAP one segment at a time. The window for inherited metadata closes the
+same way. Any offload metadata a TAP can produce that the current configuration
+does not enable (checksum, TCP or UDP segmentation, or ECN on TCP segmentation)
+is therefore also dropped after the window closed, and counted in the queue's
+`rx_late_stale_offload_drops` inspect value. A GSO type a TAP never writes and
+the other vnet metadata violations still fail fast.
 
 Virtio-net receive GSO is disabled by default. Advertising guest TCP
 segmentation offload without mergeable receive buffers causes Linux guests to
