@@ -64,10 +64,10 @@ impl TpWait {
     ///
     /// # Safety
     ///
-    /// `handle` must be valid.
+    /// `handle` must remain open until the wait is satisfied or cancelled.
     pub unsafe fn set(&self, handle: RawHandle) {
         // SAFETY: `self.0` is a live TP_WAIT, the caller guarantees that
-        // `handle` is valid, and the caller of `new` guaranteed that invoking
+        // `handle` stays open, and the caller of `new` guaranteed that invoking
         // the callback when the wait is satisfied is safe. Null timeout and
         // reserved arguments mean wait forever.
         unsafe {

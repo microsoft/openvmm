@@ -749,9 +749,8 @@ impl<T: AsUnicodeStringRef> AsUnicodeStringRef for &T {
 
 impl AsUnicodeStringRef for UnicodeString {
     fn as_unicode_string_ref(&self) -> &UnicodeStringRef<'_> {
-        // SAFETY: &UnicodeStringRef can be safely transmuted from
-        // &UNICODE_STRING as long as the lifetimes are correct, and they are
-        // here because the UnicodeStringRef will live no longer than self.
+        // SAFETY: `UnicodeStringRef` is transparent over `UNICODE_STRING`.
+        // The returned borrow keeps the owned buffer alive and immutable.
         unsafe { std::mem::transmute(&self.0) }
     }
 }
@@ -1008,29 +1007,28 @@ impl<T> RtlHeapBox<T> {
 impl<T> std::ops::Deref for RtlHeapBox<T> {
     type Target = T;
     fn deref(&self) -> &Self::Target {
-        // SAFETY: The pointer held by the RtlHeapBox is guaranteed to be valid and conform to the rules required by NonNull::as_ref.
+        // SAFETY: `from_raw` requires an initialized, aligned `T` and
+        // transfers ownership to this box, which stays borrowed here.
         unsafe { self.value.as_ref() }
     }
 }
 
 impl<T> std::ops::DerefMut for RtlHeapBox<T> {
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: The pointer held by the RtlHeapBox is guaranteed to be valid and conform to the rules required by NonNull::as_mut.
+        // SAFETY: as in `deref`, with exclusive access through `&mut self`.
         unsafe { self.value.as_mut() }
     }
 }
 
 impl<T> AsRef<T> for RtlHeapBox<T> {
     fn as_ref(&self) -> &T {
-        // SAFETY: The pointer held by the RtlHeapBox is guaranteed to be valid and conform to the rules required by NonNull::as_ref.
-        unsafe { self.value.as_ref() }
+        self
     }
 }
 
 impl<T> AsMut<T> for RtlHeapBox<T> {
     fn as_mut(&mut self) -> &mut T {
-        // SAFETY: The pointer held by the RtlHeapBox is guaranteed to be valid and conform to the rules required by NonNull::as_mut.
-        unsafe { self.value.as_mut() }
+        self
     }
 }
 
@@ -1112,10 +1110,10 @@ impl Overlapped {
     /// Polls the current operation status.
     pub fn io_status(&self) -> Option<(NTSTATUS, usize)> {
         let overlapped = self.0.get();
-        // SAFETY: The kernel might be mutating the overlapped structure right
-        // now, so this gets a &AtomicUsize just to the Internal field that
-        // contains the completion status.
-        let internal = unsafe { &*(&raw const (*overlapped).Internal).cast::<AtomicUsize>() };
+        // SAFETY: `Internal` is a naturally aligned usize in the live
+        // UnsafeCell. The kernel publishes completion with an atomic update
+        // to this field, so do not borrow the whole OVERLAPPED.
+        let internal = unsafe { AtomicUsize::from_ptr(&raw mut (*overlapped).Internal) };
         let status = internal.load(Ordering::Acquire) as NTSTATUS;
         if status != STATUS_PENDING {
             // SAFETY: the IO is complete so it's safe to read this value directly.
@@ -1127,11 +1125,11 @@ impl Overlapped {
     }
 }
 
-// SAFETY: By itself, an overlapped structure can be safely sent or shared
-// across multiple threads. Of course, while it is owned by the kernel is cannot
-// be concurrently accessed, but this has no bearing on its Send/Sync-ness.
+// SAFETY: The embedded handle is opaque and has no thread affinity. Code
+// issuing IO through `as_ptr` must keep the structure in place until completion.
 unsafe impl Send for Overlapped {}
-// SAFETY: See above comment.
+// SAFETY: Safe mutation requires `&mut self`. `io_status` uses an acquire
+// load before reading the result published by the kernel.
 unsafe impl Sync for Overlapped {}
 
 /// Declares functions that are resolved from a DLL on first use.
@@ -1253,9 +1251,11 @@ macro_rules! delayload {
                 match funcs::$name() {
                     Ok(fnval) => {
                         type FnType = unsafe extern "system" fn($($params: $types,)*) -> $result;
-                        // SAFETY: fnval is a valid function pointer obtained from GetProcAddress
+                        // SAFETY: `fnval` is the non-null address returned by
+                        // GetProcAddress. The DLL stays loaded, and the macro
+                        // requires the declared system ABI signature to match.
                         let fnptr: FnType = unsafe { ::std::mem::transmute(fnval) };
-                        // SAFETY: The function pointer is valid and the caller must uphold the function's safety contract
+                        // SAFETY: the caller upholds the export's contract.
                         unsafe { fnptr($($params,)*) }
                     },
                     Err(win32) => {
