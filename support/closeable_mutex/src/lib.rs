@@ -284,6 +284,69 @@ mod tests {
     use std::cell::Cell;
     use std::sync::Arc;
 
+    struct NotifyDrop {
+        value: String,
+        output: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    impl Drop for NotifyDrop {
+        fn drop(&mut self) {
+            self.output.lock().push(self.value.clone());
+        }
+    }
+
+    // Test: Explicitly reopen an exclusively modified value for another thread.
+    // Expected: The next user observes every modification and can close it
+    //           again.
+    #[test]
+    fn explicit_reopen_publishes_exclusive_changes() {
+        let mutex = Arc::new(CloseableMutex::new(String::from("before")));
+        let mut closed = mutex.close();
+        closed.push_str("-closed");
+        assert_eq!(&*closed, "before-closed");
+        let reopened = closed.open();
+        let returned = std::thread::spawn(move || {
+            assert_eq!(&*reopened.lock(), "before-closed");
+            let mut closed = reopened.close();
+            closed.push_str("-worker");
+            closed.open()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(&*returned.lock(), "before-closed-worker");
+    }
+
+    // Test: Release the last external reference while exclusive ownership
+    //       lives.
+    // Expected: The value stays alive until either closed guard is dropped,
+    //           and its destructor observes the exclusive mutation once.
+    #[test]
+    fn closed_guard_retains_value_until_owner_release() {
+        for permanent in [false, true] {
+            let output = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let mutex = Arc::new(CloseableMutex::new(NotifyDrop {
+                value: "owned".into(),
+                output: output.clone(),
+            }));
+            if permanent {
+                let mut guard = mutex.clone().close_permanently();
+                guard.value.push_str("-permanent");
+                assert_eq!(guard.value, "owned-permanent");
+                drop(mutex);
+                assert!(output.lock().is_empty());
+                drop(guard);
+                assert_eq!(*output.lock(), ["owned-permanent"]);
+            } else {
+                let mut guard = mutex.clone().close();
+                guard.value.push_str("-temporary");
+                drop(mutex);
+                assert!(output.lock().is_empty());
+                drop(guard);
+                assert_eq!(*output.lock(), ["owned-temporary"]);
+            }
+        }
+    }
+
     // Guards provide `&T`, so they must only be `Sync` if `T` is `Sync`, but
     // they can still be sent (or the mutex shared) when `T` is just `Send`.
     static_assertions::assert_impl_all!(CloseableMutex<Cell<u8>>: Send, Sync);
