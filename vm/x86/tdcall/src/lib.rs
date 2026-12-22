@@ -736,7 +736,9 @@ pub fn tdcall_map_gpa(
     } else {
         range.start() & !TDX_SHARED_GPA_BOUNDARY_ADDRESS_BIT
     };
-    let end = gpa + range.len();
+    let end = gpa
+        .checked_add(range.len())
+        .ok_or(TdVmCallR10Result::OPERAND_INVALID)?;
 
     while gpa < end {
         let input = TdcallInput {
@@ -769,7 +771,17 @@ pub fn tdcall_map_gpa(
 
         match result {
             TdVmCallR10Result::SUCCESS => gpa = end,
-            TdVmCallR10Result::RETRY => gpa = output.r11,
+            TdVmCallR10Result::RETRY => {
+                let retry_gpa = output.r11;
+                if retry_gpa < gpa
+                    || retry_gpa >= end
+                    || !retry_gpa.is_multiple_of(x86defs::X64_PAGE_SIZE)
+                    || (retry_gpa & TDX_SHARED_GPA_BOUNDARY_ADDRESS_BIT != 0) != host_visible
+                {
+                    return Err(TdVmCallR10Result::OPERAND_INVALID);
+                }
+                gpa = retry_gpa;
+            }
             val => return Err(val),
         }
     }
@@ -1622,5 +1634,127 @@ mod tests {
         assert_eq!(input.r8, 0x1a2b);
         assert_eq!(TdgTdiMmioAcceptR9::from(input.r9).range_size(), 1);
         assert_eq!(TdgTdiMmioAcceptR9::from(input.r9).range_offset(), 3);
+    }
+
+    struct MapGpaStub<F>(F);
+
+    impl<F: FnMut(&TdcallInput) -> TdcallOutput> MapGpaStub<F> {
+        fn new(f: F) -> Self {
+            Self(f)
+        }
+    }
+
+    impl<F: FnMut(&TdcallInput) -> TdcallOutput> Tdcall for MapGpaStub<F> {
+        fn tdcall(&mut self, input: &TdcallInput) -> TdcallOutput {
+            (self.0)(input)
+        }
+    }
+
+    fn map_gpa_reply(r10: TdVmCallR10Result, r11: u64) -> TdcallOutput {
+        TdcallOutput {
+            rax: TdCallResult::new().with_code(TdCallResultCode::SUCCESS),
+            rcx: 0,
+            rdx: 0,
+            r8: 0,
+            r10: r10.0,
+            r11,
+        }
+    }
+
+    // Test: Return invalid MapGPA RETRY GPAs (at/past end, before gpa,
+    //       unaligned, and flipped shared bit).
+    // Expected: Every invalid retry GPA returns OPERAND_INVALID immediately.
+    #[test]
+    fn map_gpa_rejects_invalid_retry_gpa() {
+        let range = MemoryRange::new(0x4000..0x8000);
+        for host_visible in [false, true] {
+            let shared_bit = if host_visible {
+                TDX_SHARED_GPA_BOUNDARY_ADDRESS_BIT
+            } else {
+                0
+            };
+            let start = range.start() | shared_bit;
+            let end = start + range.len();
+
+            for bad_r11 in [
+                end,
+                end + x86defs::X64_PAGE_SIZE,
+                start - x86defs::X64_PAGE_SIZE,
+                start + 0x100,
+                (start + x86defs::X64_PAGE_SIZE) ^ TDX_SHARED_GPA_BOUNDARY_ADDRESS_BIT,
+            ] {
+                let mut calls = 0;
+                let mut call = MapGpaStub::new(|_| {
+                    calls += 1;
+                    assert_eq!(calls, 1, "unexpected retry after invalid r11 {bad_r11:#x}");
+                    map_gpa_reply(TdVmCallR10Result::RETRY, bad_r11)
+                });
+                assert_eq!(
+                    tdcall_map_gpa(&mut call, range, host_visible),
+                    Err(TdVmCallR10Result::OPERAND_INVALID),
+                    "host_visible={host_visible}, bad_r11={bad_r11:#x}"
+                );
+                assert_eq!(calls, 1);
+            }
+
+            // Regressing below current progress after a valid partial step.
+            let mut calls = 0;
+            let mut call = MapGpaStub::new(|_| {
+                calls += 1;
+                assert!(calls <= 2, "unexpected retry after regressed r11");
+                let r11 = if calls == 1 {
+                    start + x86defs::X64_PAGE_SIZE
+                } else {
+                    start
+                };
+                map_gpa_reply(TdVmCallR10Result::RETRY, r11)
+            });
+            assert_eq!(
+                tdcall_map_gpa(&mut call, range, host_visible),
+                Err(TdVmCallR10Result::OPERAND_INVALID)
+            );
+            assert_eq!(calls, 2);
+        }
+    }
+
+    // Test: Retry MapGPA with zero progress, partial progress, then success.
+    // Expected: Retries resume from the returned GPA with remaining length.
+    #[test]
+    fn map_gpa_allows_valid_retry_progress() {
+        let range = MemoryRange::new(0x4000..0x8000);
+        for host_visible in [false, true] {
+            let shared_bit = if host_visible {
+                TDX_SHARED_GPA_BOUNDARY_ADDRESS_BIT
+            } else {
+                0
+            };
+            let start = range.start() | shared_bit;
+            let mut calls = 0;
+            let mut call = MapGpaStub::new(|input| {
+                calls += 1;
+                assert_eq!(input.leaf, TdCallLeaf::VP_VMCALL);
+                assert_eq!(input.r11, TdVmCallSubFunction::MapGpa as u64);
+                match calls {
+                    1 => {
+                        assert_eq!(input.r12, start);
+                        assert_eq!(input.r13, 0x4000);
+                        map_gpa_reply(TdVmCallR10Result::RETRY, start)
+                    }
+                    2 => {
+                        assert_eq!(input.r12, start);
+                        assert_eq!(input.r13, 0x4000);
+                        map_gpa_reply(TdVmCallR10Result::RETRY, start + 0x1000)
+                    }
+                    3 => {
+                        assert_eq!(input.r12, start + 0x1000);
+                        assert_eq!(input.r13, 0x3000);
+                        map_gpa_reply(TdVmCallR10Result::SUCCESS, 0)
+                    }
+                    _ => panic!("unexpected call {calls}"),
+                }
+            });
+            assert_eq!(tdcall_map_gpa(&mut call, range, host_visible), Ok(()));
+            assert_eq!(calls, 3);
+        }
     }
 }
