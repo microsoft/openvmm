@@ -42,6 +42,9 @@ nvme_test.workspace = true
 nvme_resources.workspace = true
 disk_prwrap.workspace = true
 disk_backend.workspace = true
+inspect = { workspace = true, features = ["initiate"] }
+memory_range.workspace = true
+sparse_mmap.workspace = true
 
 guid = { workspace = true, features = ["getrandom"] }
 

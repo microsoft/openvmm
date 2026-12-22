@@ -68,6 +68,17 @@ impl SubmissionQueue {
         Ok(())
     }
 
+    /// Resets the host-side queue pointers to match the state of a newly
+    /// created queue on the controller (after a controller reset).
+    ///
+    /// The queue memory is left untouched: the controller only reads
+    /// entries up to the tail doorbell, which restarts at zero.
+    pub fn reset(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+        self.committed_tail = 0;
+    }
+
     pub fn commit<T: DeviceBacking>(&mut self, region: &DeviceRegisters<T>) {
         if self.tail != self.committed_tail {
             safe_intrinsics::store_fence();
@@ -181,6 +192,19 @@ impl CompletionQueue {
             self.phase = !self.phase;
         }
         Some(completion)
+    }
+
+    /// Resets the host-side queue state to match the state of a newly created
+    /// queue on the controller (after a controller reset).
+    ///
+    /// The queue memory is zeroed. This is required: the controller restarts
+    /// posting at slot 0 with phase 1, so any stale entry whose phase bit is
+    /// set would otherwise be mistaken for a new completion.
+    pub fn reset(&mut self) {
+        self.mem.write_zeros(0, self.mem.len());
+        self.head = 0;
+        self.committed_head = 0;
+        self.phase = true;
     }
 
     pub fn commit<T: DeviceBacking>(&mut self, registers: &DeviceRegisters<T>) {

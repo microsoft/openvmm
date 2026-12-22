@@ -939,6 +939,17 @@ open_enum! {
 }
 
 open_enum! {
+    pub enum AsynchronousEventInformationErrorStatus: u8 {
+        WRITE_TO_INVALID_DOORBELL_REGISTER = 0,
+        INVALID_DOORBELL_WRITE_VALUE = 1,
+        DIAGNOSTIC_FAILURE = 2,
+        PERSISTENT_INTERNAL_ERROR = 3,
+        TRANSIENT_INTERNAL_ERROR = 4,
+        FIRMWARE_IMAGE_LOAD_ERROR = 5,
+    }
+}
+
+open_enum! {
     pub enum AsynchronousEventInformationNotice: u8 {
         NAMESPACE_ATTRIBUTE_CHANGED = 0,
         FIRMWARE_ACTIVATION_STARTING = 1,
