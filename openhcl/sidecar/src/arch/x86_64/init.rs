@@ -16,6 +16,7 @@ use crate::arch::x86_64::get_hv_vp_register;
 use crate::arch::x86_64::hypercall;
 use crate::arch::x86_64::log;
 use arrayvec::ArrayVec;
+use core::cell::Cell;
 use core::fmt::Write;
 use core::hint::spin_loop;
 use core::mem::MaybeUninit;
@@ -91,14 +92,14 @@ unsafe extern "C" fn irq_entry() -> ! {
 /// # Safety
 /// Must be entered with a general-protection fault frame on the stack.
 // TODO: Use extern "custom" once supported by the minimum Rust version.
-// SAFETY: Assembly passes the exception code and unchanged CPU stack pointer
-// to the non-returning C ABI exception handler.
+// SAFETY: Assembly passes the exception code and original frame pointer
+// through an aligned C ABI call to the non-returning exception handler.
 #[unsafe(naked)]
 unsafe extern "C" fn exc_gpf() -> ! {
     core::arch::naked_asm!(
         "mov rdi, 0xd",
         "mov rsi, rsp",
-        "jmp {exception_handler}",
+        "call {exception_handler}",
         exception_handler = sym super::exception_handler,
     );
 }
@@ -106,14 +107,14 @@ unsafe extern "C" fn exc_gpf() -> ! {
 /// # Safety
 /// Must be entered with a page-fault frame on the stack.
 // TODO: Use extern "custom" once supported by the minimum Rust version.
-// SAFETY: Assembly passes the exception code and unchanged CPU stack pointer
-// to the non-returning C ABI exception handler.
+// SAFETY: Assembly passes the exception code and original frame pointer
+// through an aligned C ABI call to the non-returning exception handler.
 #[unsafe(naked)]
 unsafe extern "C" fn exc_pf() -> ! {
     core::arch::naked_asm!(
         "mov rdi, 0xe",
         "mov rsi, rsp",
-        "jmp {exception_handler}",
+        "call {exception_handler}",
         exception_handler = sym super::exception_handler,
     );
 }
@@ -192,12 +193,13 @@ pub extern "C" fn start(params: u64, output: u64) -> bool {
         // SAFETY: no concurrent accessors to the same index.
         unsafe { temporary_map::Mapper::new(i) }
     });
-    // SAFETY: The page is not being concurrently accessed, and it has no
-    // invariant requirements.
+    // SAFETY: The boot loader passes the page-aligned address of its
+    // parameters, which it initialized as a valid `SidecarParams` and does not
+    // access until this function returns.
     let params = unsafe { params_mapper.map::<SidecarParams>(params) };
     // SAFETY: The page is not being concurrently accessed, and it has no
     // invariant requirements.
-    let mut output = unsafe { output_mapper.map::<SidecarOutput>(output) };
+    let mut output = unsafe { output_mapper.map_mut::<SidecarOutput>(output) };
     match init(&mut temp_mapper, &params, &mut output) {
         Ok(()) => {
             AFTER_INIT.store(true, Release);
@@ -333,7 +335,7 @@ fn init(
         {
             // SAFETY: The page is not being concurrently accessed, and it has
             // no invariant requirements.
-            let mut control = unsafe { mapper.map::<ControlPage>(control_page_range.start()) };
+            let mut control = unsafe { mapper.map_mut::<ControlPage>(control_page_range.start()) };
             let ControlPage {
                 index,
                 base_cpu,
@@ -418,8 +420,9 @@ fn init(
     // Wait for all the APs to finish starting.
     {
         for (node, output) in nodes.iter().zip(&output.nodes) {
-            // SAFETY: The page is not being concurrently accessed, and it has
-            // no invariant requirements.
+            // SAFETY: The control page was initialized above. The APs only
+            // access it through atomic fields, and this mapping only creates
+            // a shared reference.
             let control = unsafe { mapper.map::<ControlPage>(output.control_page) };
             for status in &control.cpu_status[0..node.vp_count as usize] {
                 while status.load(Acquire) == CpuStatus::RUN.0 {
@@ -451,7 +454,9 @@ fn start_aps(node_init: &[NodeInit], mapper: &mut temporary_map::Mapper) {
             // Read this VP's status from the node's control page.
             // The mapping is scoped so the mapper is free for start().
             let is_removed = {
-                // SAFETY: control page was initialized; no concurrent mutation yet.
+                // SAFETY: The control page was initialized by the BSP. Other
+                // CPUs only access it through atomic fields, and this mapping is
+                // only used through a shared reference.
                 let control = unsafe { mapper.map::<ControlPage>(node.node.control_page_pa) };
                 control.cpu_status[node_cpu_index as usize].load(Relaxed) == CpuStatus::REMOVED.0
             };
@@ -528,27 +533,27 @@ impl NodeDefinition {
         {
             // SAFETY: The page is not being concurrently accessed, and it has no
             // invariant requirements.
-            let mut pml4 = unsafe { mapper.map::<[Pte; 512]>(pml4_pa) };
+            let mut pml4 = unsafe { mapper.map_mut::<[Pte; 512]>(pml4_pa) };
             pml4[511] = pte_table(pdpt_pa);
         }
         {
             // SAFETY: The page is not being concurrently accessed, and it has no
             // invariant requirements.
-            let mut pdpt = unsafe { mapper.map::<Pte>(pdpt_pa) };
-            *pdpt = pte_table(pd_pa);
+            let mut pdpt = unsafe { mapper.map_mut::<[Pte; 512]>(pdpt_pa) };
+            pdpt[0] = pte_table(pd_pa);
         }
         {
             // SAFETY: The page is not being concurrently accessed, and it has no
             // invariant requirements.
-            let mut pd = unsafe { mapper.map::<[Pte; 512]>(pd_pa) };
-            // SAFETY: the PTE is not being concurrently modified.
+            let mut pd = unsafe { mapper.map_mut::<[Pte; 512]>(pd_pa) };
+            // SAFETY: Relocation initialized this PTE, and its mapping is fixed.
             pd[0] = unsafe { IMAGE_PDE };
             pd[1] = pte_table(pt_pa);
         }
         let globals_pa = {
             // SAFETY: The page is not being concurrently accessed, and it has no
             // invariant requirements.
-            let mut pt = unsafe { mapper.map::<[Pte; 512]>(pt_pa) };
+            let mut pt = unsafe { mapper.map_mut::<[Pte; 512]>(pt_pa) };
             addr_space::init_ap(
                 &mut pt,
                 pt_pa,
@@ -561,12 +566,12 @@ impl NodeDefinition {
         {
             // SAFETY: The page is not being concurrently accessed, and it has no
             // invariant requirements.
-            let mut globals = unsafe { mapper.map::<MaybeUninit<VpGlobals>>(globals_pa) };
+            let mut globals = unsafe { mapper.map_mut::<MaybeUninit<VpGlobals>>(globals_pa) };
             globals.write(VpGlobals {
                 hv_vp_index,
                 node_cpu_index,
-                overlays_mapped: false,
-                register_page_mapped: false,
+                overlays_mapped: Cell::new(false),
+                register_page_mapped: Cell::new(false),
             });
         }
 
@@ -630,48 +635,36 @@ impl NodeDefinition {
             msr_cr_pat: x86defs::X86X_MSR_DEFAULT_PAT,
         };
 
-        {
-            // SAFETY: no concurrent accessors.
-            let input_page = unsafe { &mut *addr_space::hypercall_input().cast() };
-            let EnableVpVtlX64 {
-                partition_id,
-                vp_index,
-                target_vtl,
-                reserved,
-                vp_vtl_context,
-            } = input_page;
-
-            *partition_id = hvdef::HV_PARTITION_ID_SELF;
-            *vp_index = hv_vp_index;
-            *target_vtl = hvdef::Vtl::Vtl2.into();
-            *vp_vtl_context = context;
-            *reserved = [0; 3];
-        }
-        match hypercall(HypercallCode::HvCallEnableVpVtl, 0) {
+        match hypercall(
+            HypercallCode::HvCallEnableVpVtl,
+            0,
+            &EnableVpVtlX64 {
+                partition_id: hvdef::HV_PARTITION_ID_SELF,
+                vp_index: hv_vp_index,
+                target_vtl: hvdef::Vtl::Vtl2.into(),
+                reserved: [0; 3],
+                vp_vtl_context: context,
+            },
+            &[],
+        ) {
             Ok(()) | Err(HvError::VtlAlreadyEnabled) => {}
             Err(err) => return Err(InitVpError::EnableVtl2(err)),
         }
 
-        {
-            // SAFETY: no concurrent accessors.
-            let input_page = unsafe { &mut *addr_space::hypercall_input().cast() };
-            let StartVirtualProcessorX64 {
-                partition_id,
-                vp_index,
-                target_vtl,
-                rsvd0,
-                rsvd1,
-                vp_context,
-            } = input_page;
-
-            *partition_id = hvdef::HV_PARTITION_ID_SELF;
-            *vp_index = hv_vp_index;
-            *target_vtl = hvdef::Vtl::Vtl2.into();
-            *rsvd0 = 0;
-            *rsvd1 = 0;
-            *vp_context = context;
-        }
-        hypercall(HypercallCode::HvCallStartVirtualProcessor, 0).map_err(InitVpError::StartVp)?;
+        hypercall::<_, ()>(
+            HypercallCode::HvCallStartVirtualProcessor,
+            0,
+            &StartVirtualProcessorX64 {
+                partition_id: hvdef::HV_PARTITION_ID_SELF,
+                vp_index: hv_vp_index,
+                target_vtl: hvdef::Vtl::Vtl2.into(),
+                rsvd0: 0,
+                rsvd1: 0,
+                vp_context: context,
+            },
+            &[],
+        )
+        .map_err(InitVpError::StartVp)?;
 
         Ok(())
     }

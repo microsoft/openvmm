@@ -11,6 +11,7 @@ mod init;
 mod temporary_map;
 mod vp;
 
+use core::cell::Cell;
 use core::fmt::Write;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU16;
@@ -25,13 +26,14 @@ use uart_16550::Uart16550Tty;
 use uart_16550::backend::PioBackend;
 use x86defs::Exception;
 use zerocopy::FromBytes;
+use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 
 mod addr_space {
     use super::VpGlobals;
     use memory_range::MemoryRange;
 
-    // These must match the bootstrap page tables in the global assembly below.
+    // The bootstrap assembly uses the same stack layout types below.
     const PTE_SELF: usize = 0;
     const PTE_HYPERCALL_INPUT: usize = 1;
     const PTE_HYPERCALL_OUTPUT: usize = 2;
@@ -41,10 +43,38 @@ mod addr_space {
     const PTE_CONTROL_PAGE: usize = 6;
     const PTE_REGISTER_PAGE: usize = 7;
     const PTE_TEMPORARY_MAP: usize = 256;
-    const PTE_STACK: usize = PTE_STACK_END - sidecar_defs::STACK_PAGES;
     const PTE_STACK_END: usize = 512;
 
+    #[repr(C, align(4096))]
+    pub(super) struct Stack<const PAGES: usize>([[u8; sidecar_defs::PAGE_SIZE]; PAGES]);
+
+    impl<const PAGES: usize> Stack<PAGES> {
+        pub(super) const PAGE_COUNT: usize = {
+            assert!(PAGES > 0);
+            size_of::<Self>() / sidecar_defs::PAGE_SIZE
+        };
+        pub(super) const FIRST_PAGE: usize = PTE_STACK_END - Self::PAGE_COUNT;
+
+        fn range() -> MemoryRange {
+            MemoryRange::new(per_vp(Self::FIRST_PAGE) as u64..per_vp(PTE_STACK_END) as u64)
+        }
+    }
+
+    // The BSP has additional stack space for global initialization.
+    pub(super) type BootstrapStack = Stack<4>;
+    type VpStack = Stack<{ sidecar_defs::STACK_PAGES }>;
+    const FIRST_STACK_PAGE: usize = if BootstrapStack::FIRST_PAGE < VpStack::FIRST_PAGE {
+        BootstrapStack::FIRST_PAGE
+    } else {
+        VpStack::FIRST_PAGE
+    };
+
+    /// The number of temporary map pages.
+    pub const TEMPORARY_MAP_PAGES: usize = FIRST_STACK_PAGE - PTE_TEMPORARY_MAP;
+
     const PAGE_SIZE: u64 = 0x1000;
+    #[cfg(minimal_rt)]
+    pub(super) const STACK_TOP: usize = 0x200000 + PTE_STACK_END * PAGE_SIZE as usize;
 
     unsafe extern "C" {
         static __ehdr_start: u8;
@@ -68,8 +98,8 @@ mod addr_space {
         memory: &mut impl Iterator<Item = u64>,
     ) -> u64 {
         pt.fill(x86defs::Pte::new());
-        for i in 0..sidecar_defs::STACK_PAGES {
-            pt[PTE_STACK + i] = pte_data(memory.next().unwrap());
+        for pte in &mut pt[VpStack::FIRST_PAGE..] {
+            *pte = pte_data(memory.next().unwrap());
         }
         pt[PTE_SELF] = pte_data(pt_pa);
         pt[PTE_COMMAND_PAGE] = pte_data(command_page_pa);
@@ -95,6 +125,13 @@ mod addr_space {
         (per_vp(PTE_SELF) as *mut x86defs::Pte).wrapping_add(page)
     }
 
+    fn read_pte(page: usize) -> x86defs::Pte {
+        assert!(page < 512);
+        // SAFETY: The self-mapped page table is live, the index is in bounds,
+        // and callers only read entries whose mappings are no longer changed.
+        unsafe { pte(page).read() }
+    }
+
     pub fn temporary_map() -> usize {
         per_vp(PTE_TEMPORARY_MAP)
     }
@@ -104,12 +141,16 @@ mod addr_space {
     }
 
     pub fn stack() -> MemoryRange {
-        MemoryRange::new(per_vp(PTE_STACK) as u64..per_vp(PTE_STACK_END) as u64)
+        VpStack::range()
     }
 
-    pub fn stack_base_pa() -> usize {
-        // SAFETY: the stack PTE is not changing concurrently.
-        unsafe { pte(PTE_STACK).read() }.address() as usize
+    pub fn stack_va_to_pa(ptr: *const ()) -> Option<usize> {
+        let stack = MemoryRange::new(per_vp(FIRST_STACK_PAGE) as u64..per_vp(PTE_STACK_END) as u64);
+        stack.offset_of(ptr as u64)?;
+        let page = (ptr as usize - per_vp(0)) / PAGE_SIZE as usize;
+        let pte = read_pte(page);
+        pte.present()
+            .then_some(pte.address() as usize + ptr as usize % PAGE_SIZE as usize)
     }
 
     pub fn command_page() -> *mut sidecar_defs::CommandPage {
@@ -125,8 +166,7 @@ mod addr_space {
     }
 
     pub fn assist_page_pa() -> u64 {
-        // SAFETY: the assist page PTE is not changing concurrently.
-        unsafe { pte(PTE_ASSIST_PAGE).read() }.address()
+        read_pte(PTE_ASSIST_PAGE).address()
     }
 
     pub fn register_page() -> *mut hvdef::HvX64RegisterPage {
@@ -134,8 +174,7 @@ mod addr_space {
     }
 
     pub fn register_page_pa() -> u64 {
-        // SAFETY: the register page PTE is not changing concurrently.
-        unsafe { pte(PTE_REGISTER_PAGE).read() }.address()
+        read_pte(PTE_REGISTER_PAGE).address()
     }
 
     pub fn hypercall_input() -> *mut [u8; 4096] {
@@ -143,8 +182,7 @@ mod addr_space {
     }
 
     pub fn hypercall_input_pa() -> u64 {
-        // SAFETY: the hypercall input PTE is not changing concurrently.
-        unsafe { pte(PTE_HYPERCALL_INPUT).read() }.address()
+        read_pte(PTE_HYPERCALL_INPUT).address()
     }
 
     pub fn hypercall_output() -> *mut [u8; 4096] {
@@ -152,8 +190,7 @@ mod addr_space {
     }
 
     pub fn hypercall_output_pa() -> u64 {
-        // SAFETY: the hypercall output PTE is not changing concurrently.
-        unsafe { pte(PTE_HYPERCALL_OUTPUT).read() }.address()
+        read_pte(PTE_HYPERCALL_OUTPUT).address()
     }
 
     pub fn control_page() -> *const sidecar_defs::ControlPage {
@@ -161,11 +198,15 @@ mod addr_space {
     }
 }
 
+/// Per-VP globals, mapped at the same address on each VP.
+///
+/// This is only accessed through shared references (hence the `Cell`s), since
+/// logging reads it while the AP's main loop also holds a reference.
 struct VpGlobals {
     hv_vp_index: u32,
     node_cpu_index: u32,
-    overlays_mapped: bool,
-    register_page_mapped: bool,
+    overlays_mapped: Cell<bool>,
+    register_page_mapped: Cell<bool>,
 }
 
 const _: () = assert!(size_of::<VpGlobals>() <= 0x1000);
@@ -215,12 +256,7 @@ fn log_fmt(args: core::fmt::Arguments<'_>) {
 #[cfg_attr(minimal_rt, panic_handler)]
 #[cfg_attr(not(minimal_rt), expect(dead_code))]
 fn panic(panic: &core::panic::PanicInfo<'_>) -> ! {
-    let stack_va_to_pa = |ptr| {
-        addr_space::stack()
-            .offset_of(ptr as u64)
-            .map(|offset| addr_space::stack_base_pa() + offset as usize)
-    };
-    minimal_rt::enlightened_panic::report(*b"SIDECARK", panic, stack_va_to_pa);
+    minimal_rt::enlightened_panic::report(*b"SIDECARK", panic, addr_space::stack_va_to_pa);
     if !AFTER_INIT.load(Acquire) {
         if let Some(mut serial) = SERIAL.try_lock() {
             let _ = writeln!(serial, "{panic}");
@@ -246,48 +282,62 @@ impl Write for CommandErrorWriter<'_> {
     }
 }
 
-fn hypercall(code: HypercallCode, rep_count: usize) -> Result<(), HvError> {
+fn hypercall<I: IntoBytes + Immutable, O: FromBytes>(
+    code: HypercallCode,
+    rep_count: usize,
+    input: &I,
+    variable_input: &[u8],
+) -> Result<O, HvError> {
+    const {
+        assert!(size_of::<I>() <= sidecar_defs::PAGE_SIZE);
+        assert!(size_of::<O>() <= sidecar_defs::PAGE_SIZE);
+    }
+    assert!(variable_input.len() <= sidecar_defs::PAGE_SIZE - size_of::<I>());
+    // SAFETY: The input page is private to this VP. The bounds above cover
+    // both copies, and no references to the page escape this helper.
+    unsafe {
+        let page = addr_space::hypercall_input().cast::<u8>();
+        page.copy_from_nonoverlapping(input.as_bytes().as_ptr(), size_of::<I>());
+        page.add(size_of::<I>())
+            .copy_from_nonoverlapping(variable_input.as_ptr(), variable_input.len());
+    }
+
     let control = hvdef::hypercall::Control::new()
         .with_code(code.0)
         .with_rep_count(rep_count);
 
-    // SAFETY: the caller guarantees the safety of the hypercall, including that
-    // the input and output pages are not concurrently accessed.
+    // SAFETY: The input and output pages are this VP's private hypercall pages,
+    // which are only accessed through short-lived references that are never
+    // live across this call. The hypercalls issued by sidecar only access guest
+    // memory through these pages.
     unsafe {
         minimal_rt::arch::hypercall::invoke_hypercall(
             control,
             addr_space::hypercall_input_pa(),
             addr_space::hypercall_output_pa(),
         )
-        .result()
+        .result()?;
     }
+    // SAFETY: The hypercall completed and initialized the output. The private
+    // page contains enough bytes for O, which accepts every bit pattern.
+    Ok(unsafe { addr_space::hypercall_output().cast::<O>().read_unaligned() })
 }
 
 fn get_hv_vp_register(
     target_vtl: HvInputVtl,
     name: HvRegisterName,
 ) -> Result<HvRegisterValue, HvError> {
-    {
-        // SAFETY: the input page is not concurrently accessed.
-        let input = unsafe { &mut *addr_space::hypercall_input() };
-
-        hvdef::hypercall::GetSetVpRegisters {
+    hypercall(
+        HypercallCode::HvCallGetVpRegisters,
+        1,
+        &hvdef::hypercall::GetSetVpRegisters {
             partition_id: hvdef::HV_PARTITION_ID_SELF,
             vp_index: hvdef::HV_VP_INDEX_SELF,
             target_vtl,
             rsvd: [0; 3],
-        }
-        .write_to_prefix(input)
-        .unwrap();
-
-        name.write_to_prefix(&mut input[size_of::<hvdef::hypercall::GetSetVpRegisters>()..])
-            .unwrap();
-    }
-
-    hypercall(HypercallCode::HvCallGetVpRegisters, 1)?;
-    // SAFETY: the output is not concurrently accessed.
-    let output = unsafe { &*addr_space::hypercall_output() };
-    Ok(HvRegisterValue::read_from_prefix(output).unwrap().0) // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
+        },
+        name.as_bytes(),
+    )
 }
 
 fn set_hv_vp_register(
@@ -295,34 +345,27 @@ fn set_hv_vp_register(
     name: HvRegisterName,
     value: HvRegisterValue,
 ) -> Result<(), HvError> {
-    {
-        // SAFETY: the input page is not concurrently accessed.
-        let input = unsafe { &mut *addr_space::hypercall_input() };
-
-        hvdef::hypercall::GetSetVpRegisters {
+    hypercall(
+        HypercallCode::HvCallSetVpRegisters,
+        1,
+        &hvdef::hypercall::GetSetVpRegisters {
             partition_id: hvdef::HV_PARTITION_ID_SELF,
             vp_index: hvdef::HV_VP_INDEX_SELF,
             target_vtl,
             rsvd: [0; 3],
-        }
-        .write_to_prefix(input)
-        .unwrap();
-
+        },
         hvdef::hypercall::HvRegisterAssoc {
             name,
             pad: [0; 3],
             value,
         }
-        .write_to_prefix(&mut input[size_of::<hvdef::hypercall::GetSetVpRegisters>()..])
-        .unwrap();
-    }
-
-    hypercall(HypercallCode::HvCallSetVpRegisters, 1)?;
-    Ok(())
+        .as_bytes(),
+    )
 }
 
 fn eoi() {
-    // SAFETY: no safety requirements for EOI.
+    // SAFETY: Writing the x2APIC EOI register only signals the end of the
+    // current interrupt to the APIC; it does not affect memory.
     unsafe {
         write_msr(x86defs::apic::ApicRegister::EOI.x2apic_msr(), 0);
     }
@@ -335,7 +378,7 @@ extern "C" fn irq_handler() {
 
 #[cfg_attr(not(minimal_rt), expect(dead_code))]
 extern "C" fn exception_handler(exception: Exception, rsp: u64) -> ! {
-    // SAFETY: reading cr2 has no safety requirements.
+    // SAFETY: reading cr2 has no side effects.
     let cr2 = unsafe {
         let cr2: u64;
         core::arch::asm!("mov {}, cr2", out(reg) cr2);
@@ -359,7 +402,7 @@ unsafe extern "C" fn _start() -> bool {
     core::arch::naked_asm!(
         "BASE = 0xffffff8000000000",
         "PML4_INDEX = 511",
-        "STACK_TOP = 0x400000",
+        "STACK_TOP = {stack_top}",
         "push rbp",
         "push rbx",
         "push r12",
@@ -428,13 +471,14 @@ unsafe extern "C" fn _start() -> bool {
         "ret",
         start = sym init::start,
         relocate = sym minimal_rt::reloc::relocate,
+        stack_top = const addr_space::STACK_TOP,
     );
 }
 
 #[cfg(minimal_rt)]
 core::arch::global_asm!(
     r#"
-    STACK_PAGES = 4
+    STACK_PAGES = {stack_pages}
 
     PTE_PRESENT = 1
     PTE_RW = 2
@@ -472,7 +516,7 @@ core::arch::global_asm!(
     .quad pt + PTE_DATA
     .quad hypercall_input + PTE_DATA
     .quad hypercall_output + PTE_DATA
-    .fill 509 - STACK_PAGES, 8, 0
+    .fill {stack_first_page} - 3, 8, 0
     .set OFFSET, 0
     .rept STACK_PAGES
     .quad stack + OFFSET + PTE_DATA
@@ -494,7 +538,10 @@ core::arch::global_asm!(
     .pushsection .bss
     .align 4096
     stack:
-    .fill STACK_PAGES * 0x1000, 1, 0
+    .fill {stack_bytes}, 1, 0
     .popsection
     "#,
+    stack_pages = const addr_space::BootstrapStack::PAGE_COUNT,
+    stack_first_page = const addr_space::BootstrapStack::FIRST_PAGE,
+    stack_bytes = const size_of::<addr_space::BootstrapStack>(),
 );

@@ -53,21 +53,24 @@ use zerocopy::IntoBytes;
 /// # Safety
 /// Must be called as an AP entry point.
 pub unsafe fn ap_entry() -> ! {
-    // SAFETY: the globals are only accessed by this CPU, and so there are no
-    // concurrent accesses.
-    let globals = unsafe { &mut *addr_space::globals() };
+    // SAFETY: The globals page was initialized by the CPU that started this AP,
+    // and is now only accessed by this CPU, through shared references.
+    let globals = unsafe { &*addr_space::globals() };
 
     // Set fs base to point to the CPU context, for use in `run_vp`.
     let fs_base =
         addr_space::command_page() as u64 + core::mem::offset_of!(CommandPage, cpu_context) as u64;
-    // SAFETY: no safety requirements.
+    // SAFETY: Sidecar code does not otherwise use the FS segment (there is no
+    // TLS), so changing its base only affects the FS-relative accesses in
+    // `run_vp_once`.
     unsafe { write_msr(x86defs::X64_MSR_FS_BASE, fs_base) };
 
     // Enable the X2APIC.
     //
-    // SAFETY: no safety requirements.
+    // SAFETY: Reading the APIC base MSR has no side effects.
     let apic_base = ApicBase::from(unsafe { read_msr(x86defs::X86X_MSR_APIC_BASE) });
-    // SAFETY: no safety requirements.
+    // SAFETY: Sidecar only accesses the APIC through x2APIC MSRs, never via
+    // MMIO, so enabling x2APIC mode does not affect memory.
     unsafe {
         write_msr(
             x86defs::X86X_MSR_APIC_BASE,
@@ -115,11 +118,12 @@ pub unsafe fn ap_entry() -> ! {
 
     // Disable the VP assist page.
     //
-    // SAFETY: no safety requirements.
+    // SAFETY: No references to the VP assist page are live, so removing the
+    // hypervisor overlay does not affect Rust code.
     unsafe { write_msr(hvdef::HV_X64_MSR_VP_ASSIST_PAGE, 0) };
 
     // Disable the register page.
-    if globals.register_page_mapped {
+    if globals.register_page_mapped.get() {
         set_hv_vp_register(
             HvInputVtl::CURRENT_VTL,
             HvX64RegisterName::RegisterPage.into(),
@@ -131,7 +135,8 @@ pub unsafe fn ap_entry() -> ! {
     // Software disable the APIC. Leave the hardware enabled so that we can send
     // the response IPI.
     log!("disabling apic");
-    // SAFETY: no safety requirements.
+    // SAFETY: Software disabling the x2APIC only stops interrupt delivery; it
+    // does not affect memory.
     unsafe {
         write_msr(
             x86defs::apic::ApicRegister::SVR.x2apic_msr(),
@@ -143,7 +148,7 @@ pub unsafe fn ap_entry() -> ! {
     park_until(|| None)
 }
 
-fn map_overlays(globals: &mut VpGlobals) {
+fn map_overlays(globals: &VpGlobals) {
     // Enable the VP assist page.
     //
     // SAFETY: the VP assist page is reserved for this use and will not alias
@@ -170,7 +175,7 @@ fn map_overlays(globals: &mut VpGlobals) {
         )
         .into(),
     ) {
-        Ok(()) => globals.register_page_mapped = true,
+        Ok(()) => globals.register_page_mapped.set(true),
         Err(err) => {
             // This may be an expected condition if the hypervisor does not support
             // the register page for VTL2.
@@ -180,7 +185,7 @@ fn map_overlays(globals: &mut VpGlobals) {
 }
 
 /// Runs the command dispatch loop for an AP until a remove request is received.
-fn ap_run(globals: &mut VpGlobals) {
+fn ap_run(globals: &VpGlobals) {
     let cpu_status = globals.cpu_status();
 
     loop {
@@ -201,7 +206,10 @@ fn ap_run(globals: &mut VpGlobals) {
 
         // Dispatch on the command page.
         {
-            // SAFETY: we now have exclusive access to the state.
+            // SAFETY: The command page is a page-aligned per-VP page. The VMM
+            // does not access it while the CPU status is RUN or STOP, so we
+            // now have exclusive access to it until the status is set back
+            // to IDLE below, after this reference is dead.
             let command_page = unsafe { &mut *addr_space::command_page() };
             command_page.has_error = 0;
             let command = core::mem::replace(&mut command_page.command, SidecarCommand::NONE);
@@ -241,7 +249,7 @@ fn set_error(command_page: &mut CommandPage, err: impl core::fmt::Display) {
     let _ = write!(writer, "{err}");
 }
 
-fn run_vp(globals: &mut VpGlobals, command_page: &mut CommandPage, cpu_status: &AtomicU8) {
+fn run_vp(globals: &VpGlobals, command_page: &mut CommandPage, cpu_status: &AtomicU8) {
     // Map the register page and VP assist page now.
     //
     // The hypervisor has a concurrency bug if the pages are mapped while other
@@ -250,9 +258,9 @@ fn run_vp(globals: &mut VpGlobals, command_page: &mut CommandPage, cpu_status: &
     // The VP assist page is only needed in this path. The register page is
     // technically used by the user-mode VMM earlier, but the hypervisor doesn't
     // mark it valid until the first time the VP is run anyway.
-    if !globals.overlays_mapped {
+    if !globals.overlays_mapped.get() {
         map_overlays(globals);
-        globals.overlays_mapped = true;
+        globals.overlays_mapped.set(true);
     }
 
     let mut intercept = false;
@@ -289,10 +297,17 @@ fn run_vp_once(command_page: &mut CommandPage) -> Result<bool, ()> {
         (&raw const HYPERCALL_PAGE) as usize + VTL_RETURN_OFFSET.load(Relaxed) as usize;
     // Dispatch the VP.
     //
-    // SAFETY: no safety requirements for this hypercall.
+    // SAFETY: `vtl_return` is the VTL return entry of the hypercall page copied
+    // during init. It runs the lower VTL and returns here on the next VTL2
+    // entry. FS points to the CPU context in the command page (set in
+    // `ap_entry`), which this VP exclusively owns while running the command;
+    // the asm loads and saves the registers that cannot be asm operands
+    // (RBX, RBP, CR2, and FPU state) there, and all other general purpose
+    // registers are declared as operands. RBX and RBP are restored before the
+    // asm ends.
     unsafe {
         core::arch::asm! {
-            "fxrstor fs:[0x80]",
+            "fxrstor64 fs:[0x80]",
             "push rbp",
             "push rbx",
             "mov rbx, fs:[0x20]",
@@ -306,7 +321,7 @@ fn run_vp_once(command_page: &mut CommandPage) -> Result<bool, ()> {
             "mov fs:[0x20], rbx",
             "pop rbx",
             "pop rbp",
-            "fxsave fs:[0x80]",
+            "fxsave64 fs:[0x80]",
             in("rax") vtl_return,
             lateout("rax") cpu_context.gps[CpuContextX64::RAX],
             inout("rcx") 0u64 => cpu_context.gps[CpuContextX64::RCX], // normal return
@@ -519,28 +534,21 @@ fn translate_gva(command_page: &mut CommandPage) {
         FromBytes::read_from_prefix(command_page.request_data.as_bytes())
             .unwrap()
             .0; // TODO: zerocopy: use-rest-of-range, zerocopy: err (https://github.com/microsoft/openvmm/issues/759)
-    {
-        // SAFETY: the input page is not concurrently accessed.
-        let input = unsafe { &mut *addr_space::hypercall_input() };
-
-        TranslateVirtualAddressX64 {
+    let result = hypercall(
+        HypercallCode::HvCallTranslateVirtualAddressEx,
+        0,
+        &TranslateVirtualAddressX64 {
             partition_id: HV_PARTITION_ID_SELF,
             vp_index: HV_VP_INDEX_SELF,
             reserved: 0,
             control_flags,
             gva_page: gvn,
-        }
-        .write_to_prefix(input)
-        .unwrap();
-    }
-
-    let result = hypercall(HypercallCode::HvCallTranslateVirtualAddressEx, 0);
-    let output = if result.is_ok() {
-        // SAFETY: the output is not concurrently accessed
-        let output = unsafe { &*addr_space::hypercall_output() };
-        FromBytes::read_from_prefix(output).unwrap().0 // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
-    } else {
-        FromZeros::new_zeroed()
+        },
+        &[],
+    );
+    let (result, output) = match result {
+        Ok(output) => (Ok(()), output),
+        Err(err) => (Err(err), FromZeros::new_zeroed()),
     };
 
     TranslateGvaResponse {
@@ -563,7 +571,8 @@ fn raise_attention(is_removal: bool) {
         if !is_removal {
             log!("ipi vector {vector}");
         }
-        // SAFETY: no safety requirements.
+        // SAFETY: Writing the x2APIC ICR only sends an IPI to the kernel; it
+        // does not affect memory.
         unsafe {
             write_msr(
                 x86defs::apic::ApicRegister::ICR0.x2apic_msr(),
@@ -584,7 +593,9 @@ fn park_until<F: FnMut() -> Option<R>, R>(mut f: F) -> R {
             // Enable interrupts and halt the processor. Disable interrupts
             // after waking up.
             //
-            // SAFETY: no safety requirements.
+            // SAFETY: The only interrupt handler (`irq_entry`) preserves
+            // the interrupted state and just signals EOI, so enabling
+            // interrupts while halted does not affect this code.
             unsafe {
                 core::arch::asm!("sti; hlt; cli");
             }
