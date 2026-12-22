@@ -675,6 +675,7 @@ async fn guest_tx_noncontiguous_chain_preserves_binary_order(driver: DefaultDriv
         (g2, second.len() as u32),
     );
     assert_eq!(h.wait_for_tx_used().await, (CHAIN_HEAD_DESC, 0));
+    assert_eq!(h.mem.read_plain::<u16>(TX_USED_ADDR + 2).unwrap(), 1);
     let expected = [FIRST_FRAGMENT.as_slice(), &second].concat();
     assert_eq!(h.handle.take_tx_data(), expected);
     let mut gap = [0; GAP_LEN];
@@ -1228,4 +1229,31 @@ async fn resolver_builds_virtio_console_device(driver: DefaultDriver) {
     let traits = resolved.0.traits();
     assert_eq!(traits.device_id, virtio::spec::VirtioDeviceType::CONSOLE);
     assert_eq!(traits.max_queues, 2);
+}
+
+// Test: Resolve a console with no serial backend resolver registered.
+// Expected: Resolution returns the typed NoResolver error.
+#[async_test]
+async fn resolver_returns_error_for_unregistered_serial_backend(driver: DefaultDriver) {
+    let resolver = ResourceResolver::new();
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+    let control = virtio::VirtioDeviceControl::new();
+    let input = VirtioResolveInput {
+        driver_source: &driver_source,
+        control: &control,
+    };
+    let handle = VirtioConsoleHandle {
+        backend: DisconnectedSerialBackendHandle.into_resource(),
+    };
+    let err = match VirtioConsoleResolver
+        .resolve(&resolver, handle, input)
+        .await
+    {
+        Ok(_) => panic!("expected an error for an unregistered serial backend"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err.downcast_ref::<vm_resource::ResolveError>(),
+        Some(vm_resource::ResolveError::NoResolver { .. })
+    ));
 }
