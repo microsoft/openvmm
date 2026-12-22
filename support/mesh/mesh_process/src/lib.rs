@@ -61,6 +61,7 @@ use mesh::rpc::FailableRpc;
 use mesh::rpc::RpcSend;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
+#[cfg(feature = "trace")]
 use pal_tracer::TraceConfig;
 use plat::IpcNode;
 use plat::IpcNodeDriver;
@@ -293,6 +294,7 @@ pub struct ProcessConfig {
     skip_worker_arg: bool,
     sandbox_profile: Option<Box<sandbox::Profile>>,
     env_vars: Vec<(OsString, OsString)>,
+    #[cfg(feature = "trace")]
     trace_config: Option<Box<TraceConfig>>,
 }
 
@@ -308,6 +310,7 @@ impl ProcessConfig {
             skip_worker_arg: false,
             sandbox_profile: None,
             env_vars: Vec::new(),
+            #[cfg(feature = "trace")]
             trace_config: None,
         }
     }
@@ -333,6 +336,7 @@ impl ProcessConfig {
             skip_worker_arg: false,
             sandbox_profile: Some(Box::new(sandbox_profile)),
             env_vars: Vec::new(),
+            #[cfg(feature = "trace")]
             trace_config: None,
         }
     }
@@ -381,6 +385,7 @@ impl ProcessConfig {
     }
 
     /// Enables structured syscall tracing for this process on Linux.
+    #[cfg(feature = "trace")]
     pub fn trace(mut self, trace_config: TraceConfig) -> Self {
         self.trace_config = Some(Box::new(trace_config));
         self
@@ -390,7 +395,7 @@ impl ProcessConfig {
 #[cfg(unix)]
 enum UnixMeshChild {
     Normal(pal_async::process::PolledChild<pal::unix::process::Child>),
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "trace"))]
     Traced(pal_tracer::TracedChild),
 }
 
@@ -950,7 +955,7 @@ impl MeshInner {
                     command.stderr(process::Stdio::Fd(log_file.as_fd()));
                 }
 
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", feature = "trace"))]
                 if let Some(trace_config) = config.trace_config.as_ref() {
                     command.set_trace_seccomp_filter(
                         pal_tracer::build_seccomp_filter(trace_config)
@@ -977,7 +982,7 @@ impl MeshInner {
                 pid = child.id();
                 tracing::Span::current().record("pid", pid);
 
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", feature = "trace"))]
                 if let Some(trace_config) = config.trace_config {
                     UnixMeshChild::Traced(
                         pal_tracer::TracedChild::start(child, &name, *trace_config)
@@ -993,7 +998,7 @@ impl MeshInner {
                     )
                 }
 
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(all(target_os = "linux", feature = "trace")))]
                 {
                     UnixMeshChild::Normal(
                         pal_async::process::PolledChild::<process::Child>::new(
@@ -1050,7 +1055,7 @@ async fn wait_mesh_child(mut child: pal_async::windows::PolledProcess, name: &st
 async fn wait_mesh_child(mut child: UnixMeshChild, name: &str, pid: i32) {
     let result = match &mut child {
         UnixMeshChild::Normal(child) => child.wait().await,
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "trace"))]
         UnixMeshChild::Traced(child) => child.wait().await,
     };
     match result {

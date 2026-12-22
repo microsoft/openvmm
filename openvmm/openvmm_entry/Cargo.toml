@@ -74,7 +74,7 @@ inspect.workspace = true
 inspect_proto.workspace = true
 mesh.workspace = true
 mesh_rpc.workspace = true
-mesh_process.workspace = true
+mesh_process = { workspace = true, features = ["trace"] }
 mesh_worker.workspace = true
 pal.workspace = true
 pal_tracer.workspace = true

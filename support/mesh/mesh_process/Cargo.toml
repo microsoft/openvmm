@@ -14,7 +14,7 @@ mesh.workspace = true
 mesh_remote.workspace = true
 pal.workspace = true
 pal_async.workspace = true
-pal_tracer.workspace = true
+pal_tracer = { workspace = true, optional = true }
 sandbox.workspace = true
 
 anyhow.workspace = true
@@ -24,6 +24,12 @@ futures-concurrency.workspace = true
 slab.workspace = true
 tracing.workspace = true
 unicycle.workspace = true
+
+[features]
+# Enables `ProcessConfig::trace` for profiling worker syscalls. This is kept
+# optional so that consumers that never trace, such as OpenHCL, do not carry
+# the tracer in their binaries.
+trace = ["dep:pal_tracer"]
 
 [target.'cfg(unix)'.dependencies]
 inspect_rlimit.workspace = true
