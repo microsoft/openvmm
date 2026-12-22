@@ -247,6 +247,23 @@ impl BasicNic {
         Self { vports, config }
     }
 
+    /// Stops the data path of each vport and forgets its queues.
+    pub async fn reset(&mut self) {
+        let Self { vports, config: _ } = self;
+        for vport in vports {
+            vport.stop().await;
+            let Vport {
+                mac_address: _,
+                endpoint: _,
+                task: _,
+                queue_cfg,
+                serial_no,
+            } = vport;
+            *queue_cfg = QueueCfg { tx: None, rx: None };
+            *serial_no = 0;
+        }
+    }
+
     pub async fn teardown(&mut self) {
         for vport in &mut self.vports {
             vport.stop().await;
