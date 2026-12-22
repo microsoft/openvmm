@@ -1682,6 +1682,7 @@ dependencies = [
  "disk_backend_resources",
  "guestmem",
  "inspect",
+ "pal",
  "pal_async",
  "scsi_buffers",
  "storage_tests",
@@ -1689,6 +1690,8 @@ dependencies = [
  "test_with_tracing",
  "thiserror 2.0.16",
  "vm_resource",
+ "vmcore",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]

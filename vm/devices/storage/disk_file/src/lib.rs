@@ -58,6 +58,8 @@ pub struct FileDisk {
     metadata: Metadata,
     sector_shift: u32,
     aligned_buffers: bool,
+    /// Whether the kernel serializes I/O on `file`. See [`FileDisk::run_io`].
+    serialized_io: bool,
 }
 
 #[derive(Debug, Inspect)]
@@ -117,11 +119,13 @@ impl FileDisk {
         assert!(metadata.sector_size.is_power_of_two());
         assert!(metadata.sector_size >= 512);
         let sector_shift = metadata.sector_size.trailing_zeros();
+        let serialized_io = kernel_serializes_io(&file);
         FileDisk {
             file: Arc::new(file),
             metadata,
             sector_shift,
             aligned_buffers: false,
+            serialized_io,
         }
     }
 
@@ -166,6 +170,23 @@ impl FileDisk {
         }
     }
 
+    /// Runs the blocking file I/O `io`.
+    ///
+    /// When the kernel serializes I/O on the file, handing it to the blocking
+    /// pool adds no concurrency, only a switch to a pool thread and back for
+    /// every I/O. So on a thread that a VM task driver dedicates to a target
+    /// VP, such as a virtio-blk queue's, the I/O runs inline, which blocks only
+    /// that driver and keeps the I/O on the processor that runs it. Elsewhere,
+    /// such as on a shared executor, it runs on the pool so as not to stall
+    /// unrelated tasks.
+    async fn run_io<T: Send + 'static>(&self, io: impl FnOnce() -> T + Send + 'static) -> T {
+        if self.serialized_io && vmcore::vm_task::thread::is_dedicated_thread() {
+            io()
+        } else {
+            unblock(io).await
+        }
+    }
+
     pub async fn read(&self, buffers: &RequestBuffers<'_>, sector: u64) -> Result<(), DiskError> {
         if ((sector << self.sector_shift) + buffers.len() as u64) > self.metadata.disk_size {
             return Err(DiskError::IllegalBlock);
@@ -173,20 +194,21 @@ impl FileDisk {
         let mut buffer = self.io_buffer(buffers.len());
         let file = self.file.clone();
         let offset = sector << self.sector_shift;
-        let mut buffer = unblock(move || -> Result<_, std::io::Error> {
-            let bytes = buffer.as_mut_bytes();
-            let count = file.read_at(bytes, offset)?;
-            if count != bytes.len() {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "short disk read",
-                ))
-            } else {
-                Ok(buffer)
-            }
-        })
-        .await
-        .map_err(DiskError::Io)?;
+        let mut buffer = self
+            .run_io(move || -> Result<_, std::io::Error> {
+                let bytes = buffer.as_mut_bytes();
+                let count = file.read_at(bytes, offset)?;
+                if count != bytes.len() {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "short disk read",
+                    ))
+                } else {
+                    Ok(buffer)
+                }
+            })
+            .await
+            .map_err(DiskError::Io)?;
         buffers.writer().write(buffer.as_mut_bytes())?;
         Ok(())
     }
@@ -209,7 +231,7 @@ impl FileDisk {
         let file = self.file.clone();
         buffers.reader().read(buffer.as_mut_bytes())?;
         let offset = sector << self.sector_shift;
-        unblock(move || -> Result<(), std::io::Error> {
+        self.run_io(move || -> Result<(), std::io::Error> {
             let bytes = buffer.as_mut_bytes();
             let count = file.write_at(bytes, offset)?;
             if count != bytes.len() {
@@ -225,10 +247,29 @@ impl FileDisk {
 
     pub async fn flush(&self) -> Result<(), DiskError> {
         let file = self.file.clone();
-        unblock(move || file.sync_all())
+        self.run_io(move || file.sync_all())
             .await
             .map_err(DiskError::Io)?;
         Ok(())
+    }
+}
+
+/// Returns whether the kernel serializes I/O on `file`.
+///
+/// On Windows it does unless `file` was opened with `FILE_FLAG_OVERLAPPED`:
+/// the I/O manager serializes the I/O of a file object opened for synchronous
+/// I/O, even for reads and writes that specify their offsets, across every
+/// handle that refers to it. Elsewhere, positioned reads and writes may run
+/// concurrently.
+fn kernel_serializes_io(file: &fs::File) -> bool {
+    #[cfg(windows)]
+    {
+        pal::windows::fs::ensure_synchronous(file).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        false
     }
 }
 
@@ -315,9 +356,15 @@ mod tests {
     use disk_backend::DiskError;
     use disk_backend::DiskIo;
     use guestmem::GuestMemory;
+    use pal_async::DefaultDriver;
     use pal_async::async_test;
+    use pal_async::task::Spawn;
     use scsi_buffers::OwnedRequestBuffers;
+    use std::sync::Arc;
+    use std::thread::ThreadId;
     use test_with_tracing::test;
+    use vmcore::vm_task::VmTaskDriverSource;
+    use vmcore::vm_task::thread::ThreadDriverBackend;
 
     const SECTOR_SIZE: usize = 512;
     const DISK_SIZE: u64 = 1024 * 1024;
@@ -326,6 +373,105 @@ mod tests {
         let file = tempfile::tempfile().unwrap();
         file.set_len(DISK_SIZE).unwrap();
         Disk::new(FileDisk::open(file, false).unwrap()).unwrap()
+    }
+
+    /// Runs `task` on a VM task driver with a target VP, which
+    /// `ThreadDriverBackend` gives a thread of its own, as it does for each
+    /// virtio-blk queue.
+    async fn on_dedicated_thread<T: 'static + Send>(
+        driver: &DefaultDriver,
+        task: impl 'static + Send + Future<Output = T>,
+    ) -> T {
+        let source = VmTaskDriverSource::new(ThreadDriverBackend::new(driver.clone()));
+        let queue = source.builder().target_vp(0).build("queue");
+        queue.spawn("io", task).await
+    }
+
+    /// Returns the thread that `disk` runs its I/O on, and the calling thread.
+    async fn io_and_caller_threads(disk: &FileDisk) -> (ThreadId, ThreadId) {
+        let io = disk.run_io(|| std::thread::current().id()).await;
+        (io, std::thread::current().id())
+    }
+
+    /// Windows serializes the I/O of a handle opened for synchronous I/O, so
+    /// a thread dedicated to a target VP runs it inline, while a shared
+    /// executor still hands it to the pool. Elsewhere, I/O always runs on the
+    /// pool.
+    #[async_test]
+    async fn serialized_io_runs_inline_on_dedicated_threads(driver: DefaultDriver) {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(DISK_SIZE).unwrap();
+        let disk = Arc::new(FileDisk::open(file, false).unwrap());
+        assert_eq!(disk.serialized_io, cfg!(windows));
+
+        let (io, caller) = io_and_caller_threads(&disk).await;
+        assert_ne!(io, caller, "a shared executor must not block on I/O");
+
+        let (io, caller) =
+            on_dedicated_thread(&driver, async move { io_and_caller_threads(&disk).await }).await;
+        assert_eq!(
+            io == caller,
+            cfg!(windows),
+            "only serialized I/O runs inline on a dedicated thread"
+        );
+    }
+
+    /// Windows does not serialize the I/O of an overlapped handle, such as a
+    /// VHDMP disk's, so it stays on the pool even from a dedicated thread.
+    #[cfg(windows)]
+    #[async_test]
+    async fn overlapped_io_stays_on_the_pool(driver: DefaultDriver) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk.img");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(DISK_SIZE)
+            .unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(&path)
+            .unwrap();
+        let disk = FileDisk::open(file, false).unwrap();
+        assert!(!disk.serialized_io);
+
+        let (io, caller) =
+            on_dedicated_thread(&driver, async move { io_and_caller_threads(&disk).await }).await;
+        assert_ne!(io, caller);
+    }
+
+    /// Reads, writes, and flushes issued from a dedicated thread, inline on
+    /// Windows, reach the file.
+    #[async_test]
+    async fn roundtrip_on_dedicated_thread(driver: DefaultDriver) {
+        on_dedicated_thread(&driver, async {
+            let disk = file_disk();
+            let mem = GuestMemory::allocate(SECTOR_SIZE);
+            mem.write_at(0, &[0x3c; SECTOR_SIZE]).unwrap();
+            disk.write_vectored(
+                &OwnedRequestBuffers::linear(0, SECTOR_SIZE, false).buffer(&mem),
+                1,
+                false,
+            )
+            .await
+            .unwrap();
+            disk.sync_cache().await.unwrap();
+            mem.fill_at(0, 0, SECTOR_SIZE).unwrap();
+            disk.read_vectored(
+                &OwnedRequestBuffers::linear(0, SECTOR_SIZE, true).buffer(&mem),
+                1,
+            )
+            .await
+            .unwrap();
+            let mut actual = [0; SECTOR_SIZE];
+            mem.read_at(0, &mut actual).unwrap();
+            assert_eq!(actual, [0x3c; SECTOR_SIZE]);
+        })
+        .await;
     }
 
     #[async_test]
