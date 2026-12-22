@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Behavioral tests for the VMGS broker, client, store, and resolver.
+//! Tests for the VMGS broker, client, store, and resolver.
 
 use super::*;
 use disk_hook::HookDisk;

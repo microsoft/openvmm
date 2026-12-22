@@ -58,4 +58,4 @@ impl VmgsThinClient {
 }
 
 #[cfg(test)]
-mod contract_tests;
+mod tests;
