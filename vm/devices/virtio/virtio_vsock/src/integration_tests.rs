@@ -8,6 +8,9 @@
 //! handshake and data transfer through the descriptor rings, just as a guest
 //! driver would.
 
+// UNSAFETY: Implementing GuestMemoryAccess for a fault-injecting test backing.
+#![expect(unsafe_code)]
+
 use crate::VirtioVsockDevice;
 use crate::spec::*;
 use core::panic;
