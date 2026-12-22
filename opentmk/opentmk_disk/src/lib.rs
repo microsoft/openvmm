@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![forbid(unsafe_code)]
+
 //! Build a bootable OpenTMK UEFI disk image for the flowey `build-opentmk` path.
 //! [`build_opentmk_vhd`] builds as-is; [`build_opentmk_vhd_with_config`] patches [`opentmk_protocol::TestConfig`].
 

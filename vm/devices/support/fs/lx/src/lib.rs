@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![forbid(unsafe_code)]
+
 //! Provides constants and types derived from Linux without requiring libc.
 
 #![expect(missing_docs)]

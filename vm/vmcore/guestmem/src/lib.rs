@@ -145,14 +145,16 @@ impl Deref for AlignedHeapMemory {
     type Target = [AtomicU8];
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: the buffer has the correct size and validity.
+        // SAFETY: `AlignedPage` is a contiguous array of atomic bytes with
+        // no trailing padding (its size is a multiple of its alignment).
+        // The slice borrows all pages in this one allocation.
         unsafe { std::slice::from_raw_parts(self.pages.as_ptr().cast(), self.len()) }
     }
 }
 
 impl DerefMut for AlignedHeapMemory {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: the buffer is unaliased and valid.
+        // SAFETY: same layout as in `deref`, with exclusive access to the pages.
         unsafe { std::slice::from_raw_parts_mut(self.pages.as_mut_ptr().cast(), self.len()) }
     }
 }
@@ -171,10 +173,7 @@ impl AsMut<[AtomicU8]> for AlignedHeapMemory {
 
 impl AsMut<[u8]> for AlignedHeapMemory {
     fn as_mut(&mut self) -> &mut [u8] {
-        // FUTURE: use AtomicU8::get_mut_slice once stabilized.
-        // SAFETY: the buffer is unaliased, so it is fine to cast away the atomicness of the
-        // slice.
-        unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr().cast(), self.len()) }
+        zerocopy::transmute_mut!(self.deref_mut())
     }
 }
 
@@ -1978,10 +1977,14 @@ impl GuestMemory {
         op()
     }
 
-    /// # Safety
+    /// Writes to guest memory from a raw buffer, for forwarding
+    /// [`GuestMemoryAccess::write_fallback`] without assuming the source
+    /// is immutable or permits interior mutation.
     ///
-    /// The caller must ensure that `src`..`src + len` is a valid buffer for reads.
-    unsafe fn write_ptr(
+    /// # Safety
+    /// `src` must be valid for reading `len` initialized bytes throughout
+    /// the call, with the same aliasing rules as `write_fallback`.
+    pub unsafe fn write_ptr(
         &self,
         gpa: u64,
         src: *const u8,
@@ -2059,11 +2062,13 @@ impl GuestMemory {
         )
     }
 
-    /// Reads from guest memory into `dest..dest+len`.
+    /// Reads from guest memory into a raw buffer, for forwarding
+    /// [`GuestMemoryAccess::read_fallback`] without assuming exclusivity.
     ///
     /// # Safety
-    /// The caller must ensure dest..dest+len is a valid buffer for writes.
-    unsafe fn read_ptr(
+    /// `dest` must be valid for writing `len` bytes throughout the call,
+    /// with the same aliasing rules as `read_fallback`.
+    pub unsafe fn read_ptr(
         &self,
         gpa: u64,
         dest: *mut u8,
@@ -3854,6 +3859,15 @@ mod tests {
         // overflow".
         gm.read_plain::<()>(0).unwrap();
         gm.write_plain::<()>(0, &()).unwrap();
+    }
+
+    #[test]
+    fn heap_byte_views_span_page_boundaries() {
+        let mut memory = AlignedHeapMemory::new(PAGE_SIZE + 1);
+        memory.as_mut_bytes()[PAGE_SIZE - 1..=PAGE_SIZE].copy_from_slice(&[3, 4]);
+        assert_eq!(memory[PAGE_SIZE - 1].load(Ordering::Relaxed), 3);
+        assert_eq!(memory[PAGE_SIZE].swap(5, Ordering::Relaxed), 4);
+        assert_eq!(&memory.as_bytes()[PAGE_SIZE - 1..=PAGE_SIZE], &[3, 5]);
     }
 
     #[test]

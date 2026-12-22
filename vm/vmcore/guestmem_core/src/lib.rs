@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![forbid(unsafe_code)]
+
 //! `no_std`-compatible primitives shared by [`guestmem`] and by embedded
 //! guest-side crates that need to describe or access guest memory.
 //!

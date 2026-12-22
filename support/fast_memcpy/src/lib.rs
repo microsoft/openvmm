@@ -6,23 +6,33 @@
 
 // UNSAFETY: implementing low-level memory functions.
 #![expect(unsafe_code)]
-// Skip the noise of safety docs, since every function has essentially the same
-// contract and safety justifications.
-#![expect(clippy::missing_safety_doc)]
-#![expect(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 
 /// Optimized memmove implementation.
+///
+/// # Safety
+/// The source and destination must be valid for reading and writing `len`
+/// bytes respectively. They may overlap and need not be aligned or initialized.
+// SAFETY: when enabled, this implements the system memmove ABI and contract.
 #[cfg_attr(feature = "replace_system_memcpy", unsafe(no_mangle))]
 pub unsafe extern "C" fn memmove(dest: *mut c_void, src: *const c_void, len: usize) -> *mut c_void {
-    // Our memcpy handles overlapping regions correctly.
+    // SAFETY: our memcpy has the same contract, including overlap.
     unsafe { memcpy(dest, src, len) }
 }
 
 /// Optimized memcpy implementation.
+///
+/// # Safety
+/// The source and destination must be valid for reading and writing `len`
+/// bytes respectively. Like [`memmove`], this implementation handles overlap.
+// SAFETY: when enabled, this implements the system memcpy ABI and contract.
 #[cfg_attr(feature = "replace_system_memcpy", unsafe(no_mangle))]
 pub unsafe extern "C" fn memcpy(dest: *mut c_void, src: *const c_void, len: usize) -> *mut c_void {
+    // SAFETY: each small copy uses one exact chunk or two chunks no larger
+    // than `len`. Above 128 bytes, aligning by at most 16 bytes leaves at
+    // least one full 64-byte chunk. The direction preserves unread bytes.
     unsafe {
         // Handle small sizes with specialized code. For some values, perform a
         // single read+write of the appropriate size. For others, read+write
@@ -30,12 +40,12 @@ pub unsafe extern "C" fn memcpy(dest: *mut c_void, src: *const c_void, len: usiz
         // range.
         match len {
             0 => {}
-            1 => copy_one::<u8>(dest.cast(), src.cast()),
-            2 => copy_one::<u16>(dest.cast(), src.cast()),
-            3 => copy_one::<U8x3>(dest.cast(), src.cast()),
-            4 => copy_one::<u32>(dest.cast(), src.cast()),
-            n if n < 8 => copy_two::<u32>(dest.cast(), src.cast(), len),
-            n if n < 16 => copy_two::<u64>(dest.cast(), src.cast(), len),
+            1 => copy_one::<MaybeUninit<u8>>(dest.cast(), src.cast()),
+            2 => copy_one::<MaybeUninit<u16>>(dest.cast(), src.cast()),
+            3 => copy_one::<MaybeUninit<U8x3>>(dest.cast(), src.cast()),
+            4 => copy_one::<MaybeUninit<u32>>(dest.cast(), src.cast()),
+            n if n < 8 => copy_two::<MaybeUninit<u32>>(dest.cast(), src.cast(), len),
+            n if n < 16 => copy_two::<MaybeUninit<u64>>(dest.cast(), src.cast(), len),
             n if n <= 32 => copy_two::<U128>(dest.cast(), src.cast(), len),
             n if n <= 64 => copy_two::<U128x2>(dest.cast(), src.cast(), len),
             n if n <= 128 => copy_two::<U128x4>(dest.cast(), src.cast(), len),
@@ -62,7 +72,7 @@ pub unsafe extern "C" fn memcpy(dest: *mut c_void, src: *const c_void, len: usiz
                     // Save the first 16 bytes, writing them after the rest is
                     // copied in the forward direction to avoid overwriting what
                     // we're reading.
-                    let head = read_one(src.cast::<U128>());
+                    let head = U128::read_unaligned(src.cast());
                     let offset = 16 - dest.addr() % 16;
                     copy_loop_dest_aligned_forward::<U128x4>(
                         dest.byte_add(offset).cast(),
@@ -70,11 +80,11 @@ pub unsafe extern "C" fn memcpy(dest: *mut c_void, src: *const c_void, len: usiz
                         len - offset,
                     );
                     // Write the head now that the rest is copied.
-                    write_one(dest.cast::<U128>(), head);
+                    U128::write_unaligned(dest.cast(), head);
                 } else {
                     // As before, but save the _last_ 16 bytes and copy
                     // backwards to avoid overwriting what we're reading.
-                    let tail = read_one(src.byte_add(len - 16).cast::<U128>());
+                    let tail = U128::read_unaligned(src.byte_add(len - 16).cast());
                     let offset = (dest.addr() + len) % 16;
                     copy_loop_dest_aligned_backward::<U128x4>(
                         dest.cast(),
@@ -82,7 +92,7 @@ pub unsafe extern "C" fn memcpy(dest: *mut c_void, src: *const c_void, len: usiz
                         len - offset,
                     );
                     // Write the tail now that the rest is copied.
-                    write_one(dest.byte_add(len - 16).cast::<U128>(), tail);
+                    U128::write_unaligned(dest.byte_add(len - 16).cast(), tail);
                 }
             }
         }
@@ -100,8 +110,15 @@ fn overlaps(dest: *mut c_void, src: *const c_void, len: usize) -> bool {
 // directly. In particular, it prevents the compiler from spilling values to the
 // stack.
 trait Chunk: Copy {
+    /// # Safety
+    /// `this` must be readable for one chunk. The source may contain padding
+    /// or other uninitialized bytes, so chunks must preserve those bytes.
     unsafe fn read_unaligned(this: *const Self) -> Self;
+    /// # Safety
+    /// `this` must be writable for one chunk.
     unsafe fn write_unaligned(this: *mut Self, val: Self);
+    /// # Safety
+    /// `this` must be aligned and writable for one chunk.
     unsafe fn write_aligned(this: *mut Self, val: Self);
 }
 
@@ -113,12 +130,16 @@ macro_rules! scalar {
         $(
         impl Chunk for $ty {
             unsafe fn read_unaligned(this: *const Self) -> Self {
+                // SAFETY: `Packed` has alignment one and the same size as
+                // the possibly uninitialized chunk the caller provides.
                 unsafe { this.cast::<Packed<Self>>().read().0 }
             }
             unsafe fn write_unaligned(this: *mut Self, val: Self) {
+                // SAFETY: `Packed` requires no alignment and fits exactly.
                 unsafe { this.cast::<Packed<Self>>().write(Packed(val)) }
             }
             unsafe fn write_aligned(this: *mut Self, val: Self) {
+                // SAFETY: the caller supplies an aligned, writable chunk.
                 unsafe { this.write(val) }
             }
         }
@@ -126,7 +147,14 @@ macro_rules! scalar {
     }
 }
 
-scalar!(u8, u16, u32, u64, U128, U8x3);
+scalar!(
+    MaybeUninit<u8>,
+    MaybeUninit<u16>,
+    MaybeUninit<u32>,
+    MaybeUninit<u64>,
+    U128,
+    MaybeUninit<U8x3>
+);
 
 // Avoid using arrays to discourage the compiler from spilling to the stack.
 #[repr(C)]
@@ -142,19 +170,20 @@ struct U128x4(U128, U128, U128, U128);
 // Use a SIMD type when possible to encourage better register use.
 cfg_select! {
     target_arch = "x86_64" => {
-        type U128 = core::arch::x86_64::__m128i;
+        type U128 = MaybeUninit<core::arch::x86_64::__m128i>;
     }
     target_arch = "aarch64" => {
-        type U128 = core::arch::aarch64::uint8x16_t;
+        type U128 = MaybeUninit<core::arch::aarch64::uint8x16_t>;
     }
     _ => {
-        type U128 = u128;
+        type U128 = MaybeUninit<u128>;
     }
 }
 
 // Read/write in pieces to discourage the compiler from copying to the stack.
 impl Chunk for U128x2 {
     unsafe fn read_unaligned(this: *const Self) -> Self {
+        // SAFETY: both packed reads fit in the readable 32-byte chunk.
         unsafe {
             let this = this.cast::<Packed<U128>>();
             let a = this.read().0;
@@ -163,6 +192,7 @@ impl Chunk for U128x2 {
         }
     }
     unsafe fn write_unaligned(this: *mut Self, val: Self) {
+        // SAFETY: both packed writes fit in the writable 32-byte chunk.
         unsafe {
             let Self(a, b) = val;
             let this = this.cast::<Packed<U128>>();
@@ -171,6 +201,7 @@ impl Chunk for U128x2 {
         }
     }
     unsafe fn write_aligned(this: *mut Self, val: Self) {
+        // SAFETY: the aligned chunk contains two consecutive U128s.
         unsafe {
             let Self(a, b) = val;
             let this = this.cast::<U128>();
@@ -183,6 +214,7 @@ impl Chunk for U128x2 {
 // Read/write in pieces to discourage the compiler from copying to the stack.
 impl Chunk for U128x4 {
     unsafe fn read_unaligned(this: *const Self) -> Self {
+        // SAFETY: all four packed reads fit in the readable 64-byte chunk.
         unsafe {
             let this = this.cast::<Packed<U128>>();
             let a = this.read().0;
@@ -193,6 +225,7 @@ impl Chunk for U128x4 {
         }
     }
     unsafe fn write_unaligned(this: *mut Self, val: Self) {
+        // SAFETY: all four packed writes fit in the writable 64-byte chunk.
         unsafe {
             let Self(a, b, c, d) = val;
             let this = this.cast::<Packed<U128>>();
@@ -203,6 +236,7 @@ impl Chunk for U128x4 {
         }
     }
     unsafe fn write_aligned(this: *mut Self, val: Self) {
+        // SAFETY: the aligned chunk contains four consecutive U128s.
         unsafe {
             let Self(a, b, c, d) = val;
             let this = this.cast::<U128>();
@@ -214,65 +248,64 @@ impl Chunk for U128x4 {
     }
 }
 
-unsafe fn write_one<T: Chunk>(dest: *mut T, val: T) {
-    unsafe { Chunk::write_unaligned(dest, val) };
-}
-
-unsafe fn write_one_aligned<T: Chunk>(dest: *mut T, val: T) {
-    unsafe { Chunk::write_aligned(dest, val) };
-}
-
-unsafe fn read_one<T: Chunk>(src: *const T) -> T {
-    unsafe { Chunk::read_unaligned(src) }
-}
-
 /// Copies one element of size `T` from `src` to `dest`.
 ///
+/// # Safety
+/// `src` and `dest` must be readable and writable for one chunk, respectively.
 /// Alignment not required. Overlap is allowed.
 #[inline(always)]
 unsafe fn copy_one<T: Chunk>(dest: *mut T, src: *const T) {
-    unsafe { write_one(dest, read_one(src)) };
+    // SAFETY: both ranges cover one chunk, read before writing.
+    unsafe { T::write_unaligned(dest, T::read_unaligned(src)) };
 }
 
 /// Copies the beginning and ending `T`s from `[src..src+len]` to
 /// `[dest..dest+len]`.
 ///
+/// # Safety
+/// Both ranges must be valid for the copy and `len >= size_of::<T>()`.
 /// Alignment is not required. Overlap is allowed.
 ///
 /// The intended use of this is when `len <= 2 * size_of::<T>()`, so that the
 /// two copies cover the entire range.
 #[inline(always)]
 unsafe fn copy_two<T: Chunk>(dest: *mut T, src: *const T, len: usize) {
+    // SAFETY: each range contains at least one chunk, so subtracting a
+    // chunk from the end stays within the range.
     unsafe {
         // Read both ends first in case of overlap.
-        let a = read_one(src);
-        let b = read_one(src.byte_add(len - size_of::<T>()));
-        write_one(dest, a);
-        write_one(dest.byte_add(len - size_of::<T>()), b);
+        let a = T::read_unaligned(src);
+        let b = T::read_unaligned(src.byte_add(len - size_of::<T>()));
+        T::write_unaligned(dest, a);
+        T::write_unaligned(dest.byte_add(len - size_of::<T>()), b);
     }
 }
 
 /// Copies `[src..src+len]` to `[dest..dest+len]` using copies of size `T`.
 ///
-/// `dest` must be aligned, and `len` must be at least `size_of::<T>()`.
+/// # Safety
+/// Both ranges must be valid for the copy, `dest` must be aligned, and
+/// `len` must be at least `size_of::<T>()`.
 ///
 /// Overlap is allowed, but the copy is done forwards, so `dest` must be
 /// before `src` or non-overlapping.
 #[inline(always)]
 unsafe fn copy_loop_dest_aligned_forward<T: Chunk>(dest: *mut T, src: *const T, len: usize) {
+    // SAFETY: all chunk offsets are at most `len - size_of::<T>()` and
+    // the loop advances by whole chunks from the aligned start.
     unsafe {
         debug_assert!(dest.is_aligned());
         debug_assert!(!overlaps(dest.cast(), src.cast(), len) || dest.addr() <= src.addr());
         debug_assert!(len >= size_of::<T>());
 
         // Save the tail now in case it is overlapping.
-        let tail = read_one(src.byte_add(len - size_of::<T>()));
+        let tail = T::read_unaligned(src.byte_add(len - size_of::<T>()));
 
         if len < ARCH_LARGE_COPY_THRESHOLD {
             // Copy until the last chunk.
             let mut i = 0;
             loop {
-                write_one_aligned(dest.byte_add(i), read_one(src.byte_add(i)));
+                T::write_aligned(dest.byte_add(i), T::read_unaligned(src.byte_add(i)));
                 i += size_of::<T>();
                 if i >= len - size_of::<T>() {
                     break;
@@ -283,37 +316,41 @@ unsafe fn copy_loop_dest_aligned_forward<T: Chunk>(dest: *mut T, src: *const T, 
         }
 
         // Write the tail.
-        write_one(dest.byte_add(len - size_of::<T>()), tail);
+        T::write_unaligned(dest.byte_add(len - size_of::<T>()), tail);
     }
 }
 
 /// Copies `[src..src+len]` to `[dest..dest+len]` using copies of size `T`,
 /// backwards.
 ///
-/// `dest+len` must be aligned, and `len` must be at least `size_of::<T>()`.
+/// # Safety
+/// Both ranges must be valid for the copy, `dest+len` must be aligned, and
+/// `len` must be at least `size_of::<T>()`.
 ///
 /// Overlap is allowed, but the copy is done backwards, so `dest` must be after
 /// `src` or non-overlapping.
 #[inline(always)]
 unsafe fn copy_loop_dest_aligned_backward<T: Chunk>(dest: *mut T, src: *const T, len: usize) {
+    // SAFETY: the loop retreats by whole chunks from the aligned end,
+    // stopping before the next subtraction would precede the buffer.
     unsafe {
         debug_assert!(dest.byte_add(len).is_aligned());
         debug_assert!(!overlaps(dest.cast(), src.cast(), len) || dest.addr() >= src.addr());
         debug_assert!(len >= size_of::<T>());
 
         // Save the head now in case it is overlapping.
-        let head = read_one(src);
+        let head = T::read_unaligned(src);
         // Copy until the last chunk.
         let mut i = len - size_of::<T>();
         loop {
-            write_one_aligned(dest.byte_add(i), read_one(src.byte_add(i)));
+            T::write_aligned(dest.byte_add(i), T::read_unaligned(src.byte_add(i)));
             if i <= size_of::<T>() {
                 break;
             }
             i -= size_of::<T>();
         }
         // Write the head.
-        write_one(dest, head);
+        T::write_unaligned(dest, head);
     }
 }
 
@@ -327,6 +364,10 @@ const ARCH_LARGE_COPY_THRESHOLD: usize = cfg_select! {
 /// Copies bytes from `src` to `dest`, minus some tail portion no bigger than
 /// `T`--the caller must handle the tail separately, but the buffers must include
 /// a full tail.
+///
+/// # Safety
+/// Both ranges must be valid for a forward copy of `len` bytes, including
+/// at least one full `T`. If they overlap, `dest` must not follow `src`.
 unsafe fn arch_copy_forward_no_tail<T>(dest: *mut u8, src: *const u8, len: usize) {
     // On x86_64, use `rep movsq` for large copies. This seems to be fast on
     // Intel and AMD, on aligned and unaligned data. (AMD's `rep movsb` is slow
@@ -337,6 +378,8 @@ unsafe fn arch_copy_forward_no_tail<T>(dest: *mut u8, src: *const u8, len: usize
         // make the length a multiple of 8.
         const { assert!(size_of::<T>() >= 8) };
         let count = (len - size_of::<T>()).div_ceil(8);
+        // SAFETY: rounding up consumes at most 7 bytes of the reserved
+        // tail. The caller guarantees forward copying is valid.
         unsafe {
             core::arch::asm!(
                 "rep movsq",
@@ -359,6 +402,21 @@ mod tests {
     // Miri cannot execute the inline assembly used for large copies on x86_64
     // (lengths of at least `ARCH_LARGE_COPY_THRESHOLD`), and it is slow, so
     // test smaller ranges under Miri.
+
+    #[test]
+    fn copy_partially_initialized_storage() {
+        use std::mem::MaybeUninit;
+
+        for len in [2, 3, 7, 15, 32, 64, 128, 193] {
+            let mut src = [MaybeUninit::<u8>::uninit(); 193];
+            let mut dst = [MaybeUninit::<u8>::uninit(); 193];
+            src[len - 1].write(42);
+            // SAFETY: both arrays cover `len` bytes and do not overlap.
+            unsafe { super::memcpy(dst.as_mut_ptr().cast(), src.as_ptr().cast(), len) };
+            // SAFETY: the last byte was initialized before copying.
+            assert_eq!(unsafe { dst[len - 1].assume_init() }, 42);
+        }
+    }
 
     #[test]
     fn test_memcpy() {

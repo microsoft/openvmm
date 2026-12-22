@@ -25,7 +25,7 @@ cfg_select! {
         use crate::single_threaded::SingleThreaded;
         use bitfield_struct::bitfield;
         use core::cell::Cell;
-        use core::cell::UnsafeCell;
+        use core::sync::atomic::AtomicU64;
         use core::sync::atomic::compiler_fence;
         use hvdef::HvRegisterValue;
         use hvdef::HvX64RegisterName;
@@ -147,32 +147,37 @@ mod ghcb_page_mapping {
         }
     }
 
-    /// Page table.
+    /// The processor may update accessed and dirty bits while these tables
+    /// are installed.
     #[repr(C, align(4096))]
     pub struct PageTable {
-        pub entries: [u64; PAGE_TABLE_ENTRY_COUNT],
+        pub entries: [AtomicU64; PAGE_TABLE_ENTRY_COUNT],
+    }
+
+    impl PageTable {
+        const fn new() -> Self {
+            Self {
+                entries: [const { AtomicU64::new(0) }; PAGE_TABLE_ENTRY_COUNT],
+            }
+        }
+
+        pub fn pfn(&self) -> u64 {
+            // The boot shim is identity mapped.
+            self.entries.as_ptr() as u64 >> X64_PAGE_SHIFT
+        }
     }
 
     // Would be great to allocate these pages dynamically as otherwise they go
     // into the IGVM file and require measurement through the PSP.
 
     /// PDP table to map the GHCB
-    pub static PDP_TABLE: SingleThreaded<UnsafeCell<PageTable>> =
-        SingleThreaded(UnsafeCell::new(PageTable {
-            entries: [0; PAGE_TABLE_ENTRY_COUNT],
-        }));
+    pub static PDP_TABLE: PageTable = PageTable::new();
 
     /// PD table to map the GHCB
-    pub static PD_TABLE: SingleThreaded<UnsafeCell<PageTable>> =
-        SingleThreaded(UnsafeCell::new(PageTable {
-            entries: [0; PAGE_TABLE_ENTRY_COUNT],
-        }));
+    pub static PD_TABLE: PageTable = PageTable::new();
 
     /// Page table to map the GHCB
-    pub static PAGE_TABLE: SingleThreaded<UnsafeCell<PageTable>> =
-        SingleThreaded(UnsafeCell::new(PageTable {
-            entries: [0; PAGE_TABLE_ENTRY_COUNT],
-        }));
+    pub static PAGE_TABLE: PageTable = PageTable::new();
 
     pub const PML4_INDEX: usize = 0x1d0; // upper half mapping
     pub const PDP_INDEX: usize = 0;
@@ -206,25 +211,6 @@ mod ghcb_page_mapping {
         compiler_fence(Ordering::SeqCst);
     }
 
-    /// Returns the entries of the page table at page frame number `pfn`.
-    ///
-    /// # Safety
-    ///
-    /// `pfn` must be the identity-mapped page frame of a page table that is
-    /// not otherwise referenced while the returned reference is live.
-    pub(super) unsafe fn page_table(pfn: u64) -> &'static mut [u64] {
-        // SAFETY: The caller guarantees that the page table is identity mapped
-        // and not otherwise referenced. A page is suitably aligned and large
-        // enough for `PAGE_TABLE_ENTRY_COUNT` entries, and any bits are a
-        // valid `u64`.
-        unsafe {
-            core::slice::from_raw_parts_mut(
-                (pfn << X64_PAGE_SHIFT) as *mut u64,
-                PAGE_TABLE_ENTRY_COUNT,
-            )
-        }
-    }
-
     pub fn pte_for_pfn(pfn: u64, confidential: bool) -> u64 {
         let common = Pte::new()
             .with_present(true)
@@ -252,7 +238,6 @@ mod ghcb_access {
     use super::GHCB_GVA;
     use crate::PageAlign;
     use crate::arch::x86_64::address_space::X64_PAGE_SHIFT;
-    use crate::zeroed;
     use core::mem::offset_of;
     use core::sync::atomic::AtomicU8;
     use core::sync::atomic::AtomicU16;
@@ -272,11 +257,12 @@ mod ghcb_access {
     ///
     /// The declaration is just a means to get the page statically
     /// allocated and aligned.
-    static GHCB: PageAlign<[u8; size_of::<GhcbPage>()]> = zeroed();
+    static GHCB: PageAlign<[AtomicU8; size_of::<GhcbPage>()]> =
+        PageAlign([const { AtomicU8::new(0) }; size_of::<GhcbPage>()]);
 
     pub fn page_number() -> u64 {
         // Identical mapping, the GVA is the same as the GPA.
-        let gva = GHCB.0.as_ptr() as u64;
+        let gva = (&raw const GHCB) as u64;
         gva >> X64_PAGE_SHIFT
     }
 
@@ -287,9 +273,8 @@ mod ghcb_access {
     /// the shared GHCB page.
     unsafe fn ghcb_data<T>() -> &'static [T] {
         // SAFETY: `GHCB_GVA` is a page-aligned mapping of the statically
-        // allocated GHCB page, which is otherwise never accessed. It is either
-        // mapped by the time of access, or the code won't be executed at all
-        // due to the hardware fault. The caller guarantees that `T` is an
+        // allocated GHCB page, which is otherwise never accessed. The caller
+        // guarantees that the mapping is live and that `T` is an
         // atomic integer type, which is valid for any bit pattern and allows
         // concurrent modification by the host through a shared reference.
         unsafe {
@@ -431,25 +416,12 @@ mod ghcb_access {
         ghcb_save_field_get!(rdx, AtomicU64)
     }
 
-    /// # Safety
-    ///
-    /// The caller must ensure that the GHCB page is properly mapped
-    /// (via `Ghcb::initialize`), and that `T` is an atomic integer type,
-    /// since the host may concurrently modify the shared page.
-    unsafe fn ghcb_hv_hypercall<T>() -> &'static [T] {
-        // SAFETY: Same as `ghcb_data` above.
-        unsafe {
-            core::slice::from_raw_parts(
-                GHCB_GVA.into_bits() as *mut T,
-                size_of::<GhcbPageHvHypercall>() / size_of::<T>(),
-            )
-        }
-    }
+    const _: () = assert!(size_of::<GhcbPageHvHypercall>() <= size_of::<GhcbPage>());
 
     macro_rules! ghcb_hv_hypercall_field_set {
         ($field:ident, $type:ty, $val:expr) => {{
             // SAFETY: Atomic access to the GHCB page.
-            let ghcb_data = unsafe { ghcb_hv_hypercall::<$type>() };
+            let ghcb_data = unsafe { ghcb_data::<$type>() };
             let pos = offset_of!(GhcbPageHvHypercall, $field) / size_of::<$type>();
             ghcb_data[pos].store($val, Ordering::SeqCst);
         }};
@@ -458,7 +430,7 @@ mod ghcb_access {
     macro_rules! ghcb_hv_hypercall_field_get {
         ($field:ident, $type:ty) => {{
             // SAFETY: Atomic access to the GHCB page.
-            let ghcb_data = unsafe { ghcb_hv_hypercall::<$type>() };
+            let ghcb_data = unsafe { ghcb_data::<$type>() };
             let pos = offset_of!(GhcbPageHvHypercall, $field) / size_of::<$type>();
             ghcb_data[pos].load(Ordering::SeqCst)
         }};
@@ -466,7 +438,7 @@ mod ghcb_access {
 
     pub fn set_hypercall_data(data: &[u8], start: usize) {
         // SAFETY: Atomic access to the GHCB page.
-        let ghcb_data = unsafe { ghcb_hv_hypercall::<AtomicU8>() };
+        let ghcb_data = unsafe { ghcb_data::<AtomicU8>() };
         assert!(start <= GHCB_PAGE_HV_HYPERCALL_DATA_SIZE);
         assert!(data.len() <= GHCB_PAGE_HV_HYPERCALL_DATA_SIZE - start);
 
@@ -563,38 +535,21 @@ impl Ghcb {
 #[cfg(feature = "cvm_boot_log")]
 impl Ghcb {
     pub fn initialize() {
-        // Make sure page alignment.
-        assert_eq!(PAGE_TABLE.get().addr() as u64 & (X64_PAGE_SIZE - 1), 0);
-        assert_eq!(PD_TABLE.get().addr() as u64 & (X64_PAGE_SIZE - 1), 0);
-        assert_eq!(PDP_TABLE.get().addr() as u64 & (X64_PAGE_SIZE - 1), 0);
-
         // Map the GHCB page in the guest as non-confidential.
 
         let page_root = get_cr3() & !(X64_PAGE_SIZE - 1);
-        // SAFETY: CR3 points to the identity-mapped, loader-built PML4, which no
-        // Rust code references while this is live.
-        let pml4table = unsafe { page_table(page_root >> X64_PAGE_SHIFT) };
-        assert!(!Pte::from_bits(pml4table[PML4_INDEX]).present());
+        // SAFETY: CR3 points to the identity-mapped, page-aligned PML4 built
+        // by the loader. Its entries are accessed atomically.
+        let pml4table = unsafe { &*(page_root as *const PageTable) };
+        let pml4e = &pml4table.entries[PML4_INDEX];
+        assert!(!Pte::from_bits(pml4e.load(Ordering::Relaxed)).present());
 
-        // Running in identical mapping.
-        let pdp_table_pfn = (PDP_TABLE.get() as u64) >> X64_PAGE_SHIFT;
-        let pd_table_pfn = (PD_TABLE.get() as u64) >> X64_PAGE_SHIFT;
-        let page_table_pfn = (PAGE_TABLE.get() as u64) >> X64_PAGE_SHIFT;
         let page_number = ghcb_access::page_number();
-
-        // SAFETY: These are the distinct, identity-mapped, page-aligned GHCB
-        // page table statics, which are only accessed through this function
-        // (and `uninitialize`, which is not called while these are live).
-        let pdp_table = unsafe { page_table(pdp_table_pfn) };
-        // SAFETY: As above.
-        let pd_table = unsafe { page_table(pd_table_pfn) };
-        // SAFETY: As above.
-        let page_table = unsafe { page_table(page_table_pfn) };
-
-        pml4table[PML4_INDEX] = pte_for_pfn(pdp_table_pfn, true);
-        pdp_table[PDP_INDEX] = pte_for_pfn(pd_table_pfn, true);
-        pd_table[PD_INDEX] = pte_for_pfn(page_table_pfn, true);
-        page_table[PT_INDEX] = pte_for_pfn(page_number, true);
+        let pte = &PAGE_TABLE.entries[PT_INDEX];
+        pte.store(pte_for_pfn(page_number, true), Ordering::Relaxed);
+        PD_TABLE.entries[PD_INDEX].store(pte_for_pfn(PAGE_TABLE.pfn(), true), Ordering::Relaxed);
+        PDP_TABLE.entries[PDP_INDEX].store(pte_for_pfn(PD_TABLE.pfn(), true), Ordering::Relaxed);
+        pml4e.store(pte_for_pfn(PDP_TABLE.pfn(), true), Ordering::Release);
 
         flush_tlb();
 
@@ -612,7 +567,7 @@ impl Ghcb {
         assert!(resp.into_bits() == GhcbInfo::PAGE_STATE_UPDATED.0);
 
         // Map the page as non-confidential by updating the PTE.
-        page_table[PT_INDEX] = pte_for_pfn(page_number, false);
+        pte.store(pte_for_pfn(page_number, false), Ordering::Relaxed);
         flush_tlb();
         // Evict the page from the cache before changing the encrypted state.
         cache_lines_flush_page(GHCB_GVA.into_bits());
@@ -700,14 +655,9 @@ impl Ghcb {
         cache_lines_flush_page(GHCB_GVA.into_bits());
 
         // Update the page table entry to make it confidential.
-        // Running in identical mapping.
-        let page_table_pfn = (PAGE_TABLE.get() as u64) >> X64_PAGE_SHIFT;
-        // SAFETY: This is the identity-mapped, page-aligned GHCB page table
-        // static, which is only accessed through `initialize` and here.
-        let page_table = unsafe { page_table(page_table_pfn) };
         let page_number = ghcb_access::page_number();
 
-        page_table[PT_INDEX] |= X64_PTE_CONFIDENTIAL;
+        PAGE_TABLE.entries[PT_INDEX].fetch_or(X64_PTE_CONFIDENTIAL, Ordering::Relaxed);
         flush_tlb();
 
         // Issue VMG exit to request the hypervisor to update the page state to private in RMP.
@@ -936,16 +886,12 @@ pub fn set_page_acceptance(
         // Attempt to validate a large page.
         // Even when pvalidating a large page, the processor only does a 1 byte read. As a result
         // mapping a single page is sufficient.
-        // SAFETY: The pages whose acceptance is being changed are not in use
-        // by Rust code, and the mapping is only used for its address.
-        let mapping = unsafe {
-            local_map.map_pages(
-                MemoryRange::from_4k_gpn_range(page_base..page_base + 1),
-                true,
-            )
-        };
+        let mapping = local_map.map_pages(
+            MemoryRange::from_4k_gpn_range(page_base..page_base + 1),
+            true,
+        );
         if page_base.is_multiple_of(pages_per_large_page) && page_count >= pages_per_large_page {
-            let res = pvalidate(page_base, mapping.data().as_ptr() as u64, true, validate)?;
+            let res = pvalidate(page_base, mapping.address(), true, validate)?;
             match res {
                 AcceptGpaStatus::Success => {
                     page_count -= pages_per_large_page;
@@ -957,7 +903,7 @@ pub fn set_page_acceptance(
         }
 
         // Attempt to validate a regular sized page.
-        let res = pvalidate(page_base, mapping.data().as_ptr() as u64, false, validate)?;
+        let res = pvalidate(page_base, mapping.address(), false, validate)?;
         match res {
             AcceptGpaStatus::Success => {
                 page_count -= 1;

@@ -207,18 +207,17 @@ impl IoRing {
         // SAFETY: calling as documented, with appropriately-sized buffer.
         // According to the doc, IORING_REGISTER_IOWQ_AFF expects nr_args as the
         // byte size of cpu mask.
-        unsafe {
-            let ret = libc::syscall(
+        let ret = unsafe {
+            libc::syscall(
                 libc::SYS_io_uring_register,
                 self.inner.ring.as_raw_fd(),
                 17, // IORING_REGISTER_IOWQ_AFF
                 cpu_set.as_ptr(),
                 cpu_set.buffer_len(),
-            );
-
-            if ret < 0 {
-                return Err(io::Error::last_os_error());
-            }
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(())
     }
@@ -244,35 +243,33 @@ impl IoRing {
     // optionally queues a new entry.
     fn flush_queue(&self, state: &mut RingState, new_entry: Option<QueueEntry>) -> bool {
         assert_eq!(std::ptr::from_mut(state), self.inner.state.data_ptr());
-        // SAFETY: Callers of submission_shared must ensure that no other
-        // SubmissionQueue may exist at the time of the call. This is guaranteed
-        // by holding the lock associated with `state`. Queued entries were
-        // provided by callers of `new_io` or `push`, which guarantee their
-        // validity.
-        unsafe {
-            let mut ring = self.inner.ring.submission_shared();
-            if ring.is_full() {
-                tracing::trace!("submission queue is full");
-                drop(ring);
-                self.try_submit();
-                ring = self.inner.ring.submission_shared();
-            }
-
-            while let Some(entry) = state.queue.front() {
-                if ring.push(&Self::sqe(entry)).is_err() {
-                    break;
-                }
-                state.queue.pop_front();
-            }
-
-            if let Some(entry) = new_entry {
-                if ring.push(&Self::sqe(&entry)).is_err() {
-                    state.queue.push_back(entry);
-                }
-            }
-
-            !ring.is_empty()
+        // SAFETY: all SQ access is serialized by the lock protecting `state`.
+        let mut ring = unsafe { self.inner.ring.submission_shared() };
+        if ring.is_full() {
+            tracing::trace!("submission queue is full");
+            drop(ring);
+            self.try_submit();
+            // SAFETY: still holding the lock, and the previous SQ was dropped.
+            ring = unsafe { self.inner.ring.submission_shared() };
         }
+
+        // SAFETY: `new_io` and `push` require valid entries and buffers
+        // through completion, including time in the overflow queue.
+        let mut push = |entry: &QueueEntry| unsafe { ring.push(&Self::sqe(entry)) };
+        while let Some(entry) = state.queue.front() {
+            if push(entry).is_err() {
+                break;
+            }
+            state.queue.pop_front();
+        }
+
+        if let Some(entry) = new_entry {
+            if push(&entry).is_err() {
+                state.queue.push_back(entry);
+            }
+        }
+
+        !ring.is_empty()
     }
 
     /// Submits as many entries as possible.
@@ -299,10 +296,8 @@ impl IoRing {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: calling poll with a valid pollfd.
-            unsafe {
-                while_eintr(|| libc::poll(&mut pollfd, 1, -1).syscall_result()).unwrap();
-            };
+            // SAFETY: `pollfd` is writable for one entry and the ring owns its fd.
+            while_eintr(|| unsafe { libc::poll(&mut pollfd, 1, -1) }.syscall_result()).unwrap();
             0
         });
     }

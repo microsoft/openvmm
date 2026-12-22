@@ -18,7 +18,6 @@ use pal_async::windows::overlapped::IoBuf;
 use pal_async::windows::overlapped::IoBufMut;
 use pal_async::windows::overlapped::OverlappedFile;
 use pal_event::Event;
-use std::mem::ManuallyDrop;
 use std::mem::zeroed;
 use std::num::NonZeroU32;
 use std::os::windows::prelude::*;
@@ -82,7 +81,7 @@ impl From<OwnedHandle> for ProxyHandle {
 }
 
 pub struct VmbusProxy {
-    file: ManuallyDrop<OverlappedFile>,
+    file: Option<OverlappedFile>,
     guest_memory: Option<GuestMemory>,
     cancel: CancelContext,
     drop_send: Option<mesh::OneshotSender<()>>,
@@ -108,12 +107,9 @@ impl Drop for VmbusProxy {
             }
         }
 
-        // SAFETY: VmbusProxy is being dropped so can no longer be used.
-        let file = unsafe { ManuallyDrop::take(&mut self.file) };
-
         // Extract the inner file to dissociate the I/O completion port. This is required so the
         // file object can be reused in case of handle brokering.
-        file.into_inner();
+        self.file.take().unwrap().into_inner();
         if let Some(drop_send) = self.drop_send.take() {
             drop_send.send(());
         }
@@ -144,6 +140,7 @@ pub enum ProxyAction {
 /// Whether the driver may read or write the bytes of `T` is a property of the
 /// specific IOCTL, which callers of the unsafe [`VmbusProxy::ioctl`] methods
 /// must guarantee.
+#[repr(transparent)]
 struct StaticIoctlBuffer<T>(T);
 
 // SAFETY: the pointer and length describe exactly the storage of `self`,
@@ -182,15 +179,19 @@ impl VmbusProxy {
         // on this being the only user of the handle for overlapped IO.
         let file = unsafe { OverlappedFile::new(driver, handle.0)? };
         Ok(Self {
-            file: ManuallyDrop::new(file),
+            file: Some(file),
             guest_memory: None,
             cancel: ctx,
             drop_send: Some(drop_send),
         })
     }
 
+    fn file(&self) -> &OverlappedFile {
+        self.file.as_ref().expect("file is only taken in Drop")
+    }
+
     pub fn handle(&self) -> BorrowedHandle<'_> {
-        self.file.get().as_handle()
+        self.file().get().as_handle()
     }
 
     /// Issues the IOCTL `code` and waits for it to complete.
@@ -206,7 +207,7 @@ impl VmbusProxy {
         Out: IoBufMut,
     {
         // SAFETY: guaranteed by caller.
-        let (r, (_, output)) = unsafe { self.file.ioctl(code, input, output).await };
+        let (r, (_, output)) = unsafe { self.file().ioctl(code, input, output) }.await;
         let size = r?;
         assert_eq!(size, output.len(), "ioctl returned unexpected size");
         Ok(output)
@@ -235,7 +236,7 @@ impl VmbusProxy {
         }
 
         // SAFETY: guaranteed by caller.
-        let mut ioctl = unsafe { self.file.ioctl(code, input, output) };
+        let mut ioctl = unsafe { self.file().ioctl(code, input, output) };
         let (r, (_, output)) = match poll!(&mut ioctl) {
             std::task::Poll::Ready(result) => result,
             std::task::Poll::Pending => {
@@ -268,7 +269,7 @@ impl VmbusProxy {
         unsafe {
             let mut bytes = 0;
             DeviceIoControl(
-                HANDLE(self.file.get().as_raw_handle()),
+                HANDLE(self.handle().as_raw_handle()),
                 code,
                 Some(input.as_bytes().as_ptr().cast()),
                 size_of_val(input) as u32,
@@ -317,46 +318,49 @@ impl VmbusProxy {
             .0
         };
         match output.Type {
-            // SAFETY: the driver fills in the `Offer` member for offer actions,
-            // and creates new event handles in this process (the outgoing one
-            // only if non-zero) whose ownership it transfers to us.
-            proxyioctl::VmbusProxyActionTypeOffer => unsafe {
+            proxyioctl::VmbusProxyActionTypeOffer => {
+                // SAFETY: The driver fills in `Offer` for offer actions.
+                let offer = unsafe { output.u.Offer };
+                // SAFETY: The driver transfers ownership of a new incoming
+                // event handle and, if non-zero, a new outgoing event handle.
+                let incoming_event = unsafe {
+                    OwnedHandle::from_raw_handle(
+                        offer.DeviceIncomingRingEvent as usize as RawHandle,
+                    )
+                };
+                let outgoing_event = (offer.DeviceOutgoingRingEvent != 0).then(|| {
+                    // SAFETY: The non-zero outgoing handle is owned as above.
+                    unsafe {
+                        OwnedHandle::from_raw_handle(
+                            offer.DeviceOutgoingRingEvent as usize as RawHandle,
+                        )
+                    }
+                    .into()
+                });
                 Ok(ProxyAction::Offer {
                     id: output.ProxyId,
-                    offer: output.u.Offer.Offer,
-                    incoming_event: OwnedHandle::from_raw_handle(
-                        output.u.Offer.DeviceIncomingRingEvent as usize as RawHandle,
-                    )
-                    .into(),
-                    outgoing_event: if output.u.Offer.DeviceOutgoingRingEvent != 0 {
-                        Some(
-                            OwnedHandle::from_raw_handle(
-                                output.u.Offer.DeviceOutgoingRingEvent as usize as RawHandle,
-                            )
-                            .into(),
-                        )
-                    } else {
-                        None
-                    },
-                    device_order: NonZeroU32::new(output.u.Offer.DeviceOrder),
+                    offer: offer.Offer,
+                    incoming_event: incoming_event.into(),
+                    outgoing_event,
+                    device_order: NonZeroU32::new(offer.DeviceOrder),
                 })
-            },
+            }
             proxyioctl::VmbusProxyActionTypeRevoke => {
                 Ok(ProxyAction::Revoke { id: output.ProxyId })
             }
             proxyioctl::VmbusProxyActionTypeInterruptPolicy => Ok(ProxyAction::InterruptPolicy {}),
-            // SAFETY: the driver fills in the `TlConnectResult` member for TL
-            // connect result actions.
-            proxyioctl::VmbusProxyActionTypeTlConnectResult => unsafe {
+            proxyioctl::VmbusProxyActionTypeTlConnectResult => {
+                // SAFETY: The driver fills in `TlConnectResult` for this action.
+                let result = unsafe { output.u.TlConnectResult };
                 Ok(ProxyAction::TlConnectResult {
                     result: HvsockConnectResult {
-                        endpoint_id: output.u.TlConnectResult.EndpointId.into(),
-                        service_id: output.u.TlConnectResult.ServiceId.into(),
-                        success: output.u.TlConnectResult.Status.is_ok(),
+                        endpoint_id: result.EndpointId.into(),
+                        service_id: result.ServiceId.into(),
+                        success: result.Status.is_ok(),
                     },
-                    vtl: output.u.TlConnectResult.Vtl,
+                    vtl: result.Vtl,
                 })
-            },
+            }
             n => panic!("unexpected action: {}", n),
         }
     }
@@ -380,7 +384,7 @@ impl VmbusProxy {
                     OpenParameters: *params,
                     VmmSignalEvent: handle,
                 }),
-                StaticIoctlBuffer(zeroed::<proxyioctl::VMBUS_PROXY_OPEN_CHANNEL_OUTPUT>()),
+                StaticIoctlBuffer(proxyioctl::VMBUS_PROXY_OPEN_CHANNEL_OUTPUT { Status: 0 }),
             )
             .await?
             .0
@@ -451,7 +455,7 @@ impl VmbusProxy {
             self.ioctl(
                 proxyioctl::IOCTL_VMBUS_PROXY_RESTORE_CHANNEL,
                 buffer,
-                StaticIoctlBuffer(zeroed::<proxyioctl::VMBUS_PROXY_RESTORE_CHANNEL_OUTPUT>()),
+                StaticIoctlBuffer(proxyioctl::VMBUS_PROXY_RESTORE_CHANNEL_OUTPUT { ProxyId: 0 }),
             )
             .await?
             .0

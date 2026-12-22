@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![forbid(unsafe_code)]
+
 //! On-disk configuration for the development-only mshv UEFI host boot application.
 
 #![no_std]

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![forbid(unsafe_code)]
+
 //! HyperV Storage file format reader and writer.
 //!
 //! This crate implements the binary key-value file format used by Hyper-V

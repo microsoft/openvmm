@@ -1766,7 +1766,7 @@ impl<'a, T: Backing<'a>> ProcessorRunner<'a, T> {
         if !self.is_sidecar() {
             // SAFETY: self.run is mapped, and the cancel field is atomically
             // accessed by everyone.
-            let cancel = unsafe { &*(&raw mut (*self.run.get()).cancel).cast::<AtomicU32>() };
+            let cancel = unsafe { AtomicU32::from_ptr(&raw mut (*self.run.get()).cancel) };
             cancel.store(0, Ordering::SeqCst);
         }
     }
@@ -1786,25 +1786,27 @@ impl<'a, T: Backing<'a>> ProcessorRunner<'a, T> {
 
     /// Gets the proxied interrupt request bitmap for VTL 0 from the hypervisor.
     pub fn proxy_irr_vtl0(&mut self) -> Option<[u32; 8]> {
-        // SAFETY: the `scan_proxy_irr` and `proxy_irr` fields of the run page
-        // are concurrently updated by the kernel on multiple processors. They
-        // are accessed atomically everywhere.
-        unsafe {
-            let scan_proxy_irr = &*((&raw mut (*self.run.get()).scan_proxy_irr).cast::<AtomicU8>());
-            let proxy_irr = &*((&raw mut (*self.run.get()).proxy_irr).cast::<[AtomicU32; 8]>());
-            if scan_proxy_irr.load(Ordering::Acquire) == 0 {
-                return None;
-            }
-
-            scan_proxy_irr.store(0, Ordering::SeqCst);
-            let mut r = [0; 8];
-            for (irr, r) in proxy_irr.iter().zip(r.iter_mut()) {
-                if irr.load(Ordering::Relaxed) != 0 {
-                    *r = irr.swap(0, Ordering::Relaxed);
-                }
-            }
-            Some(r)
+        // SAFETY: Both fields are mapped for the lifetime of the runner and
+        // accessed atomically by the kernel and all VPs. `AtomicU32` has the
+        // same size and alignment as `u32` on the supported architectures.
+        let (scan_proxy_irr, proxy_irr) = unsafe {
+            (
+                AtomicU8::from_ptr(&raw mut (*self.run.get()).scan_proxy_irr),
+                &*(&raw mut (*self.run.get()).proxy_irr).cast::<[AtomicU32; 8]>(),
+            )
+        };
+        if scan_proxy_irr.load(Ordering::Acquire) == 0 {
+            return None;
         }
+
+        scan_proxy_irr.store(0, Ordering::SeqCst);
+        let mut r = [0; 8];
+        for (irr, r) in proxy_irr.iter().zip(r.iter_mut()) {
+            if irr.load(Ordering::Relaxed) != 0 {
+                *r = irr.swap(0, Ordering::Relaxed);
+            }
+        }
+        Some(r)
     }
 
     /// Update the `proxy_irr_blocked` for VTL 0 in the run page
@@ -2070,17 +2072,17 @@ impl Hcl {
             intercept_parameters,
         };
 
-        // SAFETY: calling hypercall with appropriate input and output.
+        // SAFETY: InstallIntercept takes this header and no output. It changes
+        // which guest operations cause exits, not the caller's memory mappings.
         unsafe {
-            self.mshv_hvcall
-                .hvcall(
-                    HypercallCode::HvCallInstallIntercept,
-                    &intercept_info,
-                    &mut (),
-                )
-                .unwrap()
-                .result()
+            self.mshv_hvcall.hvcall(
+                HypercallCode::HvCallInstallIntercept,
+                &intercept_info,
+                &mut (),
+            )
         }
+        .unwrap()
+        .result()
     }
 
     /// Returns the base CPU that manages the given sidecar VP.
@@ -2178,7 +2180,8 @@ impl Hcl {
             rsvd1: 0,
         };
 
-        // SAFETY: calling the hypercall with correct input buffer.
+        // SAFETY: AssertVirtualInterrupt takes this request and no output.
+        // It changes guest interrupt state, not memory used by this process.
         let output = unsafe {
             self.mshv_hvcall.hvcall(
                 HypercallCode::HvCallAssertVirtualInterrupt,
@@ -2213,7 +2216,8 @@ impl Hcl {
             rsvd: [0; 7],
         };
 
-        // SAFETY: calling the hypercall with correct input buffer.
+        // SAFETY: SignalEventDirect takes the typed input and output above.
+        // It targets VTL0's SynIC, not this process's memory.
         let output = unsafe {
             self.mshv_hvcall.hvcall(
                 HypercallCode::HvCallSignalEventDirect,
@@ -2249,7 +2253,8 @@ impl Hcl {
             padding2: 0,
         };
 
-        // SAFETY: calling the hypercall with correct input buffer.
+        // SAFETY: PostMessageDirect takes this inline message and no output.
+        // It targets VTL0's SynIC, not this process's memory.
         let output = unsafe {
             self.mshv_hvcall.hvcall(
                 HypercallCode::HvCallPostMessageDirect,

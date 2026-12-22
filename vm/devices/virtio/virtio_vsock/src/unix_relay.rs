@@ -98,13 +98,6 @@ impl RelaySocket {
         self.check_would_block(socket.read(buf), InterestSlot::Read)
     }
 
-    /// Reads data from the socket into multiple buffers. If the operation would block, returns
-    /// Ok(None) and clears the cached ready state for the socket.
-    pub fn read_vectored(&self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<Option<usize>> {
-        let socket = &mut &self.inner.socket;
-        self.check_would_block(socket.read_vectored(bufs), InterestSlot::Read)
-    }
-
     /// Writes data to the socket from multiple buffers. If the operation would block, returns Ok(0)
     /// and clears the cached ready state for the write half.
     pub fn write_vectored(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {

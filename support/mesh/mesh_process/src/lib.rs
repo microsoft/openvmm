@@ -212,9 +212,10 @@ async fn node_from_environment() -> anyhow::Result<Option<NodeResult>> {
     let node;
     #[cfg(windows)]
     {
-        // SAFETY: trusting the initiating process to pass a valid handle. A
-        // malicious process could pass a bad handle here, but a malicious
-        // process could also just corrupt our memory arbitrarily, so...
+        // SAFETY: the trusted launcher lists `directory` for inheritance and
+        // records its handle value in the invitation. The inherited handle
+        // belongs to the child, and startup consumes the invitation once,
+        // before any other code takes ownership of that handle.
         let directory =
             unsafe { OwnedHandle::from_raw_handle(invitation.directory_handle as RawHandle) };
 
@@ -232,9 +233,10 @@ async fn node_from_environment() -> anyhow::Result<Option<NodeResult>> {
 
     #[cfg(unix)]
     {
-        // SAFETY: trusting the initiating process to pass a valid fd. A
-        // malicious process could pass a bad fd here, but a malicious
-        // process could also just corrupt our memory arbitrarily, so...
+        // SAFETY: the trusted launcher duplicates the invitation socket to
+        // IPC_FD in the child and records that number in the invitation.
+        // Startup consumes the invitation once, before anything else takes
+        // ownership of the inherited descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(invitation.socket_fd) };
         let invitation = mesh_remote::unix::UnixInvitation {
             address: invitation.address,

@@ -219,9 +219,10 @@ impl Container {
     /// Only valid when the container uses a Type1v2 IOMMU.
     ///
     /// # Safety
-    /// `vaddr` must point to valid, backed memory for `size` bytes. The
-    /// memory must not be unmapped while the IOMMU mapping is live (until
-    /// a corresponding `unmap_dma` call).
+    /// `vaddr` must point to `size` bytes of backed memory that remains
+    /// mapped until the corresponding `unmap_dma` succeeds. Throughout that
+    /// time, the memory must permit concurrent device reads and, if
+    /// `writable`, device writes without violating Rust's aliasing rules.
     pub unsafe fn map_dma(
         &self,
         iova: u64,

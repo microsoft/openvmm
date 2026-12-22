@@ -397,8 +397,9 @@ impl IoInitiator {
     /// # Safety
     ///
     /// The caller must guarantee that `f` returns a valid submission queue
-    /// entry that produces a single completion and only references memory of
-    /// static lifetime or that is part of the `io_mem` object passed to `f`.
+    /// entry that produces a single completion. Any referenced memory outside
+    /// `io_mem` must stay valid for the lifetime of the returned future,
+    /// including if that future is leaked.
     ///
     /// # Aborts
     ///
@@ -490,7 +491,8 @@ impl IoInitiator {
             })
         });
 
-        // SAFETY: caller guarantees sqe and io_mem are compatible.
+        // SAFETY: the caller guarantees a valid, single-completion SQE and
+        // that its buffers stay valid until completion, as `new_io` requires.
         unsafe {
             self.client
                 .worker

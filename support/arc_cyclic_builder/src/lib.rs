@@ -112,7 +112,9 @@ impl<T> ArcCyclicBuilder<T> {
         })));
         let init_ptr: NonNull<ArcInner<T>> = uninit_ptr.cast();
 
-        // SAFETY: equivalent of calling `Weak { ptr: init_ptr }`
+        // SAFETY: under the std layout assumptions above, this transfers
+        // the allocation's only weak count to `weak`. The zero strong count
+        // prevents upgrades until `build` initializes the data.
         let weak = unsafe { mem::transmute::<NonNull<ArcInner<T>>, Weak<T>>(init_ptr) };
 
         Self { init_ptr, weak }
@@ -129,35 +131,22 @@ impl<T> ArcCyclicBuilder<T> {
     pub fn build(self, data: T) -> Arc<T> {
         // Now we can properly initialize the inner value and turn our weak
         // reference into a strong reference.
-        // SAFETY: self.init_ptr is guaranteed to point to our ArcInner,
-        // which has the same layout as std's.
-        let strong = unsafe {
-            let inner = self.init_ptr.as_ptr();
+        let inner = self.init_ptr.as_ptr();
+        // SAFETY: `self.weak` keeps the allocation alive. Only the builder
+        // can initialize `data`, and no weak reference can upgrade yet.
+        // Release publishes the write to the acquire in `Weak::upgrade`.
+        let previous = unsafe {
             ptr::write(&raw mut (*inner).data, data);
-
-            // The above write to the data field must be visible to any threads which
-            // observe a non-zero strong count. Therefore we need at least "Release" ordering
-            // in order to synchronize with the `compare_exchange_weak` in `Weak::upgrade`.
-            //
-            // "Acquire" ordering is not required. When considering the possible behaviours
-            // of `data_fn` we only need to look at what it could do with a reference to a
-            // non-upgradeable `Weak`:
-            // - It can *clone* the `Weak`, increasing the weak reference count.
-            // - It can drop those clones, decreasing the weak reference count (but never to zero).
-            //
-            // These side effects do not impact us in any way, and no other side effects are
-            // possible with safe code alone.
-            let prev_value = (*inner).strong.fetch_add(1, Release);
-            debug_assert_eq!(prev_value, 0, "No prior strong references should exist");
-
-            // SAFETY: equivalent of calling `Arc::from_inner`
-            mem::transmute::<NonNull<ArcInner<T>>, Arc<T>>(self.init_ptr)
+            (*inner).strong.fetch_add(1, Release)
         };
+        assert_eq!(previous, 0, "No prior strong references should exist");
 
         // Strong references should collectively own a shared weak reference,
         // so don't run the destructor for our old weak reference.
         mem::forget(self.weak);
-        strong
+        // SAFETY: under the std layout assumptions above, this transfers
+        // the initial strong count to an Arc with fully initialized data.
+        unsafe { mem::transmute::<NonNull<ArcInner<T>>, Arc<T>>(self.init_ptr) }
     }
 }
 
