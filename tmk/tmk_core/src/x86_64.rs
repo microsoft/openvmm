@@ -7,6 +7,7 @@
 
 use super::Scope;
 use crate::log;
+use core::ptr::NonNull;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::Relaxed;
 use x86defs::IdtAttributes;
@@ -143,18 +144,29 @@ pub struct Frame {
     pub vector: u64,
 }
 
+/// Returns whether the CPU pushes an error code for exception `vector` (Intel
+/// SDM Vol. 3A, Table 6-1; AMD APM Vol. 2, Table 8-1).
+fn has_error_code(vector: u8) -> bool {
+    matches!(vector, 8 | 0xa..=0xe | 0x11 | 0x15 | 0x1d | 0x1e)
+}
+
 /// # Safety
-/// Must be called from a valid ISR context.
+/// Must be called only from `isr_common`, with `frame_addr` pointing to the
+/// `Frame` that it saved, followed by the error code (if the vector has one)
+/// and the CPU's interrupt frame.
 #[cfg_attr(not(minimal_rt), expect(dead_code))]
 unsafe extern "C" fn isr_handler(frame_addr: *mut Frame) -> bool {
-    // SAFETY: caller ensures this is a valid pointer to a stack frame.
+    // SAFETY: The caller guarantees that `frame_addr` points to the saved
+    // `Frame` on the interrupt stack, which nothing else uses during the
+    // handler.
     let frame = unsafe { &mut *frame_addr };
     let vector = frame.vector as u8;
 
-    let has_error_code = matches!(vector, 1 | 8 | 0xa..=0xe | 0x11 | 0x12 | 0x15 | 0x1d | 0x1e);
+    let has_error_code = has_error_code(vector);
 
     let error_code = if has_error_code {
-        // SAFETY: caller ensures this is a valid pointer to a stack frame.
+        // SAFETY: The CPU pushed the error code right after the frame, which
+        // the caller guarantees.
         Some(unsafe { *frame_addr.add(1).cast::<u64>() })
     } else {
         None
@@ -173,7 +185,8 @@ unsafe extern "C" fn isr_handler(frame_addr: *mut Frame) -> bool {
     }
 
     let return_params_offset = if has_error_code { 8 } else { 0 };
-    // SAFETY: caller ensures the frame pointer has the return parameters here.
+    // SAFETY: The CPU's interrupt frame follows the saved frame and the error
+    // code, if any, which the caller guarantees. It does not overlap `frame`.
     let return_params = unsafe {
         &mut *frame_addr
             .add(1)
@@ -181,12 +194,10 @@ unsafe extern "C" fn isr_handler(frame_addr: *mut Frame) -> bool {
             .cast::<ReturnParams>()
     };
 
-    // SAFETY: `ISRS` is not modified with interrupts disabled.
+    // SAFETY: Only the BSP runs TMK code, and it writes `ISRS` only with
+    // interrupts disabled, so no write is in progress when an interrupt
+    // arrives.
     let isr = unsafe { ISRS[vector as usize] };
-    // SAFETY: this is the underlying type of the ISR.
-    let isr = unsafe {
-        core::mem::transmute::<[usize; 2], Option<&(dyn Send + Fn(&mut IsrContext<'_>))>>(isr)
-    };
     let Some(isr) = isr else {
         panic!(
             "unhandled interrupt: vector = {vector:?}, error_code = {error_code:#x}, rip = {rip:#x}",
@@ -201,19 +212,40 @@ unsafe extern "C" fn isr_handler(frame_addr: *mut Frame) -> bool {
         error_code,
         rip: return_params.rip,
     };
-    isr(&mut ctx);
+    // SAFETY: The scope that set `isr` removes it from `ISRS` before the
+    // handler it points to goes away (see `Scope::set_isr`).
+    unsafe { (isr.call)(isr.handler, &mut ctx) };
     return_params.rip = ctx.rip;
     has_error_code
 }
 
+// The interrupt entry stubs in `global_asm!` above, 10 bytes each.
 unsafe extern "C" {
     safe static ISR0: [u8; 2560];
 }
 
-static mut ISRS: [[usize; 2]; 256] = [[0; 2]; 256];
+/// An interrupt service routine. Each one is valid as long as the scope that
+/// set it, which removes it from `ISRS` when it ends.
+#[derive(Copy, Clone)]
+struct Isr {
+    /// Points to the handler, whose type is known only to `call`.
+    handler: NonNull<()>,
+    /// Calls the handler. The caller must ensure `handler` is still live.
+    call: unsafe fn(NonNull<()>, &mut IsrContext<'_>),
+}
+
+/// # Safety
+/// `handler` must point to a live `F`.
+unsafe fn call_isr<F: Fn(&mut IsrContext<'_>)>(handler: NonNull<()>, ctx: &mut IsrContext<'_>) {
+    // SAFETY: The caller guarantees that `handler` points to a live `F`.
+    let handler = unsafe { handler.cast::<F>().as_ref() };
+    handler(ctx);
+}
+
+static mut ISRS: [Option<Isr>; 256] = [None; 256];
 
 pub(super) struct ArchScopeState {
-    old_isrs: Option<[[usize; 2]; 256]>,
+    old_isrs: Option<[Option<Isr>; 256]>,
     interrupt_state: bool,
 }
 
@@ -284,7 +316,10 @@ extern "C" fn arch_init() {
         limit: size_of_val(&GDT) as u16 - 1,
         base: &raw const GDT as u64,
     };
-    // SAFETY: GDT is initialized.
+    // SAFETY: `GDT` is an immutable static with flat 64-bit code and data
+    // segments at selectors 0x10 and 0x18, which match the segments that the
+    // TMK VMM starts the BSP with, so reloading CS and SS does not change how
+    // memory is accessed.
     unsafe {
         core::arch::asm! {
             "lgdt [{gdt}]",
@@ -303,11 +338,11 @@ extern "C" fn arch_init() {
     }
 
     let idt = LidtInput {
-        // SAFETY: just getting the IDT size.
-        limit: size_of_val(unsafe { &*{ &raw const IDT } }) as u16 - 1,
+        limit: size_of::<[x86defs::IdtEntry64; 256]>() as u16 - 1,
         base: &raw const IDT as u64,
     };
-    // SAFETY: IDT is initialized.
+    // SAFETY: `IDT` is a static that now holds a present gate for every
+    // vector, each pointing to an entry stub that calls `isr_handler`.
     unsafe {
         core::arch::asm! {
             "lidt [{idt}]",
@@ -350,15 +385,19 @@ impl<'scope> Scope<'scope, '_> {
     /// Sets an interrupt service routine for the given vector.
     ///
     /// This is reverted when the scope ends.
-    pub fn set_isr(&mut self, vector: u8, handler: &'scope (dyn Send + Fn(&mut IsrContext<'_>))) {
+    pub fn set_isr<F: Send + Fn(&mut IsrContext<'_>)>(&mut self, vector: u8, handler: &'scope F) {
+        // `set_idt` saved the previous ISRs, and the scope restores them when
+        // it ends, before `'scope` does, so `isr_handler` never calls `isr`
+        // after `handler` is gone.
         self.set_idt();
+        let isr = Isr {
+            handler: NonNull::from(handler).cast(),
+            call: call_isr::<F>,
+        };
         let _disable = disable_guarded();
         // SAFETY: ISRS is not concurrently accessed while interrupts are
         // disabled.
-        unsafe {
-            ISRS[vector as usize] =
-                core::mem::transmute::<&dyn Fn(&mut IsrContext<'_>), [usize; 2]>(handler)
-        };
+        unsafe { ISRS[vector as usize] = Some(isr) };
     }
 
     /// Reads the specified MSR, returning an error if the read causes a general
@@ -392,7 +431,12 @@ impl<'scope> Scope<'scope, '_> {
 
     /// Writes the specified MSR, returning an error if the write causes a
     /// general protection fault.
-    pub fn write_msr(&mut self, v: u32, value: u64) -> Result<(), Gpf> {
+    ///
+    /// # Safety
+    /// The caller must ensure that writing `value` to MSR `v` preserves the
+    /// CPU and memory state required for sound execution. For example, an
+    /// APIC base change must not overlay memory in use by the runtime.
+    pub unsafe fn write_msr(&mut self, v: u32, value: u64) -> Result<(), Gpf> {
         let faulted = AtomicBool::new(false);
         let handler = |ctx: &mut IsrContext<'_>| {
             faulted.store(true, Relaxed);
@@ -402,7 +446,9 @@ impl<'scope> Scope<'scope, '_> {
             s.set_isr(x86defs::Exception::GENERAL_PROTECTION_FAULT.0, &handler);
             let low = value as u32;
             let high = (value >> 32) as u32;
-            // SAFETY: caller ensures writing the MSR is safe.
+            // SAFETY: The caller guarantees that a successful write preserves
+            // sound execution. If the write faults with #GP, the handler above
+            // skips the two-byte instruction.
             unsafe {
                 core::arch::asm! {
                     "wrmsr",
@@ -468,7 +514,9 @@ fn disable_interrupts() -> bool {
 fn enable_interrupts() {
     // Include a nop to ensure the caller does not run in the interrupt shadow.
     //
-    // SAFETY: caller ensures this is safe.
+    // SAFETY: Every vector has a gate whose stub calls `isr_handler`, which
+    // runs only ISRs that are still live (see `Scope::set_isr`) and panics
+    // for others.
     unsafe {
         core::arch::asm!("sti; nop");
     }

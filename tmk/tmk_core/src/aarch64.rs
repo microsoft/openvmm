@@ -14,7 +14,10 @@ use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::Relaxed;
 
 const GIC_DISTRIBUTOR_BASE: usize = tmk_protocol::aarch64::GIC_DISTRIBUTOR_BASE as usize;
+const GIC_DISTRIBUTOR_SIZE: usize = 0x1_0000;
 const GIC_REDISTRIBUTOR_BASE: usize = tmk_protocol::aarch64::GIC_REDISTRIBUTOR_BASE as usize;
+/// The size of the BSP's redistributor region, the only one TMKs use.
+const GIC_REDISTRIBUTOR_SIZE: usize = 0x2_0000;
 const GIC_REDISTRIBUTOR_SGI_BASE: usize = GIC_REDISTRIBUTOR_BASE + 0x1_0000;
 
 const GICD_CTLR: usize = GIC_DISTRIBUTOR_BASE;
@@ -36,8 +39,25 @@ const DAIF_IRQ_MASK: u64 = 1 << 7;
 pub const VIRTUAL_TIMER_PPI: u32 = tmk_protocol::aarch64::VIRTUAL_TIMER_PPI;
 
 static ARCH_INITIALIZED: AtomicBool = AtomicBool::new(false);
-type IrqHandler<'a> = NonNull<dyn Send + Fn(&mut IrqContext) + 'a>;
-static mut IRQ_HANDLER: Option<IrqHandler<'static>> = None;
+/// An IRQ handler. Each one is valid as long as the scope that set it, which
+/// restores the previous handler when it ends.
+#[derive(Copy, Clone)]
+struct IrqHandler {
+    /// Points to the handler, whose type is known only to `call`.
+    handler: NonNull<()>,
+    /// Calls the handler. The caller must ensure `handler` is still live.
+    call: unsafe fn(NonNull<()>, &mut IrqContext),
+}
+
+/// # Safety
+/// `handler` must point to a live `F`.
+unsafe fn call_irq_handler<F: Fn(&mut IrqContext)>(handler: NonNull<()>, ctx: &mut IrqContext) {
+    // SAFETY: The caller guarantees that `handler` points to a live `F`.
+    let handler = unsafe { handler.cast::<F>().as_ref() };
+    handler(ctx);
+}
+
+static mut IRQ_HANDLER: Option<IrqHandler> = None;
 
 /// A context passed to the IRQ handler.
 pub struct IrqContext {
@@ -223,15 +243,16 @@ core::arch::global_asm! {
     unexpected_exception_handler = sym unexpected_exception_handler,
 }
 
+// The exception vector table in `global_asm!` above.
 unsafe extern "C" {
-    safe static EXCEPTION_VECTORS: u8;
+    safe static EXCEPTION_VECTORS: [u8; 2048];
 }
 
 #[derive(Default)]
 enum SavedIrqHandler {
     #[default]
     NotSaved,
-    Saved(Option<IrqHandler<'static>>),
+    Saved(Option<IrqHandler>),
 }
 
 pub(super) struct ArchScopeState {
@@ -279,14 +300,15 @@ impl<'scope> Scope<'scope, '_> {
     /// Sets the IRQ handler.
     ///
     /// This is reverted when the scope ends.
-    pub fn set_irq_handler(&mut self, handler: &'scope (dyn Send + Fn(&mut IrqContext))) {
+    pub fn set_irq_handler<F: Send + Fn(&mut IrqContext)>(&mut self, handler: &'scope F) {
+        // `save_irq_handler` saved the previous handler, and the scope restores
+        // it in `arch_reset` before `'scope` ends, so `irq_handler` never calls
+        // `handler` after it is gone.
         self.save_irq_handler();
-        let handler: IrqHandler<'scope> = NonNull::from(handler);
-        // SAFETY: this only erases the trait object's lifetime, preserving the
-        // typed pointer and its metadata. The scope keeps the handler alive and
-        // restores the previous pointer in arch_reset before that lifetime ends.
-        let handler =
-            unsafe { core::mem::transmute::<IrqHandler<'scope>, IrqHandler<'static>>(handler) };
+        let handler = IrqHandler {
+            handler: NonNull::from(handler).cast(),
+            call: call_irq_handler::<F>,
+        };
         let _disable = disable_guarded();
         // SAFETY: IRQ_HANDLER is not concurrently modified while IRQs are disabled.
         unsafe {
@@ -372,7 +394,8 @@ pub fn read_cntvct() -> u64 {
 
 /// Arms the virtual timer to fire at `count`.
 pub fn set_virtual_timer_compare(count: u64) {
-    // SAFETY: programming the virtual timer is expected in TMK tests.
+    // SAFETY: The virtual timer registers only control when the timer PPI is
+    // raised, which `irq_handler` handles like any other IRQ.
     unsafe {
         core::arch::asm!(
             "msr CNTV_CVAL_EL0, {count}",
@@ -386,7 +409,7 @@ pub fn set_virtual_timer_compare(count: u64) {
 
 /// Disables the virtual timer.
 pub fn disable_virtual_timer() {
-    // SAFETY: programming the virtual timer is expected in TMK tests.
+    // SAFETY: Disabling the virtual timer only stops it from raising its PPI.
     unsafe {
         core::arch::asm!(
             "msr CNTV_CTL_EL0, {control}",
@@ -419,7 +442,8 @@ pub fn send_sgi_to_self(intid: u32) {
     let value =
         (aff3 << 48) | (aff2 << 32) | (u64::from(intid) << 24) | (aff1 << 16) | (1u64 << aff0);
 
-    // SAFETY: programming ICC_SGI1R_EL1 is expected for SGI tests.
+    // SAFETY: This only raises an SGI on this VP, which `irq_handler` handles
+    // like any other IRQ.
     unsafe {
         core::arch::asm!(
             "msr ICC_SGI1R_EL1, {value}",
@@ -450,8 +474,8 @@ extern "C" fn irq_handler() {
         return;
     }
 
-    // SAFETY: IRQ_HANDLER is changed only while IRQs are disabled, and IRQ
-    // delivery is masked on exception entry.
+    // SAFETY: Only the BSP runs TMK code, and it writes `IRQ_HANDLER` only
+    // with IRQs masked, so no write is in progress when an IRQ arrives.
     let handler = unsafe { IRQ_HANDLER };
 
     let Some(handler) = handler else {
@@ -459,9 +483,8 @@ extern "C" fn irq_handler() {
     };
 
     // SAFETY: set_irq_handler keeps the closure alive until its scope restores
-    // the previous handler, and this shared borrow lasts only for this call.
-    let handler = unsafe { handler.as_ref() };
-    handler(&mut IrqContext { intid });
+    // the previous handler.
+    unsafe { (handler.call)(handler.handler, &mut IrqContext { intid }) };
     write_icc_eoir1(intid);
 }
 
@@ -495,7 +518,9 @@ fn arch_init_once() {
     }
 
     disable_interrupts();
-    // SAFETY: installing the EL1 exception vector is expected during TMK init.
+    // SAFETY: `EXCEPTION_VECTORS` is the 2-KiB-aligned table above, whose IRQ
+    // entries call `irq_handler` and whose other entries panic. IRQs are
+    // masked, so none arrives while the table changes.
     unsafe {
         core::arch::asm!(
             "msr VBAR_EL1, {vectors}",
@@ -518,7 +543,9 @@ fn enable_gic_for_current_vp() {
         core::hint::spin_loop();
     }
 
-    // SAFETY: programming the GIC CPU system-register interface is expected in TMK tests.
+    // SAFETY: These enable the GIC CPU system-register interface and Group 1
+    // IRQs, which only affects which IRQs reach the vector table that
+    // `arch_init_once` installed.
     unsafe {
         core::arch::asm!(
             "msr ICC_SRE_EL1, {sre}",
@@ -536,7 +563,8 @@ fn enable_gic_for_current_vp() {
 /// Acknowledges and returns the highest-priority pending Group 1 interrupt ID.
 fn read_icc_iar1() -> u32 {
     let value: u64;
-    // SAFETY: reading ICC_IAR1_EL1 acknowledges the pending interrupt.
+    // SAFETY: Reading ICC_IAR1_EL1 acknowledges the pending interrupt, which
+    // changes only GIC state.
     unsafe {
         core::arch::asm!("mrs {value}, ICC_IAR1_EL1", value = out(reg) value);
     }
@@ -545,7 +573,8 @@ fn read_icc_iar1() -> u32 {
 
 /// Signals completion of a Group 1 interrupt to the GIC CPU interface.
 fn write_icc_eoir1(intid: u32) {
-    // SAFETY: writing ICC_EOIR1_EL1 completes handling of `intid`.
+    // SAFETY: Writing ICC_EOIR1_EL1 completes handling of `intid`, which
+    // changes only GIC state.
     unsafe {
         core::arch::asm!("msr ICC_EOIR1_EL1, {value}", value = in(reg) intid as u64);
     }
@@ -561,15 +590,30 @@ fn read_mpidr() -> u64 {
     value
 }
 
+/// Asserts that `address` is an aligned 32-bit register in the GIC distributor
+/// frame or the BSP's redistributor region.
+fn assert_gic_register(address: usize) {
+    assert!(address.is_multiple_of(4));
+    assert!(
+        (GIC_DISTRIBUTOR_BASE..GIC_DISTRIBUTOR_BASE + GIC_DISTRIBUTOR_SIZE).contains(&address)
+            || (GIC_REDISTRIBUTOR_BASE..GIC_REDISTRIBUTOR_BASE + GIC_REDISTRIBUTOR_SIZE)
+                .contains(&address)
+    );
+}
+
 /// Performs a volatile 32-bit read from a GIC MMIO register.
 fn read_reg32(address: usize) -> u32 {
-    // SAFETY: callers pass known GIC MMIO register addresses.
+    assert_gic_register(address);
+    // SAFETY: `address` is an aligned GIC register, which the TMK VMM emulates
+    // as MMIO outside guest RAM, so the read cannot alias Rust memory.
     unsafe { (address as *const u32).read_volatile() }
 }
 
 /// Performs a volatile 32-bit write to a GIC MMIO register.
 fn write_reg32(address: usize, value: u32) {
-    // SAFETY: callers pass known GIC MMIO register addresses.
+    assert_gic_register(address);
+    // SAFETY: `address` is an aligned GIC register, which the TMK VMM emulates
+    // as MMIO outside guest RAM, so the write cannot alias Rust memory.
     unsafe { (address as *mut u32).write_volatile(value) }
 }
 
@@ -614,7 +658,10 @@ fn disable_interrupts() -> bool {
 
 /// Unmasks IRQ delivery at the current exception level.
 fn enable_interrupts() {
-    // SAFETY: callers ensure an IRQ handler is installed first.
+    // SAFETY: Every caller runs within a `Scope`, so `arch_init_once` has
+    // installed the vector table. Its IRQ entries call `irq_handler`, which
+    // runs only handlers that are still live (see
+    // `Scope::set_irq_handler`) and panics for others.
     unsafe {
         core::arch::asm!("msr daifclr, #2", "isb");
     }

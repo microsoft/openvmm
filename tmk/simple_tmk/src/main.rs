@@ -9,8 +9,8 @@
 //! without booting firmware or a general-purpose operating system.
 
 #![cfg_attr(minimal_rt, no_std, no_main)]
-// UNSAFETY: TMK tests are going to need to perform unsafe operations.
-#![cfg_attr(target_arch = "x86_64", expect(unsafe_code))]
+// UNSAFETY: Accessing xAPIC MMIO, assembly trampolines, and architecture-specific faults.
+#![expect(unsafe_code)]
 
 mod prelude;
 
