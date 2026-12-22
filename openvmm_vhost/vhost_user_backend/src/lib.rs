@@ -85,7 +85,7 @@ impl VhostUserDeviceServer {
 
     /// Listen on `path` and serve a single client connection.
     ///
-    /// After the client disconnects, the server resets the device and
+    /// After the client disconnects, the server tears down the device and
     /// returns `Ok(())`.
     pub async fn run(
         self,
@@ -122,7 +122,15 @@ impl VhostUserDeviceServer {
         self.control.reset();
         self.stop_all_queues().await;
         self.device.reset().await;
-        result
+        let close_result = self.device.teardown().await;
+        match (result, close_result) {
+            (Err(error), Err(close_error)) => {
+                tracing::error!(error = &*close_error, "device teardown failed");
+                Err(error)
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
     }
 
     /// Handle a single client connection's message loop.

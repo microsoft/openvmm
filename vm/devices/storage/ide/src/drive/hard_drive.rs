@@ -240,7 +240,7 @@ impl DriveState {
 
 #[derive(Inspect)]
 pub(crate) struct HardDrive {
-    disk: Disk,
+    disk: disk_backend::DiskOwner,
     state: DriveState,
     geometry: MediaGeometry,
     disk_path: IdePath,
@@ -482,7 +482,7 @@ impl HardDrive {
         let read_only = disk.is_read_only();
         let geometry = MediaGeometry::new(disk.sector_count(), disk.sector_size())?;
         Ok(Self {
-            disk,
+            disk: disk_backend::DiskOwner::new(disk),
             state: DriveState::new(),
             geometry,
             disk_path,
@@ -496,6 +496,14 @@ impl HardDrive {
     pub fn reset(&mut self) {
         self.state = DriveState::new();
         self.io = None;
+    }
+
+    pub async fn teardown(mut self) -> Result<(), DiskError> {
+        while let Some(Io(io)) = self.io.take() {
+            let result = io.await;
+            self.handle_io_completion(result);
+        }
+        self.disk.close().await
     }
 
     pub fn pio_read(&mut self, data: &mut [u8]) {
@@ -1375,7 +1383,7 @@ impl HardDrive {
         F: FnOnce(Disk) -> Fut,
         Fut: 'static + Future<Output = Result<(), DiskError>> + Send,
     {
-        let fut = (f)(self.disk.clone());
+        let fut = (f)(self.disk.io_handle());
         assert!(self.io.is_none());
         self.io = Some(Io(Box::pin(fut)));
         // Ensure poll_device gets called again.

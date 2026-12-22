@@ -348,6 +348,8 @@ impl LayeredDisk {
 }
 
 trait DynLayerIo: Send + Sync + Inspect {
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), DiskError>> + Send + '_>>;
+
     fn sector_count(&self) -> u64;
 
     fn read<'a>(
@@ -379,6 +381,10 @@ trait DynLayerIo: Send + Sync + Inspect {
 }
 
 impl<T: LayerIo> DynLayerIo for T {
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), DiskError>> + Send + '_>> {
+        Box::pin(LayerIo::close(self))
+    }
+
     fn sector_count(&self) -> u64 {
         self.sector_count()
     }
@@ -519,6 +525,13 @@ impl<T: LayerIo> LayerAttach for T {
 /// sector count) and never changes the sector size, and because a [`Disk`] used
 /// as a layer re-enters through [`Disk`]'s own entry points.
 pub trait LayerIo: 'static + Send + Sync + Inspect {
+    /// Finalizes the layer after all I/O has drained.
+    ///
+    /// This is terminal, including after an error. It is not a flush or reset.
+    fn close(&mut self) -> impl Future<Output = Result<(), DiskError>> + Send {
+        async { Ok(()) }
+    }
+
     /// Returns the layer type name as a string.
     ///
     /// This is used for diagnostic purposes.
@@ -655,6 +668,23 @@ impl WriteNoOverwrite for NoIdet {
 }
 
 impl DiskIo for LayeredDisk {
+    async fn close(&mut self) -> Result<(), DiskError> {
+        let mut result = Ok(());
+        for (layer_index, layer) in self.layers.iter_mut().enumerate() {
+            if let Err(error) = layer.backing.close().await {
+                tracing::error!(
+                    layer_index,
+                    error = &error as &dyn std::error::Error,
+                    "failed to close disk layer"
+                );
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
+        }
+        result
+    }
+
     fn disk_type(&self) -> &str {
         "layered"
     }
@@ -900,6 +930,10 @@ impl DiskIo for LayeredDisk {
 struct DiskAsLayer(Disk);
 
 impl LayerIo for DiskAsLayer {
+    async fn close(&mut self) -> Result<(), DiskError> {
+        self.0.close().await
+    }
+
     fn layer_type(&self) -> &str {
         "disk"
     }

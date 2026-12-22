@@ -88,6 +88,16 @@ impl ScsiSaveRestore for AtapiScsiDisk {
 }
 
 impl AsyncScsiDisk for AtapiScsiDisk {
+    fn close(
+        self: Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> {
+        Box::pin(async move {
+            let disk = Arc::try_unwrap(self)
+                .map_err(|_| anyhow::anyhow!("ATAPI disk still has outstanding handles"))?;
+            disk.inner.close().await
+        })
+    }
+
     fn clear_nexus_state(&self) {
         // This wrapper keeps its own sense slot in front of the device's, so
         // both have to be cleared or a REQUEST SENSE still answers from here.

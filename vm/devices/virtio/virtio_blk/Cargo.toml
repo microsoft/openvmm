@@ -32,13 +32,17 @@ zerocopy.workspace = true
 async-channel.workspace = true
 chipset_device.workspace = true
 disk_hook.workspace = true
+disk_layered.workspace = true
 disklayer_ram.workspace = true
+disklayer_vhdx.workspace = true
 inspect = { workspace = true, features = ["initiate"] }
 mesh.workspace = true
 pal_async.workspace = true
 pal_event.workspace = true
 pci_core.workspace = true
 test_with_tracing.workspace = true
+tempfile.workspace = true
+vhdx.workspace = true
 
 [lints]
 workspace = true

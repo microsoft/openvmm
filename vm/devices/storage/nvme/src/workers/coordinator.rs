@@ -207,10 +207,11 @@ impl NvmeControllerClient {
     }
 
     /// Removes a namespace.
-    pub async fn remove_namespace(&self, nsid: u32) -> Result<bool, mesh::rpc::RpcError> {
-        self.send
+    pub async fn remove_namespace(&self, nsid: u32) -> anyhow::Result<bool> {
+        Ok(self
+            .send
             .call(CoordinatorRequest::RemoveNamespace, nsid)
-            .await
+            .await??)
     }
 }
 
@@ -226,7 +227,7 @@ struct Coordinator {
 enum CoordinatorRequest {
     EnableAdmin(Rpc<EnableAdminParams, ()>),
     AddNamespace(Rpc<(u32, Disk), Result<(), AddNamespaceError>>),
-    RemoveNamespace(Rpc<u32, bool>),
+    RemoveNamespace(Rpc<u32, Result<bool, disk_backend::DiskError>>),
     Inspect(inspect::Deferred),
     ControllerReset(Rpc<(), ()>),
     Teardown,
@@ -325,5 +326,12 @@ impl Coordinator {
                 }
             }
         }
+        self.admin.stop().await;
+        if let Some(state) = self.admin.state_mut() {
+            state.drain().await;
+            state.stop_namespace_notifiers().await;
+            self.admin.remove();
+        }
+        self.admin.task_mut().close_namespaces().await;
     }
 }

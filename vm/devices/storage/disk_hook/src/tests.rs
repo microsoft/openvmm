@@ -16,6 +16,26 @@ use std::sync::atomic::Ordering;
 use test_with_tracing::test;
 
 #[async_test]
+async fn close_requires_exclusive_ownership_and_forwards_without_flushing() {
+    let operations = Arc::new(Mutex::new(Vec::new()));
+    let recorded = operations.clone();
+    let inner = HookDisk::new(4096, 512)
+        .with_sync_hook(move |operation| {
+            recorded.lock().push(operation);
+            Ok(())
+        })
+        .into_disk();
+    let wrapper = HookDisk::wrap(inner).into_disk();
+    let mut owner = disk_backend::DiskOwner::new(wrapper);
+    let io = owner.io_handle();
+    assert!(matches!(owner.close().await, Err(DiskError::Io(_))));
+    assert!(operations.lock().is_empty());
+    drop(io);
+    owner.close().await.unwrap();
+    assert_eq!(*operations.lock(), [DiskOperation::Close]);
+}
+
+#[async_test]
 async fn ram_io_preserves_scatter_gather_data_and_sector_bounds() {
     for sector_size in [512, 2048, 4096] {
         let disk = HookDisk::new(32768, sector_size).into_disk();

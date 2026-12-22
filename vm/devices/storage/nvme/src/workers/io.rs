@@ -141,6 +141,13 @@ impl IoState {
         }
     }
 
+    /// Finishes accepted I/O without losing the completions needed on resume.
+    pub async fn drain_for_removal(&mut self) {
+        while let Some(io_result) = self.ios.next().await {
+            self.completions.push_back(io_result);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn push_test_io(
         &mut self,
@@ -354,5 +361,37 @@ impl IoHandler {
 
             sq.io_count -= 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pal_async::async_test;
+    use test_with_tracing::test;
+
+    #[async_test]
+    async fn removal_drain_preserves_guest_completion() {
+        let mem = GuestMemory::allocate(0x3000);
+        let doorbells = Arc::new(RwLock::new(DoorbellMemory::new(4)));
+        let mut state = IoState::new(&mem, doorbells, 0x1000, 2, 1, None, BTreeMap::new());
+        let sq = state.create_sq(1, 0x2000, 2);
+        state.push_test_io(sq, async {});
+        state.drain_for_removal().await;
+
+        let mut handler = IoHandler::new(mem.clone(), mesh::channel().0);
+        StopTask::run_unstoppable(async |stop| {
+            let check = stop.check_handle().unwrap();
+            assert!(
+                futures::poll!(std::pin::pin!(handler.process(&mut state, &check))).is_pending()
+            );
+        })
+        .await;
+        let completion: spec::Completion = mem.read_plain(0x1000).unwrap();
+        assert_eq!(completion.cid, 0);
+        assert_eq!(completion.sqid, 1);
+        assert_eq!(completion.status.status(), spec::Status::SUCCESS.0);
+        assert!(completion.status.phase());
+        assert_eq!(state.sqs[sq].io_count, 0);
     }
 }

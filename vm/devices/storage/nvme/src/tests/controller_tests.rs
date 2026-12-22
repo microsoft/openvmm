@@ -63,6 +63,59 @@ fn instantiate_controller(
 }
 
 #[async_test]
+async fn namespace_close_is_terminal_not_reset(driver: DefaultDriver) {
+    let mut controller = instantiate_controller(driver, &test_memory(), None);
+    let client = controller.client();
+    let operations = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    for nsid in [1, 2] {
+        let recorded = operations.clone();
+        let disk = disk_hook::HookDisk::new(1 << 20, 512)
+            .with_sync_hook(move |operation| {
+                recorded.lock().push((nsid, operation));
+                Ok(())
+            })
+            .into_disk();
+        client.add_namespace(nsid, disk).await.unwrap();
+    }
+    assert!(operations.lock().is_empty());
+    controller.reset().await;
+    assert!(
+        operations.lock().is_empty(),
+        "reset must retain the namespaces"
+    );
+    assert!(client.remove_namespace(1).await.unwrap());
+    assert!(!client.remove_namespace(1).await.unwrap());
+    assert_eq!(*operations.lock(), [(1, disk_hook::DiskOperation::Close)]);
+    controller.teardown().await;
+    assert_eq!(
+        *operations.lock(),
+        [
+            (1, disk_hook::DiskOperation::Close),
+            (2, disk_hook::DiskOperation::Close)
+        ]
+    );
+}
+
+#[async_test]
+async fn namespace_removal_reports_close_failure(driver: DefaultDriver) {
+    let controller = instantiate_controller(driver, &test_memory(), None);
+    let client = controller.client();
+    let disk = disk_hook::HookDisk::new(1 << 20, 512)
+        .with_sync_hook(|operation| {
+            assert_eq!(operation, disk_hook::DiskOperation::Close);
+            Err(disk_backend::DiskError::ReadOnly)
+        })
+        .into_disk();
+    client.add_namespace(1, disk).await.unwrap();
+    let error = client.remove_namespace(1).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<disk_backend::DiskError>(),
+        Some(disk_backend::DiskError::ReadOnly)
+    ));
+    controller.teardown().await;
+}
+
+#[async_test]
 async fn teardown_closes_namespace_requests_with_live_client(driver: DefaultDriver) {
     let controller = instantiate_controller(driver, &test_memory(), None);
     let client = controller.client();

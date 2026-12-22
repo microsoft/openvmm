@@ -52,7 +52,18 @@ pub struct ResolveScsiDeviceHandleParams<'a> {
 pub const ASYNC_SCSI_DISK_STACK_SIZE: usize = 1256 + 336;
 
 /// Trait for issuing SCSI device requests.
-pub trait AsyncScsiDisk: Send + Sync + Inspect + ScsiSaveRestore {
+pub trait AsyncScsiDisk: 'static + Send + Sync + Inspect + ScsiSaveRestore {
+    /// Finalizes a removed device after all accepted requests have completed.
+    /// This is terminal, not a nexus reset or channel close.
+    fn close(
+        self: Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> {
+        Box::pin(async move {
+            drop(self);
+            Ok(())
+        })
+    }
+
     /// Executes a SCSI request.
     fn execute_scsi<'a>(
         &'a self,

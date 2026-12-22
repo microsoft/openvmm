@@ -36,6 +36,9 @@ use std::pin::Pin;
 /// An operation about to be issued to a test disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskOperation {
+    /// Finalize the disk after all I/O handles have been released.
+    Close,
+
     /// Read `len` bytes starting at `sector`.
     Read {
         /// Starting logical sector.
@@ -219,6 +222,11 @@ impl HookDisk {
 }
 
 impl DiskIo for HookDisk {
+    async fn close(&mut self) -> Result<(), DiskError> {
+        self.before(DiskOperation::Close).await?;
+        self.disk.close().await
+    }
+
     fn disk_type(&self) -> &str {
         "hook"
     }

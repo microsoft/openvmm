@@ -514,10 +514,16 @@ impl VirtioTransportCore {
         );
         // Dropping the task handle only schedules cancellation; await backend
         // destruction and task exit before acknowledging device removal.
-        self.device_sender
-            .call(DeviceCommand::Teardown, ())
+        if let Err(error) = self
+            .device_sender
+            .call_failable(DeviceCommand::Teardown, ())
             .await
-            .expect("device task is gone");
+        {
+            tracing::error!(
+                error = &error as &dyn std::error::Error,
+                "failed to finalize virtio device"
+            );
+        }
         self.device_task.await;
     }
 

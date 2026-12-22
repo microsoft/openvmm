@@ -56,6 +56,7 @@ unicycle.workspace = true
 zerocopy.workspace = true
 [dev-dependencies]
 criterion = { workspace = true, features = ["async"] }
+disk_hook.workspace = true
 disklayer_ram.workspace = true
 test_with_tracing.workspace = true
 
