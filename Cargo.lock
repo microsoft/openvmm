@@ -5962,7 +5962,6 @@ version = "0.0.0"
 name = "openssl_kdf"
 version = "0.0.0"
 dependencies = [
- "libc",
  "openssl",
  "openssl-sys",
  "thiserror 2.0.16",
