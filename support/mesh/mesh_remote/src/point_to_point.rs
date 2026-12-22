@@ -253,7 +253,7 @@ async fn send_loop(
 struct PointToPointConnection(mesh_channel::Sender<Vec<u8>>);
 
 impl SendEvent for PointToPointConnection {
-    fn event(&self, event: OutgoingEvent<'_>) {
+    fn event(&self, event: OutgoingEvent<'_, '_>) {
         let len = event.len();
         let mut v = Vec::with_capacity(len);
         let mut resources = Vec::new();
