@@ -67,7 +67,7 @@ impl VirtioDevice for VirtioRngDevice {
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
@@ -88,6 +88,9 @@ impl VirtioDevice for VirtioRngDevice {
         )
         .context("failed to create virtio queue")?;
 
+        if self.worker.has_state() {
+            self.worker.remove();
+        }
         self.worker.insert(
             self.driver.clone(),
             "virtio-rng-queue",
@@ -96,8 +99,12 @@ impl VirtioDevice for VirtioRngDevice {
                 mem: resources.guest_memory,
             },
         );
-        self.worker.start();
         Ok(())
+    }
+
+    async fn start_queue(&mut self, idx: u16) {
+        assert_eq!(idx, 0);
+        self.worker.start();
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
@@ -106,8 +113,14 @@ impl VirtioDevice for VirtioRngDevice {
             return None;
         }
         self.worker.stop().await;
-        let state = self.worker.remove().queue.queue_state();
+        let state = self.worker.state().unwrap().queue.queue_state();
         Some(state)
+    }
+
+    async fn reset(&mut self) {
+        if self.worker.has_state() {
+            self.worker.remove();
+        }
     }
 
     fn supports_save_restore(&self) -> bool {
@@ -318,7 +331,7 @@ mod tests {
             let interrupt = Interrupt::from_event(self.interrupt_event.clone());
 
             self.device
-                .start_queue(
+                .configure_queue(
                     0,
                     QueueResources {
                         params: QueueParams {
@@ -337,6 +350,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            self.device.start_queue(0).await;
         }
 
         /// Submit a single writable buffer and wait for completion.

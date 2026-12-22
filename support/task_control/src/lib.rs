@@ -8,7 +8,7 @@
 //!
 //! [`TaskControl`] requests cancellation for stop, inspection, and updates.
 //! Return `Err(Cancelled)` to hand control back with unfinished work; `Ok(())`
-//! means the worker is permanently finished until removed and reinserted.
+//! means the worker is finished until explicitly rearmed or removed and reinserted.
 //!
 //! An `await` need not return `Pending`. If a wrapped loop keeps making progress
 //! in one poll, [`StopTask::until_stopped`] cannot interrupt it from outside.
@@ -117,7 +117,8 @@ pub trait AsyncRun<S>: 'static + Send {
     /// boundaries within that future.
     ///
     /// The function should return `Ok(())` if the task is complete, in which
-    /// case it will only run again after being removed and reinserted.
+    /// case it will only run again after [`TaskControl::rearm`] or after being
+    /// removed and reinserted.
     ///
     /// If the function instead returns `Err(Cancelled)`, this indicates that
     /// the task's work is not complete, and it should be restarted after
@@ -630,6 +631,25 @@ impl<T: AsyncRun<S>, S: 'static + Send> TaskControl<T, S> {
         self.state_mut().unwrap()
     }
 
+    /// Clears completion so the retained task can run again.
+    ///
+    /// Leaves the task stopped and preserves its state and backing task.
+    /// Call this only after repairing the condition that ended the previous run.
+    ///
+    /// Panics if the task is running or has no inserted state.
+    #[track_caller]
+    pub fn rearm(&mut self) {
+        match &mut self.inner {
+            Inner::WithState {
+                activity: Activity::Stopped(task_and_state),
+                ..
+            } => task_and_state.done = false,
+            Inner::WithState { .. } => panic!("attempt to rearm running task"),
+            Inner::NoState(_) => panic!("attempt to rearm missing state"),
+            Inner::Invalid => unreachable!(),
+        }
+    }
+
     /// Starts the task if it is not already running.
     ///
     /// Returns true if the task is now running (even if it was previously
@@ -813,6 +833,7 @@ mod tests {
     use std::task::Poll;
     use std::task::Wake;
     use std::task::Waker;
+    use test_with_tracing::test;
 
     #[derive(Default)]
     struct CheckSignal {
@@ -1133,6 +1154,43 @@ mod tests {
         yield_once().await;
         assert!(!t.stop().await);
         assert_eq!(t.task().0, 7);
+    }
+
+    #[async_test]
+    async fn rearm_completed_task_preserves_state(driver: DefaultDriver) {
+        let mut task = TaskControl::new(Foo(5));
+        task.insert(&driver, "rearm", true);
+        assert!(task.start());
+        yield_once().await;
+        assert!(!task.stop().await);
+        assert!(!task.start());
+        assert_eq!(task.task().0, 6);
+
+        task.rearm();
+        assert!(!task.is_running());
+        yield_once().await;
+        assert_eq!(task.task().0, 6);
+        assert!(*task.state().unwrap());
+        assert!(task.start());
+        yield_once().await;
+        assert!(!task.stop().await);
+        assert_eq!(task.task().0, 7);
+        assert!(!task.start());
+    }
+
+    #[test]
+    #[should_panic(expected = "attempt to rearm missing state")]
+    fn rearm_rejects_missing_state() {
+        TaskControl::new(Foo(0)).rearm();
+    }
+
+    #[async_test]
+    #[should_panic(expected = "attempt to rearm running task")]
+    async fn rearm_rejects_running_task(driver: DefaultDriver) {
+        let mut task = TaskControl::new(Foo(0));
+        task.insert(&driver, "rearm-running", false);
+        task.start();
+        task.rearm();
     }
 
     #[async_test]

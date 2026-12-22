@@ -177,8 +177,10 @@ impl TestHarness {
     ) -> anyhow::Result<()> {
         let resources = self.resources();
         self.device
-            .start_queue(0, resources, &features, state)
-            .await
+            .configure_queue(0, resources, &features, state)
+            .await?;
+        self.device.start_queue(0).await;
+        Ok(())
     }
 
     fn resources(&self) -> QueueResources {
@@ -649,14 +651,16 @@ async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) 
     let resources = first.resources();
     first
         .device
-        .start_queue(0, resources, &features, None)
+        .configure_queue(0, resources, &features, None)
         .await
         .unwrap();
     first
         .device
-        .start_queue(1, second.resources(), &features, None)
+        .configure_queue(1, second.resources(), &features, None)
         .await
         .unwrap();
+    first.device.start_queue(0).await;
+    first.device.start_queue(1).await;
 
     let status = first.post_write_request(0, 0, &[0xa5; 512]);
     let (write, writer_thread) = with_timeout(
@@ -685,9 +689,10 @@ async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) 
 
     first
         .device
-        .start_queue(1, second.resources(), &features, Some(saved))
+        .configure_queue(1, second.resources(), &features, Some(saved))
         .await
         .unwrap();
+    first.device.start_queue(1).await;
     let data = second.post_read_request(2, 0, 512);
     assert_eq!(second.wait_for_used().await, (2, 513));
     let mut actual = [0; 512];
@@ -729,7 +734,7 @@ async fn multiqueue_uses_one_dedicated_thread_per_queue(driver: DefaultDriver) {
     let mut threads = Vec::new();
     for (index, queue) in queues.iter_mut().enumerate() {
         device
-            .start_queue(
+            .configure_queue(
                 u16::try_from(index).unwrap(),
                 queue.resources(),
                 &features,
@@ -737,6 +742,7 @@ async fn multiqueue_uses_one_dedicated_thread_per_queue(driver: DefaultDriver) {
             )
             .await
             .unwrap();
+        device.start_queue(u16::try_from(index).unwrap()).await;
         queue.post_read_request(0, 0, 512);
         assert_eq!(queue.wait_for_used().await, (0, 513));
         threads.push(started_recv.recv().await.unwrap());
@@ -755,9 +761,10 @@ async fn multiqueue_uses_one_dedicated_thread_per_queue(driver: DefaultDriver) {
     assert_eq!(queues[2].wait_for_used().await, (2, 513));
     assert_eq!(started_recv.recv().await.unwrap(), threads[2]);
     device
-        .start_queue(0, queues[0].resources(), &features, Some(saved))
+        .configure_queue(0, queues[0].resources(), &features, Some(saved))
         .await
         .unwrap();
+    device.start_queue(0).await;
     queues[0].post_read_request(2, 0, 512);
     assert_eq!(queues[0].wait_for_used().await, (2, 513));
     assert_eq!(started_recv.recv().await.unwrap(), threads[0]);
@@ -798,7 +805,7 @@ async fn multiqueue_requires_negotiation_and_valid_queue_indices(driver: Default
     assert!(
         harness
             .device
-            .start_queue(1, resources, &VirtioDeviceFeatures::new(), None)
+            .configure_queue(1, resources, &VirtioDeviceFeatures::new(), None)
             .await
             .is_err()
     );
@@ -806,7 +813,7 @@ async fn multiqueue_requires_negotiation_and_valid_queue_indices(driver: Default
     assert!(
         harness
             .device
-            .start_queue(2, resources, &harness.device.traits().device_features, None)
+            .configure_queue(2, resources, &harness.device.traits().device_features, None)
             .await
             .is_err()
     );
@@ -922,9 +929,10 @@ async fn disk_resize_updates_guest_capacity(driver: DefaultDriver) {
             let harness = TestHarness::new(&driver, disk.clone(), false);
             let features = device.traits().device_features;
             device
-                .start_queue(0, harness.resources(), &features, None)
+                .configure_queue(0, harness.resources(), &features, None)
                 .await
                 .unwrap();
+            device.start_queue(0).await;
         }
         let mut config = ConfigInterrupt::new(&driver, device, control).await;
 
@@ -969,9 +977,10 @@ async fn config_capacity_tracks_resize_across_queue_lifecycle(driver: DefaultDri
         if !stopped {
             for (index, (queue, state)) in queues.iter().zip(&mut states).enumerate() {
                 device
-                    .start_queue(index as u16, queue.resources(), &features, state.take())
+                    .configure_queue(index as u16, queue.resources(), &features, state.take())
                     .await
                     .unwrap();
+                device.start_queue(index as u16).await;
             }
         }
         inspect::update(
@@ -1997,7 +2006,7 @@ async fn stop_drains_inflight_io_after_status_write_failure(driver: DefaultDrive
             assert_eq!(stop.await.unwrap().used_index, 1);
         }
         let (worker, queue) = harness.device.workers[0].worker.get_mut();
-        assert!(queue.is_none());
+        assert_eq!(queue.unwrap().queue.queue_state().used_index, 1);
         assert!(worker.ios.is_empty());
         assert_eq!(probe.read_ops.load(Ordering::SeqCst), 1);
         assert_eq!(read_used_idx(&harness.mem, USED_ADDR), 1);
@@ -2031,9 +2040,9 @@ async fn io_survives_pause_resume(driver: DefaultDriver) {
                 used_index: 1,
             }
         );
-        assert!(harness.device.stop_queue(0).await.is_none());
+        assert_eq!(harness.device.stop_queue(0).await, Some(state));
         let data_gpa = harness.post_read_request(3, 7, 512);
-        harness.start_with_state(Some(state)).await;
+        harness.device.start_queue(0).await;
         assert_eq!(harness.wait_for_used().await.1, 513);
         let mut data = [0; 512];
         harness.mem.read_at(data_gpa, &mut data).unwrap();
