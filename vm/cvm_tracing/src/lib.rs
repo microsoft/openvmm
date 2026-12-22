@@ -30,7 +30,7 @@ pub fn confidential_event_filter<S: Subscriber>() -> impl Filter<S> {
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use crate::CVM_ALLOWED;
     use crate::CVM_CONFIDENTIAL;
     use std::io::Write;
