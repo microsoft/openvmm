@@ -783,6 +783,7 @@ mod tests {
                 let len = host_vmbus.recv(time_req.as_mut_bytes()).await.unwrap();
                 assert_eq!(len, time_req.as_bytes().len());
                 host_vmbus.send(&payload).await.unwrap();
+                host_vmbus
             });
 
             let (worker, guest_task) =
@@ -796,7 +797,7 @@ mod tests {
             });
 
             let err = guest_task.await.unwrap_err().0;
-            host_task.await;
+            let _host_vmbus = host_task.await;
 
             if expected_len < size_of::<get_protocol::HeaderRaw>() {
                 assert!(
