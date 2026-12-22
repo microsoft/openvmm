@@ -404,11 +404,12 @@ pub mod thread {
     /// spawned for a driver with a target VP.
     ///
     /// Such a thread runs only the tasks and IO of the driver that it was built
-    /// for, such as one device queue's, so blocking it stalls only that driver.
-    /// Code whose blocking work cannot run concurrently anyway, such as IO on a
-    /// handle that the kernel serializes, can then run it inline rather than
-    /// hand it to another thread. On any other thread, including the backend's
-    /// default driver's, blocking would stall unrelated tasks.
+    /// for, such as one device queue's, so blocking it stalls only that
+    /// driver's work. That work can still span several resources, such as
+    /// every disk behind a storage channel, so only the code that built the
+    /// driver knows whether blocking stalls anything else. On any other
+    /// thread, including the backend's default driver's, blocking would stall
+    /// unrelated tasks.
     pub fn is_dedicated_thread() -> bool {
         CURRENT_DRIVER.with(|cell| cell.is_lent())
     }

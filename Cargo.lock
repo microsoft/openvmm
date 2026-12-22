@@ -1542,6 +1542,8 @@ dependencies = [
  "futures",
  "guestmem",
  "inspect",
+ "loan_cell",
+ "pal_async",
  "scsi_buffers",
  "stackfuture",
  "thiserror 2.0.16",

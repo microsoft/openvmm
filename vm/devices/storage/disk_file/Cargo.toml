@@ -12,7 +12,6 @@ disk_backend_resources.workspace = true
 scsi_buffers.workspace = true
 guestmem.workspace = true
 vm_resource.workspace = true
-vmcore.workspace = true
 
 inspect = { workspace = true, features = ["filepath"] }
 blocking.workspace = true
@@ -26,6 +25,7 @@ pal_async.workspace = true
 storage_tests.workspace = true
 tempfile.workspace = true
 test_with_tracing.workspace = true
+vmcore.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }

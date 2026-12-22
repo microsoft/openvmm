@@ -608,6 +608,36 @@ async fn default_queue_uses_dedicated_thread(driver: DefaultDriver) {
     harness.device.stop_queue(0).await.unwrap();
 }
 
+/// A queue polls its I/O under an inline I/O grant, so a backend whose I/O
+/// the host kernel serializes, such as a Windows `FileDisk`, may run it
+/// inline on the queue's own thread, but not on a shared executor.
+#[async_test]
+async fn queue_grants_inline_io_on_its_own_thread(driver: DefaultDriver) {
+    static FILE: u8 = 0;
+    for dedicated in [true, false] {
+        let (claimed, claimed_recv) = async_channel::unbounded();
+        let disk = HookDisk::new(64 * 1024, 512)
+            .with_sync_hook(move |_| {
+                claimed
+                    .try_send(disk_backend::inline_io::claim(&FILE))
+                    .unwrap();
+                Ok(())
+            })
+            .into_disk();
+        let mut harness = TestHarness::new(&driver, disk.clone(), false);
+        if dedicated {
+            let source = VmTaskDriverSource::new(ThreadDriverBackend::new(driver.clone()));
+            harness.device =
+                VirtioBlkDevice::new(&source, disk, false, None, Default::default()).unwrap();
+        }
+        harness.enable().await;
+        harness.post_read_request(0, 0, 512);
+        assert_eq!(harness.wait_for_used().await, (0, 513));
+        assert_eq!(claimed_recv.recv().await.unwrap(), dedicated);
+        harness.device.stop_queue(0).await.unwrap();
+    }
+}
+
 #[async_test]
 async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) {
     let (started, started_recv) = async_channel::unbounded();

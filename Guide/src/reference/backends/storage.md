@@ -13,7 +13,7 @@ blob, or a layered composition of multiple backends.
 
 | Backend | Crate | Wraps | Platform | Key characteristic |
 |---------|-------|-------|----------|--------------------|
-| FileDisk | [`disk_file`](https://openvmm.dev/rustdoc/linux/disk_file/index.html) | Host file | Cross-platform | Simplest backend. Blocking I/O via `unblock()`, or inline on a target VP's thread on Windows. |
+| FileDisk | [`disk_file`](https://openvmm.dev/rustdoc/linux/disk_file/index.html) | Host file | Cross-platform | Simplest backend. Blocking I/O via `unblock()`, or inline on a virtio-blk queue's thread on Windows. |
 | Vhd1Disk | [`disk_vhd1`](https://openvmm.dev/rustdoc/linux/disk_vhd1/index.html) | VHD1 fixed file | Cross-platform | Parses VHD footer for geometry. |
 | VhdmpDisk | `disk_vhdmp` | Windows vhdmp driver | Windows | Dynamic and differencing VHD/VHDX. |
 | PhysicalDisk | `disk_physical` | Windows physical disk | Windows | Whole disk such as `\\.\PhysicalDriveN`. Geometry queried from the device. |
@@ -26,12 +26,16 @@ blob, or a layered composition of multiple backends.
 
 On Windows, the kernel serializes the I/O of a handle opened without
 `FILE_FLAG_OVERLAPPED`, so `FileDisk` gains no concurrency from the
-blocking pool there. When the I/O comes from a thread that a VM task driver
-dedicates to a target VP, such as a virtio-blk queue's worker, `FileDisk`
-runs it inline on that thread: it saves a switch to a pool thread and back
-for every I/O and keeps the I/O on the processor that runs the worker. I/O
-from shared executors, and on overlapped handles such as `disk_vhdmp`'s,
-still goes through `unblock()`.
+blocking pool there. A virtio-blk queue's worker runs on a thread of its
+own that serves only its disk, and polls that disk's I/O under a
+`disk_backend::inline_io` grant, so `FileDisk` runs the I/O inline on that
+thread: it saves a switch to a pool thread and back for every I/O and keeps
+the I/O on the processor that runs the worker. The grant covers one file:
+once a second file claims it, as a striped disk's stripes would, that queue's
+I/O goes back to the pool so that the files keep running concurrently.
+Frontends whose threads serve several disks, such as storvsp channels and
+NVMe queues, grant nothing, and I/O from shared executors and on overlapped
+handles, such as `disk_vhdmp`'s, still goes through `unblock()`.
 
 On Windows, `disk_vhdmp` forwards guest discard through
 [`RawSCSIVirtualDisk`](https://learn.microsoft.com/en-us/windows/win32/api/virtdisk/nf-virtdisk-rawscsivirtualdisk)

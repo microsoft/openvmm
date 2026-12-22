@@ -174,13 +174,14 @@ impl FileDisk {
     ///
     /// When the kernel serializes I/O on the file, handing it to the blocking
     /// pool adds no concurrency, only a switch to a pool thread and back for
-    /// every I/O. So on a thread that a VM task driver dedicates to a target
-    /// VP, such as a virtio-blk queue's, the I/O runs inline, which blocks only
-    /// that driver and keeps the I/O on the processor that runs it. Elsewhere,
-    /// such as on a shared executor, it runs on the pool so as not to stall
-    /// unrelated tasks.
+    /// every I/O. So when the frontend allows it, as a virtio-blk queue does
+    /// on its own thread, the I/O runs inline, which blocks only that queue
+    /// and keeps the I/O on the processor that runs it. Elsewhere, such as on
+    /// a shared executor or a storvsp channel that serves several disks, it
+    /// runs on the pool so as not to stall unrelated work. See
+    /// [`disk_backend::inline_io`].
     async fn run_io<T: Send + 'static>(&self, io: impl FnOnce() -> T + Send + 'static) -> T {
-        if self.serialized_io && vmcore::vm_task::thread::is_dedicated_thread() {
+        if self.serialized_io && disk_backend::inline_io::claim(&*self.file) {
             io()
         } else {
             unblock(io).await
@@ -355,13 +356,14 @@ mod tests {
     use disk_backend::Disk;
     use disk_backend::DiskError;
     use disk_backend::DiskIo;
+    use disk_backend::inline_io::InlineIo;
     use guestmem::GuestMemory;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use pal_async::task::Spawn;
     use scsi_buffers::OwnedRequestBuffers;
-    use std::sync::Arc;
-    use std::thread::ThreadId;
+    use std::future::poll_fn;
+    use std::pin::pin;
     use test_with_tracing::test;
     use vmcore::vm_task::VmTaskDriverSource;
     use vmcore::vm_task::thread::ThreadDriverBackend;
@@ -387,37 +389,74 @@ mod tests {
         queue.spawn("io", task).await
     }
 
-    /// Returns the thread that `disk` runs its I/O on, and the calling thread.
-    async fn io_and_caller_threads(disk: &FileDisk) -> (ThreadId, ThreadId) {
-        let io = disk.run_io(|| std::thread::current().id()).await;
-        (io, std::thread::current().id())
+    /// Polls `fut` under `grant`, as a virtio-blk queue polls its I/O.
+    async fn under<T>(grant: &InlineIo, fut: impl Future<Output = T>) -> T {
+        let mut fut = pin!(fut);
+        poll_fn(|cx| grant.enter(|| fut.as_mut().poll(cx))).await
+    }
+
+    /// Returns whether `disk` runs its I/O inline on the calling thread.
+    async fn runs_inline(disk: &FileDisk) -> bool {
+        disk.run_io(|| std::thread::current().id()).await == std::thread::current().id()
     }
 
     /// Windows serializes the I/O of a handle opened for synchronous I/O, so
-    /// a thread dedicated to a target VP runs it inline, while a shared
-    /// executor still hands it to the pool. Elsewhere, I/O always runs on the
-    /// pool.
+    /// it runs inline under a frontend's grant on a thread dedicated to a
+    /// target VP, while a shared executor, or a dedicated thread without a
+    /// grant such as a storvsp channel's, still hands it to the pool.
+    /// Elsewhere, I/O always runs on the pool.
     #[async_test]
-    async fn serialized_io_runs_inline_on_dedicated_threads(driver: DefaultDriver) {
+    async fn serialized_io_runs_inline_under_a_grant(driver: DefaultDriver) {
         let file = tempfile::tempfile().unwrap();
         file.set_len(DISK_SIZE).unwrap();
-        let disk = Arc::new(FileDisk::open(file, false).unwrap());
+        let disk = FileDisk::open(file, false).unwrap();
         assert_eq!(disk.serialized_io, cfg!(windows));
 
-        let (io, caller) = io_and_caller_threads(&disk).await;
-        assert_ne!(io, caller, "a shared executor must not block on I/O");
-
-        let (io, caller) =
-            on_dedicated_thread(&driver, async move { io_and_caller_threads(&disk).await }).await;
+        assert!(
+            !under(&InlineIo::new(), runs_inline(&disk)).await,
+            "a shared executor must not block on I/O"
+        );
+        let (without_grant, with_grant) = on_dedicated_thread(&driver, async move {
+            let without_grant = runs_inline(&disk).await;
+            let with_grant = under(&InlineIo::new(), runs_inline(&disk)).await;
+            (without_grant, with_grant)
+        })
+        .await;
+        assert!(!without_grant, "only a frontend's grant allows inline I/O");
         assert_eq!(
-            io == caller,
+            with_grant,
             cfg!(windows),
-            "only serialized I/O runs inline on a dedicated thread"
+            "only serialized I/O runs inline under a grant"
         );
     }
 
+    /// A grant covers one file, so that a disk over several files, such as a
+    /// striped one, keeps running their I/O concurrently on the pool.
+    #[async_test]
+    async fn second_file_runs_on_the_pool(driver: DefaultDriver) {
+        let disks = [(); 2].map(|()| {
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(DISK_SIZE).unwrap();
+            FileDisk::open(file, false).unwrap()
+        });
+        let inline = on_dedicated_thread(&driver, async move {
+            let grant = InlineIo::new();
+            let mut inline = Vec::new();
+            for disk in [&disks[0], &disks[0], &disks[1], &disks[0]] {
+                inline.push(under(&grant, runs_inline(disk)).await);
+            }
+            inline
+        })
+        .await;
+        if cfg!(windows) {
+            assert_eq!(inline, [true, true, false, false]);
+        } else {
+            assert_eq!(inline, [false; 4]);
+        }
+    }
+
     /// Windows does not serialize the I/O of an overlapped handle, such as a
-    /// VHDMP disk's, so it stays on the pool even from a dedicated thread.
+    /// VHDMP disk's, so it stays on the pool even under a grant.
     #[cfg(windows)]
     #[async_test]
     async fn overlapped_io_stays_on_the_pool(driver: DefaultDriver) {
@@ -439,31 +478,41 @@ mod tests {
         let disk = FileDisk::open(file, false).unwrap();
         assert!(!disk.serialized_io);
 
-        let (io, caller) =
-            on_dedicated_thread(&driver, async move { io_and_caller_threads(&disk).await }).await;
-        assert_ne!(io, caller);
+        assert!(
+            !on_dedicated_thread(&driver, async move {
+                under(&InlineIo::new(), runs_inline(&disk)).await
+            })
+            .await
+        );
     }
 
-    /// Reads, writes, and flushes issued from a dedicated thread, inline on
-    /// Windows, reach the file.
+    /// Reads, writes, and flushes issued under a grant on a dedicated thread,
+    /// inline on Windows, reach the file.
     #[async_test]
-    async fn roundtrip_on_dedicated_thread(driver: DefaultDriver) {
+    async fn roundtrip_under_a_grant(driver: DefaultDriver) {
         on_dedicated_thread(&driver, async {
+            let grant = InlineIo::new();
             let disk = file_disk();
             let mem = GuestMemory::allocate(SECTOR_SIZE);
             mem.write_at(0, &[0x3c; SECTOR_SIZE]).unwrap();
-            disk.write_vectored(
-                &OwnedRequestBuffers::linear(0, SECTOR_SIZE, false).buffer(&mem),
-                1,
-                false,
+            under(
+                &grant,
+                disk.write_vectored(
+                    &OwnedRequestBuffers::linear(0, SECTOR_SIZE, false).buffer(&mem),
+                    1,
+                    false,
+                ),
             )
             .await
             .unwrap();
-            disk.sync_cache().await.unwrap();
+            under(&grant, disk.sync_cache()).await.unwrap();
             mem.fill_at(0, 0, SECTOR_SIZE).unwrap();
-            disk.read_vectored(
-                &OwnedRequestBuffers::linear(0, SECTOR_SIZE, true).buffer(&mem),
-                1,
+            under(
+                &grant,
+                disk.read_vectored(
+                    &OwnedRequestBuffers::linear(0, SECTOR_SIZE, true).buffer(&mem),
+                    1,
+                ),
             )
             .await
             .unwrap();

@@ -12,6 +12,7 @@ mod integration_tests;
 
 use anyhow::Context as _;
 use disk_backend::Disk;
+use disk_backend::inline_io::InlineIo;
 use futures::StreamExt;
 use guestmem::GuestMemory;
 use guestmem::ranges::PagedRange;
@@ -104,6 +105,9 @@ struct BlkWorker {
     stats: WorkerStats,
     #[inspect(with = "FuturesUnordered::len")]
     ios: FuturesUnordered<Pin<Box<dyn Future<Output = IoCompletion> + Send>>>,
+    /// Polls `ios`. The queue's thread serves only this disk, so a backend
+    /// whose I/O the host kernel serializes may run it inline there.
+    inline_io: InlineIo,
 }
 
 /// Transient queue state, created in `enable()` and removed in `poll_disable()`.
@@ -180,12 +184,17 @@ impl BlkWorker {
     /// completions are written to the used ring before the queue is dropped.
     fn poll_drain(&mut self, queue: &mut VirtioQueue, cx: &mut Context<'_>) -> Poll<()> {
         loop {
-            match self.ios.poll_next_unpin(cx) {
+            match self.poll_ios(cx) {
                 Poll::Ready(Some(completion)) => self.finish_io(queue, completion),
                 Poll::Ready(None) => return Poll::Ready(()),
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+
+    /// Polls the in-flight IOs under the queue's [`InlineIo`] grant.
+    fn poll_ios(&mut self, cx: &mut Context<'_>) -> Poll<Option<IoCompletion>> {
+        self.inline_io.enter(|| self.ios.poll_next_unpin(cx))
     }
 }
 
@@ -212,7 +221,7 @@ impl AsyncRun<BlkQueueState> for BlkWorker {
 
                 let event = poll_fn(|cx| {
                     // Poll for completed IOs first to free up slots.
-                    if let Poll::Ready(Some(completion)) = self.ios.poll_next_unpin(cx) {
+                    if let Poll::Ready(Some(completion)) = self.poll_ios(cx) {
                         return Poll::Ready(Event::Completed(completion));
                     }
                     // Accept new work if under the depth limit.
@@ -426,6 +435,7 @@ impl VirtioBlkDevice {
                     serial,
                     stats: WorkerStats::default(),
                     ios: FuturesUnordered::new(),
+                    inline_io: InlineIo::new(),
                 }),
                 driver: driver_source
                     .builder()

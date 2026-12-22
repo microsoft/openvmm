@@ -46,6 +46,10 @@
 //!   should override this. Decorators and layered disks delegate to the
 //!   inner backend.
 //!
+//! A frontend whose thread serves only one disk can let a backend run blocking
+//! I/O that the host kernel serializes inline on that thread; see
+//! [`inline_io`].
+//!
 //! # Error model
 //!
 //! All I/O methods return [`DiskError`], which frontends translate into
@@ -74,6 +78,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod inline_io;
 pub mod pr;
 pub mod resolve;
 pub mod sync_wrapper;
