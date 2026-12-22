@@ -3,11 +3,12 @@
 
 //! Linux ptrace collection for child processes.
 
-// UNSAFETY: ptrace, waitpid, kill, and process_vm_readv are Linux process APIs.
+// UNSAFETY: Linux process APIs and opening O_PATH descriptors require libc calls.
 #![expect(unsafe_code)]
 
 use crate::TraceConfig;
-use fs_err::os::unix::fs::OpenOptionsExt;
+use pal::unix::SyscallResult;
+use pal::unix::while_eintr;
 use seccompiler::SeccompAction;
 use seccompiler::SeccompFilter;
 use seccompiler::TargetArch;
@@ -25,6 +26,8 @@ use std::mem::size_of;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::os::fd::AsRawFd;
+use std::os::fd::FromRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -540,15 +543,19 @@ fn handle_syscall_exit(
 
 fn populate_path_metadata(source: &Path, follow_symlinks: bool) -> Value {
     let mut snapshot = json!({"type": "unknown", "is_exec": null, "path": null});
-    let Ok(file) = fs_err::OpenOptions::new()
-        .read(true)
-        .custom_flags(
-            libc::O_PATH | libc::O_CLOEXEC | if follow_symlinks { 0 } else { libc::O_NOFOLLOW },
-        )
-        .open(source)
-    else {
+    let Ok(source) = std::ffi::CString::new(source.as_os_str().as_bytes()) else {
         return snapshot;
     };
+    // OpenOptions masks out O_ACCMODE, which includes O_PATH on musl.
+    let flags = libc::O_PATH | libc::O_CLOEXEC | if follow_symlinks { 0 } else { libc::O_NOFOLLOW };
+    let Ok(fd) = while_eintr(|| {
+        // SAFETY: source is NUL-terminated, and these flags do not require a mode argument.
+        unsafe { libc::open(source.as_ptr(), flags) }.syscall_result()
+    }) else {
+        return snapshot;
+    };
+    // SAFETY: open returned a new descriptor owned by this function.
+    let file = unsafe { File::from_raw_fd(fd) };
     if let Ok(metadata) = file.metadata() {
         let mode = metadata.mode();
         snapshot["type"] = json!(match mode & libc::S_IFMT {
@@ -1554,10 +1561,14 @@ mod tests {
     #[test]
     fn traces_open_to_json_lines() {
         let dir = tempfile::tempdir().unwrap();
-        let data = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-        data.as_file()
+        let data_path = dir.path().join("data");
+        let device_path = dir.path().join("device");
+        let missing_path = dir.path().join("missing");
+        fs_err::File::create(&data_path)
+            .unwrap()
             .set_permissions(std::fs::Permissions::from_mode(0o640))
             .unwrap();
+        std::os::unix::fs::symlink("/dev/null", &device_path).unwrap();
         let config = TraceConfig::new(
             dir.path().to_path_buf(),
             "worker",
@@ -1571,7 +1582,9 @@ mod tests {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("PAL_TRACER_OPEN_PATH", data.path());
+            .env("PAL_TRACER_OPEN_PATH", &data_path)
+            .env("PAL_TRACER_OPEN_DEVICE_PATH", &device_path)
+            .env("PAL_TRACER_OPEN_MISSING_PATH", &missing_path);
         command.set_trace_seccomp_filter(build_seccomp_filter(&config).unwrap());
         let child = command.spawn().unwrap();
         let pid = child.id();
@@ -1588,32 +1601,32 @@ mod tests {
             .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
             .filter(|event| event["event"] == "syscall")
             .collect::<Vec<_>>();
-        assert_eq!(events.len(), 3);
         assert!(
             events
                 .iter()
                 .all(|event| { event["syscall"] == "open" && event["sys_nr"] == libc::SYS_open })
         );
-        let opened = events
-            .iter()
-            .find(|event| event["decoded_args"]["path"] == data.path().to_str().unwrap())
-            .unwrap();
+        // The test harness itself can issue SYS_open on musl.
+        let open_event = |path: &Path| {
+            let path = path.to_str().unwrap();
+            let mut matching = events
+                .iter()
+                .filter(|event| event["decoded_args"]["path"] == path);
+            let event = matching
+                .next()
+                .unwrap_or_else(|| panic!("no open event for {path}"));
+            assert!(matching.next().is_none(), "multiple open events for {path}");
+            event
+        };
+        let opened = open_event(&data_path);
         assert!(opened["result"].as_i64().unwrap() >= 0);
         assert_eq!(opened["path_metadata"]["type"], "regular_file");
         assert_eq!(opened["path_metadata"]["is_exec"], false);
-        assert_eq!(
-            opened["path_metadata"]["path"],
-            data.path().to_str().unwrap()
-        );
-        let device = events
-            .iter()
-            .find(|event| event["decoded_args"]["path"] == "/dev/null")
-            .unwrap();
+        assert_eq!(opened["path_metadata"]["path"], data_path.to_str().unwrap());
+        let device = open_event(&device_path);
         assert_eq!(device["path_metadata"]["type"], "character_device");
-        let failed = events
-            .iter()
-            .find(|event| event["result"].as_i64().unwrap() < 0)
-            .unwrap();
+        let failed = open_event(&missing_path);
+        assert!(failed["result"].as_i64().unwrap() < 0);
         assert_eq!(failed["errno"], libc::ENOENT);
         assert!(failed["path_metadata"].is_null());
     }
@@ -1624,13 +1637,12 @@ mod tests {
     fn helper_open_syscall() {
         use std::os::fd::FromRawFd;
 
-        let data_path = std::env::var("PAL_TRACER_OPEN_PATH").unwrap();
-        for (path, succeeds) in [
-            (data_path.clone(), true),
-            ("/dev/null".to_string(), true),
-            (format!("{data_path}.missing"), false),
+        for (path_var, succeeds) in [
+            ("PAL_TRACER_OPEN_PATH", true),
+            ("PAL_TRACER_OPEN_DEVICE_PATH", true),
+            ("PAL_TRACER_OPEN_MISSING_PATH", false),
         ] {
-            let path = std::ffi::CString::new(path).unwrap();
+            let path = std::ffi::CString::new(std::env::var(path_var).unwrap()).unwrap();
             // SAFETY: path is a valid NUL-terminated string; O_RDONLY needs no mode.
             let fd = unsafe { libc::syscall(libc::SYS_open, path.as_ptr(), libc::O_RDONLY) };
             if succeeds {
@@ -1944,8 +1956,19 @@ mod tests {
     #[ignore]
     fn helper_tracing_output_failure() {
         std::thread::spawn(|| {
+            // Generate openat events until a buffered write to /dev/full fails.
             loop {
-                drop(File::open("/dev/null").unwrap());
+                // SAFETY: The path is NUL-terminated and these flags do not require a mode.
+                let fd = syscall_result(unsafe {
+                    libc::openat(
+                        libc::AT_FDCWD,
+                        c"/dev/null".as_ptr(),
+                        libc::O_RDONLY | libc::O_CLOEXEC,
+                    )
+                })
+                .unwrap();
+                // SAFETY: openat returned a new descriptor owned by this test.
+                drop(unsafe { File::from_raw_fd(fd) });
             }
         })
         .join()
