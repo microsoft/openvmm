@@ -4,7 +4,8 @@
 //! TMK test framework.
 
 #![no_std]
-// UNSAFETY: needed to write low-level TMK code.
+// UNSAFETY: Boot and interrupt assembly, MMIO, and reading test descriptors
+// from a linker-defined section.
 #![expect(unsafe_code)]
 
 #[cfg(target_arch = "aarch64")]
