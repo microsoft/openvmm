@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zerocopy.workspace = true
-nix = { workspace = true, features = ["ioctl"] }
+nix_ioctl.workspace = true
 thiserror.workspace = true
 x86defs.workspace = true
 

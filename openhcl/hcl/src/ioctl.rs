@@ -98,9 +98,9 @@ pub enum Error {
     #[error("failed to open lower VTL memory device")]
     OpenGpa(#[source] io::Error),
     #[error("ReturnToLowerVtl")]
-    ReturnToLowerVtl(#[source] nix::Error),
+    ReturnToLowerVtl(#[source] nix_ioctl::Errno),
     #[error("AddVtl0Memory")]
-    AddVtl0Memory(#[source] nix::Error),
+    AddVtl0Memory(#[source] nix_ioctl::Errno),
     #[error("hcl_request_interrupt")]
     RequestInterrupt(#[source] HvError),
     #[error("failed to signal event")]
@@ -108,13 +108,13 @@ pub enum Error {
     #[error("failed to mmap the vp context {:?}", .1.map(|vtl| format!("for VTL {:?}", vtl)).unwrap_or("".to_string()))]
     MmapVp(#[source] io::Error, Option<Vtl>),
     #[error("failed to set the poll file")]
-    SetPollFile(#[source] nix::Error),
+    SetPollFile(#[source] nix_ioctl::Errno),
     #[error("failed to check hcl capabilities {0}")]
-    CheckExtensions(u32, #[source] nix::Error),
+    CheckExtensions(u32, #[source] nix_ioctl::Errno),
     #[error("failed to mmap the register page")]
     MmapRegPage(#[source] io::Error),
     #[error("failed to create vtl")]
-    CreateVTL(#[source] nix::Error),
+    CreateVTL(#[source] nix_ioctl::Errno),
     #[error("gpa failed vtl access check")]
     CheckVtlAccess(#[source] HvError),
     #[error("sidecar error")]
@@ -131,9 +131,9 @@ pub enum Error {
     #[error("failed to allocate pages for vp")]
     AllocVp(#[source] anyhow::Error),
     #[error("failed to map or unmap redirected device interrupt")]
-    MapRedirectedDeviceInterrupt(#[source] nix::Error),
+    MapRedirectedDeviceInterrupt(#[source] nix_ioctl::Errno),
     #[error("failed to restore partition time")]
-    RestorePartitionTime(#[source] nix::Error),
+    RestorePartitionTime(#[source] nix_ioctl::Errno),
     // TODO: added for CCA for now. could separate into own enum
     #[error("failed to set registers using set_vp_registers hypercall")]
     SetRegisters(#[source] SetRegError),
@@ -144,7 +144,7 @@ pub enum Error {
 /// Error for IOCTL errors specifically.
 #[derive(Debug, Error)]
 #[error("hcl request failed")]
-pub struct IoctlError(#[source] pub(crate) nix::Error);
+pub struct IoctlError(#[source] pub(crate) nix_ioctl::Errno);
 
 /// Error returned when issuing hypercalls.
 #[derive(Debug, Error)]
@@ -157,7 +157,7 @@ pub enum HypercallError {
 }
 
 impl HypercallError {
-    pub(crate) fn check(r: Result<i32, nix::Error>) -> Result<(), Self> {
+    pub(crate) fn check(r: Result<i32, nix_ioctl::Errno>) -> Result<(), Self> {
         match r {
             Ok(n) => HvStatus(n.try_into().expect("hypervisor result out of range"))
                 .result()
@@ -174,7 +174,7 @@ pub enum HvcallError {
     #[error(
         "kernel rejected the hypercall, most likely due to the hypercall code not being allowed via set_allowed_hypercalls"
     )]
-    HypercallIoctlFailed(#[source] nix::Error),
+    HypercallIoctlFailed(#[source] nix_ioctl::Errno),
     #[error("input parameters are larger than a page")]
     InputParametersTooLarge,
     #[error("output parameters are larger than a page")]
@@ -320,10 +320,10 @@ pub(crate) mod ioctls {
     use super::cca;
     use crate::protocol;
     use hvdef::hypercall::HvRegisterAssoc;
-    use nix::ioctl_none;
-    use nix::ioctl_read;
-    use nix::ioctl_readwrite;
-    use nix::ioctl_write_ptr;
+    use nix_ioctl::ioctl_none;
+    use nix_ioctl::ioctl_read;
+    use nix_ioctl::ioctl_readwrite;
+    use nix_ioctl::ioctl_write_ptr;
 
     // The unsafe interface to the `mshv` kernel module comprises
     // the following IOCTLs.
@@ -1870,7 +1870,7 @@ impl<'a, T: Backing<'a>> ProcessorRunner<'a, T> {
 
         let has_intercept = match r {
             Ok(_) => true,
-            Err(nix::errno::Errno::EINTR) => false,
+            Err(nix_ioctl::Errno::EINTR) => false,
             Err(err) => return Err(Error::ReturnToLowerVtl(err)),
         };
         Ok(has_intercept)
@@ -1950,7 +1950,7 @@ impl Hcl {
         let supports_lower_vtl_timer_virt =
             match mshv_fd.check_extension(HCL_CAP_LOWER_VTL_TIMER_VIRT) {
                 Ok(supported) => supported,
-                Err(Error::CheckExtensions(_, nix::errno::Errno::EOPNOTSUPP))
+                Err(Error::CheckExtensions(_, nix_ioctl::Errno::EOPNOTSUPP))
                     if isolation != IsolationType::Tdx =>
                 {
                     false

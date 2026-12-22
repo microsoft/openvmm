@@ -6,7 +6,7 @@ name = "vfio_sys"
 edition.workspace = true
 rust-version.workspace = true
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 memory_range.workspace = true
 pal_async.workspace = true
 
@@ -14,14 +14,14 @@ anyhow.workspace = true
 headervec.workspace = true
 bitfield-struct.workspace = true
 libc.workspace = true
-nix = { workspace = true, features = ["ioctl"] }
+nix_ioctl.workspace = true
 thiserror.workspace = true
 tracelimit.workspace = true
 tracing.workspace = true
 vfio-bindings.workspace = true
 zerocopy.workspace = true
 
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 test_with_tracing.workspace = true
 
 [lints]

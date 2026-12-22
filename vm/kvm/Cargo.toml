@@ -10,7 +10,7 @@ rust-version.workspace = true
 kvm-bindings.workspace = true
 pal.workspace = true
 libc.workspace = true
-nix = { workspace = true, features = ["ioctl"] }
+nix_ioctl.workspace = true
 parking_lot.workspace = true
 signal-hook.workspace = true
 thiserror.workspace = true

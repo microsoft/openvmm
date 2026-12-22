@@ -41,7 +41,7 @@ const RSI_PLANE_EXIT_INVALID: u64 = u64::MAX;
 #[expect(missing_docs)]
 pub enum GetIpaStateError {
     #[error("RSI IPA state read ioctl failed")]
-    Ioctl(#[source] nix::Error),
+    Ioctl(#[source] nix_ioctl::Errno),
 }
 
 /// CCA: Structure mirroring the data returned by RMM in the RSI_REALM_CONFIG call.
