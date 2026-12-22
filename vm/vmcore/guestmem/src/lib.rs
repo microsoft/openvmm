@@ -4078,6 +4078,70 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "bitmap")]
+    struct RecordingBitmapMapping {
+        mapping: SparseMapping,
+        bitmap: std::sync::atomic::AtomicU8,
+        faults: Mutex<Vec<(u64, usize, bool, bool)>>,
+    }
+
+    // SAFETY: the mapping and bitmap remain valid for the lifetime of this backing.
+    #[cfg(feature = "bitmap")]
+    unsafe impl GuestMemoryAccess for RecordingBitmapMapping {
+        fn mapping(&self) -> Option<NonNull<u8>> {
+            NonNull::new(self.mapping.as_ptr().cast())
+        }
+
+        fn max_address(&self) -> u64 {
+            self.mapping.len() as u64
+        }
+
+        fn access_bitmap(&self) -> Option<crate::BitmapInfo> {
+            let bitmap = NonNull::from(&self.bitmap).cast();
+            Some(crate::BitmapInfo {
+                read_bitmap: bitmap,
+                write_bitmap: bitmap,
+                bit_offset: 0,
+            })
+        }
+
+        fn page_fault(
+            &self,
+            address: u64,
+            len: usize,
+            write: bool,
+            bitmap_failure: bool,
+        ) -> PageFaultAction {
+            self.faults
+                .lock()
+                .push((address, len, write, bitmap_failure));
+            PageFaultAction::Fail(PageFaultError::other(crate::BitmapFailure))
+        }
+    }
+
+    #[cfg(feature = "bitmap")]
+    #[test]
+    fn unaligned_subrange_reports_first_bitmap_denied_byte() {
+        let mapping = SparseMapping::new(2 * crate::PAGE_SIZE).unwrap();
+        mapping.alloc(0, mapping.len()).unwrap();
+        let backing = Arc::new(RecordingBitmapMapping {
+            mapping,
+            bitmap: std::sync::atomic::AtomicU8::new(0b01),
+            faults: Mutex::new(Vec::new()),
+        });
+        let memory = GuestMemory::new("bitmap-fault-offset", backing.clone());
+        let view = memory.subrange(PAGE_SIZE64 - 2, 4, false).unwrap();
+
+        view.write_plain(0, &0x1234u16).unwrap();
+        backing.faults.lock().clear();
+        assert!(view.read_plain::<u16>(1).is_err());
+        assert_eq!(*backing.faults.lock(), vec![(PAGE_SIZE64, 1, false, true)]);
+
+        backing.faults.lock().clear();
+        assert!(view.write_plain(1, &0x5678u16).is_err());
+        assert_eq!(*backing.faults.lock(), vec![(PAGE_SIZE64, 1, true, true)]);
+    }
+
     /// An unaligned `subrange` over a bitmap-protected `GuestMemory` must
     /// enforce the bitmap bit of the actual underlying page, not the
     /// shifted subrange-relative page index.
