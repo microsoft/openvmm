@@ -10,6 +10,7 @@ use flowey::node::prelude::*;
 use std::collections::BTreeMap;
 
 pub const UNUSED_DLL_VERSION: (u16, u16, u16, u16) = (0, 0, 0, 0);
+pub const OPENHCL_RESOURCE_ID: u32 = 1;
 pub const SNP_RESOURCE_ID: u32 = 13515;
 
 #[derive(Serialize, Deserialize)]
