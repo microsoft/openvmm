@@ -149,15 +149,17 @@ mod ioctl {
         kvm_sev_cmd
     );
     #[cfg(target_arch = "x86_64")]
-    /// # Safety
-    ///
-    /// `fd` must refer to a valid KVM VM file descriptor.
-    pub unsafe fn kvm_memory_encrypt_op_supported(fd: libc::c_int) -> nix::Result<()> {
-        // SAFETY: Calling the KVM_MEMORY_ENCRYPT_OP ioctl with a null argument is
-        // the documented availability probe for SEV support.
+    /// Probes for KVM_MEMORY_ENCRYPT_OP support.
+    pub fn kvm_memory_encrypt_op_supported(fd: std::os::fd::BorrowedFd<'_>) -> nix::Result<()> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: KVM_MEMORY_ENCRYPT_OP with a null argument is the documented
+        // availability probe for SEV support; the kernel does not dereference
+        // the null argument. `fd` is a live borrowed fd. If it is not a KVM VM
+        // fd, the request is rejected (or interpreted by another driver with a
+        // null argument, which cannot access this process's memory).
         match unsafe {
             libc::ioctl(
-                fd,
+                fd.as_raw_fd(),
                 request_code_readwrite!(KVMIO, 0xba, size_of::<libc::c_ulong>()),
                 std::ptr::null_mut::<libc::c_void>(),
             )
@@ -414,6 +416,18 @@ unsafe impl Send for VpPtr {}
 // SAFETY: see above comment
 unsafe impl Sync for VpPtr {}
 
+impl Drop for VpPtr {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` and `len` describe the mapping created by `mmap` in
+        // `Partition::add_vp`, which is owned by this object. No references
+        // into it can outlive this object, since `VpRunner` and `Exit` borrow
+        // the owning `Partition`, and `CURRENT_KVM_RUN` only holds the pointer
+        // for the duration of a `KVM_RUN` ioctl issued through a `VpRunner`.
+        let ret = unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        assert_eq!(ret, 0, "munmap of kvm_run failed");
+    }
+}
+
 /// An open file to `/dev/kvm`.
 #[derive(Debug)]
 pub struct Kvm(File);
@@ -433,19 +447,13 @@ impl Kvm {
     /// Returns the CPUID values that are supported by the hypervisor.
     #[cfg(target_arch = "x86_64")]
     pub fn supported_cpuid(&self) -> Result<Vec<kvm_cpuid_entry2>> {
-        const MAX_CPUID_ENTRIES: usize = 256;
-        let mut supported_cpuid = Cpuid {
-            cpuid: kvm_cpuid2 {
-                nent: MAX_CPUID_ENTRIES as u32,
-                ..Default::default()
-            },
-            entries: [Default::default(); MAX_CPUID_ENTRIES],
-        };
+        let mut supported_cpuid = Cpuid::new();
+        supported_cpuid.cpuid.nent = MAX_CPUID_ENTRIES as u32;
 
         // TODO: We are not checking for KVM_CAP_EXT_CPUID first.
         // SAFETY: We have allocated an array for the ioctl to write to and correctly specified its size in nent.
         unsafe {
-            ioctl::kvm_get_supported_cpuid(self.as_fd().as_raw_fd(), &mut supported_cpuid.cpuid)
+            ioctl::kvm_get_supported_cpuid(self.as_fd().as_raw_fd(), supported_cpuid.as_mut_ptr())
                 .map_err(Error::GetSupportedCpuid)?;
         }
 
@@ -488,26 +496,24 @@ impl Kvm {
     /// enlightenments, including nested virtualization features.
     #[cfg(target_arch = "x86_64")]
     pub fn supported_hv_cpuid(&self) -> Result<Vec<kvm_cpuid_entry2>> {
-        const MAX_CPUID_ENTRIES: usize = 256;
-        let mut supported_cpuid = Cpuid {
-            cpuid: kvm_cpuid2 {
-                nent: MAX_CPUID_ENTRIES as u32,
-                ..Default::default()
-            },
-            entries: [Default::default(); MAX_CPUID_ENTRIES],
-        };
+        let mut supported_cpuid = Cpuid::new();
+        supported_cpuid.cpuid.nent = MAX_CPUID_ENTRIES as u32;
 
         // SAFETY: We have allocated an array for the ioctl to write to and correctly specified its size in nent.
         unsafe {
-            ioctl::kvm_get_supported_hv_cpuid(self.as_fd().as_raw_fd(), &mut supported_cpuid.cpuid)
-                .map_err(Error::GetSupportedCpuid)?;
+            ioctl::kvm_get_supported_hv_cpuid(
+                self.as_fd().as_raw_fd(),
+                supported_cpuid.as_mut_ptr(),
+            )
+            .map_err(Error::GetSupportedCpuid)?;
         }
 
         Ok(supported_cpuid.entries[..supported_cpuid.cpuid.nent as usize].to_vec())
     }
 
     pub fn check_extension(&self, extension: u32) -> nix::Result<libc::c_int> {
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `self` owns a KVM system fd, and KVM_CHECK_EXTENSION takes
+        // its argument by value.
         unsafe { ioctl::kvm_check_extension(self.as_fd().as_raw_fd(), extension as i32) }
     }
 
@@ -552,7 +558,9 @@ impl Kvm {
     }
 
     fn new_vm_with_type(&self, vm_type: libc::c_int) -> Result<Partition> {
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `self` owns a KVM system fd, and KVM_CREATE_VM takes its
+        // argument by value. On success, it returns a new fd that nothing else
+        // owns.
         let vm = unsafe {
             let fd =
                 ioctl::kvm_create_vm(self.as_fd().as_raw_fd(), vm_type).map_err(Error::CreateVm)?;
@@ -561,7 +569,9 @@ impl Kvm {
 
         // TODO: We are not checking KVM_CAP_ENABLE_CAP_VM first.
         // TODO: We are not calling KVM_CHECK_EXTENSION first.
-        // SAFETY: Calling IOCTLs as documented, with no special requirements.
+        // SAFETY: `vm` is the KVM VM fd just created, and the kvm_enable_cap
+        // is a live value for KVM to read; this capability takes its arguments
+        // by value.
         #[cfg(target_arch = "x86_64")]
         unsafe {
             // Disable quirks to make KVM behave more architecturally correct.
@@ -577,11 +587,14 @@ impl Kvm {
             .map_err(|err| Error::EnableCap("disable_quirks", err))?;
         }
 
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `self` owns a KVM system fd, and KVM_GET_VCPU_MMAP_SIZE takes
+        // no argument.
         let mmap_size = unsafe {
             ioctl::kvm_get_vcpu_mmap_size(self.as_fd().as_raw_fd(), 0)
                 .map_err(Error::GetVCpuMmapSize)? as usize
         };
+        // The kvm_run structure is accessed through the start of this mapping.
+        assert!(mmap_size >= size_of::<kvm_run>());
 
         Ok(Partition {
             vm,
@@ -609,11 +622,78 @@ impl From<Kvm> for File {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+const MAX_CPUID_ENTRIES: usize = 256;
+
+/// A `kvm_cpuid2` header followed by its flexible array of entries.
 #[repr(C)]
 #[cfg(target_arch = "x86_64")]
 struct Cpuid {
     cpuid: kvm_cpuid2,
-    entries: [kvm_cpuid_entry2; 256],
+    entries: [kvm_cpuid_entry2; MAX_CPUID_ENTRIES],
+}
+
+// KVM accesses the entries as a flexible array immediately after the header.
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(std::mem::offset_of!(Cpuid, entries) == size_of::<kvm_cpuid2>());
+
+#[cfg(target_arch = "x86_64")]
+impl Cpuid {
+    fn new() -> Self {
+        Self {
+            cpuid: Default::default(),
+            entries: [Default::default(); MAX_CPUID_ENTRIES],
+        }
+    }
+
+    /// Returns a header pointer whose provenance covers the trailing entries.
+    fn as_mut_ptr(&mut self) -> *mut kvm_cpuid2 {
+        std::ptr::from_mut(self).cast()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+const MAX_MSR_ENTRIES: usize = 256;
+
+/// A `kvm_msrs` header followed by its flexible array of entries.
+#[repr(C)]
+#[cfg(target_arch = "x86_64")]
+struct Msrs {
+    header: kvm_msrs,
+    entries: [kvm_msr_entry; MAX_MSR_ENTRIES],
+}
+
+// KVM accesses the entries as a flexible array immediately after the header.
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(std::mem::offset_of!(Msrs, entries) == size_of::<kvm_msrs>());
+
+#[cfg(target_arch = "x86_64")]
+impl Msrs {
+    /// Builds the MSR list from `(index, data)` pairs.
+    ///
+    /// Panics if there are more than [`MAX_MSR_ENTRIES`] pairs.
+    fn new(msrs: impl IntoIterator<Item = (u32, u64)>) -> Self {
+        let mut this = Self {
+            header: Default::default(),
+            entries: [Default::default(); MAX_MSR_ENTRIES],
+        };
+        let mut count = 0;
+        for (index, data) in msrs {
+            this.entries[count] = kvm_msr_entry {
+                index,
+                reserved: 0,
+                data,
+            };
+            count += 1;
+        }
+        this.header.nmsrs = count as u32;
+        this
+    }
+
+    /// Returns a header pointer whose provenance covers the trailing entries.
+    fn as_mut_ptr(&mut self) -> *mut kvm_msrs {
+        std::ptr::from_mut(self).cast()
+    }
 }
 
 #[derive(Debug)]
@@ -626,9 +706,7 @@ pub struct Partition {
 impl Partition {
     #[cfg(target_arch = "x86_64")]
     pub fn check_sev_snp_launch_extensions(&self) -> Result<()> {
-        // SAFETY: This is the documented KVM_MEMORY_ENCRYPT_OP availability
-        // probe, and does not pass any userspace data pointer to KVM.
-        unsafe { ioctl::kvm_memory_encrypt_op_supported(self.vm.as_raw_fd()) }.map_err(|err| {
+        ioctl::kvm_memory_encrypt_op_supported(self.vm.as_fd()).map_err(|err| {
             Error::MemoryEncryptOp {
                 command: "KVM_MEMORY_ENCRYPT_OP(NULL)",
                 firmware_error: 0,
@@ -639,26 +717,34 @@ impl Partition {
 
     #[cfg(target_arch = "x86_64")]
     pub fn enable_hypercall_exits(&self, hypercall_mask: u64) -> Result<()> {
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
-        unsafe {
-            ioctl::kvm_enable_cap(
-                self.vm.as_raw_fd(),
-                &kvm_enable_cap {
-                    cap: KVM_CAP_EXIT_HYPERCALL_UAPI,
-                    args: [hypercall_mask, 0, 0, 0],
-                    ..Default::default()
-                },
-            )
-            .map_err(|err| Error::EnableCap("exit_hypercall", err))?;
-        }
+        self.enable_cap(KVM_CAP_EXIT_HYPERCALL_UAPI, [hypercall_mask, 0, 0, 0])
+            .map_err(|err| Error::EnableCap("exit_hypercall", err))
+    }
+
+    /// Enables a VM capability whose arguments are passed by value.
+    fn enable_cap(&self, cap: u32, args: [u64; 4]) -> nix::Result<()> {
+        let cap = kvm_enable_cap {
+            cap,
+            args,
+            ..Default::default()
+        };
+        // SAFETY: `self.vm` is a KVM VM fd, and `cap` is a live kvm_enable_cap
+        // for KVM to read. All capabilities enabled through this helper take
+        // their arguments by value rather than as userspace pointers.
+        unsafe { ioctl::kvm_enable_cap(self.vm.as_raw_fd(), &cap) }?;
         Ok(())
     }
 
     pub fn check_extension(&self, extension: u32) -> nix::Result<libc::c_int> {
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `self.vm` is a KVM VM fd, and KVM_CHECK_EXTENSION takes its
+        // argument by value.
         unsafe { ioctl::kvm_check_extension(self.vm.as_raw_fd(), extension as i32) }
     }
 
+    /// Populates realm memory from `populate.source_uaddr`.
+    ///
+    /// KVM only reads the source memory; inaccessible source addresses fail
+    /// with `EFAULT`.
     #[cfg(target_arch = "aarch64")]
     pub fn arm_rmi_populate(&self, populate: &mut KvmArmRmiPopulate) -> Result<()> {
         // SAFETY: `populate` points to a valid KVM_ARM_RMI_POPULATE argument for
@@ -695,8 +781,15 @@ impl Partition {
         Ok(())
     }
 
+    /// Issues a KVM_MEMORY_ENCRYPT_OP command, retrying on `EAGAIN`.
+    ///
+    /// # Safety
+    ///
+    /// `T` must be the argument structure that KVM expects for `command_id`,
+    /// and any userspace addresses embedded in `data` must satisfy the
+    /// requirements of that command.
     #[cfg(target_arch = "x86_64")]
-    fn sev_snp_cmd<T>(
+    unsafe fn sev_snp_cmd<T>(
         &self,
         sev: BorrowedFd<'_>,
         command_name: &'static str,
@@ -711,8 +804,11 @@ impl Partition {
         };
 
         loop {
-            // SAFETY: `command` and its data pointer refer to stack-allocated C ABI
-            // structs that remain valid for the duration of the ioctl.
+            // SAFETY: `self.vm` is a KVM VM fd, and `command` is a live
+            // kvm_sev_cmd. `command.data` points to `data`, which is a live,
+            // exclusively borrowed value of the type that KVM accesses for
+            // `command_id` (guaranteed by the caller), as are any embedded
+            // userspace addresses.
             match unsafe { ioctl::kvm_memory_encrypt_op(self.vm.as_raw_fd(), &mut command) } {
                 Ok(_) => break,
                 Err(nix::errno::Errno::EAGAIN) => {}
@@ -734,16 +830,31 @@ impl Partition {
         sev: BorrowedFd<'_>,
         data: &mut kvm_sev_snp_launch_start,
     ) -> Result<()> {
-        self.sev_snp_cmd(
-            sev,
-            "KVM_SEV_SNP_LAUNCH_START",
-            sev_cmd_id_KVM_SEV_SNP_LAUNCH_START,
-            data,
-        )
+        // SAFETY: KVM_SEV_SNP_LAUNCH_START takes a kvm_sev_snp_launch_start,
+        // which contains no userspace addresses.
+        unsafe {
+            self.sev_snp_cmd(
+                sev,
+                "KVM_SEV_SNP_LAUNCH_START",
+                sev_cmd_id_KVM_SEV_SNP_LAUNCH_START,
+                data,
+            )
+        }
     }
 
+    /// Adds guest pages to the SEV-SNP launch measurement, copying their
+    /// initial contents from `uaddr`.
+    ///
+    /// # Safety
+    ///
+    /// Unless `page_type` is [`SevSnpPageType::Zero`], `uaddr..uaddr + len`
+    /// must be memory in this process that stays mapped for the duration of
+    /// the call (KVM fails with `EFAULT` if it is not readable). For
+    /// [`SevSnpPageType::Cpuid`], KVM writes the firmware's corrected CPUID
+    /// page back to the source on a validation failure, so the range must
+    /// not be referenced by any Rust reference that assumes it is unchanged.
     #[cfg(target_arch = "x86_64")]
-    pub fn sev_snp_launch_update(
+    pub unsafe fn sev_snp_launch_update(
         &self,
         sev: BorrowedFd<'_>,
         gfn_start: u64,
@@ -760,12 +871,18 @@ impl Partition {
         };
 
         while update.len != 0 {
-            self.sev_snp_cmd(
-                sev,
-                "KVM_SEV_SNP_LAUNCH_UPDATE",
-                sev_cmd_id_KVM_SEV_SNP_LAUNCH_UPDATE,
-                &mut update,
-            )?;
+            // SAFETY: KVM_SEV_SNP_LAUNCH_UPDATE takes a
+            // kvm_sev_snp_launch_update. KVM advances `uaddr` and `len` as it
+            // makes progress, so the remaining source range always lies
+            // within the range that the caller guarantees to be accessible.
+            unsafe {
+                self.sev_snp_cmd(
+                    sev,
+                    "KVM_SEV_SNP_LAUNCH_UPDATE",
+                    sev_cmd_id_KVM_SEV_SNP_LAUNCH_UPDATE,
+                    &mut update,
+                )
+            }?;
         }
         Ok(())
     }
@@ -776,73 +893,49 @@ impl Partition {
         sev: BorrowedFd<'_>,
         data: &mut kvm_sev_snp_launch_finish,
     ) -> Result<()> {
-        self.sev_snp_cmd(
-            sev,
-            "KVM_SEV_SNP_LAUNCH_FINISH",
-            sev_cmd_id_KVM_SEV_SNP_LAUNCH_FINISH,
-            data,
-        )
+        // SAFETY: KVM_SEV_SNP_LAUNCH_FINISH takes a kvm_sev_snp_launch_finish.
+        // KVM only reads (copies in) the ID block and ID auth userspace
+        // addresses it contains, failing with EFAULT if they are inaccessible.
+        unsafe {
+            self.sev_snp_cmd(
+                sev,
+                "KVM_SEV_SNP_LAUNCH_FINISH",
+                sev_cmd_id_KVM_SEV_SNP_LAUNCH_FINISH,
+                data,
+            )
+        }
     }
 
     pub fn enable_split_irqchip(&self, lines: u32) -> Result<()> {
         // TODO: We are not checking KVM_CAP_ENABLE_CAP_VM first.
         // TODO: We are not calling KVM_CHECK_EXTENSION first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
-        unsafe {
-            ioctl::kvm_enable_cap(
-                self.vm.as_raw_fd(),
-                &kvm_enable_cap {
-                    cap: KVM_CAP_SPLIT_IRQCHIP,
-                    args: [lines.into(), 0, 0, 0],
-                    ..Default::default()
-                },
-            )
-            .map_err(|err| Error::EnableCap("split_irqchip", err))?;
-        }
-        Ok(())
+        self.enable_cap(KVM_CAP_SPLIT_IRQCHIP, [lines.into(), 0, 0, 0])
+            .map_err(|err| Error::EnableCap("split_irqchip", err))
     }
 
     /// Enable X2APIC IDs in interrupt and LAPIC APIs.
     #[cfg(target_arch = "x86_64")]
     pub fn enable_x2apic_api(&self) -> Result<()> {
         let flags = KVM_X2APIC_API_USE_32BIT_IDS;
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
-        unsafe {
-            ioctl::kvm_enable_cap(
-                self.vm.as_raw_fd(),
-                &kvm_enable_cap {
-                    cap: KVM_CAP_X2APIC_API,
-                    args: [flags.into(), 0, 0, 0],
-                    ..Default::default()
-                },
-            )
-            .map_err(|err| Error::EnableCap("x2apic_api", err))?;
-        }
-        Ok(())
+        self.enable_cap(KVM_CAP_X2APIC_API, [flags.into(), 0, 0, 0])
+            .map_err(|err| Error::EnableCap("x2apic_api", err))
     }
 
     pub fn enable_unknown_msr_exits(&self) -> Result<()> {
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
         // TODO: We are not checking KVM_CAP_ENABLE_CAP_VM first.
-        unsafe {
-            ioctl::kvm_enable_cap(
-                self.vm.as_raw_fd(),
-                &kvm_enable_cap {
-                    cap: KVM_CAP_X86_USER_SPACE_MSR,
-                    args: [KVM_MSR_EXIT_REASON_UNKNOWN.into(), 0, 0, 0],
-                    ..Default::default()
-                },
-            )
-            .map_err(|err| Error::EnableCap("user_space_msr", err))?;
-        }
-        Ok(())
+        self.enable_cap(
+            KVM_CAP_X86_USER_SPACE_MSR,
+            [KVM_MSR_EXIT_REASON_UNKNOWN.into(), 0, 0, 0],
+        )
+        .map_err(|err| Error::EnableCap("user_space_msr", err))
     }
 
     /// Set the VCPU index of the BSP. This must be called before any VCPUs are
     /// created.
     #[cfg(target_arch = "x86_64")]
     pub fn set_bsp(&mut self, vcpu_idx: u32) -> Result<()> {
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `self.vm` is a KVM VM fd, and KVM_SET_BOOT_CPU_ID takes its
+        // argument by value.
         unsafe {
             ioctl::kvm_set_boot_cpu_id(self.vm.as_raw_fd(), vcpu_idx as i32)
                 .map_err(Error::SetBsp)?;
@@ -853,7 +946,9 @@ impl Partition {
 
     pub fn add_vp(&mut self, vcpu_idx: u32) -> Result<()> {
         // TODO: We are not checking KVM_CAP_NR_VCPUS or KVM_CAP_MAX_VCPUS first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `self.vm` is a KVM VM fd, and KVM_CREATE_VCPU takes its
+        // argument by value. On success, it returns a new fd that nothing else
+        // owns.
         let vcpu = unsafe {
             let fd = ioctl::kvm_create_vcpu(self.vm.as_raw_fd(), vcpu_idx as i32)
                 .map_err(Error::CreateVCpu)?;
@@ -875,6 +970,12 @@ impl Partition {
             }
             ptr
         };
+        // Take ownership of the mapping immediately so that it is unmapped if
+        // initialization fails below.
+        let run_data = VpPtr {
+            ptr: ptr.cast(),
+            len: self.mmap_size,
+        };
 
         #[cfg(target_arch = "aarch64")]
         {
@@ -887,23 +988,22 @@ impl Partition {
             }
 
             let mut pref_target = kvm_vcpu_init::default();
-            // SAFETY: Calling IOCTL as documented, with no special requirements.
+            // SAFETY: `self.vm` is a KVM VM fd, and `pref_target` is a live
+            // kvm_vcpu_init for KVM to write.
             unsafe {
                 ioctl::kvm_arm_preferred_target(self.vm.as_raw_fd(), &mut pref_target)
                     .map_err(Error::CreateVCpu)?
             };
 
             kvi.target = pref_target.target;
-            // SAFETY: Calling IOCTL as documented, with no special requirements.
+            // SAFETY: `vcpu` is a KVM vCPU fd, and `kvi` is a live
+            // kvm_vcpu_init for KVM to read.
             unsafe { ioctl::kvm_arm_vcpu_init(vcpu.as_raw_fd(), &kvi).map_err(Error::CreateVCpu)? };
         }
 
         let vp = Vp {
             vcpu,
-            run_data: VpPtr {
-                ptr: ptr.cast(),
-                len: self.mmap_size,
-            },
+            run_data,
             thread: RwLock::new(None),
             _phantom: PhantomData,
         };
@@ -921,7 +1021,8 @@ impl Partition {
 
     pub fn request_msi(&self, msi: &kvm_msi) -> Result<()> {
         // TODO: We are not checking KVM_CAP_SIGNAL_MSI first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `self.vm` is a KVM VM fd, and `msi` is a live kvm_msi for
+        // KVM to read.
         unsafe {
             ioctl::kvm_signal_msi(self.vm.as_raw_fd(), msi).map_err(Error::SignalMsi)?;
         }
@@ -1040,6 +1141,10 @@ impl Partition {
             header: kvm_irq_routing,
             entries: [kvm_irq_routing_entry; MAX_ROUTES],
         }
+        // KVM reads the entries as a flexible array immediately after the
+        // header.
+        const _: () =
+            assert!(std::mem::offset_of!(Routes, entries) == size_of::<kvm_irq_routing>());
 
         let mut kvm_routes = Routes {
             header: Default::default(),
@@ -1105,7 +1210,7 @@ impl Partition {
         // TODO: We are not checking KVM_CAP_IRQ_ROUTING first.
         // SAFETY: Our Routes type puts the entries array immediately after the header in memory, as required.
         unsafe {
-            ioctl::kvm_set_gsi_routing(self.vm.as_raw_fd(), &kvm_routes.header)
+            ioctl::kvm_set_gsi_routing(self.vm.as_raw_fd(), std::ptr::from_ref(&kvm_routes).cast())
                 .map_err(Error::SetGsiRouting)?;
         }
         Ok(())
@@ -1113,7 +1218,9 @@ impl Partition {
 
     pub fn irqfd(&self, gsi: u32, event: RawFd, assign: bool) -> Result<()> {
         // TODO: We are not checking KVM_CAP_IRQFD first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `self.vm` is a KVM VM fd, and the kvm_irqfd is a live value
+        // for KVM to read. KVM validates `event` and takes its own reference to
+        // the eventfd, so it need not outlive the call.
         unsafe {
             ioctl::kvm_irqfd(
                 self.vm.as_raw_fd(),
@@ -1132,7 +1239,8 @@ impl Partition {
 
     pub fn irq_line(&self, gsi: u32, level: bool) -> Result<()> {
         // TODO: We are not checking KVM_CAP_IRQCHIP first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `self.vm` is a KVM VM fd, and the kvm_irq_level is a live
+        // value for KVM to read.
         unsafe {
             ioctl::kvm_irq_line(
                 self.vm.as_raw_fd(),
@@ -1155,7 +1263,9 @@ impl Partition {
         flags: u32,
     ) -> Result<()> {
         // TODO: We are not checking KVM_CAP_IOEVENTFD first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `self.vm` is a KVM VM fd, and the kvm_ioeventfd is a live
+        // value for KVM to read. KVM validates `fd` and takes its own reference
+        // to the eventfd.
         unsafe {
             ioctl::kvm_ioeventfd(
                 self.vm.as_raw_fd(),
@@ -1174,10 +1284,15 @@ impl Partition {
     }
 
     pub fn create_device(&self, ty: u32, flags: u32) -> nix::Result<Device> {
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
-        // The reference: https://www.kernel.org/doc/html/latest/virt/kvm/api.html#kvm-create-device.
-        // The kernel checks on the input parameters and returns the appropriate
-        // error code.
+        // KVM_CREATE_DEVICE_TEST does not create a device or return an fd.
+        if flags & KVM_CREATE_DEVICE_TEST != 0 {
+            return Err(nix::errno::Errno::EINVAL);
+        }
+        // SAFETY: `self.vm` is a KVM VM fd, and `device` is a live
+        // kvm_create_device for KVM to read and update. On success without
+        // KVM_CREATE_DEVICE_TEST (rejected above), KVM stores a new fd for the
+        // device in `device.fd` that nothing else owns. See
+        // https://www.kernel.org/doc/html/latest/virt/kvm/api.html#kvm-create-device.
         unsafe {
             let mut device = kvm_create_device {
                 type_: ty,
@@ -1211,7 +1326,8 @@ impl Partition {
     /// Gets the current kvmclock value.
     pub fn get_clock_ns(&self) -> Result<kvm_clock_data> {
         let mut clock = kvm_clock_data::default();
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `self.vm` is a KVM VM fd, and `clock` is a live
+        // kvm_clock_data for KVM to write.
         unsafe {
             ioctl::kvm_get_clock(self.vm.as_raw_fd(), &mut clock).map_err(Error::GetClock)?;
         }
@@ -1224,7 +1340,8 @@ impl Partition {
             clock: clock_ns,
             ..Default::default()
         };
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `self.vm` is a KVM VM fd, and `clock` is a live
+        // kvm_clock_data for KVM to read.
         unsafe {
             ioctl::kvm_set_clock(self.vm.as_raw_fd(), &clock).map_err(Error::SetClock)?;
         }
@@ -1238,8 +1355,9 @@ pub struct Device(File);
 impl Device {
     /// # Safety
     ///
-    /// `addr` must point to the appropriate input for the attribute being
-    /// set.
+    /// `T` must be the type that KVM reads for `group`/`attr` (or the
+    /// attribute must not access its data), and KVM must not write through
+    /// the pointer for this attribute.
     pub unsafe fn set_device_attr<T>(
         &self,
         group: u32,
@@ -1247,7 +1365,10 @@ impl Device {
         addr: &T,
         flags: u32,
     ) -> nix::Result<()> {
-        // SAFETY: caller guaranteed.
+        // SAFETY: `self.0` is a KVM device fd, and the kvm_device_attr is a
+        // live value for KVM to read. The caller guarantees that `addr` points
+        // to data of the type that KVM reads for this attribute; it is
+        // borrowed for the duration of the call.
         unsafe {
             ioctl::kvm_set_device_attr(
                 self.0.as_raw_fd(),
@@ -1282,6 +1403,12 @@ pub enum RoutingEntry {
 
 pub struct Processor<'a>(&'a Partition, u32);
 
+/// Returns the size in bytes of the register encoded in a `KVM_{GET,SET}_ONE_REG`
+/// register ID.
+fn one_reg_size(reg_id: u64) -> usize {
+    1 << ((reg_id & KVM_REG_SIZE_MASK) >> KVM_REG_SIZE_SHIFT)
+}
+
 #[cfg(target_arch = "x86_64")]
 // Architectural reset discards any prior L2 state. Only the CPU vendor
 // determines the inactive VMX/SVM header; no VMCS/VMCB payload survives.
@@ -1309,7 +1436,8 @@ impl<'a> Processor<'a> {
     pub fn enable_synic(&self) -> Result<()> {
         // TODO: We are not checking KVM_CAP_ENABLE_CAP_VM first.
         // TODO: We are not calling KVM_CHECK_EXTENSION first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and the kvm_enable_cap is a live
+        // value for KVM to read. KVM_CAP_HYPERV_SYNIC2 takes no arguments.
         unsafe {
             ioctl::kvm_enable_cap(
                 self.get().vcpu.as_raw_fd(),
@@ -1325,21 +1453,15 @@ impl<'a> Processor<'a> {
 
     #[cfg(target_arch = "x86_64")]
     pub fn set_cpuid(&self, entries: &[kvm_cpuid_entry2]) -> Result<()> {
-        const MAX_CPUID_ENTRIES: usize = 256;
         assert!(entries.len() <= MAX_CPUID_ENTRIES);
 
-        let mut cpuid: Cpuid = Cpuid {
-            cpuid: Default::default(),
-            entries: [Default::default(); MAX_CPUID_ENTRIES],
-        };
-        for (i, e) in entries.iter().enumerate() {
-            cpuid.entries[i] = *e;
-            cpuid.cpuid.nent += 1;
-        }
+        let mut cpuid = Cpuid::new();
+        cpuid.entries[..entries.len()].copy_from_slice(entries);
+        cpuid.cpuid.nent = entries.len() as u32;
 
         // SAFETY: Our Cpuid type puts the entries array immediately after the header in memory, as required.
         unsafe {
-            ioctl::kvm_set_cpuid2(self.get().vcpu.as_raw_fd(), &cpuid.cpuid)
+            ioctl::kvm_set_cpuid2(self.get().vcpu.as_raw_fd(), cpuid.as_mut_ptr())
                 .map_err(Error::SetCpuid)?;
         }
         Ok(())
@@ -1366,7 +1488,8 @@ impl<'a> Processor<'a> {
     }
 
     pub fn interrupt(&self, vector: u32) -> Result<()> {
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and the kvm_interrupt is a live
+        // value for KVM to read.
         unsafe {
             ioctl::kvm_interrupt(self.get().vcpu.as_raw_fd(), &kvm_interrupt { irq: vector })
                 .map_err(Error::Interrupt)?;
@@ -1375,12 +1498,20 @@ impl<'a> Processor<'a> {
     }
 
     /// Very not structured way of setting the register. Could enjoy using an enum.
+    ///
+    /// Fails with `EINVAL` if `reg_id` encodes a register larger than 64 bits.
     pub fn set_reg64(&self, reg_id: u64, value: u64) -> Result<()> {
+        if one_reg_size(reg_id) > size_of::<u64>() {
+            return Err(Error::SetRegs(nix::errno::Errno::EINVAL));
+        }
         let reg = kvm_one_reg {
             id: reg_id,
             addr: std::ptr::from_ref(&value) as u64,
         };
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `reg` is a live kvm_one_reg for
+        // KVM to read. KVM reads the register size encoded in `reg_id`, which
+        // was checked above to be at most 8 bytes, from `reg.addr`, which
+        // points to `value`.
         unsafe {
             ioctl::kvm_set_reg(self.get().vcpu.as_raw_fd(), &reg).map_err(Error::SetRegs)?;
         }
@@ -1390,7 +1521,8 @@ impl<'a> Processor<'a> {
     #[cfg(not(target_arch = "aarch64"))]
     pub fn set_regs(&self, regs: &kvm_regs) -> Result<()> {
         // This IOCTL does not work on arm64.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `regs` is a live kvm_regs for
+        // KVM to read.
         unsafe {
             ioctl::kvm_set_regs(self.get().vcpu.as_raw_fd(), regs).map_err(Error::SetRegs)?;
         }
@@ -1400,7 +1532,8 @@ impl<'a> Processor<'a> {
     #[cfg(not(target_arch = "aarch64"))]
     pub fn set_sregs(&self, sregs: &kvm_sregs) -> Result<()> {
         // This IOCTL does not work on arm64.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `sregs` is a live kvm_sregs for
+        // KVM to read.
         unsafe {
             ioctl::kvm_set_sregs(self.get().vcpu.as_raw_fd(), sregs).map_err(Error::SetRegs)?;
         }
@@ -1408,13 +1541,21 @@ impl<'a> Processor<'a> {
     }
 
     /// Very not structured way of getting the register. Could enjoy using an enum.
+    ///
+    /// Fails with `EINVAL` if `reg_id` encodes a register larger than 64 bits.
     pub fn get_reg64(&self, reg_id: u64) -> Result<u64> {
+        if one_reg_size(reg_id) > size_of::<u64>() {
+            return Err(Error::GetRegs(nix::errno::Errno::EINVAL));
+        }
         let mut value: u64 = 0;
         let reg = kvm_one_reg {
             id: reg_id,
             addr: std::ptr::from_mut(&mut value) as u64,
         };
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `reg` is a live kvm_one_reg for
+        // KVM to read. KVM writes the register size encoded in `reg_id`, which
+        // was checked above to be at most 8 bytes, to `reg.addr`, which points
+        // to `value`.
         unsafe {
             ioctl::kvm_get_reg(self.get().vcpu.as_raw_fd(), &reg).map_err(Error::GetRegs)?;
         }
@@ -1426,7 +1567,8 @@ impl<'a> Processor<'a> {
     pub fn get_regs(&self) -> Result<kvm_regs> {
         let mut regs = Default::default();
         // This IOCTL does not work on arm64.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `regs` is a live kvm_regs for
+        // KVM to write.
         unsafe {
             ioctl::kvm_get_regs(self.get().vcpu.as_raw_fd(), &mut regs).map_err(Error::GetRegs)?;
         }
@@ -1437,7 +1579,8 @@ impl<'a> Processor<'a> {
     pub fn get_sregs(&self) -> Result<kvm_sregs> {
         let mut sregs = Default::default();
         // This IOCTL does not work on arm64.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `sregs` is a live kvm_sregs for
+        // KVM to write.
         unsafe {
             ioctl::kvm_get_sregs(self.get().vcpu.as_raw_fd(), &mut sregs)
                 .map_err(Error::GetSRegs)?;
@@ -1447,33 +1590,14 @@ impl<'a> Processor<'a> {
 
     #[cfg(target_arch = "x86_64")]
     pub fn get_msrs(&self, msrs: &[u32], values: &mut [u64]) -> Result<()> {
-        const MAX_MSR_ENTRIES: usize = 256;
         assert_eq!(msrs.len(), values.len());
         assert!(msrs.len() <= MAX_MSR_ENTRIES);
 
-        #[repr(C)]
-        struct Msrs {
-            header: kvm_msrs,
-            entries: [kvm_msr_entry; MAX_MSR_ENTRIES],
-        }
-        let mut input = Msrs {
-            header: kvm_msrs {
-                nmsrs: msrs.len() as u32,
-                ..Default::default()
-            },
-            entries: [Default::default(); MAX_MSR_ENTRIES],
-        };
-        for (i, msr) in msrs.iter().enumerate() {
-            input.entries[i] = kvm_msr_entry {
-                index: *msr,
-                reserved: 0,
-                data: 0,
-            };
-        }
+        let mut input = Msrs::new(msrs.iter().map(|&index| (index, 0)));
 
         // SAFETY: Our Msrs type puts the entries array immediately after the header in memory, as required.
         let completed = unsafe {
-            ioctl::kvm_get_msrs(self.get().vcpu.as_raw_fd(), &mut input.header)
+            ioctl::kvm_get_msrs(self.get().vcpu.as_raw_fd(), input.as_mut_ptr())
                 .map_err(Error::GetMsrs)?
         } as usize;
         assert!(completed <= msrs.len());
@@ -1493,32 +1617,13 @@ impl<'a> Processor<'a> {
 
     #[cfg(target_arch = "x86_64")]
     pub fn set_msrs(&self, msrs: &[(u32, u64)]) -> Result<()> {
-        const MAX_MSR_ENTRIES: usize = 256;
         assert!(msrs.len() <= MAX_MSR_ENTRIES);
 
-        #[repr(C)]
-        struct Msrs {
-            header: kvm_msrs,
-            entries: [kvm_msr_entry; MAX_MSR_ENTRIES],
-        }
-        let mut input = Msrs {
-            header: kvm_msrs {
-                nmsrs: msrs.len() as u32,
-                ..Default::default()
-            },
-            entries: [Default::default(); MAX_MSR_ENTRIES],
-        };
-        for (i, msr) in msrs.iter().enumerate() {
-            input.entries[i] = kvm_msr_entry {
-                index: msr.0,
-                reserved: 0,
-                data: msr.1,
-            };
-        }
+        let mut input = Msrs::new(msrs.iter().copied());
 
         // SAFETY: Our Msrs type puts the entries array immediately after the header in memory, as required.
         let completed = unsafe {
-            ioctl::kvm_set_msrs(self.get().vcpu.as_raw_fd(), &input.header)
+            ioctl::kvm_set_msrs(self.get().vcpu.as_raw_fd(), input.as_mut_ptr())
                 .map_err(Error::SetMsrs)?
         } as usize;
         assert!(completed <= msrs.len());
@@ -1638,7 +1743,8 @@ impl<'a> Processor<'a> {
         };
 
         // TODO: We are not checking KVM_CAP_DEBUGREGS first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `data` is a live kvm_debugregs
+        // for KVM to read.
         unsafe {
             ioctl::kvm_set_debugregs(self.get().vcpu.as_raw_fd(), &data)
                 .map_err(Error::SetDebugRegs)?;
@@ -1651,7 +1757,8 @@ impl<'a> Processor<'a> {
         let mut data = Default::default();
 
         // TODO: We are not checking KVM_CAP_DEBUGREGS first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `data` is a live kvm_debugregs
+        // for KVM to write.
         unsafe {
             ioctl::kvm_get_debugregs(self.get().vcpu.as_raw_fd(), &mut data)
                 .map_err(Error::GetDebugRegs)?;
@@ -1677,7 +1784,8 @@ impl<'a> Processor<'a> {
         };
 
         // TODO: We are not checking KVM_CAP_XCRS first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `data` is a live kvm_xcrs for
+        // KVM to read.
         unsafe {
             ioctl::kvm_set_xcrs(self.get().vcpu.as_raw_fd(), &data).map_err(Error::GetXcrs)?;
         }
@@ -1689,7 +1797,8 @@ impl<'a> Processor<'a> {
         let mut data = Default::default();
 
         // TODO: We are not checking KVM_CAP_XCRS first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `data` is a live kvm_xcrs for
+        // KVM to write.
         unsafe {
             ioctl::kvm_get_xcrs(self.get().vcpu.as_raw_fd(), &mut data).map_err(Error::SetXcrs)?;
         }
@@ -1705,7 +1814,8 @@ impl<'a> Processor<'a> {
     pub fn set_mp_state(&self, state: u32) -> Result<()> {
         let state = kvm_mp_state { mp_state: state };
         // TODO: We are not checking KVM_CAP_MP_STATE first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `state` is a live kvm_mp_state
+        // for KVM to read.
         unsafe {
             ioctl::kvm_set_mp_state(self.get().vcpu.as_raw_fd(), &state)
                 .map_err(Error::SetMpState)?;
@@ -1716,7 +1826,8 @@ impl<'a> Processor<'a> {
     pub fn get_mp_state(&self) -> Result<u32> {
         let mut state = Default::default();
         // TODO: We are not checking KVM_CAP_MP_STATE first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `state` is a live kvm_mp_state
+        // for KVM to write.
         unsafe {
             ioctl::kvm_get_mp_state(self.get().vcpu.as_raw_fd(), &mut state)
                 .map_err(Error::GetMpState)?;
@@ -1726,7 +1837,8 @@ impl<'a> Processor<'a> {
 
     pub fn set_vcpu_events(&self, events: &kvm_vcpu_events) -> Result<()> {
         // TODO: We are not checking KVM_CAP_VCPU_EVENTS first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `events` is a live
+        // kvm_vcpu_events for KVM to read.
         unsafe {
             ioctl::kvm_set_vcpu_events(self.get().vcpu.as_raw_fd(), events)
                 .map_err(Error::SetVcpuEvents)?;
@@ -1737,7 +1849,8 @@ impl<'a> Processor<'a> {
     pub fn get_vcpu_events(&self) -> Result<kvm_vcpu_events> {
         let mut events = Default::default();
         // TODO: We are not checking KVM_CAP_VCPU_EVENTS first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `events` is a live
+        // kvm_vcpu_events for KVM to write.
         unsafe {
             ioctl::kvm_get_vcpu_events(self.get().vcpu.as_raw_fd(), &mut events)
                 .map_err(Error::GetVcpuEvents)?;
@@ -1751,7 +1864,8 @@ impl<'a> Processor<'a> {
             ..Default::default()
         };
 
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `translation` is a live
+        // kvm_translation for KVM to read and update.
         unsafe {
             ioctl::kvm_translation(self.get().vcpu.as_raw_fd(), &mut translation)
                 .map_err(Error::TranslateGva)?;
@@ -1774,7 +1888,8 @@ impl<'a> Processor<'a> {
         };
 
         // TODO: We are not checking KVM_CAP_SET_GUEST_DEBUG first.
-        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and `debug` is a live
+        // kvm_guest_debug for KVM to read.
         unsafe {
             ioctl::kvm_set_guest_debug(self.get().vcpu.as_raw_fd(), &debug)
                 .map_err(Error::GetRegs)?;
@@ -1784,8 +1899,9 @@ impl<'a> Processor<'a> {
 
     /// # Safety
     ///
-    /// `addr` must point to the appropriate input for the attribute being
-    /// set.
+    /// `T` must be the type that KVM reads for `group`/`attr` (or the
+    /// attribute must not access its data), and KVM must not write through
+    /// the pointer for this attribute.
     pub unsafe fn set_device_attr<T>(
         &self,
         group: u32,
@@ -1793,7 +1909,10 @@ impl<'a> Processor<'a> {
         addr: &T,
         flags: u32,
     ) -> nix::Result<libc::c_int> {
-        // SAFETY: caller guaranteed.
+        // SAFETY: `vcpu` is a KVM vCPU fd, and the kvm_device_attr is a live
+        // value for KVM to read. The caller guarantees that `addr` points to
+        // data of the type that KVM reads for this attribute; it is borrowed
+        // for the duration of the call.
         unsafe {
             ioctl::kvm_set_device_attr(
                 self.get().vcpu.as_raw_fd(),
@@ -1895,7 +2014,10 @@ impl<'a> VpRunner<'a> {
                 state => unreachable!("unexpected state {state:p}"),
             }
 
-            // SAFETY: Calling IOCTL as documented, with no special requirements.
+            // SAFETY: `vp.vcpu` is a KVM vCPU fd whose kvm_run mapping remains
+            // valid for the duration of the call, and KVM_RUN takes no
+            // argument. No Rust references to the kvm_run structure are live
+            // across the call.
             let result = unsafe { ioctl::kvm_run(vp.vcpu.as_raw_fd(), 0) };
             CURRENT_KVM_RUN.with(|r| r.store(NO_KVM_RUN, Ordering::Relaxed));
             match result {
@@ -1938,7 +2060,8 @@ impl<'a> VpRunner<'a> {
         let exit = match self.run_data().exit_reason {
             #[cfg(target_arch = "x86_64")]
             KVM_EXIT_DEBUG => {
-                // SAFETY: no other references to this data.
+                // SAFETY: all fields of this union are integers in initialized
+                // memory, so any may be read; this is the one KVM filled in.
                 let debug = unsafe { &self.run_data().__bindgen_anon_1.debug };
 
                 Exit::Debug {
@@ -2090,7 +2213,8 @@ impl<'a> VpRunner<'a> {
                 let system_event = unsafe { &self.run_data().__bindgen_anon_1.system_event };
                 Exit::SystemEvent {
                     event_type: system_event.type_,
-                    // SAFETY: accessing the flags field of the union.
+                    // SAFETY: all fields of this union are integers in initialized
+                    // memory, so any may be read; this is the one KVM filled in.
                     event_flags: unsafe { system_event.__bindgen_anon_1.flags },
                 }
             }
@@ -2273,7 +2397,12 @@ thread_local! {
 ///
 /// This can be used when the kvm_run is aliased by the kernel or by other
 /// threads that might call this function.
-#[expect(clippy::missing_safety_doc)]
+///
+/// # Safety
+///
+/// `rdata` must point to a live kvm_run structure, and any concurrent access
+/// to its `immediate_exit` field must be atomic (e.g. through this function or
+/// by the kernel). There must be no live Rust reference to the structure.
 unsafe fn set_immediate_exit(rdata: *mut kvm_run) {
     // SAFETY: rdata may be aliased by the kernel right now, so it's
     // not safe to construct a mutable reference to it. Use an
@@ -2319,5 +2448,142 @@ mod tests {
         assert_eq!(update.len, 0x2000);
         assert_eq!(update.type_, KVM_SEV_SNP_PAGE_TYPE_ZERO_UAPI);
         assert_eq!(update.flags, 0);
+    }
+
+    #[test]
+    fn one_reg_size_decodes_kvm_size_field() {
+        const REG_SIZE_U32: u64 = 0x0020000000000000;
+        const REG_SIZE_U128: u64 = 0x0040000000000000;
+        const REG_SIZE_U2048: u64 = 0x0080000000000000;
+        assert_eq!(one_reg_size(0x6000000000100000), 1);
+        assert_eq!(one_reg_size(0x6000000000100000 | REG_SIZE_U32), 4);
+        assert_eq!(one_reg_size(0x6000000000100000 | KVM_REG_SIZE_U64), 8);
+        assert_eq!(one_reg_size(0x6000000000100000 | REG_SIZE_U128), 16);
+        assert_eq!(one_reg_size(!KVM_REG_SIZE_MASK | REG_SIZE_U2048), 256);
+    }
+
+    #[test]
+    fn msrs_new_sets_count_and_entries() {
+        let msrs = Msrs::new([(0x10, 1), (0xc0000080, 0x500)]);
+        assert_eq!(msrs.header.nmsrs, 2);
+        assert_eq!((msrs.entries[0].index, msrs.entries[0].data), (0x10, 1));
+        assert_eq!(
+            (msrs.entries[1].index, msrs.entries[1].data),
+            (0xc0000080, 0x500)
+        );
+        assert_eq!(msrs.entries[2].index, 0);
+
+        let full = Msrs::new((0..MAX_MSR_ENTRIES as u32).map(|i| (i, i.into())));
+        assert_eq!(full.header.nmsrs as usize, MAX_MSR_ENTRIES);
+        assert_eq!(
+            full.entries[MAX_MSR_ENTRIES - 1].data,
+            MAX_MSR_ENTRIES as u64 - 1
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn msrs_new_rejects_too_many_entries() {
+        Msrs::new((0..=MAX_MSR_ENTRIES as u32).map(|i| (i, 0)));
+    }
+
+    #[test]
+    fn flexible_array_pointers_cover_entries() {
+        let mut cpuid = Cpuid::new();
+        let ptr = cpuid.as_mut_ptr();
+        assert_eq!(
+            ptr.cast::<u8>(),
+            std::ptr::from_mut(&mut cpuid.cpuid).cast::<u8>()
+        );
+        // SAFETY: the pointer covers the whole `Cpuid` and the last entry is
+        // within it, so reading it through the header pointer is in bounds.
+        let last = unsafe {
+            ptr.cast::<u8>()
+                .add(
+                    size_of::<kvm_cpuid2>()
+                        + (MAX_CPUID_ENTRIES - 1) * size_of::<kvm_cpuid_entry2>(),
+                )
+                .cast::<kvm_cpuid_entry2>()
+                .read()
+        };
+        assert_eq!(last.function, 0);
+    }
+
+    fn is_mapped(addr: usize) -> bool {
+        std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .any(|line| {
+                let (range, _) = line.split_once(' ').unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                let start = usize::from_str_radix(start, 16).unwrap();
+                let end = usize::from_str_radix(end, 16).unwrap();
+                (start..end).contains(&addr)
+            })
+    }
+
+    #[test]
+    #[ignore = "requires access to /dev/kvm"]
+    fn dropping_partition_unmaps_kvm_run() {
+        let kvm = Kvm::new().unwrap();
+        let mut partition = kvm.new_vm(VmType::Default).unwrap();
+        partition.add_vp(0).unwrap();
+        partition.add_vp(2).unwrap();
+        let addrs = [0, 2].map(|i| partition.vps[i].as_ref().unwrap().run_data.ptr as usize);
+        for addr in addrs {
+            assert!(is_mapped(addr));
+        }
+        {
+            let mut runner = partition.vp(2).runner();
+            runner.run_data().request_interrupt_window = 1;
+            assert!(runner.interrupt_window_requested());
+        }
+        drop(partition);
+        for addr in addrs {
+            assert!(!is_mapped(addr));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires access to /dev/kvm"]
+    fn create_device_rejects_test_flag() {
+        let kvm = Kvm::new().unwrap();
+        let partition = kvm.new_vm(VmType::Default).unwrap();
+        // Without the check, this would take ownership of fd 0.
+        assert_eq!(
+            partition
+                .create_device(kvm_device_type_KVM_DEV_TYPE_VFIO, KVM_CREATE_DEVICE_TEST)
+                .err(),
+            Some(nix::errno::Errno::EINVAL)
+        );
+        partition
+            .test_create_device(kvm_device_type_KVM_DEV_TYPE_VFIO)
+            .unwrap();
+        drop(
+            partition
+                .create_device(kvm_device_type_KVM_DEV_TYPE_VFIO, 0)
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires access to /dev/kvm"]
+    fn msrs_and_cpuid_round_trip() {
+        let kvm = Kvm::new().unwrap();
+        let cpuid = kvm.supported_cpuid().unwrap();
+        assert!(!cpuid.is_empty() && cpuid.len() <= MAX_CPUID_ENTRIES);
+        let mut partition = kvm.new_vm(VmType::Default).unwrap();
+        partition.add_vp(0).unwrap();
+        let vp = partition.vp(0);
+        vp.set_cpuid(&cpuid).unwrap();
+
+        const IA32_SYSENTER_CS: u32 = 0x174;
+        const IA32_SYSENTER_ESP: u32 = 0x175;
+        vp.set_msrs(&[(IA32_SYSENTER_CS, 0x10), (IA32_SYSENTER_ESP, 0x1234_5678)])
+            .unwrap();
+        let mut values = [0; 2];
+        vp.get_msrs(&[IA32_SYSENTER_ESP, IA32_SYSENTER_CS], &mut values)
+            .unwrap();
+        assert_eq!(values, [0x1234_5678, 0x10]);
     }
 }
