@@ -57,6 +57,36 @@ pub unsafe trait Transparent {
 #[derive(Copy, Clone)]
 pub struct TransparentEncoding<E>(E);
 
+fn with_inner<T: Transparent, R>(
+    item: &mut InplaceOption<'_, T>,
+    f: impl FnOnce(&mut InplaceOption<'_, T::Inner>) -> R,
+) -> R {
+    let init = item.forget();
+    // SAFETY: `Transparent` guarantees an aligned inner field at `OFFSET`.
+    // The exclusive borrow of `item` covers this reborrow of its storage.
+    let inner = unsafe {
+        &mut *item
+            .as_mut_ptr()
+            .byte_add(T::OFFSET)
+            .cast::<MaybeUninit<T::Inner>>()
+    };
+    let mut inner = if init {
+        // SAFETY: the wrapper was initialized and `forget` transferred
+        // sole ownership of its inner field to this option.
+        unsafe { InplaceOption::new_init_unchecked(inner) }
+    } else {
+        InplaceOption::uninit(inner)
+    };
+    let r = f(&mut inner);
+    if inner.forget() {
+        drop(inner);
+        // SAFETY: `Transparent` guarantees that initializing the field
+        // initializes the wrapper. The inner option relinquished ownership.
+        unsafe { item.set_init_unchecked() };
+    }
+    r
+}
+
 impl<T: Transparent, E: DescribeField<T::Inner>> DescribeField<T> for TransparentEncoding<E> {
     const FIELD_TYPE: FieldType<'static> = E::FIELD_TYPE;
     const PACKED_TYPE: Option<&'static str> = E::PACKED_TYPE;
@@ -92,30 +122,7 @@ impl<'de, T: Transparent, E: MessageDecode<'de, T::Inner, R>, R> MessageDecode<'
         item: &mut InplaceOption<'_, T>,
         reader: MessageReader<'de, '_, R>,
     ) -> Result<()> {
-        let init = item.forget();
-        // SAFETY: by the `Transparent` trait, the inner type is valid memory
-        // for write at the specified offset.
-        let inner = unsafe {
-            &mut *item
-                .as_mut_ptr()
-                .byte_add(T::OFFSET)
-                .cast::<MaybeUninit<T::Inner>>()
-        };
-        let mut inner = if init {
-            // SAFETY: the outer value is initialized, so the inner one is, too.
-            unsafe { InplaceOption::new_init_unchecked(inner) }
-        } else {
-            InplaceOption::uninit(inner)
-        };
-        let r = E::read_message(&mut inner, reader);
-        let inner_init = inner.forget();
-        drop(inner);
-        if inner_init {
-            // SAFETY: the inner value is initialized, so by the `Transparent`
-            // trait, the outer one is, too.
-            unsafe { item.set_init_unchecked() };
-        }
-        r
+        with_inner(item, |inner| E::read_message(inner, reader))
     }
 }
 
@@ -159,57 +166,11 @@ impl<'de, T: Transparent, E: FieldDecode<'de, T::Inner, R>, R> FieldDecode<'de, 
     for TransparentEncoding<E>
 {
     fn read_field(item: &mut InplaceOption<'_, T>, reader: FieldReader<'de, '_, R>) -> Result<()> {
-        let init = item.forget();
-        // SAFETY: by the `Transparent` trait, the inner type is valid memory
-        // for write at the specified offset.
-        let inner = unsafe {
-            &mut *item
-                .as_mut_ptr()
-                .byte_add(T::OFFSET)
-                .cast::<MaybeUninit<T::Inner>>()
-        };
-        let mut inner = if init {
-            // SAFETY: the outer value is initialized, so the inner one is, too.
-            unsafe { InplaceOption::new_init_unchecked(inner) }
-        } else {
-            InplaceOption::uninit(inner)
-        };
-        let r = E::read_field(&mut inner, reader);
-        let inner_init = inner.forget();
-        drop(inner);
-        if inner_init {
-            // SAFETY: the inner value is initialized, so by the `Transparent`
-            // trait, the outer one is, too.
-            unsafe { item.set_init_unchecked() };
-        }
-        r
+        with_inner(item, |inner| E::read_field(inner, reader))
     }
 
     fn default_field(item: &mut InplaceOption<'_, T>) -> Result<()> {
-        let init = item.forget();
-        // SAFETY: by the `Transparent` trait, the inner type is valid memory
-        // for write at the specified offset.
-        let inner = unsafe {
-            &mut *item
-                .as_mut_ptr()
-                .byte_add(T::OFFSET)
-                .cast::<MaybeUninit<T::Inner>>()
-        };
-        let mut inner = if init {
-            // SAFETY: the outer value is initialized, so the inner one is, too.
-            unsafe { InplaceOption::new_init_unchecked(inner) }
-        } else {
-            InplaceOption::uninit(inner)
-        };
-        let r = E::default_field(&mut inner);
-        let inner_init = inner.forget();
-        drop(inner);
-        if inner_init {
-            // SAFETY: the inner value is initialized, so by the `Transparent`
-            // trait, the outer one is, too.
-            unsafe { item.set_init_unchecked() };
-        }
-        r
+        with_inner(item, E::default_field)
     }
 
     fn wrap_in_sequence() -> bool {

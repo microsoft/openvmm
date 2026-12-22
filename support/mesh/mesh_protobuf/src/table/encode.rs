@@ -484,7 +484,9 @@ impl ErasedEncoderEntry {
     /// # Safety
     /// The caller must ensure that the encoder was for resource type `R`.
     unsafe fn decode<R>(&self) -> Result<&StaticEncoderVtable<R>, &EncoderTable> {
-        // SAFETY: `R` is guaranteed by caller to be the right type.
+        // SAFETY: `custom` stores a pointer to an aligned static vtable for
+        // the caller's `R`. Only `table` sets the low bit, and subtracting
+        // that tag restores its original aligned static `EncoderTable` pointer.
         unsafe {
             if self.0.addr() & ENTRY_IS_TABLE == 0 {
                 Ok(&*self.0.cast::<StaticEncoderVtable<R>>())

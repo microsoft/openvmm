@@ -20,8 +20,9 @@ use core::mem::MaybeUninit;
 ///
 /// # Safety
 ///
-/// The caller must ensure that on the return, the bool specifies the
-/// initialized state of the item.
+/// `f` has exclusive access to the storage during the call. It must respect
+/// the initial flag and, on any normal return (including `Err`), leave the
+/// flag set only if the storage holds an owned, fully initialized `T`.
 unsafe fn run_inplace<T, R>(
     item: &mut InplaceOption<'_, T>,
     f: impl FnOnce(*mut u8, &mut bool) -> R,
@@ -105,9 +106,10 @@ where
 /// # Safety
 ///
 /// `numbers`, `decoders`, and `offsets` must describe every field of the
-/// struct at `base`, with each decoder correct for its field's type and `R`,
-/// such that initializing every field initializes the struct. `base` must be
-/// valid for reads and writes of the struct, suitably aligned, and not
+/// struct at `base` exactly once, with each decoder correct for its aligned
+/// field's type and `R`. The reader's data must outlive the decoding lifetime
+/// of each entry. Initializing every field must initialize the struct. `base`
+/// must be valid for reads and writes of the struct, suitably aligned, and not
 /// otherwise accessed for the duration of the call. `*struct_initialized` must
 /// be `true` if and only if the struct at `base` is fully initialized.
 #[doc(hidden)] // only used publicly in mesh_derive
@@ -447,8 +449,8 @@ unsafe fn default_fields_inline(
 ///
 /// The implementor must ensure that `DECODERS` has one entry per field
 /// described by [`StructMetadata`], in the same order, that each entry is a
-/// decoder for that field's exact type and resource type `R`, and that if
-/// every field is initialized, then the struct value is valid.
+/// decoder for that field's exact type, resource type `R` and lifetime `'de`,
+/// and that if every field is initialized, then the struct value is valid.
 pub unsafe trait StructDecodeMetadata<'de, R>: StructMetadata {
     /// The list of decoder vtables.
     const DECODERS: &'static [ErasedDecoderEntry];
@@ -467,8 +469,7 @@ pub struct DecoderEntry<'a, T, R>(
 
 impl<'a, T, R> DecoderEntry<'a, T, R> {
     /// # Safety
-    /// The caller must ensure that the erased entry is an valid entry for `T`
-    /// and `R`.
+    /// The erased entry must be valid for `T`, `R` and decoding lifetime `'a`.
     pub(crate) const unsafe fn new_unchecked(entry: ErasedDecoderEntry) -> Self {
         Self(entry, PhantomData)
     }

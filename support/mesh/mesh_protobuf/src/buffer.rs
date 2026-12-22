@@ -18,23 +18,9 @@ pub trait Buffer {
     /// The caller must ensure that no uninitialized bytes are written to the
     /// slice.
     ///
-    /// An astute reader might note that the `Vec<u8>` implementation does not
-    /// require the unsafe bound on this function, as those bytes returned by
-    /// are truly `MaybeUninit`. However, based on the backing storage of [Buffer]
-    /// this is not always the case.
-    ///
-    /// For example, a `Buffer` implementation on a `Cursor<&[u8]>` could be used
-    /// to _uninitialize_ a portion of the slice, by doing the following:
-    ///
-    /// ```ignore
-    /// // some_cursor contains a Cursor based implementation of Buffer which is
-    /// // backed by storage that is always initialized.
-    /// let foo = some_cursor.unwritten();
-    /// foo[0].write(MaybeUninit::uninit()) // This is UB!! ⚠️
-    /// ```
-    ///
-    /// Thus the caller must ensure that uninitialize bytes are _never_
-    /// written to the returned slice, and why this function is unsafe.
+    /// Unlike a vector's spare capacity, the storage behind a
+    /// `Cursor<&mut [u8]>` must remain initialized, even if the caller
+    /// unwinds without calling [`Buffer::extend_written`].
     unsafe fn unwritten(&mut self) -> &mut [MaybeUninit<u8>];
 
     /// Extends the initialized region of the buffer.
@@ -78,7 +64,8 @@ impl Buffer for std::io::Cursor<&mut [u8]> {
         let pos = core::cmp::min(self.position(), self.get_ref().len() as u64) as usize;
         let slice = self.get_mut();
         let slice = &mut slice[pos..];
-        // SAFETY: the caller promises not to uninitialize any initialized data.
+        // SAFETY: `MaybeUninit<u8>` has the same layout as `u8`. The mutable
+        // slice is reborrowed exclusively and the caller must not uninitialize it.
         unsafe { core::slice::from_raw_parts_mut(slice.as_mut_ptr().cast(), slice.len()) }
     }
 
