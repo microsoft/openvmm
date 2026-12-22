@@ -183,6 +183,7 @@ pub enum ParseError {
 mod tests {
     use super::*;
     use guid::guid;
+    use test_with_tracing::test;
 
     #[test]
     fn test_read_hybrid_vsock_connect_uppercase() {
@@ -241,13 +242,6 @@ mod tests {
             "OK 00000123-facb-11e6-bd58-64006a7986d3\n"
         );
     }
-}
-
-#[cfg(test)]
-mod contract_tests {
-    use super::*;
-    use guid::guid;
-    use test_with_tracing::test;
 
     const SENTINEL_BYTE: u8 = 0xa5;
     const REPLY_BUF_LEN: usize = 64;
