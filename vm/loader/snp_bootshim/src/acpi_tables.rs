@@ -222,4 +222,56 @@ mod tests {
         assert!(tables.len() <= SNP_BOOT_SHIM_ACPI_SIZE as usize);
         assert_eq!(xsdt_entries(&rsdp, &tables).len(), 5);
     }
+
+    const HIGH_RAM_START: u64 = 0x1_0000_0000;
+    const HIGH_RAM_END: u64 = 0x1_0100_0000;
+    const HIGH_OUTPUT_BASE: u64 = 0x1_0020_0000;
+    const RSDP_V1_LEN: usize = core::mem::offset_of!(acpi_spec::Rsdp, length);
+    const XSDT_ENTRY_SIZE: usize = size_of::<u64>();
+    const FADT_X_DSDT_OFFSET: usize =
+        HEADER_SIZE + core::mem::offset_of!(acpi_spec::fadt::Fadt, x_dsdt);
+
+    fn acpi_checksum(bytes: &[u8]) -> u8 {
+        bytes.iter().fold(0u8, |sum, b| sum.wrapping_add(*b))
+    }
+
+    fn table_at_above(tables: &[u8], base: u64, min_addr: u64, address: u64) -> &[u8] {
+        assert!(address > min_addr);
+        let offset = usize::try_from(address.checked_sub(base).unwrap()).unwrap();
+        let bytes = &tables[offset..];
+        let (header, _) = acpi_spec::Header::read_from_prefix(bytes).unwrap();
+        let bytes = &bytes[..header.length.get() as usize];
+        assert_eq!(acpi_checksum(bytes), 0);
+        bytes
+    }
+
+    // Test: Build guest-visible ACPI in RAM above the 32-bit physical boundary.
+    // Expected: Both RSDP checksums and all referenced table checksums remain
+    //           valid, with full-width XSDT and FADT DSDT addresses in the
+    //           arena.
+    #[test]
+    fn relocated_acpi_keeps_full_width_guest_addresses() {
+        let dt = device_tree([true; 4], &[bridge(0)]);
+        let mut devices = crate::host_dt::read(&dt, RAM_END, C_BIT).unwrap();
+        devices.ram.push(acpi::minimal::Ram {
+            range: memory_range::MemoryRange::new(HIGH_RAM_START..HIGH_RAM_END),
+            vnode: 0,
+        });
+        let (rsdp_bytes, tables) = build(&devices, HIGH_OUTPUT_BASE);
+        assert_eq!(acpi_checksum(&rsdp_bytes[..RSDP_V1_LEN]), 0);
+        assert_eq!(acpi_checksum(&rsdp_bytes), 0);
+        let rsdp = acpi_spec::Rsdp::read_from_bytes(&rsdp_bytes).unwrap();
+        let min_addr = u64::from(u32::MAX);
+        let xsdt = table_at_above(&tables, HIGH_OUTPUT_BASE, min_addr, rsdp.xsdt);
+        assert_eq!(&xsdt[..4], b"XSDT");
+        let entries: Vec<&[u8]> = xsdt[HEADER_SIZE..]
+            .chunks_exact(XSDT_ENTRY_SIZE)
+            .map(|entry| table_at_above(&tables, HIGH_OUTPUT_BASE, min_addr, le64(entry)))
+            .collect();
+        let sigs: Vec<&[u8]> = entries.iter().map(|t| &t[..4]).collect();
+        assert_eq!(sigs, [b"FACP", b"APIC", b"SRAT", b"MCFG", b"SSDT"]);
+        let dsdt_addr = le64(&entries[0][FADT_X_DSDT_OFFSET..]);
+        let dsdt = table_at_above(&tables, HIGH_OUTPUT_BASE, min_addr, dsdt_addr);
+        assert_eq!(&dsdt[..4], b"DSDT");
+    }
 }
