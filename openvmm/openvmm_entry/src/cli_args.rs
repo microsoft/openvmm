@@ -298,6 +298,14 @@ Examples:
     #[clap(short = 'P', long)]
     pub paused: bool,
 
+    /// write structured ptrace syscall logs for each Mesh worker process (Linux debug builds only)
+    #[cfg_attr(
+        all(target_os = "linux", debug_assertions),
+        clap(long, value_name = "DIR")
+    )]
+    #[cfg_attr(not(all(target_os = "linux", debug_assertions)), clap(skip))]
+    pub trace_dir: Option<PathBuf>,
+
     /// kernel image (when using linux direct boot)
     #[clap(short = 'k', long, value_name = "FILE", default_value = default_value_from_arch_env("OPENVMM_LINUX_DIRECT_KERNEL"))]
     pub kernel: OptionalPathBuf,
@@ -984,6 +992,14 @@ Examples:
     #[clap(long)]
     pub single_process: bool,
 
+    /// launch workers in child processes (opt-in for RPC; the default for CLI execution)
+    #[clap(long, conflicts_with = "single_process")]
+    pub multi_process: bool,
+
+    /// confine VM and TPM worker processes on Linux (RPC also requires --multi-process)
+    #[clap(long, conflicts_with = "single_process")]
+    pub sandbox: bool,
+
     /// device to assign (can be passed multiple times)
     #[cfg(windows)]
     #[clap(long, value_name = "PATH")]
@@ -1648,9 +1664,33 @@ impl Options {
 
     /// Validates VM options before resource construction or other side effects.
     pub fn validate_vm_options(&self) -> anyhow::Result<()> {
+        self.worker_mode()?;
         self.validate_isolation_options()?;
         self.validate_igvm_options()?;
         Ok(())
+    }
+
+    pub(crate) fn worker_mode(&self) -> anyhow::Result<crate::meshworker::WorkerMode> {
+        use crate::meshworker::WorkerMode;
+
+        let rpc = self.rpc.is_some() || self.ttrpc.is_some() || self.grpc.is_some();
+        anyhow::ensure!(
+            !self.sandbox || !self.single_process,
+            "--sandbox conflicts with --single-process"
+        );
+        anyhow::ensure!(
+            !self.sandbox || !rpc || self.multi_process,
+            "--sandbox with RPC requires --multi-process"
+        );
+        let mode = if self.sandbox {
+            WorkerMode::Sandboxed
+        } else if self.single_process || (rpc && !self.multi_process) {
+            WorkerMode::SingleProcess
+        } else {
+            WorkerMode::MultiProcess
+        };
+        mode.validate(self.trace_dir.as_deref())?;
+        Ok(mode)
     }
 
     /// Validates IGVM personality selection.
@@ -4370,6 +4410,117 @@ mod tests {
 
     use std::path::Path;
     use test_with_tracing::test;
+
+    #[test]
+    fn worker_process_modes() {
+        use crate::meshworker::WorkerMode;
+
+        for rpc_args in [
+            vec![],
+            vec!["--rpc", "path=rpc.sock"],
+            vec!["--ttrpc", "rpc.sock"],
+            vec!["--grpc", "rpc.sock"],
+        ] {
+            for (flags, expected) in [
+                (
+                    vec![],
+                    if rpc_args.is_empty() {
+                        WorkerMode::MultiProcess
+                    } else {
+                        WorkerMode::SingleProcess
+                    },
+                ),
+                (vec!["--single-process"], WorkerMode::SingleProcess),
+                (vec!["--multi-process"], WorkerMode::MultiProcess),
+            ] {
+                let options = Options::try_parse_from(
+                    ["openvmm"]
+                        .into_iter()
+                        .chain(rpc_args.iter().copied())
+                        .chain(flags),
+                )
+                .unwrap();
+                assert_eq!(options.worker_mode().unwrap(), expected);
+            }
+        }
+        assert!(
+            Options::try_parse_from(["openvmm", "--single-process", "--multi-process"]).is_err()
+        );
+        assert!(Options::try_parse_from(["openvmm", "--single-process", "--sandbox"]).is_err());
+    }
+
+    #[test]
+    fn sandbox_opt_in() {
+        use crate::meshworker::WorkerMode;
+
+        for rpc_args in [
+            vec![],
+            vec!["--rpc", "path=rpc.sock"],
+            vec!["--ttrpc", "rpc.sock"],
+            vec!["--grpc", "rpc.sock"],
+        ] {
+            for multi_process in [false, true] {
+                let options = Options::try_parse_from(
+                    ["openvmm", "--sandbox"]
+                        .into_iter()
+                        .chain(rpc_args.iter().copied())
+                        .chain(multi_process.then_some("--multi-process")),
+                )
+                .unwrap();
+                let result = options.worker_mode();
+                if !rpc_args.is_empty() && !multi_process {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("requires --multi-process")
+                    );
+                } else if cfg!(target_os = "linux") {
+                    assert_eq!(result.unwrap(), WorkerMode::Sandboxed);
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("only supported on Linux")
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[test]
+    fn sandbox_rejects_tracing() {
+        let options =
+            Options::try_parse_from(["openvmm", "--sandbox", "--trace-dir", "traces"]).unwrap();
+        assert!(
+            options
+                .validate_vm_options()
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be combined with worker tracing")
+        );
+    }
+
+    #[test]
+    fn test_trace_build_gating() {
+        assert!(
+            Options::try_parse_from(["openvmm"])
+                .unwrap()
+                .trace_dir
+                .is_none()
+        );
+        let result = Options::try_parse_from(["openvmm", "--trace-dir", "traces"]);
+        if cfg!(all(target_os = "linux", debug_assertions)) {
+            assert_eq!(result.unwrap().trace_dir, Some(PathBuf::from("traces")));
+        } else {
+            assert_eq!(
+                result.err().unwrap().kind(),
+                clap::error::ErrorKind::UnknownArgument
+            );
+        }
+    }
 
     #[test]
     fn vmgs_provision_conditions() {
