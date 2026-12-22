@@ -10,8 +10,12 @@ rust-version.workspace = true
 # Enable gdbstub support.
 gdb = ["openvmm_core/gdb", "dep:debug_worker"]
 
-# Enable building with TPM device support.
-tpm = ["dep:tpm_device"]
+# Enable building with TPM device support for all TPM versions.
+tpm = ["tpm_1_38", "tpm_1_85"]
+# Enable building with TPM 1.38 device support.
+tpm_1_38 = ["dep:tpm_device", "tpm_device/tpm_1_38"]
+# Enable building with TPM 1.85 device support.
+tpm_1_85 = ["dep:tpm_device", "tpm_device/tpm_1_85"]
 
 # Enable building with /dev/mshv support.
 virt_mshv = ["dep:virt_mshv"]
@@ -54,7 +58,7 @@ chipset_resources.workspace = true
 firmware_uefi.workspace = true
 missing_dev.workspace = true
 guest_watchdog.workspace = true
-tpm_device = { workspace = true, optional = true, features = ["tpm"] }
+tpm_device = { workspace = true, optional = true }
 
 # Non-volatile stores
 vmcore.workspace = true

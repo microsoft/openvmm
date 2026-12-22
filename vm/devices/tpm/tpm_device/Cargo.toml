@@ -7,9 +7,14 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-# Without this feature, the crate is a no-op. Disable it by default
-# to avoid requiring a TPM crypto backend on Windows.
-tpm = ["dep:ms-tpm-20-ref", "dep:ms-tcg-tpm-sys"]
+# Without at least one TPM version feature, the crate is a no-op. They are
+# disabled by default to avoid requiring a TPM crypto backend, such as OpenSSL
+# for TPM 1.38 on Windows.
+tpm = ["tpm_1_38", "tpm_1_85"]
+# Enable the TPM 1.38 reference implementation.
+tpm_1_38 = ["dep:ms-tpm-20-ref"]
+# Enable the TPM 1.85 reference implementation.
+tpm_1_85 = ["dep:ms-tcg-tpm-sys"]
 
 [dependencies]
 tpm_lib.workspace = true

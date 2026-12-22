@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 pub enum OpenvmmHclFeature {
     Gdb,
     MiSecure,
+    /// All TPM versions.
     Tpm,
     LocalOnlyCustom(String),
 }

@@ -31,7 +31,7 @@ vm_resource::register_static_resolvers! {
     chipset_resources::cmos_rtc_time_source::SystemTimeClockResolver,
     firmware_uefi::resolver::UefiDeviceResolver,
     missing_dev::resolver::MissingDevResolver,
-    #[cfg(feature = "tpm")]
+    #[cfg(any(feature = "tpm_1_38", feature = "tpm_1_85"))]
     tpm_device::resolver::TpmDeviceResolver,
     #[cfg(guest_arch = "aarch64")]
     serial_pl011::resolver::SerialPl011Resolver,

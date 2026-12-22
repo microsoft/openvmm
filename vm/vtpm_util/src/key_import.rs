@@ -244,6 +244,7 @@ mod tests {
         assert_eq!(exponent, expected_exponent);
     }
 
+    #[cfg(feature = "tpm_1_38")]
     #[test]
     fn generated_key_can_be_provisioned_tpm_138() {
         generated_key_can_be_provisioned(TpmVersion::V138);

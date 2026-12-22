@@ -81,6 +81,32 @@ Or, you can install the tool via the powershell command below.
 PS> winget install Microsoft.VisualStudio.2022.Community --override "--quiet --add Microsoft.VisualStudio.Component.VC.Tools.ARM64"
 ```
 
+### TPM support
+
+Building OpenVMM with the `tpm_1_85` feature compiles the TPM 1.85 reference
+implementation with CMake and links it against SymCrypt. This requires the
+`C++ CMake tools for Windows` and `C++ Clang Compiler for Windows` components,
+which can be installed via `Visual Studio Installer` -> `Modify` ->
+`Individual Components`, or via the powershell command below.
+
+```powershell
+PS> winget install Microsoft.VisualStudio.2022.Community --override "--quiet --add Microsoft.VisualStudio.Component.VC.CMake.Project --add Microsoft.VisualStudio.Component.VC.Llvm.Clang"
+```
+
+The build runs `cmake`, `llvm-objcopy`, and `llvm-nm` from your `PATH`. A
+Developer PowerShell for Visual Studio puts all of them on your `PATH`. Outside
+of one, add `<VS_INSTALL_DIR>\VC\Tools\Llvm\x64\bin` (or
+`<VS_INSTALL_DIR>\VC\Tools\Llvm\ARM64\bin` on an ARM64 host) and a `cmake`
+installation to your `PATH`.
+
+Run `cargo xflowey restore-packages` to restore the SymCrypt library. It only
+restores packages for the host architecture by default, so pass every
+architecture you build for, e.g. `cargo xflowey restore-packages x86-64 aarch64`.
+
+The `tpm_1_38` feature (and the `tpm` feature, which enables both TPM
+versions) additionally requires OpenSSL, which is not easily set up for Windows
+builds.
+
 ## Cloning the OpenVMM source
 
 If you haven't already installed `git`, you can download it

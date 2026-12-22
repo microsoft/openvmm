@@ -3,9 +3,11 @@
 `vtpm-util` creates and inspects file-backed vTPM provisioning artifacts.
 
 The tool supports Microsoft TPM 2.0 reference implementation versions 1.38 and
-1.85. Version 1.38 is used by default. A vTPM blob contains the serialized
-nonvolatile state of that TPM, including persistent objects created during
-provisioning. The commands in this tool do not seal or unseal guest data.
+1.85. Version 1.38 support requires building with the `tpm_1_38` feature, in
+which case it is the default version; otherwise version 1.85 is the default. A
+vTPM blob contains the serialized nonvolatile state of that TPM, including
+persistent objects created during provisioning. The commands in this tool do
+not seal or unseal guest data.
 
 ```admonish warning
 Treat vTPM blobs and TPM import blobs as security-sensitive files. An import
@@ -28,6 +30,13 @@ Build the tool from the repository root:
 cargo build -p vtpm_util
 ```
 
+To include TPM 1.38 support, which requires OpenSSL, enable the `tpm_1_38`
+feature:
+
+```bash
+cargo build -p vtpm_util --features tpm_1_38
+```
+
 Use `cargo run -p vtpm_util --` in place of the binary name in the examples
 below. Pass `--help` to see the current command interface.
 
@@ -39,7 +48,7 @@ Create a new vTPM and write its serialized state to a file:
 cargo run -p vtpm_util -- create-vtpm-blob path/to/vtpm.blob
 ```
 
-Select version 1.85 with `--tpm-version`:
+Select a specific version with `--tpm-version`:
 
 ```bash
 cargo run -p vtpm_util -- create-vtpm-blob \
@@ -58,8 +67,8 @@ cargo run -p vtpm_util -- write-srk \
     path/to/vtpm.blob path/to/srk.tpm2b
 ```
 
-When reading a version 1.85 blob, pass `--tpm-version 1.85` to `write-srk` as
-well.
+When reading a blob created with a non-default version, pass the same
+`--tpm-version` to `write-srk` as well.
 
 Print the TPM key name for an exported SRK:
 

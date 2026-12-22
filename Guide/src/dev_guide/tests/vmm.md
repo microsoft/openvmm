@@ -301,6 +301,12 @@ build for a different platform. The supported targets are:
 | `linux-x64` | Linux x86_64 |
 | `linux-musl-x64` | Linux x86_64 with statically linked musl binaries |
 
+`vmm-tests-run` builds OpenVMM with TPM support: the `tpm` feature for Linux
+targets, and `tpm_1_85` for Windows targets. Building the TPM for Windows has
+additional prerequisites; see
+[Getting started on Windows](../getting_started/windows.md#tpm-support) or
+[Cross Compiling for Windows](../getting_started/cross_compile.md#wsl-deps).
+
 **Cross-compiling for Windows from WSL2** is fully supported, you can build
 and run Windows VMM tests directly from your WSL2 shell. This requires the
 cross-compilation environment to be set up first.

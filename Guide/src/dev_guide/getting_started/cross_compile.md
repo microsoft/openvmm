@@ -26,7 +26,7 @@ Additional build tools must be installed as well. If your distro has LLVM 14
 available (Ubuntu 22.04 or newer):
 
 ```bash
-sudo apt install clang-tools lld llvm-dev
+sudo apt install clang-tools lld llvm llvm-dev ninja-build
 ```
 
 Otherwise, follow the steps at <https://apt.llvm.org/> to install a specific
@@ -39,8 +39,18 @@ well:
 wget https://apt.llvm.org/llvm.sh
 chmod +x llvm.sh
 sudo ./llvm.sh
-sudo apt install clang-tools
+sudo apt install clang-tools ninja-build
 ```
+
+Building OpenVMM's `tpm_1_85` feature for Windows compiles the TPM 1.85
+reference implementation with CMake and links it against SymCrypt. In addition
+to `cmake`, this requires `ninja`, `llvm-objcopy`, and `llvm-nm` to be on your
+`PATH`. The `llvm` package provides `llvm-objcopy` and `llvm-nm`.
+
+Restore the Windows SymCrypt library by running `cargo xflowey restore-packages`
+from WSL2. It only restores packages for the host architecture by default, so
+pass every architecture you build for, e.g.
+`cargo xflowey restore-packages x86-64 aarch64`.
 
 ## Setting up the terminal environment
 
