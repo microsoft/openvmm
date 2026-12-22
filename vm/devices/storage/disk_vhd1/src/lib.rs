@@ -238,44 +238,4 @@ impl DiskIo for Vhd1Disk {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::Vhd1Disk;
-    use disk_backend::Disk;
-    use guestmem::GuestMemory;
-    use pal_async::async_test;
-    use scsi_buffers::OwnedRequestBuffers;
-    use std::io::Write;
-    use zerocopy::IntoBytes;
-
-    const CONFORMANCE_DISK_SIZE: u64 = 1024 * 1024;
-
-    #[async_test]
-    async fn sector_range_conformance() {
-        let file = tempfile::tempfile().unwrap();
-        file.set_len(CONFORMANCE_DISK_SIZE).unwrap();
-        Vhd1Disk::make_fixed(&file).unwrap();
-        let disk = Disk::new(Vhd1Disk::open_fixed(file, false).unwrap()).unwrap();
-        storage_tests::sector_range::test_disk_sector_range_conformance(&disk).await;
-    }
-
-    #[async_test]
-    async fn open_fixed() {
-        let mut file = tempfile::tempfile().unwrap();
-        let data = (0..0x100000_u32).collect::<Vec<_>>();
-        file.write_all(data.as_bytes()).unwrap();
-        Vhd1Disk::make_fixed(&file).unwrap();
-        let vhd = Disk::new(Vhd1Disk::open_fixed(file, false).unwrap()).unwrap();
-
-        let mem = GuestMemory::allocate(0x1000);
-
-        let mut buf = [0_u32; 128];
-        vhd.read_vectored(
-            &OwnedRequestBuffers::linear(0, 512, true).buffer(&mem),
-            1000,
-        )
-        .await
-        .unwrap();
-        mem.read_at(0, buf.as_mut_bytes()).unwrap();
-        assert!(buf.iter().copied().eq(1000_u32 * 128..1001 * 128));
-    }
-}
+mod tests;
