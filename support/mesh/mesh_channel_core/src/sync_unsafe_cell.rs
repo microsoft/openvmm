@@ -1,9 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// UNSAFETY: needed to implement `Sync` for `SyncUnsafeCell`.
-#![expect(unsafe_code)]
-
 use std::cell::UnsafeCell;
 use std::fmt::Debug;
 
@@ -26,8 +23,7 @@ impl<T> SyncUnsafeCell<T> {
     }
 }
 
-// Replace with `std::cell::SyncUnsafeCell` when stabilized.
-//
-// SAFETY: `UnsafeCell` is not inherently `!Sync`, but it is explicitly `!Sync`
-// to prevent bugs due to interior mutability across threads.
+// SAFETY: no safe operation accesses the contents through `&self` (even
+// Debug delegates to UnsafeCell, not T). Users of `get()` must ensure
+// exclusive access for mutation; shared reads require `T: Sync`.
 unsafe impl<T: Sync> Sync for SyncUnsafeCell<T> {}
