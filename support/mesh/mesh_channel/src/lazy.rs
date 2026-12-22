@@ -48,29 +48,19 @@ use parking_lot::RwLockReadGuard;
 use std::any::Any;
 use std::any::TypeId;
 use std::collections::HashMap;
-use std::marker::PhantomData;
 
 /// A serializer type for `T`, to be used with [`LazyMessage`].
-#[repr(transparent)]
-pub struct SerializeFn<T>(static_ref::StaticRef<dyn DynMessageEncode<T>>);
-
-trait DynMessageEncode<T>: Send + Sync {
-    fn compute_message_size(&self, msg: &mut T, sizer: MessageSizer<'_>);
-    fn write_message(&self, msg: T, writer: MessageWriter<'_, '_, Resource>);
+pub struct SerializeFn<T> {
+    compute_message_size: fn(&mut T, MessageSizer<'_>),
+    write_message: fn(T, MessageWriter<'_, '_, Resource>),
 }
 
-struct DynEncoder<E>(PhantomData<E>);
-
-impl<T, E> DynMessageEncode<T> for DynEncoder<E>
-where
-    E: MessageEncode<T, Resource> + Send + Sync,
-{
-    fn compute_message_size(&self, msg: &mut T, sizer: MessageSizer<'_>) {
-        E::compute_message_size(msg, sizer)
-    }
-
-    fn write_message(&self, msg: T, writer: MessageWriter<'_, '_, Resource>) {
-        E::write_message(msg, writer)
+impl<T> SerializeFn<T> {
+    const fn new<E: MessageEncode<T, Resource>>() -> Self {
+        Self {
+            compute_message_size: E::compute_message_size,
+            write_message: E::write_message,
+        }
     }
 }
 
@@ -101,9 +91,7 @@ static SERIALIZED_MESSAGE_ENTRIES: (
     SerializeFn<SerializedMessage>,
     DeserializeFn<SerializedMessage>,
 ) = (
-    SerializeFn(static_ref::StaticRef::new(&DynEncoder::<
-        SerializedMessageEncoder,
-    >(PhantomData))),
+    SerializeFn::new::<SerializedMessageEncoder>(),
     DeserializeFn(Result::<SerializedMessage, mesh_protobuf::Error>::Ok),
 );
 
@@ -111,9 +99,7 @@ pub fn ensure_serializable<T: 'static + MeshPayload>() -> (SerializeFn<T>, Deser
     if let Some(entries) = entries::<T>() {
         entries
     } else {
-        let serialize = SerializeFn(static_ref::StaticRef::new(&DynEncoder::<
-            <T as MeshPayload>::Encoding,
-        >(PhantomData)));
+        let serialize = SerializeFn::new::<<T as MeshPayload>::Encoding>();
         let deserialize = DeserializeFn(SerializedMessage::into_message);
         set_entries(TypeId::of::<T>(), Box::new((serialize, deserialize)));
         (serialize, deserialize)
@@ -190,11 +176,11 @@ impl<T: 'static + Send> SerializeMessage for LazyMessage<T> {
             .serialize
             .get_or_insert_with(|| serializer::<T>().expect("missing serialize for T"));
 
-        serialize.0.compute_message_size(&mut self.msg, sizer);
+        (serialize.compute_message_size)(&mut self.msg, sizer);
     }
 
     fn write_message(self, writer: MessageWriter<'_, '_, Resource>) {
-        self.serialize.unwrap().0.write_message(self.msg, writer);
+        (self.serialize.unwrap().write_message)(self.msg, writer);
     }
 
     fn extract(self) -> Self::Concrete {
@@ -216,54 +202,6 @@ pub fn lazy_parse<T: 'static + Send>(
     let deserialize =
         *cache.get_or_insert_with(|| deserializer::<T>().expect("missing deserialize"));
     (deserialize.0)(serialized)
-}
-
-mod static_ref {
-    // UNSAFETY: Implementing a `'static` reference without a `T: 'static` bound.
-    #![expect(unsafe_code)]
-
-    use std::ops::Deref;
-
-    /// This is equivalent to a `&'static T`, except that it does not require a
-    /// lifetime bound on `T` just to declare it.
-    #[repr(transparent)]
-    pub struct StaticRef<T: ?Sized>(*const T);
-
-    impl<T: ?Sized> StaticRef<T> {
-        pub const fn new(x: &'static T) -> Self {
-            Self(x)
-        }
-    }
-
-    impl<T: ?Sized> From<&'static T> for StaticRef<T> {
-        fn from(x: &'static T) -> Self {
-            Self(x)
-        }
-    }
-
-    impl<T: ?Sized> Deref for StaticRef<T> {
-        type Target = T;
-
-        fn deref(&self) -> &T {
-            // SAFETY: the inner T is known to be a valid object with 'static
-            // lifetime.
-            unsafe { &*self.0 }
-        }
-    }
-
-    impl<T: ?Sized> Copy for StaticRef<T> {}
-
-    impl<T: ?Sized> Clone for StaticRef<T> {
-        fn clone(&self) -> Self {
-            *self
-        }
-    }
-
-    /// SAFETY: &'static T is Send if T is Sync.
-    unsafe impl<T: ?Sized + Sync> Send for StaticRef<T> {}
-
-    /// SAFETY: &'static T is Sync if T is Sync.
-    unsafe impl<T: ?Sized + Sync> Sync for StaticRef<T> {}
 }
 
 #[cfg(test)]
