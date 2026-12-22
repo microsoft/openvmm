@@ -182,7 +182,7 @@ pub mod vec_base64_vec {
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use super::*;
     use guid::Guid;
     use serde::Deserialize;
