@@ -283,7 +283,6 @@ impl SimpleFlowNode for Node {
             ctx.reqv(|v| crate::build_vmfirmwareigvm_dll::Request {
                 arch: CommonArch::X86_64,
                 openhcl_igvm,
-                resource_id: crate::build_vmfirmwareigvm_dll::SNP_RESOURCE_ID,
                 dll_version: ReadVar::from_static(
                     crate::build_vmfirmwareigvm_dll::UNUSED_DLL_VERSION,
                 ),

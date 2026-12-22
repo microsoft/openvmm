@@ -40,7 +40,6 @@ impl SimpleFlowNode for Node {
                     endorsements: None,
                 },
             ),
-            resource_id: 1,
             // fixed version to signal that this is a custom dll
             dll_version: ReadVar::from_static((1, 0, 1337, 0)),
             internal_dll_name: "vmfirmwareigvm.dll".into(),
