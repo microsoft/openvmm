@@ -22,6 +22,7 @@
 //! Most code should use the `mesh` facade crate rather than depending on this
 //! crate directly.
 
+#![forbid(unsafe_code)]
 #![expect(missing_docs)]
 
 mod bidir;
