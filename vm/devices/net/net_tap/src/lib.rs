@@ -791,13 +791,16 @@ fn parse_vnet_hdr_for_queue(
         // reconfiguration window, so metadata an earlier user of the device
         // enabled can also arrive late. A TAP writes only the TCPV4, TCPV6 and
         // UDP_L4 GSO types, with ECN only on TCP, so all of these can be stale
-        // and are dropped. A GSO protocol a TAP never writes cannot be stale.
+        // and are dropped. A GSO protocol a TAP never writes, or ECN without
+        // GSO, cannot be stale.
         Err(
             reason @ (InvalidRxMetadata::UnsupportedChecksumOffload
             | InvalidRxMetadata::UnsupportedGsoOffload(_)
             | InvalidRxMetadata::UnsupportedUdpGso
             | InvalidRxMetadata::UnexpectedEcn),
-        ) => {
+        ) if reason != InvalidRxMetadata::UnexpectedEcn
+            || hdr.gso_type.protocol() != VirtioNetHdrGsoProtocol::NONE =>
+        {
             tracelimit::warn_ratelimited!(
                 ?reason,
                 "dropping TAP packet built under earlier RX offloads after recovery closed"
@@ -1398,6 +1401,16 @@ mod tests {
     fn late_undefined_gso_protocol_fails_fast() {
         let hdr = VirtioNetHdr {
             gso_type: VirtioNetHdrGso::new().with_protocol(VirtioNetHdrGsoProtocol(7)),
+            ..Default::default()
+        };
+        let _ = parse_vnet_hdr_for_queue(&hdr, all_rx_offloads(), &StaleOffloadRecovery::default());
+    }
+
+    #[test]
+    #[should_panic(expected = "TAP returned invalid vnet metadata: UnexpectedEcn")]
+    fn late_ecn_without_gso_fails_fast() {
+        let hdr = VirtioNetHdr {
+            gso_type: VirtioNetHdrGso::new().with_ecn(true),
             ..Default::default()
         };
         let _ = parse_vnet_hdr_for_queue(&hdr, all_rx_offloads(), &StaleOffloadRecovery::default());
