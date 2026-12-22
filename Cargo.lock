@@ -452,6 +452,7 @@ dependencies = [
  "clap",
  "disk_backend_resources",
  "fs-err",
+ "fsbench",
  "futures",
  "guid",
  "jiff",
@@ -461,12 +462,9 @@ dependencies = [
  "net_backend_resources",
  "net_tap",
  "netvsp_resources",
- "ntapi",
  "openvmm_defs",
  "openvmm_helpers",
- "pal",
  "pal_async",
- "parking_lot",
  "petri",
  "petri_artifact_resolver_openvmm_known_paths",
  "petri_artifacts_common",
@@ -474,7 +472,6 @@ dependencies = [
  "petri_artifacts_vmm_test",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "test_with_tracing",
  "tracing",
@@ -2565,6 +2562,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b91aa448ca50d7e79433bdf3ee8d99215430d2ec02ade5aefab2a073a1822e8a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "fsbench"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fs-err",
+ "futures",
+ "libc",
+ "pal",
+ "pal_async",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "test_with_tracing",
+ "which 8.0.0",
+ "windows 0.62.0",
 ]
 
 [[package]]
