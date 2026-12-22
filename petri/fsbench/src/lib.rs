@@ -529,15 +529,18 @@ pub mod payload {
         report
             .environment
             .insert("meminfo".into(), fs_err::read_to_string("/proc/meminfo")?);
-        // UNSAFETY: Querying filesystem capacity with live C-string and statvfs buffers.
+        // UNSAFETY: Querying filesystem capacity via statvfs.
         #[expect(unsafe_code)]
-        // SAFETY: Both pointers remain valid for the duration of statvfs.
-        let scratch_capacity = unsafe {
+        let scratch_capacity = {
             use std::os::unix::ffi::OsStrExt;
             let path = std::ffi::CString::new(scratch.as_os_str().as_bytes())?;
-            let mut stats = std::mem::zeroed::<libc::statvfs>();
+            // SAFETY: Linux statvfs contains only integer fields. Zero any
+            // reserved fields that the syscall may leave untouched.
+            let mut stats = unsafe { std::mem::zeroed::<libc::statvfs>() };
+            // SAFETY: `path` is a live C string and `stats` is writable for the call.
+            let ret = unsafe { libc::statvfs(path.as_ptr(), &mut stats) };
             anyhow::ensure!(
-                libc::statvfs(path.as_ptr(), &mut stats) == 0,
+                ret == 0,
                 "statvfs scratch failed: {}",
                 std::io::Error::last_os_error()
             );

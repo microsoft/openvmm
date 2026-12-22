@@ -417,8 +417,10 @@ impl IommufdCtx {
     /// `length` is the size in bytes (must be page-aligned).
     ///
     /// # Safety
-    /// `user_va` must point to valid, backed memory for `length` bytes.
-    /// The memory must remain mapped for the lifetime of this IOAS mapping.
+    /// `user_va` must point to `length` bytes of backed memory that remains
+    /// mapped for the lifetime of this IOAS mapping. Throughout that time,
+    /// the memory must permit concurrent device reads and, if `writable`,
+    /// device writes without violating Rust's aliasing rules.
     pub unsafe fn ioas_map(
         &self,
         ioas_id: u32,

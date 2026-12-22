@@ -175,7 +175,7 @@ pub trait VtlPlatformTrait {
 pub struct VpExecToken<T> {
     vp_index: u32,
     vtl: Vtl,
-    cmd: Option<Box<dyn FnOnce(&mut T)>>,
+    cmd: Option<Box<dyn FnOnce(&mut T) + Send>>,
 }
 
 impl<T> VpExecToken<T> {
@@ -198,7 +198,7 @@ impl<T> VpExecToken<T> {
     }
 
     /// Extracts the tuple `(vp_index, vtl, cmd)` consuming `self`.
-    pub fn get(mut self) -> (u32, Vtl, Option<Box<dyn FnOnce(&mut T)>>) {
+    pub fn get(mut self) -> (u32, Vtl, Option<Box<dyn FnOnce(&mut T) + Send>>) {
         let cmd = self.cmd.take();
         (self.vp_index, self.vtl, cmd)
     }

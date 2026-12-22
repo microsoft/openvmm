@@ -225,8 +225,8 @@ impl<T: Initiate> PollWait for FdWaitViaRead<T> {
                         self.read_size as u32,
                     )
                     .build();
-                    // SAFETY: the sqe's buffer is kept alive in `buf` for the
-                    // lifetime of the IO.
+                    // SAFETY: this one-shot read fits in the boxed u64, which
+                    // the IO owns at a stable address until completion.
                     let io = unsafe { Io::new(self.initiator.initiator().clone(), sqe, buf) };
                     self.state = FdWaitViaReadState::ReadPending {
                         io,
@@ -340,7 +340,7 @@ impl pal_async::io_uring::IoUringSubmit for IoInitiator {
         // completion, and only references memory that is valid for the
         // lifetime of the returned future, which awaits `issue_io` to
         // completion (and `issue_io` aborts if dropped while in flight).
-        unsafe { self.issue_io((), |_| sqe).await.0 }
+        unsafe { self.issue_io((), |_| sqe) }.await.0
     }
 }
 

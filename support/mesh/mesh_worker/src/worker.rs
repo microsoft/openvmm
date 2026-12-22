@@ -609,7 +609,8 @@ macro_rules! runnable_workers {
 
 #[doc(hidden)]
 pub mod private {
-    // UNSAFETY: Needed for linkme.
+    // UNSAFETY: linkme places worker registrations in a dedicated linker
+    // section and exposes its bounds as a distributed slice.
     #![expect(unsafe_code)]
 
     use super::RegisteredWorkers;

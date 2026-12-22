@@ -93,7 +93,7 @@ impl<T: ?Sized> CloseableMutex<T> {
             closed.closed = true;
         }
         ClosedGuard {
-            mutex: ManuallyDrop::new(self),
+            mutex: Some(self),
             reopen: true,
             _phantom: PhantomData,
         }
@@ -181,15 +181,16 @@ impl<T: ?Sized> DerefMut for OpenGuard<'_, T> {
 // provides `&T`.
 #[must_use]
 pub struct ClosedGuard<T: ?Sized> {
-    mutex: ManuallyDrop<Arc<CloseableMutex<T>>>,
+    mutex: Option<Arc<CloseableMutex<T>>>,
     reopen: bool,
     _phantom: PhantomData<Box<T>>,
 }
 
 impl<T: ?Sized> Drop for ClosedGuard<T> {
     fn drop(&mut self) {
-        // SAFETY: this has not been called yet
-        unsafe { self.release_ownership() };
+        if self.reopen {
+            self.release_ownership();
+        }
     }
 }
 
@@ -204,13 +205,13 @@ impl<T> PermanentClosedGuard<T> {
     ///
     pub fn take(self) -> T {
         {
-            let mut state = self.0.mutex.mutex.lock();
+            let mut state = self.0.mutex().mutex.lock();
             assert!(!state.taken);
             state.taken = true;
         }
         // SAFETY: this guard has exclusive access, cannot reopen the mutex, and
         // records extraction before moving the value to prevent a double drop.
-        unsafe { ManuallyDrop::take(&mut *self.0.mutex.value.get()) }
+        unsafe { ManuallyDrop::take(&mut *self.0.mutex().value.get()) }
     }
 }
 
@@ -232,30 +233,19 @@ impl<T: ?Sized> ClosedGuard<T> {
     /// Opens the mutex, returning the inner instance.
     ///
     pub fn open(mut self) -> Arc<CloseableMutex<T>> {
-        // SAFETY: this has not yet been called and will not be called again due
-        // to the `forget`.
-        let v = unsafe { self.release_ownership() };
-        std::mem::forget(self);
-        v
+        self.release_ownership();
+        self.mutex.take().unwrap()
     }
 
-    /// Releases the closed state (if `reopen`) and returns the guard's `Arc`.
-    ///
-    /// # Safety
-    ///
-    /// This must be called at most once per guard, and the guard must not be
-    /// dereferenced afterwards (its `mutex` field has been moved out).
-    unsafe fn release_ownership(&mut self) -> Arc<CloseableMutex<T>> {
-        {
-            let mut closed = self.mutex.mutex.lock();
-            assert!(closed.closed);
-            if self.reopen {
-                closed.closed = false;
-            }
-        }
-        // SAFETY: the caller guarantees this is the only call, so `mutex`
-        // has not been taken yet and will not be used again.
-        unsafe { ManuallyDrop::take(&mut self.mutex) }
+    fn mutex(&self) -> &CloseableMutex<T> {
+        self.mutex.as_deref().unwrap()
+    }
+
+    fn release_ownership(&mut self) {
+        self.reopen = false;
+        let mut state = self.mutex().mutex.lock();
+        assert!(state.closed);
+        state.closed = false;
     }
 }
 
@@ -264,14 +254,14 @@ impl<T: ?Sized> Deref for ClosedGuard<T> {
 
     fn deref(&self) -> &Self::Target {
         // SAFETY: the mutex is known to be closed.
-        unsafe { &*self.mutex.value.get() }
+        unsafe { &*self.mutex().value.get() }
     }
 }
 
 impl<T: ?Sized> DerefMut for ClosedGuard<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: the mutex is known to be closed.
-        unsafe { &mut *self.mutex.value.get() }
+        unsafe { &mut *self.mutex().value.get() }
     }
 }
 
@@ -314,6 +304,18 @@ mod tests {
         // Locks are allowed again.
         assert_eq!(*x.lock_if_open().unwrap(), 7);
         assert_eq!(*x.lock(), 7);
+    }
+
+    #[test]
+    fn explicit_open_transfers_the_last_reference() {
+        let value = Arc::new(CloseableMutex::new(42));
+        let weak = Arc::downgrade(&value);
+        let mut closed = value.close();
+        *closed += 1;
+        let reopened = closed.open();
+        assert_eq!(*reopened.lock(), 43);
+        drop(reopened);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

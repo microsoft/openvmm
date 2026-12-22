@@ -28,7 +28,6 @@ use pci_core::bus_range::AssignedBusRange;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::AtomicU8;
 
 /// Trait for IOMMU translation backends.
 ///
@@ -252,16 +251,9 @@ unsafe impl<T: IommuTranslator> guestmem::GuestMemoryAccess for TranslatingMemor
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
         self.do_translated_op(addr, len, false, |gpa, offset, chunk_len| {
-            // SAFETY: The caller guarantees `dest[..len]` is valid for writes,
-            // and `offset + chunk_len <= len`. `dest` may be concurrently
-            // accessed by other threads or the guest, so it is viewed as
-            // `AtomicU8` (same layout as `u8`, shared mutation allowed) rather
-            // than as an exclusive `&mut [u8]`.
-            let chunk_dest = unsafe {
-                std::slice::from_raw_parts(dest.add(offset).cast::<AtomicU8>(), chunk_len)
-            };
-            self.inner_gm
-                .read_to_atomic(gpa, chunk_dest)
+            // SAFETY: `do_translated_op` restricts each chunk to the
+            // caller's writable range, which may be shared or uninitialized.
+            unsafe { self.inner_gm.read_ptr(gpa, dest.add(offset), chunk_len) }
                 .map_err(|e| GuestMemoryBackingError::other(addr, e))
         })
     }
@@ -273,10 +265,9 @@ unsafe impl<T: IommuTranslator> guestmem::GuestMemoryAccess for TranslatingMemor
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
         self.do_translated_op(addr, len, true, |gpa, offset, chunk_len| {
-            // SAFETY: src is valid for len bytes per the trait contract.
-            let chunk_src = unsafe { std::slice::from_raw_parts(src.add(offset), chunk_len) };
-            self.inner_gm
-                .write_at(gpa, chunk_src)
+            // SAFETY: each chunk is within the caller's readable range.
+            // Forward the pointer since the source may be concurrently modified.
+            unsafe { self.inner_gm.write_ptr(gpa, src.add(offset), chunk_len) }
                 .map_err(|e| GuestMemoryBackingError::other(addr, e))
         })
     }
@@ -546,6 +537,7 @@ impl RetranslateInterruptsList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU8;
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering;
 

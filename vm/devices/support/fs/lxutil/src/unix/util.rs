@@ -52,9 +52,9 @@ impl DirectoryEnumerator {
         // access invalid memory.
         unsafe {
             if offset == 0 {
-                libc::rewinddir(self.dir.as_mut());
+                libc::rewinddir(self.dir.as_ptr());
             } else {
-                libc::seekdir(self.dir.as_mut(), offset);
+                libc::seekdir(self.dir.as_ptr(), offset);
             }
         }
     }
@@ -71,47 +71,40 @@ impl Iterator for DirectoryEnumerator {
     type Item = lx::Result<lx::DirEntry>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // SAFETY: Following the contract for readdir (setting errno to 0 before calling, validating return value).
-        // We are only looking for our set errno value within this function, so thread-safety is not a concern.
-        let entry = unsafe {
-            // Errno must be reset so the end of enumeration can be detected.
-            set_errno(0);
-            let entry = libc::readdir(self.dir.as_mut());
-            if entry.is_null() {
-                // If errno is still zero, it's not an error but the end of the directory.
-                let errno = lx::Error::last_os_error();
-                if errno.value() == 0 {
-                    return None;
-                } else {
-                    return Some(Err(errno));
-                }
-            }
-            *entry
-        };
+        // A null result with errno still zero indicates end of directory.
+        set_errno(0);
+        // SAFETY: `self` exclusively owns the open directory stream.
+        let entry = unsafe { libc::readdir(self.dir.as_ptr()) };
+        if entry.is_null() {
+            let errno = lx::Error::last_os_error();
+            return (errno.value() != 0).then_some(Err(errno));
+        }
 
-        // Find the NULL terminator and convert into an LxString.
-        let index = entry.d_name.iter().position(|c| *c == 0);
-        let name = if let Some(index) = index {
-            lx::LxString::from_vec(entry.d_name[..index].iter().map(|c| *c as _).collect())
-        } else {
-            // The name must have a NULL terminator.
-            return Some(Err(lx::Error::EIO));
+        // SAFETY: readdir supplies these fields and a NUL-terminated name
+        // until the next call on this stream. The record can be shorter than
+        // libc::dirent, so never copy or borrow the whole struct.
+        let (inode_nr, offset, file_type, name) = unsafe {
+            let name = ffi::CStr::from_ptr((&raw const (*entry).d_name).cast());
+            ((*entry).d_ino, (*entry).d_off, (*entry).d_type, name)
         };
+        if name.to_bytes().len() > 255 {
+            return Some(Err(lx::Error::EIO));
+        }
 
         Some(Ok(lx::DirEntry {
-            name,
-            inode_nr: entry.d_ino,
-            offset: entry.d_off,
-            file_type: entry.d_type,
+            name: lx::LxString::from_vec(name.to_bytes().to_vec()),
+            inode_nr,
+            offset,
+            file_type,
         }))
     }
 }
 
 impl Drop for DirectoryEnumerator {
     fn drop(&mut self) {
-        // SAFETY: Calling C API as documented, with no special requirements.
+        // SAFETY: `self` owns the open stream and closes it exactly once.
         unsafe {
-            libc::closedir(self.dir.as_mut());
+            libc::closedir(self.dir.as_ptr());
         }
     }
 }

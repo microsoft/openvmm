@@ -177,12 +177,13 @@ pub static OPENHCL_VERSION: OpenHclVersion = OpenHclVersion::new();
 // The #[used] attribute is not used as the static is reachable
 // via a public function.
 //
-// The #[external_name] attribute is used to give the static
+// The #[export_name] attribute is used to give the static
 // an unmangled name and again be easily discoverable even without
 // a debugger. With a debugger, the non-mangled name is easier
 // to use.
 
-// UNSAFETY: link_section and export_name are unsafe.
+// UNSAFETY: Unsafe attributes needed to declare dedicated ELF section and
+// stable symbol name.
 #[expect(unsafe_code)]
 // SAFETY: The build_info section is custom and carries no safety requirements.
 // The `.build_info` section is only consumed by the OpenHCL (ELF) split-debug

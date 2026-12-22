@@ -3,11 +3,9 @@
 
 //! Connection manager for the virtio-vsock device.
 
-use crate::LockedIoSliceMut;
 use crate::PendingFutures;
 use crate::RxReady;
 use crate::WriteReadyItem;
-use crate::lock_payload_data;
 use crate::ring::RingBuffer;
 use crate::spec::Operation;
 use crate::spec::ShutdownFlags;
@@ -21,7 +19,6 @@ use crate::unix_relay::RelaySocket;
 use crate::unix_relay::UnixSocketRelay;
 use anyhow::Context;
 use bitfield_struct::bitfield;
-use guestmem::GuestMemory;
 use hybrid_vsock::HYBRID_CONNECT_REQUEST_LEN;
 use hybrid_vsock::VsockPortOrId;
 use pal_async::timer::Instant;
@@ -333,7 +330,6 @@ impl Connection {
     fn get_rx_packet(
         &mut self,
         driver: &VmTaskDriver,
-        mem: &GuestMemory,
         guest_cid: u64,
         payload: &[VirtioQueuePayload],
     ) -> anyhow::Result<(Option<VsockPacketBuf>, PendingFutures)> {
@@ -377,7 +373,7 @@ impl Connection {
         } else if self.socket.check_and_clear_has_data() {
             // The relay socket may have data available.
             assert_eq!(self.pending_reply.into_bits(), 0);
-            self.handle_host_data(mem, payload, guest_cid)?
+            self.handle_host_data(payload, guest_cid)?
         } else {
             // No packets available.
             assert_eq!(self.pending_reply.into_bits(), 0);
@@ -427,7 +423,6 @@ impl Connection {
     /// Handle data sent from the host on the relay socket.
     fn handle_host_data(
         &mut self,
-        mem: &GuestMemory,
         payload: &[VirtioQueuePayload],
         guest_cid: u64,
     ) -> anyhow::Result<Option<VsockPacketBuf>> {
@@ -450,45 +445,23 @@ impl Connection {
 
         tracing::trace!(?self.key, peer_free, "peer buffer credit available");
 
-        // Attempt to lock the payload buffers so we can write directly into them.
-        let mut locked = lock_payload_data(
-            mem,
-            payload,
-            peer_free.into(),
-            false,
-            true,
-            LockedIoSliceMut::new(),
-        )?;
-
-        let (bytes_read, temp_buf) = if let Some(locked) = &mut locked {
-            // We can read directly into the guest buffer.
-            let bytes_read = self
-                .socket
-                .read_vectored(locked.get_mut().0.as_mut())
-                .context("failed to read from host socket")?;
-
-            (bytes_read, Vec::new())
-        } else {
-            // A temp bounce buffer is needed since the guest buffer couldn't be locked.
-            let buf_len: usize = payload
-                .iter()
-                .filter_map(|p| p.writeable.then_some(p.length as usize))
-                .sum();
-
-            if buf_len < VSOCK_HEADER_SIZE {
-                anyhow::bail!("guest buffer too small for vsock header");
-            }
-
-            let mut temp_buf = vec![0u8; buf_len - VSOCK_HEADER_SIZE];
-            let bytes_read = self
-                .socket
-                .read(&mut temp_buf)
-                .context("failed to read from host socket")?;
-            if let Some(bytes_read) = bytes_read {
-                temp_buf.truncate(bytes_read);
-            }
-            (bytes_read, temp_buf)
-        };
+        // Guest descriptors can overlap, so they cannot be borrowed as
+        // mutable socket buffers. Bound each private buffer independently of
+        // guest-provided lengths and credit.
+        let writable: u64 = payload
+            .iter()
+            .filter(|p| p.writeable)
+            .map(|p| u64::from(p.length))
+            .sum();
+        if writable <= VSOCK_HEADER_SIZE as u64 {
+            anyhow::bail!("guest buffer too small for vsock data");
+        }
+        let capacity = (writable - VSOCK_HEADER_SIZE as u64).min(peer_free.min(TX_BUF_SIZE).into());
+        let mut temp_buf = vec![0u8; capacity as usize];
+        let bytes_read = self
+            .socket
+            .read(&mut temp_buf)
+            .context("failed to read from host socket")?;
 
         let Some(bytes_read) = bytes_read else {
             // No data available (would block).
@@ -509,13 +482,8 @@ impl Connection {
         } else {
             tracing::trace!(bytes_read, "read data from host socket");
             self.tx_cnt += bytes_read as u32;
-            new_rw_packet(
-                self.key,
-                guest_cid,
-                self.fwd_cnt.0,
-                bytes_read as u32,
-                temp_buf,
-            )
+            temp_buf.truncate(bytes_read);
+            new_rw_packet(self.key, guest_cid, self.fwd_cnt.0, temp_buf)
         };
 
         Ok(Some(packet))
@@ -997,7 +965,6 @@ impl ConnectionManager {
     /// Retrieve a packet to put on the RX queue for a connection that's ready.
     pub fn get_rx_packet(
         &mut self,
-        mem: &GuestMemory,
         driver: &VmTaskDriver,
         payload: &[VirtioQueuePayload],
         rx_ready: RxReady,
@@ -1012,7 +979,7 @@ impl ConnectionManager {
                     return (None, PendingFutures::NONE);
                 }
 
-                match conn.get_rx_packet(driver, mem, self.guest_cid, payload) {
+                match conn.get_rx_packet(driver, self.guest_cid, payload) {
                     Ok((packet, pending_work)) => (packet, pending_work),
                     Err(err) => {
                         tracelimit::warn_ratelimited!(
@@ -1189,7 +1156,6 @@ fn new_rw_packet(
     key: ConnectionKey,
     guest_cid: u64,
     fwd_cnt: u32,
-    len: u32,
     data: Vec<u8>,
 ) -> VsockPacketBuf {
     VsockPacketBuf::new(
@@ -1198,7 +1164,7 @@ fn new_rw_packet(
             dst_cid: guest_cid,
             src_port: key.local_port,
             dst_port: key.peer_port,
-            len,
+            len: data.len() as u32,
             socket_type: SocketType::STREAM.0,
             op: Operation::RW.0,
             flags: ShutdownFlags::new().into(),
@@ -1294,6 +1260,7 @@ mod tests {
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use std::io::Read;
+    use std::io::Write;
     use test_with_tracing::test;
     use vmcore::vm_task::SingleDriverBackend;
     use vmcore::vm_task::VmTaskDriverSource;
@@ -1314,6 +1281,27 @@ mod tests {
         );
         conn.state = ConnectionState::Connected;
         (conn, peer)
+    }
+
+    #[async_test]
+    async fn receive_respects_credit_even_with_overlapping_descriptors(driver: DefaultDriver) {
+        let (mut conn, mut peer) = connected(&driver, 3);
+        peer.write_all(b"abcdef").unwrap();
+        let payload = [
+            VirtioQueuePayload {
+                address: 0,
+                length: VSOCK_HEADER_SIZE as u32 + 2,
+                writeable: true,
+            },
+            VirtioQueuePayload {
+                address: VSOCK_HEADER_SIZE as u64,
+                length: 8,
+                writeable: true,
+            },
+        ];
+        let packet = conn.handle_host_data(&payload, 3).unwrap().unwrap();
+        assert_eq!(packet.data, b"abc");
+        assert_eq!(conn.peer_credit_available(), 0);
     }
 
     #[async_test]

@@ -34,17 +34,12 @@ use futures::future::OptionFuture;
 use futures::future::poll_fn;
 use futures::stream::Fuse;
 use guestmem::GuestMemory;
-use guestmem::LockedRange;
-use guestmem::LockedRangeImpl;
-use guestmem::ranges::PagedRange;
 use inspect::InspectMut;
 use pal_async::socket::PolledSocket;
 use pal_async::wait::PolledWait;
-use smallvec::SmallVec;
 use spec::VsockConfig;
 use spec::VsockHeader;
 use std::io::IoSlice;
-use std::io::IoSliceMut;
 use std::path::PathBuf;
 use std::pin::Pin;
 use task_control::AsyncRun;
@@ -56,9 +51,6 @@ use virtio::DeviceTraits;
 use virtio::VirtioDevice;
 use virtio::VirtioQueue;
 use virtio::VirtioQueueCallbackWork;
-use virtio::queue::VirtioQueuePayload;
-use virtio::regions::data_regions;
-use virtio::regions::try_build_gpn_list;
 use virtio::spec::VirtioDeviceFeatures;
 use virtio::spec::VirtioDeviceType;
 use vmcore::vm_task::VmTaskDriver;
@@ -363,20 +355,9 @@ impl VsockWorker {
                 state
                     .connections
                     .handle_guest_tx(&self.driver, VsockPacket::new(header, &[]))
-            } else if let Some(locked) = lock_payload_data(
-                &state.memory,
-                &work.payload,
-                rw_len as u64,
-                true,
-                false,
-                LockedIoSlice::new(),
-            )? {
-                // We can read the payload directly from guest memory.
-                state
-                    .connections
-                    .handle_guest_tx(&self.driver, VsockPacket::new(header, &locked.get().0))
             } else {
-                // Use a temp bounce buffer if the payload couldn't be locked.
+                // A page lock does not stop guest writes. Only pass a private
+                // snapshot to the socket and the backpressure queue.
                 let mut temp_buf = vec![0u8; rw_len as usize];
                 let read_bytes =
                     work.read_at_offset(VSOCK_HEADER_SIZE as u64, &state.memory, &mut temp_buf)?;
@@ -411,8 +392,6 @@ impl VsockWorker {
             .write(&state.memory, header_bytes)
             .context("failed to write vsock header to guest rx")?;
 
-        // The data buffer is present if only this is an RW packet and the data could not be read
-        // directly into the guest buffer.
         if !packet.data.is_empty() {
             queue_work
                 .write_at_offset(header_bytes.len() as u64, &state.memory, &packet.data)
@@ -432,12 +411,10 @@ impl VsockWorker {
             .expect("peek already succeeded before")
             .expect("queue was already checked to have items");
 
-        let (packet, pending) = state.connections.get_rx_packet(
-            &state.memory,
-            &self.driver,
-            peeked_work.payload(),
-            rx_ready,
-        );
+        let (packet, pending) =
+            state
+                .connections
+                .get_rx_packet(&self.driver, peeked_work.payload(), rx_ready);
 
         // If there's a packet to send, write it to the guest.
         if let Some(packet) = packet {
@@ -552,203 +529,5 @@ impl AsyncRun<VsockWorkerState> for VsockWorker {
             }
         })
         .await?
-    }
-}
-
-// Implementation of LockedRange that collects IoSlice items for use with socket vectored IO.
-// Uses SmallVec since this will nearly always have one item.
-struct LockedIoSlice<'a>(SmallVec<[IoSlice<'a>; 4]>);
-
-impl LockedIoSlice<'_> {
-    fn new() -> Self {
-        Self(SmallVec::new())
-    }
-}
-
-// SAFETY: the private slices are used only while their owning lock guard is held.
-unsafe impl<'a> LockedRange<'a> for LockedIoSlice<'a> {
-    fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
-        // SAFETY: `AtomicU8` has the same size, alignment, and bit validity as
-        // `u8`, and the new slice covers exactly `sub_range`, which is borrowed
-        // for `'a`.
-        //
-        // N.B. This is not fully sound: the guest may write this memory
-        // concurrently, which violates the immutability guarantee of `&[u8]`.
-        // This is unresolved undefined behavior; restricting how the slices
-        // are used does not bound its consequences. Fixing it requires
-        // vectored socket I/O that does not go through `&[u8]`.
-        let slice =
-            unsafe { std::slice::from_raw_parts(sub_range.as_ptr().cast::<u8>(), sub_range.len()) };
-        self.0.push(IoSlice::new(slice));
-    }
-}
-
-// Same as LockedIoSlice but for mutable buffers.
-struct LockedIoSliceMut<'a>(SmallVec<[IoSliceMut<'a>; 4]>);
-
-impl LockedIoSliceMut<'_> {
-    fn new() -> Self {
-        Self(SmallVec::new())
-    }
-}
-
-// SAFETY: the private slices are used only while their owning lock guard is held.
-unsafe impl<'a> LockedRange<'a> for LockedIoSliceMut<'a> {
-    fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
-        // SAFETY: `AtomicU8` has the same size, alignment, and bit validity as
-        // `u8`, the new slice covers exactly `sub_range`, which is borrowed for
-        // `'a`, and writes through it are permitted because `AtomicU8` is an
-        // `UnsafeCell`.
-        //
-        // N.B. This is not fully sound: the guest may access this memory
-        // concurrently, and a guest descriptor chain can reference the same
-        // memory more than once, producing overlapping `&mut [u8]`s. Both
-        // violate the exclusivity guarantee of `&mut [u8]`, which
-        // `AtomicU8`'s `UnsafeCell` does not relax. This is unresolved
-        // undefined behavior; restricting how the slices are used does not
-        // bound its consequences. Fixing it requires vectored socket I/O that
-        // does not go through `&mut [u8]`.
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut(sub_range.as_ptr() as *mut u8, sub_range.len())
-        };
-        self.0.push(IoSliceMut::new(slice));
-    }
-}
-
-/// Attempts to lock the payload buffers for a virtio request.
-///
-/// Returns `Ok(Some(...))` if every region boundary falls on a page boundary (or regions are
-/// GPA-contiguous), so the whole chain can be expressed as one [`PagedRange`]. Returns `Ok(None)`
-/// if any interior boundary violates the constraint.
-fn lock_payload_data<'a, T: LockedRange<'a>>(
-    mem: &'a GuestMemory,
-    payload: &[VirtioQueuePayload],
-    data_len: u64,
-    require_exact_len: bool,
-    writable: bool,
-    locked_range: T,
-) -> anyhow::Result<Option<LockedRangeImpl<'a, T>>> {
-    if !mem.supports_kernel_lock() {
-        // Memory behind an emulated IOMMU has no stable host mapping to lock,
-        // so fall back to a bounce buffer via read_at/write_at.
-        return Ok(None);
-    }
-
-    let regions = data_regions(payload, writable, VSOCK_HEADER_SIZE as u64, data_len);
-    let gpn_list = try_build_gpn_list(regions);
-    let locked = if let Some((gpns, offset, len)) = &gpn_list {
-        if require_exact_len && *len != data_len as usize {
-            anyhow::bail!("data length mismatch in vsock tx packet");
-        }
-        let paged_range =
-            PagedRange::new(*offset, *len, gpns).expect("offset and len should be valid");
-        Some(mem.lock_range(
-            if writable {
-                guestmem::AccessType::Write
-            } else {
-                guestmem::AccessType::Read
-            },
-            paged_range,
-            locked_range,
-        )?)
-    } else {
-        tracing::trace!("payload data is not representable in a single PagedRange");
-        None
-    };
-
-    Ok(locked)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use test_with_tracing::test;
-
-    pub(super) struct NonLockableMemory(pub(super) GuestMemory);
-
-    // SAFETY: The backing owns the fully allocated heap mapping for its lifetime.
-    unsafe impl guestmem::GuestMemoryAccess for NonLockableMemory {
-        fn mapping(&self) -> Option<std::ptr::NonNull<u8>> {
-            std::ptr::NonNull::new(self.0.full_mapping().unwrap().0)
-        }
-
-        fn max_address(&self) -> u64 {
-            self.0.full_mapping().unwrap().1 as u64
-        }
-
-        fn supports_kernel_lock(&self) -> bool {
-            false
-        }
-
-        fn supports_user_lock(&self) -> bool {
-            false
-        }
-    }
-
-    #[test]
-    fn nonlockable_backing_uses_bounce_for_direct_compatible_payload() {
-        let memory = GuestMemory::allocate(3 * guestmem::PAGE_SIZE);
-        let payload = [
-            VirtioQueuePayload {
-                address: 0,
-                length: VSOCK_HEADER_SIZE as u32,
-                writeable: false,
-            },
-            VirtioQueuePayload {
-                address: guestmem::PAGE_SIZE as u64,
-                length: guestmem::PAGE_SIZE as u32,
-                writeable: false,
-            },
-        ];
-        assert!(
-            lock_payload_data(
-                &memory,
-                &payload,
-                guestmem::PAGE_SIZE as u64,
-                true,
-                false,
-                LockedIoSlice::new(),
-            )
-            .unwrap()
-            .is_some()
-        );
-        let memory = GuestMemory::new("nonlockable vsock test", NonLockableMemory(memory));
-        assert!(!memory.supports_kernel_lock());
-        assert!(
-            lock_payload_data(
-                &memory,
-                &payload,
-                guestmem::PAGE_SIZE as u64,
-                true,
-                false,
-                LockedIoSlice::new(),
-            )
-            .unwrap()
-            .is_none()
-        );
-        let payload = [
-            VirtioQueuePayload {
-                address: 0,
-                length: VSOCK_HEADER_SIZE as u32,
-                writeable: true,
-            },
-            VirtioQueuePayload {
-                address: guestmem::PAGE_SIZE as u64,
-                length: guestmem::PAGE_SIZE as u32,
-                writeable: true,
-            },
-        ];
-        assert!(
-            lock_payload_data(
-                &memory,
-                &payload,
-                guestmem::PAGE_SIZE as u64,
-                false,
-                true,
-                LockedIoSliceMut::new(),
-            )
-            .unwrap()
-            .is_none()
-        );
     }
 }

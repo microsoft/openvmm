@@ -33,7 +33,7 @@ pub fn setup_vtl2_memory(
 
 pub fn physical_address_bits(_isolation: crate::IsolationType) -> u8 {
     let mut mmfr0: u64;
-    // SAFETY: Reading a system register into u64 allocated on the stack, single-threaded.
+    // SAFETY: Reading the EL1 memory model feature register has no side effects.
     unsafe {
         core::arch::asm!("mrs {0}, ID_AA64MMFR0_EL1", out(reg) mmfr0);
     }

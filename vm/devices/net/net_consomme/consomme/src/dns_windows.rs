@@ -2,11 +2,9 @@
 // Licensed under the MIT License.
 
 use smoltcp::wire::IpAddress;
-use std::alloc::Layout;
 use std::io;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
-use std::ptr::NonNull;
 use std::ptr::null_mut;
 use thiserror::Error;
 use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
@@ -41,19 +39,17 @@ pub fn nameservers() -> Result<Vec<IpAddress>, Error> {
 
     let mut dns_servers = Vec::new();
 
-    let mut addrs = Addresses::new(0);
+    // Use spare capacity as an aligned byte buffer. The API writes a linked
+    // list and its variable-sized data, not an array of Rust values.
+    let mut addrs = Vec::<IP_ADAPTER_ADDRESSES_LH>::new();
+    let mut addr_p = null_mut();
+    let mut size = 0;
     loop {
-        let mut size = addrs.size();
-        // SAFETY: `addrs.as_ptr()` is either null with a size of 0 or points to
-        // `size` bytes of writable, suitably aligned memory in `addrs`.
+        let mut required = size;
+        // SAFETY: `addr_p` is null with size 0 or points to at least `size`
+        // writable bytes in `addrs`, which is only resized between calls.
         let r = unsafe {
-            GetAdaptersAddresses(
-                AF_UNSPEC.into(),
-                flags,
-                null_mut(),
-                addrs.as_ptr(),
-                &mut size,
-            )
+            GetAdaptersAddresses(AF_UNSPEC.into(), flags, null_mut(), addr_p, &mut required)
         };
         match r {
             ERROR_SUCCESS => break,
@@ -65,13 +61,13 @@ pub fn nameservers() -> Result<Vec<IpAddress>, Error> {
             }
         }
 
-        assert!(size > addrs.size());
-        drop(addrs);
-        addrs = Addresses::new(size);
+        assert!(required > size);
+        size = required;
+        addrs.reserve_exact((size as usize).div_ceil(size_of::<IP_ADAPTER_ADDRESSES_LH>()));
+        addr_p = addrs.as_mut_ptr();
     }
 
     // Walk the data structure, finding all DNS servers.
-    let mut addr_p = addrs.as_ptr();
     while !addr_p.is_null() {
         // SAFETY: `addr_p` is the head or a `Next` link of the adapter list
         // that GetAdaptersAddresses wrote into `addrs`, which is not modified
@@ -93,44 +89,6 @@ pub fn nameservers() -> Result<Vec<IpAddress>, Error> {
     }
 
     Ok(dns_servers)
-}
-
-struct Addresses {
-    ptr: Option<NonNull<IP_ADAPTER_ADDRESSES_LH>>,
-    layout: Layout,
-}
-
-impl Addresses {
-    fn new(size: u32) -> Self {
-        let layout =
-            Layout::from_size_align(size as usize, align_of::<IP_ADAPTER_ADDRESSES_LH>()).unwrap();
-
-        let ptr = if size != 0 {
-            // SAFETY: size is known to be non-zero.
-            Some(unsafe { NonNull::new(std::alloc::alloc(layout).cast()).unwrap() })
-        } else {
-            None
-        };
-        Self { ptr, layout }
-    }
-
-    fn as_ptr(&self) -> *mut IP_ADAPTER_ADDRESSES_LH {
-        self.ptr.map_or(null_mut(), |p| p.as_ptr())
-    }
-
-    fn size(&self) -> u32 {
-        self.layout.size() as u32
-    }
-}
-
-impl Drop for Addresses {
-    fn drop(&mut self) {
-        if let Some(ptr) = self.ptr {
-            // SAFETY: `ptr` is owned and was allocated via `std::alloc::alloc`
-            // with `self.layout`.
-            unsafe { std::alloc::dealloc(ptr.as_ptr().cast(), self.layout) }
-        }
-    }
 }
 
 /// Extracts the IPv4 or IPv6 address from a `SOCKET_ADDRESS`, if it holds one.
