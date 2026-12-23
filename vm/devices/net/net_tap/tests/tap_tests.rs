@@ -228,6 +228,8 @@ mod tap_tests {
         );
     }
 
+    const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+
     /// Sends a frame through a packet socket with a vnet header asking for a checksum.
     fn send_frame_with_partial_checksum(
         name: &str,
@@ -235,9 +237,18 @@ mod tap_tests {
         csum_start: u16,
         csum_offset: u16,
     ) {
+        // The 10-byte `virtio_net_hdr`: flags, gso_type, hdr_len, gso_size, csum_start,
+        // csum_offset.
+        let mut hdr = vec![VIRTIO_NET_HDR_F_NEEDS_CSUM, 0, 0, 0, 0, 0];
+        hdr.extend_from_slice(&csum_start.to_le_bytes());
+        hdr.extend_from_slice(&csum_offset.to_le_bytes());
+        send_frame_with_vnet_hdr(name, &hdr, frame);
+    }
+
+    /// Sends a frame through a packet socket with the given `virtio_net_hdr`.
+    fn send_frame_with_vnet_hdr(name: &str, vnet_hdr: &[u8], frame: &[u8]) {
         const ETH_P_ALL: u16 = 0x0003;
         const PACKET_VNET_HDR: libc::c_int = 15;
-        const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
 
         // SAFETY: Creating an AF_PACKET socket; the test namespace grants
         // CAP_NET_RAW.
@@ -275,12 +286,7 @@ mod tap_tests {
         addr.sll_protocol = ETH_P_ALL.to_be();
         addr.sll_ifindex = ifindex as i32;
 
-        // The 10-byte `virtio_net_hdr`: flags, gso_type, hdr_len, gso_size, csum_start,
-        // csum_offset.
-        let mut bytes = vec![VIRTIO_NET_HDR_F_NEEDS_CSUM, 0, 0, 0, 0, 0];
-        bytes.extend_from_slice(&csum_start.to_le_bytes());
-        bytes.extend_from_slice(&csum_offset.to_le_bytes());
-        bytes.extend_from_slice(frame);
+        let bytes = [vnet_hdr, frame].concat();
 
         // SAFETY: socket, bytes, and sockaddr_ll are valid for sendto().
         let sent = unsafe {
@@ -669,6 +675,150 @@ mod tap_tests {
         assert_eq!(checksum.offset, 6);
     }
 
+    /// Sends a TCP/IPv4 frame with `payload` bytes as one GSO packet of `mss`-byte
+    /// segments.
+    fn send_tcp_gso_frame(name: &str, payload: usize, mss: u16) {
+        const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
+        let mut frame = vec![0x5a; 54 + payload];
+        frame[..14].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x99, 0x02, 0, 0, 0, 0, 0x77, 0x08, 0x00]);
+        let ip_len = u16::try_from(40 + payload).unwrap();
+        frame[14..34].copy_from_slice(&[
+            0x45, 0, 0, 0, 0, 1, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 2, 10, 0, 0, 3,
+        ]);
+        frame[16..18].copy_from_slice(&ip_len.to_be_bytes());
+        frame[34..54].copy_from_slice(&[
+            0x30, 0x39, 0x30, 0x39, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0,
+        ]);
+
+        let mut hdr = vec![VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4];
+        hdr.extend_from_slice(&54u16.to_le_bytes());
+        hdr.extend_from_slice(&mss.to_le_bytes());
+        hdr.extend_from_slice(&34u16.to_le_bytes());
+        hdr.extend_from_slice(&16u16.to_le_bytes());
+        send_frame_with_vnet_hdr(name, &hdr, &frame);
+    }
+
+    async fn queue_counter(queue: &mut dyn net_backend::Queue, name: &str) -> Option<u64> {
+        let mut inspection = inspect::inspect(name, queue);
+        inspection.resolve().await;
+        match inspection.results() {
+            inspect::Node::Value(inspect::Value {
+                kind: inspect::ValueKind::Unsigned(n),
+                ..
+            }) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Polls `queue` until it has a frame ready, failing the test if it never does.
+    async fn wait_ready(
+        queue: &mut dyn net_backend::Queue,
+        pool: &mut net_backend::tests::Bufs,
+        timer: &mut pal_async::timer::PolledTimer,
+    ) {
+        for _ in 0..500 {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            if queue.poll_ready(&mut cx, pool).is_ready() {
+                return;
+            }
+            timer.sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the queue never became ready");
+    }
+
+    /// A segment built under offloads a queue restart turned off can still reach the TAP
+    /// after the restarted queue's recovery window closed. It is dropped, not delivered and
+    /// not a panic.
+    ///
+    /// The late arrival cannot be timed from here, so a second fd on the same TAP puts the
+    /// old offloads back after the window closed.
+    async fn test_tap_rx_late_stale_offload_frame_is_dropped(driver: DefaultDriver) {
+        let name = "tap0";
+        let fd = tap::open_tap(name).unwrap();
+        let old_offloads = tap::Tap::new(fd.try_clone().unwrap()).unwrap();
+        let mut endpoint = TapEndpoint::new(tap::Tap::new(fd).unwrap()).unwrap();
+        disable_ipv6(name);
+        configure_tap(name, "10.0.0.1/24");
+        let (mut pool, _mem) = make_pool();
+        for id in 1..=3 {
+            pool.set_capacity(RxId(id), 8192);
+        }
+        let mut timer = pal_async::timer::PolledTimer::new(&driver);
+        let config = |enabled_rx_offloads| {
+            vec![QueueConfig {
+                driver: Box::new(driver.clone()),
+                enabled_rx_offloads,
+            }]
+        };
+
+        // Control: with the offloads on, the frame arrives as one GSO packet.
+        let mut queues = Vec::new();
+        endpoint
+            .get_queues(
+                config(RxOffloadSupport {
+                    checksum: true,
+                    tcpv4_gso: true,
+                    ..Default::default()
+                }),
+                None,
+                &mut queues,
+            )
+            .await
+            .unwrap();
+        let queue = &mut queues[0];
+        queue.rx_avail(&mut pool, &[RxId(1)]);
+        send_tcp_gso_frame(name, 3000, 1000);
+        wait_ready(queue.as_mut(), &mut pool, &mut timer).await;
+        let meta = pool.rx_metadata(RxId(1)).unwrap();
+        assert_eq!(meta.len, 3054);
+        assert!(meta.offload.gso().is_some());
+
+        // Restart with the offloads off, and close the new queue's recovery window with a
+        // read followed by an empty read.
+        queues.clear();
+        endpoint.stop().await;
+        endpoint
+            .get_queues(config(RxOffloadSupport::default()), None, &mut queues)
+            .await
+            .unwrap();
+        let queue = &mut queues[0];
+        queue.rx_avail(&mut pool, &[RxId(2), RxId(3)]);
+        send_ethernet_frame(name, &tagged_frame(60, 0x88b5, 1));
+        wait_ready(queue.as_mut(), &mut pool, &mut timer).await;
+        let mut packets = [RxId(0); 2];
+        assert_eq!(queue.rx_poll(&mut pool, &mut packets).unwrap(), 1);
+        assert_eq!(packets[0].0, 2);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(queue.poll_ready(&mut cx, &mut pool).is_pending());
+
+        old_offloads
+            .set_offloads(
+                linux_net_bindings::gen_if_tun::TUN_F_CSUM
+                    | linux_net_bindings::gen_if_tun::TUN_F_TSO4,
+            )
+            .unwrap();
+        send_tcp_gso_frame(name, 3000, 1000);
+        let mut dropped = false;
+        for _ in 0..500 {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(queue.poll_ready(&mut cx, &mut pool).is_pending());
+            if queue_counter(queue.as_mut(), "rx_late_stale_offload_drops").await == Some(1) {
+                dropped = true;
+                break;
+            }
+            timer.sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(dropped, "the late GSO frame was never dropped");
+
+        // The buffer the dropped frame did not take goes to the next frame.
+        old_offloads.set_offloads(0).unwrap();
+        send_ethernet_frame(name, &tagged_frame(60, 0x88b5, 2));
+        wait_ready(queue.as_mut(), &mut pool, &mut timer).await;
+        assert_eq!(queue.rx_poll(&mut pool, &mut packets).unwrap(), 1);
+        assert_eq!(packets[0].0, 3);
+        assert_eq!(pool.rx_metadata(RxId(3)).unwrap().len, 60);
+    }
+
     /// Validates that flooding tx_avail doesn't panic or error — packets are
     /// silently dropped when the kernel buffer fills up.
     async fn test_tap_tx_wouldblock_drops(driver: DefaultDriver) {
@@ -994,6 +1144,10 @@ mod tap_tests {
             async_trial(
                 "tap_rx_vlan_strip_moves_a_partial_checksum",
                 test_tap_rx_vlan_strip_moves_a_partial_checksum,
+            ),
+            async_trial(
+                "tap_rx_late_stale_offload_frame_is_dropped",
+                test_tap_rx_late_stale_offload_frame_is_dropped,
             ),
             async_trial("tap_tx_wouldblock_drops", test_tap_tx_wouldblock_drops),
             async_trial("tap_tx_with_offloads", test_tap_tx_with_offloads),

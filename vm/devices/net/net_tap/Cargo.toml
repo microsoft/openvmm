@@ -30,6 +30,7 @@ zerocopy.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 guestmem.workspace = true
+inspect = { workspace = true, features = ["initiate"] }
 libtest-mimic.workspace = true
 net_backend.workspace = true
 pal_async.workspace = true
