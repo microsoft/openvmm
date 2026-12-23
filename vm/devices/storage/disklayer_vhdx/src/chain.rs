@@ -104,6 +104,9 @@ pub fn open_vhdx_chain_explicit(
 /// The leaf file is opened for read+write (unless `read_only` is true);
 /// all parent files are opened read-only.
 ///
+/// When opening for write, the caller must have exclusive access to the leaf.
+/// Its log is replayed if needed, even if opening the chain then fails.
+///
 /// Parent path resolution order:
 /// 1. `relative_path` — resolved relative to the child's directory
 /// 2. `volume_path` — volume GUID path (Windows-only)
@@ -141,11 +144,16 @@ pub async fn open_vhdx_chain(
             );
         }
 
-        // Open the current file read-only just to read metadata.
-        // The actual read-write open happens later via open_vhdx_chain_explicit.
-        let bf = crate::io::BlockingFile::open(&current_path, true)
+        // Replay a writable leaf's dirty log before reading its parent locator,
+        // since the log may contain updates to the locator.
+        let writable_leaf = paths.len() == 1 && !read_only;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(writable_leaf)
+            .open(&current_path)
             .with_context(|| format!("failed to open vhdx file: {}", current_path.display()))?;
-        let vhdx = vhdx::VhdxFile::open(bf)
+        let vhdx = vhdx::VhdxFile::open(crate::io::BlockingFile::new(file))
+            .allow_replay(writable_leaf)
             .read_only()
             .await
             .with_context(|| format!("failed to parse vhdx file: {}", current_path.display()))?;
@@ -357,5 +365,36 @@ mod tests {
 
         let resource = open_vhdx_chain(&path, false).await.unwrap();
         let _ = resource;
+    }
+
+    #[pal_async::async_test]
+    async fn auto_walk_dirty_leaf(driver: pal_async::DefaultDriver) {
+        // A crash while the leaf is open for write leaves a dirty log. A
+        // writable open must replay it; a read-only open must still refuse.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dirty.vhdx");
+
+        let bf = crate::io::BlockingFile::open(&path, false).unwrap();
+        let mut params = vhdx::CreateParams {
+            disk_size: 1024 * 1024,
+            ..Default::default()
+        };
+        vhdx::create(&bf, &mut params).await.unwrap();
+        // A writable open marks the log dirty; abort simulates a crash.
+        let vhdx = vhdx::VhdxFile::open(bf).writable(&driver).await.unwrap();
+        vhdx.abort().await;
+
+        assert!(open_vhdx_chain(&path, true).await.is_err());
+        open_vhdx_chain(&path, false).await.unwrap();
+        // The replay is persistent.
+        open_vhdx_chain(&path, true).await.unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn auto_walk_missing_leaf_is_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.vhdx");
+        assert!(open_vhdx_chain(&path, false).await.is_err());
+        assert!(!path.exists());
     }
 }
