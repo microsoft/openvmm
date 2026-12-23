@@ -13,6 +13,7 @@ use pal_async::driver::Driver;
 use pal_async::task::Spawn;
 use pal_async::task::TaskMetadata;
 use std::fmt::Debug;
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -56,6 +57,17 @@ impl VmTaskDriverSource {
         }
     }
 
+    /// Hints that the current thread is running `target_vp`.
+    ///
+    /// On Windows, [`thread::ThreadDriverBackend`] copies the current thread's
+    /// ideal processor to dedicated device workers that target this VP,
+    /// including workers created earlier. This is a scheduling hint only: it
+    /// neither pins threads nor chooses the VP's ideal processor. Backends
+    /// that do not manage dedicated threads ignore this hint.
+    pub fn set_target_vp_ideal_processor(&self, target_vp: u32) -> io::Result<()> {
+        self.backend.set_target_vp_ideal_processor(target_vp)
+    }
+
     /// Returns a builder for a custom VM task driver.
     pub fn builder(&self) -> VmTaskDriverBuilder<'_> {
         VmTaskDriverBuilder {
@@ -78,6 +90,11 @@ pub trait BuildVmTaskDriver: Send + Sync {
 
     /// Builds a driver that dispatches to the current thread's executor.
     fn build_current(&self) -> Self::CurrentDriver;
+
+    /// Hints that the current thread is running `target_vp`.
+    fn set_target_vp_ideal_processor(&self, _target_vp: u32) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Trait implemented by drivers built with [`BuildVmTaskDriver`].
@@ -140,6 +157,8 @@ trait DynVmBackend: Send + Sync {
     ) -> Arc<dyn DynTargetedDriver>;
 
     fn build_current(&self) -> Arc<dyn DynTargetedDriver>;
+
+    fn set_target_vp_ideal_processor(&self, target_vp: u32) -> io::Result<()>;
 }
 
 impl<T: BuildVmTaskDriver> DynVmBackend for T {
@@ -154,6 +173,10 @@ impl<T: BuildVmTaskDriver> DynVmBackend for T {
 
     fn build_current(&self) -> Arc<dyn DynTargetedDriver> {
         Arc::new(BuildVmTaskDriver::build_current(self))
+    }
+
+    fn set_target_vp_ideal_processor(&self, target_vp: u32) -> io::Result<()> {
+        BuildVmTaskDriver::set_target_vp_ideal_processor(self, target_vp)
     }
 }
 
@@ -252,7 +275,7 @@ impl Driver for VmTaskDriver {
     fn new_dyn_fd_ready(
         &self,
         fd: std::os::fd::RawFd,
-    ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::fd::PollFdReady>> {
+    ) -> io::Result<pal_async::driver::PollImpl<dyn pal_async::fd::PollFdReady>> {
         self.inner.driver().new_dyn_fd_ready(fd)
     }
 
@@ -260,7 +283,7 @@ impl Driver for VmTaskDriver {
     fn new_dyn_socket_ready(
         &self,
         socket: std::os::fd::RawFd,
-    ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::socket::PollSocketReady>> {
+    ) -> io::Result<pal_async::driver::PollImpl<dyn pal_async::socket::PollSocketReady>> {
         self.inner.driver().new_dyn_socket_ready(socket)
     }
 
@@ -268,7 +291,7 @@ impl Driver for VmTaskDriver {
     fn new_dyn_socket_ready(
         &self,
         socket: std::os::windows::io::RawSocket,
-    ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::socket::PollSocketReady>> {
+    ) -> io::Result<pal_async::driver::PollImpl<dyn pal_async::socket::PollSocketReady>> {
         self.inner.driver().new_dyn_socket_ready(socket)
     }
 
@@ -277,7 +300,7 @@ impl Driver for VmTaskDriver {
         &self,
         fd: std::os::fd::RawFd,
         read_size: usize,
-    ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::wait::PollWait>> {
+    ) -> io::Result<pal_async::driver::PollImpl<dyn pal_async::wait::PollWait>> {
         self.inner.driver().new_dyn_wait(fd, read_size)
     }
 
@@ -285,7 +308,7 @@ impl Driver for VmTaskDriver {
     fn new_dyn_wait(
         &self,
         handle: std::os::windows::io::RawHandle,
-    ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::wait::PollWait>> {
+    ) -> io::Result<pal_async::driver::PollImpl<dyn pal_async::wait::PollWait>> {
         self.inner.driver().new_dyn_wait(handle)
     }
 
@@ -293,9 +316,8 @@ impl Driver for VmTaskDriver {
     unsafe fn new_dyn_overlapped_file(
         &self,
         handle: std::os::windows::io::RawHandle,
-    ) -> std::io::Result<
-        pal_async::driver::PollImpl<dyn pal_async::windows::overlapped::IoOverlapped>,
-    > {
+    ) -> io::Result<pal_async::driver::PollImpl<dyn pal_async::windows::overlapped::IoOverlapped>>
+    {
         // SAFETY: the caller guarantees that it exclusively owns `handle` and
         // that `handle` outlives the returned handler, which is exactly the
         // contract of the inner driver's method.
@@ -303,7 +325,7 @@ impl Driver for VmTaskDriver {
     }
 
     #[cfg(target_os = "linux")]
-    fn io_uring_probe(&self, opcode: u8) -> std::io::Result<bool> {
+    fn io_uring_probe(&self, opcode: u8) -> io::Result<bool> {
         self.inner.driver().io_uring_probe(opcode)
     }
 
@@ -311,7 +333,7 @@ impl Driver for VmTaskDriver {
     unsafe fn io_uring_submit(
         &self,
         sqe: pal_async::io_uring::Entry,
-    ) -> Pin<Box<dyn Future<Output = std::io::Result<i32>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = io::Result<i32>> + Send + '_>> {
         // SAFETY: the caller guarantees that all memory referenced by `sqe`
         // remains valid for the lifetime of the returned future, which is
         // exactly the future returned by the inner driver.
@@ -390,6 +412,12 @@ pub mod thread {
     use pal_async::driver::Driver;
     use pal_async::task::Spawn;
     use pal_async::task::TaskMetadata;
+    #[cfg(windows)]
+    use parking_lot::Mutex;
+    #[cfg(windows)]
+    use std::collections::HashMap;
+    #[cfg(windows)]
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     thread_local! {
@@ -398,6 +426,183 @@ pub mod thread {
         // the pool's task queue (and its IO backend fds) alive forever, so the
         // thread could never exit once its device drops the driver. See `build`.
         static CURRENT_DRIVER: LoanCell<WeakDefaultDriver> = const { LoanCell::new() };
+    }
+
+    #[cfg(windows)]
+    #[derive(Debug, Default)]
+    struct VpProcessors {
+        vps: Mutex<HashMap<u32, VpProcessor>>,
+    }
+
+    #[cfg(windows)]
+    #[derive(Debug, Default)]
+    struct VpProcessor {
+        ideal_processor: Option<IdealProcessor>,
+        worker_threads: HashSet<u32>,
+    }
+
+    #[cfg(windows)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct IdealProcessor {
+        group: u16,
+        number: u8,
+    }
+
+    #[cfg(windows)]
+    #[cfg(test)]
+    pub(crate) fn current_ideal_processor() -> std::io::Result<IdealProcessor> {
+        windows::current_ideal_processor()
+    }
+
+    #[cfg(windows)]
+    impl VpProcessors {
+        fn set_for_current_thread(&self, target_vp: u32) -> std::io::Result<()> {
+            let ideal_processor = windows::current_ideal_processor()?;
+            let mut vps = self.vps.lock();
+            let vp = vps.entry(target_vp).or_default();
+            vp.ideal_processor = Some(ideal_processor);
+            let mut first_error = None;
+            for thread_id in vp.worker_threads.iter().copied() {
+                if let Err(err) = windows::set_thread_ideal_processor(thread_id, ideal_processor) {
+                    first_error.get_or_insert(err);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        }
+
+        fn register_worker(&self, target_vp: u32, thread_id: u32) -> std::io::Result<()> {
+            let ideal_processor = {
+                let mut vps = self.vps.lock();
+                let vp = vps.entry(target_vp).or_default();
+                vp.worker_threads.insert(thread_id);
+                vp.ideal_processor
+            };
+            if let Some(ideal_processor) = ideal_processor {
+                windows::set_current_thread_ideal_processor(ideal_processor)?;
+            }
+            Ok(())
+        }
+
+        fn unregister_worker(&self, target_vp: u32, thread_id: u32) {
+            if let Some(vp) = self.vps.lock().get_mut(&target_vp) {
+                vp.worker_threads.remove(&thread_id);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use super::IdealProcessor;
+        use std::io;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER;
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::System::Threading::GetThreadIdealProcessorEx;
+        use windows_sys::Win32::System::Threading::OpenThread;
+        use windows_sys::Win32::System::Threading::SetThreadIdealProcessorEx;
+        use windows_sys::Win32::System::Threading::THREAD_SET_INFORMATION;
+
+        pub(super) fn current_thread_id() -> u32 {
+            // SAFETY: This function has no preconditions.
+            unsafe { GetCurrentThreadId() }
+        }
+
+        pub(super) fn current_ideal_processor() -> io::Result<IdealProcessor> {
+            let mut processor = PROCESSOR_NUMBER {
+                Group: 0,
+                Number: 0,
+                Reserved: 0,
+            };
+            // SAFETY: `processor` is a valid, writable output buffer and the
+            // pseudo handle from `GetCurrentThread` refers to the current thread.
+            if unsafe { GetThreadIdealProcessorEx(GetCurrentThread(), &mut processor) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            Ok(IdealProcessor {
+                group: processor.Group,
+                number: processor.Number,
+            })
+        }
+
+        pub(super) fn set_current_thread_ideal_processor(
+            ideal_processor: IdealProcessor,
+        ) -> io::Result<()> {
+            let processor = PROCESSOR_NUMBER {
+                Group: ideal_processor.group,
+                Number: ideal_processor.number,
+                Reserved: 0,
+            };
+            let mut previous = PROCESSOR_NUMBER {
+                Group: 0,
+                Number: 0,
+                Reserved: 0,
+            };
+            // SAFETY: The current-thread pseudo handle is valid, and both
+            // processor values point to initialized structures.
+            if unsafe { SetThreadIdealProcessorEx(GetCurrentThread(), &processor, &mut previous) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+
+            Ok(())
+        }
+
+        pub(super) fn set_thread_ideal_processor(
+            thread_id: u32,
+            ideal_processor: IdealProcessor,
+        ) -> io::Result<()> {
+            // SAFETY: `OpenThread` is called with the access required to set a
+            // thread's ideal processor and the ID was registered by our worker.
+            let thread = unsafe { OpenThread(THREAD_SET_INFORMATION, 0, thread_id) };
+            if thread.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+
+            let processor = PROCESSOR_NUMBER {
+                Group: ideal_processor.group,
+                Number: ideal_processor.number,
+                Reserved: 0,
+            };
+            let mut previous = PROCESSOR_NUMBER {
+                Group: 0,
+                Number: 0,
+                Reserved: 0,
+            };
+            // SAFETY: `thread` is an open thread handle and both processor
+            // structures are valid for the duration of the call.
+            let set_result =
+                unsafe { SetThreadIdealProcessorEx(thread, &processor, &mut previous) };
+            let set_error = (set_result == 0).then(io::Error::last_os_error);
+            // SAFETY: `thread` is the handle returned by `OpenThread` above.
+            let close_result = unsafe { CloseHandle(thread) };
+
+            if let Some(error) = set_error {
+                return Err(error);
+            }
+            if close_result == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    struct WorkerRegistration {
+        processors: Arc<VpProcessors>,
+        target_vp: u32,
+        thread_id: u32,
+    }
+
+    #[cfg(windows)]
+    impl Drop for WorkerRegistration {
+        fn drop(&mut self) {
+            self.processors
+                .unregister_worker(self.target_vp, self.thread_id);
+        }
     }
 
     /// Returns whether the current thread is one that [`ThreadDriverBackend`]
@@ -423,13 +628,19 @@ pub mod thread {
     #[derive(Debug)]
     pub struct ThreadDriverBackend {
         default_driver: DefaultDriver,
+        #[cfg(windows)]
+        vp_processors: Arc<VpProcessors>,
     }
 
     impl ThreadDriverBackend {
         /// Returns a new backend, using `default_driver` to back task drivers
         /// that did not specify a target VP.
         pub fn new(default_driver: DefaultDriver) -> Self {
-            Self { default_driver }
+            Self {
+                default_driver,
+                #[cfg(windows)]
+                vp_processors: Arc::new(VpProcessors::default()),
+            }
         }
     }
 
@@ -444,7 +655,10 @@ pub mod thread {
             _run_on_target: bool,
         ) -> Self::Driver {
             // Build a standalone thread for this device if a target VP was specified.
-            if target_vp.is_some() {
+            if let Some(target_vp) = target_vp {
+                #[cfg(not(windows))]
+                let _ = target_vp;
+
                 let pool = DefaultPool::new();
                 let driver = pool.driver();
                 // Publish a *weak* reference to this pool's driver into the thread
@@ -457,9 +671,28 @@ pub mod thread {
                 // would never be reclaimed after the device closes its channel --
                 // leaking a thread and fds on every guest reset.
                 let tls_driver = driver.downgrade();
+                #[cfg(windows)]
+                let vp_processors = self.vp_processors.clone();
                 std::thread::Builder::new()
                     .name(name)
                     .spawn(move || {
+                        #[cfg(windows)]
+                        let _registration = {
+                            let thread_id = windows::current_thread_id();
+                            if let Err(err) = vp_processors.register_worker(target_vp, thread_id) {
+                                tracelimit::warn_ratelimited!(
+                                    target_vp,
+                                    thread_id,
+                                    error = ?err,
+                                    "failed to set target VP's ideal processor hint on device worker"
+                                );
+                            }
+                            WorkerRegistration {
+                                processors: vp_processors,
+                                target_vp,
+                                thread_id,
+                            }
+                        };
                         CURRENT_DRIVER.with(|cell| cell.lend(&tls_driver, || pool.run()));
                     })
                     .unwrap();
@@ -472,6 +705,18 @@ pub mod thread {
                     inner: self.default_driver.clone(),
                     has_dedicated_thread: false,
                 }
+            }
+        }
+
+        fn set_target_vp_ideal_processor(&self, target_vp: u32) -> std::io::Result<()> {
+            #[cfg(windows)]
+            {
+                self.vp_processors.set_for_current_thread(target_vp)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = target_vp;
+                Ok(())
             }
         }
 

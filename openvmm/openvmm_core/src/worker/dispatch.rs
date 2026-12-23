@@ -3528,15 +3528,27 @@ impl InitializedVm {
             vp_runners.len(),
             "every instantiated VP needs exactly one binder and one runner"
         );
+        let vp_driver_source = driver_source.clone();
         let vp_thread_bind = openvmm_defs::profile::ProfileSpan::start();
         try_join_all(vps.into_iter().zip(vp_runners).enumerate().map(
             |(vp_index, (mut vp, runner))| {
                 let partition = partition.clone();
                 let chipset = chipset.clone();
+                let vp_driver_source = vp_driver_source.clone();
                 let (send, recv) = mesh::oneshot();
                 thread::Builder::new()
                     .name(format!("vp-{}", vp_index))
                     .spawn(move || {
+                        if let Err(err) =
+                            vp_driver_source.set_target_vp_ideal_processor(vp_index as u32)
+                        {
+                            tracelimit::warn_ratelimited!(
+                                vp = vp_index,
+                                error = ?err,
+                                "failed to set target VP device worker ideal processor hint"
+                            );
+                        }
+
                         let vp_bind = openvmm_defs::profile::ProfileSpan::start();
                         let bound = vp.bind();
                         complete_vp_bind_profile(vp_bind, vp_index);

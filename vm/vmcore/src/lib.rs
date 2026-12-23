@@ -28,3 +28,6 @@ pub mod synic;
 pub mod vm_task;
 pub mod vmtime;
 pub mod vpci_msi;
+
+#[cfg(all(test, windows))]
+mod vm_task_placement_tests;
