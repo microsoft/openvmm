@@ -1,19 +1,19 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Macros for generating wrapper functions for `ioctl` system calls.
+//! Macros for generating wrapper functions for Linux `ioctl` system calls.
 //!
 //! Based upon the `ioctl` module of the [`nix`](https://github.com/nix-rust/nix)
 //! crate, version 0.30.1 (license copied in source). The macros keep nix's
 //! names and signatures, but the generated functions return this crate's
-//! [`Result`], whose error type is the minimal [`Errno`] wrapper.
+//! `Result`, whose error type is the minimal `Errno` wrapper.
 //!
 //! There are two kinds of macros:
 //!
-//! * `ioctl_*!` macros (e.g. [`ioctl_read!`]) compute the request code from
+//! * `ioctl_*!` macros (e.g. `ioctl_read!`) compute the request code from
 //!   an identifier, sequence number, and data type, equivalent to the C
 //!   `_IO`/`_IOR`/`_IOW`/`_IOWR` macros.
-//! * `ioctl_*_bad!` macros (e.g. [`ioctl_read_bad!`]) take a precomputed
+//! * `ioctl_*_bad!` macros (e.g. `ioctl_read_bad!`) take a precomputed
 //!   request code, for ioctls that do not follow the standard encoding. The
 //!   `request_code_*!` macros can be used to compute these codes.
 //!
@@ -23,9 +23,12 @@
 //! # Example
 //!
 //! ```
+//! # #[cfg(target_os = "linux")]
+//! # mod linux {
 //! const SPI_IOC_MAGIC: u8 = b'k';
 //! const SPI_IOC_TYPE_MODE: u8 = 1;
 //! nix_ioctl::ioctl_read!(spi_read_mode, SPI_IOC_MAGIC, SPI_IOC_TYPE_MODE, u8);
+//! # }
 //! ```
 
 // Copyright (c) 2015 Carl Lerche + nix-rust Authors
