@@ -56,6 +56,36 @@ use vmcore::vm_task::VmTaskDriverSource;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
+#[test]
+fn completion_phase_controls_visibility_across_wrap() {
+    let memory = DeviceTestMemory::new(4, false, "completion queue");
+    let block = memory.dma_client().allocate_dma_buffer(4096).unwrap();
+    let mut queue = crate::queues::CompletionQueue::new(1, 2, block.clone());
+    for (slot, phase, cid) in [(0, true, 17), (1, true, 20), (0, false, 42)] {
+        let offset = slot * size_of::<nvme_spec::Completion>();
+        let mut entry = nvme_spec::Completion {
+            dw0: 0x1234_5678,
+            dw1: 0x8765_4321,
+            sqhd: 1,
+            sqid: 2,
+            cid,
+            status: nvme_spec::CompletionStatus::new()
+                .with_phase(!phase)
+                .with_status(0x301),
+        };
+        block.write_obj(offset, &entry);
+        assert!(queue.read().is_none());
+        let peek = queue.peek();
+        assert!(!peek.phase_match);
+        assert_eq!(peek.head as usize, slot);
+        assert_eq!(peek.completion.as_bytes(), entry.as_bytes());
+        entry.status.set_phase(phase);
+        block.write_obj(offset, &entry);
+        assert!(queue.peek().phase_match);
+        assert_eq!(queue.read().unwrap().as_bytes(), entry.as_bytes());
+    }
+}
+
 /// When given a failed AER completion this test ensures that the AER handler
 /// responds to the RPC with the appropriate error and stops issuing further AERs.
 #[async_test]

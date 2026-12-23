@@ -19,12 +19,14 @@ x86defs.workspace = true
 inspect = { workspace = true, features = ["std"] }
 tracelimit.workspace = true
 parking_lot.workspace = true
-safeatomic.workspace = true
 tracing.workspace = true
 zerocopy.workspace = true
 
 [build-dependencies]
 build_rs_guest_arch.workspace = true
+
+[dev-dependencies]
+test_with_tracing.workspace = true
 
 [lints]
 workspace = true

@@ -20,16 +20,20 @@ fn legacy_drain_threshold_wakes_a_blocked_writer_after_wraparound() {
             let retry = [sequence + 0x81; 4056];
             assert!(write_simple(&mut writer, &retry).is_none());
 
-            Control(memory.control())
-                .pending_send_size()
-                .store(threshold, Ordering::SeqCst);
+            memory.write_control(PENDING_SEND_SIZE, threshold);
+            let snapshot = || ControlSnapshot::read(|offset| memory.read_control(offset));
             let (payload, signal) = read_simple(&mut reader);
             assert_eq!(payload, first);
             assert!(!signal);
+            assert!(!snapshot().writer_needs_signal(4096));
             assert!(write_simple(&mut writer, &retry).is_none());
             let (payload, signal) = read_simple(&mut reader);
             assert_eq!(payload, second);
             assert!(signal, "threshold {threshold}");
+            assert!(
+                snapshot().writer_needs_signal(4096),
+                "threshold {threshold}"
+            );
             let mut incoming = reader.incoming().unwrap();
             assert!(!reader.can_read(&mut incoming).unwrap());
             assert!(!reader.commit_read(&mut incoming));
@@ -46,8 +50,7 @@ fn legacy_drain_threshold_wakes_a_blocked_writer_after_wraparound() {
 // Expected: Complete packets retain their payload; a missing trailer is rejected
 //       without advancing the read cursor.
 #[test]
-#[ignore = "Confirmed product bug: packets without a published trailer are accepted and advance past available data"]
-fn known_bug_peer_packet_requires_the_trailer_before_it_can_be_consumed() {
+fn peer_packet_requires_the_trailer_before_it_can_be_consumed() {
     for start in [0, 4080] {
         for packet_len in [16, 24, 64] {
             for trailer_present in [true, false] {
@@ -64,12 +67,8 @@ fn known_bug_peer_packet_requires_the_trailer_before_it_can_be_consumed() {
                 let payload = vec![0x5a; packet_len as usize - 16];
                 memory.write_at(start + 16, &payload);
                 let published = packet_len as usize + usize::from(trailer_present) * 8;
-                Control(memory.control())
-                    .outp()
-                    .store(start as u32, Ordering::SeqCst);
-                Control(memory.control())
-                    .inp()
-                    .store(((start + published) % 4096) as u32, Ordering::SeqCst);
+                memory.write_control(OUTP, start as u32);
+                memory.write_control(INP, ((start + published) % 4096) as u32);
                 let mut incoming = reader.incoming().unwrap();
                 let received = reader.read(&mut incoming);
                 if trailer_present {
@@ -87,10 +86,7 @@ fn known_bug_peer_packet_requires_the_trailer_before_it_can_be_consumed() {
                     );
                     assert_eq!(incoming.next_out, start as u32);
                     assert!(!reader.commit_read(&mut incoming));
-                    assert_eq!(
-                        Control(memory.control()).outp().load(Ordering::SeqCst),
-                        start as u32
-                    );
+                    assert_eq!(memory.read_control(OUTP), start as u32);
                 }
             }
         }

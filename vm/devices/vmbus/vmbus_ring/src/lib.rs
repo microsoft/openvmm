@@ -30,7 +30,6 @@ use alloc::vec::Vec;
 use core::fmt::Debug;
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::AtomicU32;
-use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering;
 use guestmem_core::AccessError;
 use guestmem_core::MemoryRead;
@@ -38,7 +37,6 @@ use guestmem_core::MemoryWrite;
 use guestmem_core::ranges::PagedRange;
 use inspect::Inspect;
 use protocol::*;
-use safeatomic::AtomicSliceOps;
 use thiserror::Error;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
@@ -74,12 +72,7 @@ mod pipe_protocol {
 }
 
 mod protocol {
-    use crate::CONTROL_WORD_COUNT;
     use core::fmt::Debug;
-    use core::sync::atomic::AtomicU32;
-    use core::sync::atomic::Ordering;
-    use inspect::Inspect;
-    use safeatomic::AtomicSliceOps;
     use zerocopy::FromBytes;
     use zerocopy::Immutable;
     use zerocopy::IntoBytes;
@@ -99,62 +92,12 @@ mod protocol {
         pub transaction_id: u64,
     }
 
-    /// A control page accessor.
-    pub struct Control<'a>(pub &'a [AtomicU32; CONTROL_WORD_COUNT]);
-
-    impl<'a> Control<'a> {
-        pub fn from_page(page: &'a guestmem_core::Page) -> Option<Self> {
-            let slice = page.as_atomic_slice()?[..CONTROL_WORD_COUNT]
-                .try_into()
-                .unwrap();
-            Some(Self(slice))
-        }
-
-        pub fn inp(&self) -> &AtomicU32 {
-            &self.0[0]
-        }
-        pub fn outp(&self) -> &AtomicU32 {
-            &self.0[1]
-        }
-        pub fn interrupt_mask(&self) -> &AtomicU32 {
-            &self.0[2]
-        }
-        pub fn pending_send_size(&self) -> &AtomicU32 {
-            &self.0[3]
-        }
-        pub fn feature_bits(&self) -> &AtomicU32 {
-            &self.0[16]
-        }
-    }
-
-    impl Inspect for Control<'_> {
-        fn inspect(&self, req: inspect::Request<'_>) {
-            req.respond()
-                .hex("in", self.inp().load(Ordering::Relaxed))
-                .hex("out", self.outp().load(Ordering::Relaxed))
-                .hex(
-                    "interrupt_mask",
-                    self.interrupt_mask().load(Ordering::Relaxed),
-                )
-                .hex(
-                    "pending_send_size",
-                    self.pending_send_size().load(Ordering::Relaxed),
-                )
-                .hex("feature_bits", self.feature_bits().load(Ordering::Relaxed));
-        }
-    }
-
-    impl Debug for Control<'_> {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.debug_struct("Control")
-                .field("inp", self.inp())
-                .field("outp", self.outp())
-                .field("interrupt_mask", self.interrupt_mask())
-                .field("pending_send_size", self.pending_send_size())
-                .field("feature_bits", self.feature_bits())
-                .finish()
-        }
-    }
+    // Byte offsets of the 32-bit control fields.
+    pub const INP: usize = 0;
+    pub const OUTP: usize = 4;
+    pub const INTERRUPT_MASK: usize = 8;
+    pub const PENDING_SEND_SIZE: usize = 12;
+    pub const FEATURE_BITS: usize = 64;
 
     /// If set, the endpoint supports sending signals when the number of free
     /// bytes in the ring reaches or exceeds `pending_send_size`.
@@ -261,13 +204,14 @@ impl RingRange {
         }
     }
 
-    /// Writes the full range using aligned writes of `u64` values.
+    /// Writes a full range of `u64` values. The packet is published by
+    /// committing the write, not by individual stores to its payload.
     ///
     /// # Panics
     /// Panics if the ring range is not exactly the size of `data`.
     pub fn write_aligned_full<T: Ring>(&self, ring: &T, data: &[u64]) {
         assert_eq!(self.size as usize, data.len() * 8);
-        ring.mem().write_aligned(self.off as usize, data.as_bytes());
+        ring.mem().write_at(self.off as usize, data.as_bytes());
     }
 
     /// Retrieves a `MemoryRead` that allows for writing to the range.
@@ -378,9 +322,12 @@ fn parse_packet<M: RingMem>(
     const DESCRIPTOR_SIZE8: u16 = size_of::<PacketDescriptor>() as u16 / 8;
 
     let mut desc = PacketDescriptor::new_zeroed();
-    ring.read_aligned(ring_off as usize, desc.as_mut_bytes());
-    let len = desc.length8 as u32 * 8;
-    if desc.length8 < desc.data_offset8 || desc.data_offset8 < DESCRIPTOR_SIZE8 || avail < len {
+    ring.read_at(ring_off as usize, desc.as_mut_bytes());
+    // The descriptor length excludes the footer, but the producer must
+    // publish both before the consumer can advance past the packet.
+    let total_len = desc.length8 as u32 * 8 + size_of::<Footer>() as u32;
+    if desc.length8 < desc.data_offset8 || desc.data_offset8 < DESCRIPTOR_SIZE8 || avail < total_len
+    {
         return Err(ReadError::Corrupt(Error::InvalidDescriptorLengths));
     }
 
@@ -406,7 +353,7 @@ fn parse_packet<M: RingMem>(
             }
 
             let mut tph = TransferPageHeader::new_zeroed();
-            ring.read_aligned(
+            ring.read_at(
                 ring_off as usize + size_of::<PacketDescriptor>(),
                 tph.as_mut_bytes(),
             );
@@ -428,7 +375,7 @@ fn parse_packet<M: RingMem>(
             }
 
             let mut gph = GpaDirectHeader::new_zeroed();
-            ring.read_aligned(
+            ring.read_at(
                 ring_off as usize + size_of::<PacketDescriptor>(),
                 gph.as_mut_bytes(),
             );
@@ -452,7 +399,7 @@ fn parse_packet<M: RingMem>(
         size: (desc.length8 - desc.data_offset8) as u32 * 8,
     };
     Ok((
-        len,
+        total_len,
         IncomingPacket {
             transaction_id,
             typ,
@@ -466,35 +413,43 @@ pub const CONTROL_WORD_COUNT: usize = 32;
 
 /// A trait for memory backing a ring buffer.
 pub trait RingMem: Send {
-    /// Returns the control page.
-    fn control(&self) -> &[AtomicU32; CONTROL_WORD_COUNT];
+    /// Atomically loads a naturally aligned word in the control page with
+    /// sequential consistency. Offsets are in bytes.
+    fn read_control(&self, offset: usize) -> u32;
+    /// Atomically stores a control word with sequential consistency. In
+    /// particular, publishing a cursor or arming a notification must precede
+    /// checking the other endpoint's state, or a wakeup could be lost.
+    fn write_control(&self, offset: usize, value: u32);
+
+    /// Accesses a contiguous logical range of the data area without wrapping.
+    /// The producer owns the packet until it publishes INP. The consumer owns
+    /// it until it publishes OUTP. Copies need not be atomic, but must tolerate
+    /// a misbehaving peer changing any of the bytes during the copy.
+    fn read_data(&self, offset: usize, data: &mut [u8]);
+    fn write_data(&self, offset: usize, data: &[u8]);
 
     /// Reads from the data portion of the ring, wrapping (once) at the end of
     /// the ring. Precondition: `addr + data.len() <= self.len() * 2`.
-    fn read_at(&self, addr: usize, data: &mut [u8]);
-
-    /// Reads from the data portion of the ring, as in [`RingMem::read_at`]. `addr` and
-    /// `data.len()` must be multiples of 8.
-    ///
-    /// `read_at` may be faster for large or variable-sized reads.
-    fn read_aligned(&self, addr: usize, data: &mut [u8]) {
-        debug_assert!(addr.is_multiple_of(8));
-        debug_assert!(data.len().is_multiple_of(8));
-        self.read_at(addr, data)
+    fn read_at(&self, addr: usize, data: &mut [u8]) {
+        let len = self.len();
+        let addr = if addr >= len { addr - len } else { addr };
+        let (first, last) = data.split_at_mut(data.len().min(len - addr));
+        self.read_data(addr, first);
+        if !last.is_empty() {
+            self.read_data(0, last);
+        }
     }
 
     /// Writes to the data portion of the ring, wrapping (once) at the end of
     /// the ring. Precondition: `addr + data.len() <= self.len() * 2`.
-    fn write_at(&self, addr: usize, data: &[u8]);
-
-    /// Writes to the data portion of the ring, as in [`RingMem::write_at`]. `addr` and
-    /// `data.len()` must be multiples of 8.
-    ///
-    /// `write_at` may be faster for large or variable-sized writes.
-    fn write_aligned(&self, addr: usize, data: &[u8]) {
-        debug_assert!(addr.is_multiple_of(8));
-        debug_assert!(data.len().is_multiple_of(8));
-        self.write_at(addr, data)
+    fn write_at(&self, addr: usize, data: &[u8]) {
+        let len = self.len();
+        let addr = if addr >= len { addr - len } else { addr };
+        let (first, last) = data.split_at(data.len().min(len - addr));
+        self.write_data(addr, first);
+        if !last.is_empty() {
+            self.write_data(0, last);
+        }
     }
 
     /// Returns the length of the ring in bytes.
@@ -503,79 +458,20 @@ pub trait RingMem: Send {
 
 /// Implementation of `RingMem` for references. Useful for tests.
 impl<T: RingMem + Sync> RingMem for &'_ T {
-    fn control(&self) -> &[AtomicU32; CONTROL_WORD_COUNT] {
-        (*self).control()
+    fn read_control(&self, offset: usize) -> u32 {
+        (*self).read_control(offset)
     }
-    fn read_at(&self, addr: usize, data: &mut [u8]) {
-        (*self).read_at(addr, data)
+    fn write_control(&self, offset: usize, value: u32) {
+        (*self).write_control(offset, value)
     }
-    fn write_at(&self, addr: usize, data: &[u8]) {
-        (*self).write_at(addr, data)
+    fn read_data(&self, addr: usize, data: &mut [u8]) {
+        (*self).read_data(addr, data)
+    }
+    fn write_data(&self, addr: usize, data: &[u8]) {
+        (*self).write_data(addr, data)
     }
     fn len(&self) -> usize {
         (*self).len()
-    }
-
-    fn read_aligned(&self, addr: usize, data: &mut [u8]) {
-        (*self).read_aligned(addr, data)
-    }
-
-    fn write_aligned(&self, addr: usize, data: &[u8]) {
-        (*self).write_aligned(addr, data)
-    }
-}
-
-#[derive(Debug)]
-pub struct SingleMappedRingMem<T>(pub T);
-
-impl<T: AsRef<[AtomicU8]>> SingleMappedRingMem<T> {
-    fn control_range(&self) -> &[AtomicU8; PAGE_SIZE] {
-        self.0.as_ref()[..PAGE_SIZE].as_array().unwrap()
-    }
-
-    fn data(&self) -> &[AtomicU8] {
-        &self.0.as_ref()[PAGE_SIZE..]
-    }
-}
-
-impl<T: AsRef<[AtomicU8]> + Send> RingMem for SingleMappedRingMem<T> {
-    fn read_at(&self, mut addr: usize, data: &mut [u8]) {
-        if addr >= self.len() {
-            addr -= self.len();
-        }
-        let this_data = self.data();
-        if addr + data.len() <= self.len() {
-            this_data[addr..addr + data.len()].atomic_read(data);
-        } else {
-            let data_len = data.len();
-            let (first, last) = data.split_at_mut(self.len() - addr);
-            this_data[addr..].atomic_read(first);
-            this_data[..data_len - (self.len() - addr)].atomic_read(last);
-        }
-    }
-
-    fn write_at(&self, mut addr: usize, data: &[u8]) {
-        if addr > self.len() {
-            addr -= self.len();
-        }
-        let this_data = self.data();
-        if addr + data.len() <= self.len() {
-            this_data[addr..addr + data.len()].atomic_write(data);
-        } else {
-            let (first, last) = data.split_at(self.len() - addr);
-            this_data[addr..].atomic_write(first);
-            this_data[..data.len() - (self.len() - addr)].atomic_write(last);
-        }
-    }
-
-    fn control(&self) -> &[AtomicU32; CONTROL_WORD_COUNT] {
-        self.control_range().as_atomic_slice().unwrap()[..CONTROL_WORD_COUNT]
-            .try_into()
-            .unwrap()
-    }
-
-    fn len(&self) -> usize {
-        self.data().len()
     }
 }
 
@@ -602,140 +498,37 @@ impl FlatRingMem {
             }),
         }
     }
+
+    pub fn control(&self) -> &[AtomicU32; CONTROL_WORD_COUNT] {
+        &self.inner.control
+    }
 }
 
 impl RingMem for FlatRingMem {
-    fn read_at(&self, mut addr: usize, data: &mut [u8]) {
-        if addr > self.len() {
-            addr -= self.len();
-        }
-        if addr + data.len() <= self.len() {
-            self.inner.data[addr..addr + data.len()].atomic_read(data);
-        } else {
-            let data_len = data.len();
-            let (first, last) = data.split_at_mut(self.len() - addr);
-            self.inner.data[addr..].atomic_read(first);
-            self.inner.data[..data_len - (self.len() - addr)].atomic_read(last);
+    fn read_control(&self, offset: usize) -> u32 {
+        self.control()[offset / 4].load(Ordering::SeqCst)
+    }
+
+    fn write_control(&self, offset: usize, value: u32) {
+        self.control()[offset / 4].store(value, Ordering::SeqCst)
+    }
+
+    fn read_data(&self, offset: usize, data: &mut [u8]) {
+        let src = &self.inner.data[offset..][..data.len()];
+        for (dst, byte) in data.iter_mut().zip(src) {
+            *dst = byte.load(Ordering::Relaxed);
         }
     }
 
-    fn write_at(&self, mut addr: usize, data: &[u8]) {
-        if addr > self.len() {
-            addr -= self.len();
+    fn write_data(&self, offset: usize, data: &[u8]) {
+        let dst = &self.inner.data[offset..][..data.len()];
+        for (byte, &value) in dst.iter().zip(data) {
+            byte.store(value, Ordering::Relaxed);
         }
-        if addr + data.len() <= self.len() {
-            self.inner.data[addr..addr + data.len()].atomic_write(data);
-        } else {
-            let (first, last) = data.split_at(self.len() - addr);
-            self.inner.data[addr..].atomic_write(first);
-            self.inner.data[..data.len() - (self.len() - addr)].atomic_write(last);
-        }
-    }
-
-    fn control(&self) -> &[AtomicU32; CONTROL_WORD_COUNT] {
-        &self.inner.control
     }
 
     fn len(&self) -> usize {
         self.inner.data.len()
-    }
-}
-
-/// A trait for ring buffer memory divided into discontiguous pages.
-pub trait PagedMemory: Send {
-    /// Returns the control page.
-    fn control(&self) -> &[AtomicU8; PAGE_SIZE];
-    /// Returns the number of data pages.
-    fn data_page_count(&self) -> usize;
-    /// Returns a data page.
-    ///
-    /// For performance reasons, `page` may be in `0..data_page_count*2`,
-    /// representing the ring logically mapped twice consecutively. The
-    /// implementation should return the same page for `n` and `n +
-    /// data_page_count`.
-    fn data(&self, page: usize) -> &[AtomicU8; PAGE_SIZE];
-}
-
-/// An implementation of [`RingMem`] on top of discontiguous pages.
-#[derive(Debug, Clone)]
-pub struct PagedRingMem<T>(T);
-
-impl<T: PagedMemory> PagedRingMem<T> {
-    /// Returns a new ring memory wrapping a type implementing [`PagedMemory`].
-    pub fn new(inner: T) -> Self {
-        Self(inner)
-    }
-}
-
-impl<T: PagedMemory> RingMem for PagedRingMem<T> {
-    fn len(&self) -> usize {
-        self.0.data_page_count() * PAGE_SIZE
-    }
-
-    fn read_at(&self, mut addr: usize, mut data: &mut [u8]) {
-        while !data.is_empty() {
-            let page = addr / PAGE_SIZE;
-            let offset = addr % PAGE_SIZE;
-            let offset_end = PAGE_SIZE.min(offset + data.len());
-            let len = offset_end - offset;
-            let (this, next) = data.split_at_mut(len);
-            self.0.data(page)[offset..offset_end].atomic_read(this);
-            addr += len;
-            data = next;
-        }
-    }
-
-    fn write_at(&self, mut addr: usize, mut data: &[u8]) {
-        while !data.is_empty() {
-            let page = addr / PAGE_SIZE;
-            let offset = addr % PAGE_SIZE;
-            let offset_end = PAGE_SIZE.min(offset + data.len());
-            let len = offset_end - offset;
-            let (this, next) = data.split_at(len);
-            self.0.data(page)[offset..offset_end].atomic_write(this);
-            addr += len;
-            data = next;
-        }
-    }
-
-    #[inline]
-    fn read_aligned(&self, addr: usize, data: &mut [u8]) {
-        debug_assert!(addr.is_multiple_of(8));
-        debug_assert!(data.len().is_multiple_of(8));
-        for (i, b) in data.chunks_exact_mut(8).enumerate() {
-            let addr = (addr & !7) + i * 8;
-            let page = addr / PAGE_SIZE;
-            let offset = addr % PAGE_SIZE;
-            b.copy_from_slice(
-                &self.0.data(page)[offset..offset + 8]
-                    .as_atomic::<AtomicU64>()
-                    .unwrap()
-                    .load(Ordering::Relaxed)
-                    .to_ne_bytes(),
-            );
-        }
-    }
-
-    #[inline]
-    fn write_aligned(&self, addr: usize, data: &[u8]) {
-        debug_assert!(addr.is_multiple_of(8));
-        debug_assert!(data.len().is_multiple_of(8));
-        for (i, b) in data.chunks_exact(8).enumerate() {
-            let addr = (addr & !7) + i * 8;
-            let page = addr / PAGE_SIZE;
-            let offset = addr % PAGE_SIZE;
-            self.0.data(page)[offset..offset + 8]
-                .as_atomic::<AtomicU64>()
-                .unwrap()
-                .store(u64::from_ne_bytes(b.try_into().unwrap()), Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    fn control(&self) -> &[AtomicU32; CONTROL_WORD_COUNT] {
-        self.0.control().as_atomic_slice().unwrap()[..CONTROL_WORD_COUNT]
-            .as_array()
-            .unwrap()
     }
 }
 
@@ -843,15 +636,14 @@ impl<M: RingMem> IncomingRing<M> {
     pub fn new(mem: M) -> Result<Self, Error> {
         let inner = InnerRing::new(mem)?;
         // Start with interrupts masked.
-        let control = inner.control();
-        control.interrupt_mask().store(1, Ordering::Relaxed);
+        inner.mem.write_control(INTERRUPT_MASK, 1);
         Ok(Self { inner })
     }
 
     /// Indicates whether pending send size notification is supported on
     /// the vmbus ring.
     pub fn supports_pending_send_size(&self) -> bool {
-        let feature_bits = self.inner.control().feature_bits().load(Ordering::Relaxed);
+        let feature_bits = self.inner.mem.read_control(FEATURE_BITS);
         (feature_bits & FEATURE_SUPPORTS_PENDING_SEND_SIZE) != 0
     }
 
@@ -859,23 +651,14 @@ impl<M: RingMem> IncomingRing<M> {
     /// endpoint that interrupts should not or should be sent for a ring
     /// empty-to-non-empty transition.
     pub fn set_interrupt_mask(&self, state: bool) {
-        self.inner
-            .control()
-            .interrupt_mask()
-            .store(state as u32, Ordering::SeqCst);
+        self.inner.mem.write_control(INTERRUPT_MASK, state as u32);
     }
 
     /// Verifies that interrupts are currently unmasked.
     ///
     /// This can be used to check that ring state is consistent.
     pub fn verify_interrupts_unmasked(&self) -> Result<(), Error> {
-        if self
-            .inner
-            .control()
-            .interrupt_mask()
-            .load(Ordering::Relaxed)
-            == 0
-        {
+        if self.inner.mem.read_control(INTERRUPT_MASK) == 0 {
             Ok(())
         } else {
             Err(Error::InterruptsExternallyMasked)
@@ -885,11 +668,8 @@ impl<M: RingMem> IncomingRing<M> {
     /// Returns the current incoming offset, for passing to `read` and
     /// `commit_read`.
     pub fn incoming(&self) -> Result<IncomingOffset, Error> {
-        let control = self.inner.control();
-        let next_out = self
-            .inner
-            .validate(control.outp().load(Ordering::Relaxed))?;
-        let cached_in = self.inner.validate(control.inp().load(Ordering::Relaxed))?;
+        let next_out = self.inner.acquire_cursor(OUTP)?;
+        let cached_in = self.inner.acquire_cursor(INP)?;
         Ok(IncomingOffset {
             next_out,
             cached_in,
@@ -902,9 +682,7 @@ impl<M: RingMem> IncomingRing<M> {
         let can_read = if incoming.next_out != incoming.cached_in {
             true
         } else {
-            let inp = self
-                .inner
-                .validate(self.inner.control().inp().load(Ordering::Acquire))?;
+            let inp = self.inner.acquire_cursor(INP)?;
             // Cache the new offset to ensure a stable result.
             incoming.cached_in = inp;
             incoming.next_out != inp
@@ -918,17 +696,10 @@ impl<M: RingMem> IncomingRing<M> {
         if ptrs.committed_out == ptrs.next_out {
             return false;
         }
-        let control = self.inner.control();
-        control.outp().store(ptrs.next_out, Ordering::SeqCst);
-        let pending_send_size = control.pending_send_size().load(Ordering::SeqCst);
-        // Some implementations set the pending send size to the size of the
-        // ring minus 1. The intent is that a signal arrive when the ring is
-        // completely empty, but this is invalid since the maximum writable ring
-        // size in the size of the ring minus 8. Mask off the low bits to work
-        // around this.
-        let pending_send_size = pending_send_size & !7;
+        self.inner.mem.write_control(OUTP, ptrs.next_out);
+        let pending_send_size = pending_threshold(self.inner.mem.read_control(PENDING_SEND_SIZE));
         let signal = if pending_send_size != 0 {
-            if let Ok(inp) = self.inner.validate(control.inp().load(Ordering::SeqCst)) {
+            if let Ok(inp) = self.inner.acquire_cursor(INP) {
                 let old_free = self.inner.free(inp, ptrs.committed_out);
                 let new_free = self.inner.free(inp, ptrs.next_out);
                 old_free < pending_send_size && new_free >= pending_send_size
@@ -949,9 +720,7 @@ impl<M: RingMem> IncomingRing<M> {
         let outp = ptrs.next_out;
         let mut inp = ptrs.cached_in;
         if inp == outp {
-            inp = self
-                .inner
-                .validate(self.inner.control().inp().load(Ordering::Acquire))?;
+            inp = self.inner.acquire_cursor(INP)?;
             if inp == outp {
                 return Err(ReadError::Empty);
             }
@@ -961,10 +730,8 @@ impl<M: RingMem> IncomingRing<M> {
         if avail < 16 {
             return Err(ReadError::Corrupt(Error::InvalidDataAvailable));
         }
-        let (len, packet) = parse_packet(&self.inner.mem, outp, avail)?;
-        ptrs.next_out = self
-            .inner
-            .add_pointer(outp, len + size_of::<Footer>() as u32);
+        let (total_len, packet) = parse_packet(&self.inner.mem, outp, avail)?;
+        ptrs.next_out = self.inner.add_pointer(outp, total_len);
 
         Ok(packet)
     }
@@ -1009,23 +776,19 @@ impl<M: RingMem> OutgoingRing<M> {
         // Report to the opposite endpoint that we will send interrupts for a
         // ring full to ring non-full transition. Feature bits are set by the
         // sending side.
-        let control = inner.control();
-        control
-            .feature_bits()
-            .store(FEATURE_SUPPORTS_PENDING_SEND_SIZE, Ordering::Relaxed);
+        inner
+            .mem
+            .write_control(FEATURE_BITS, FEATURE_SUPPORTS_PENDING_SEND_SIZE);
         // Start with no interrupt requested.
-        control.pending_send_size().store(0, Ordering::Relaxed);
+        inner.mem.write_control(PENDING_SEND_SIZE, 0);
         Ok(Self { inner })
     }
 
     /// Returns the current outgoing offset, for passing to `write` and
     /// ultimately `commit_write`.
     pub fn outgoing(&self) -> Result<OutgoingOffset, Error> {
-        let control = self.inner.control();
-        let next_in = self.inner.validate(control.inp().load(Ordering::Relaxed))?;
-        let cached_out = self
-            .inner
-            .validate(control.outp().load(Ordering::Relaxed))?;
+        let next_in = self.inner.acquire_cursor(INP)?;
+        let cached_out = self.inner.acquire_cursor(OUTP)?;
         Ok(OutgoingOffset {
             cached_out,
             committed_in: next_in,
@@ -1042,9 +805,8 @@ impl<M: RingMem> OutgoingRing<M> {
             return Err(Error::InvalidMessageLength);
         }
         self.inner
-            .control()
-            .pending_send_size()
-            .store((len as u32 + 7) & !7, Ordering::SeqCst);
+            .mem
+            .write_control(PENDING_SEND_SIZE, (len as u32 + 7) & !7);
 
         Ok(())
     }
@@ -1060,9 +822,7 @@ impl<M: RingMem> OutgoingRing<M> {
         let can_write = if self.inner.free(ptrs.next_in, ptrs.cached_out) as usize >= len {
             true
         } else {
-            let outp = self
-                .inner
-                .validate(self.inner.control().outp().load(Ordering::Relaxed))?;
+            let outp = self.inner.acquire_cursor(OUTP)?;
 
             // Cache the new offset to ensure a stable result.
             ptrs.cached_out = outp;
@@ -1082,10 +842,9 @@ impl<M: RingMem> OutgoingRing<M> {
         // Update the ring offset and check if the opposite endpoint needs to be
         // signaled. This is the case only if interrupts are unmasked and the
         // ring was previously empty before this write.
-        let control = self.inner.control();
-        control.inp().store(inp, Ordering::SeqCst);
-        let needs_interrupt = control.interrupt_mask().load(Ordering::SeqCst) == 0
-            && control.outp().load(Ordering::SeqCst) == ptrs.committed_in;
+        self.inner.mem.write_control(INP, inp);
+        let needs_interrupt = self.inner.mem.read_control(INTERRUPT_MASK) == 0
+            && self.inner.mem.read_control(OUTP) == ptrs.committed_in;
 
         ptrs.committed_in = inp;
         needs_interrupt
@@ -1134,9 +893,7 @@ impl<M: RingMem> OutgoingRing<M> {
         let inp = ptrs.next_in;
         let mut outp = ptrs.cached_out;
         if self.inner.free(inp, outp) < total_msg_len {
-            outp = self
-                .inner
-                .validate(self.inner.control().outp().load(Ordering::Relaxed))?;
+            outp = self.inner.acquire_cursor(OUTP)?;
             if self.inner.free(inp, outp) < total_msg_len {
                 return Err(WriteError::Full(total_msg_len as usize));
             }
@@ -1156,7 +913,7 @@ impl<M: RingMem> OutgoingRing<M> {
         };
 
         let off = inp as usize;
-        self.inner.mem.write_aligned(off, desc.as_bytes());
+        self.inner.mem.write_at(off, desc.as_bytes());
         match packet.typ {
             OutgoingPacketType::GpaDirect(ranges) => {
                 let mut writer = RingRange {
@@ -1193,9 +950,9 @@ impl<M: RingMem> OutgoingRing<M> {
                 };
                 self.inner
                     .mem
-                    .write_aligned(off + DESCRIPTOR_SIZE, tp_header.as_bytes());
+                    .write_at(off + DESCRIPTOR_SIZE, tp_header.as_bytes());
                 for (i, range) in ranges.iter().enumerate() {
-                    self.inner.mem.write_aligned(
+                    self.inner.mem.write_at(
                         off + DESCRIPTOR_SIZE + size_of_val(&tp_header) + i * 8,
                         range.as_bytes(),
                     );
@@ -1204,9 +961,7 @@ impl<M: RingMem> OutgoingRing<M> {
             _ => (),
         }
 
-        self.inner
-            .mem
-            .write_aligned(off + msg_len, footer.as_bytes());
+        self.inner.mem.write_at(off + msg_len, footer.as_bytes());
         ptrs.next_in = self.inner.add_pointer(inp, total_msg_len);
         Ok(RingRange {
             off: inp + header_size as u32,
@@ -1222,50 +977,66 @@ struct InnerRing<M: RingMem> {
 
 impl<M: RingMem> Inspect for InnerRing<M> {
     fn inspect(&self, req: inspect::Request<'_>) {
-        req.respond()
-            .hex("ring_size", self.size)
-            .field("control", self.control());
+        req.respond().hex("ring_size", self.size).field(
+            "control",
+            ControlSnapshot::read(|off| self.mem.read_control(off)),
+        );
     }
 }
 
-/// Inspects ring buffer state without creating an IncomingRing or OutgoingRing
-/// structure.
-///
-/// # Panics
-///
-/// Panics if control_page is not aligned.
-pub fn inspect_ring(control_page: &guestmem_core::Page, response: &mut inspect::Response<'_>) {
-    let control = Control::from_page(control_page).expect("control page is not aligned");
-    response.field("control", control);
+/// Control fields sampled independently for inspection and wakeup checks.
+#[derive(Debug, Inspect)]
+pub struct ControlSnapshot {
+    #[inspect(hex, rename = "in")]
+    inp: u32,
+    #[inspect(hex, rename = "out")]
+    outp: u32,
+    #[inspect(hex)]
+    interrupt_mask: u32,
+    #[inspect(hex)]
+    pending_send_size: u32,
+    #[inspect(hex)]
+    feature_bits: u32,
 }
 
-/// Returns whether a ring buffer is in a state where the receiving end might
-/// need a signal.
-pub fn reader_needs_signal(control_page: &guestmem_core::Page) -> bool {
-    Control::from_page(control_page).is_some_and(|control| {
-        control.interrupt_mask().load(Ordering::Relaxed) == 0
-            && (control.inp().load(Ordering::Relaxed) != control.outp().load(Ordering::Relaxed))
-    })
-}
+impl ControlSnapshot {
+    /// Samples the control page using a sequentially consistent 32-bit load
+    /// at each byte offset.
+    pub fn read(read: impl Fn(usize) -> u32) -> Self {
+        // Observe notification requests before sampling the cursors, just
+        // as when checking for wakeups after committing a packet.
+        Self {
+            interrupt_mask: read(INTERRUPT_MASK),
+            pending_send_size: read(PENDING_SEND_SIZE),
+            inp: read(INP),
+            outp: read(OUTP),
+            feature_bits: read(FEATURE_BITS),
+        }
+    }
 
-/// Returns whether a ring buffer is in a state where the sending end might need
-/// a signal.
-pub fn writer_needs_signal(control_page: &guestmem_core::Page, ring_size: u32) -> bool {
-    Control::from_page(control_page).is_some_and(|control| {
-        let pending_size = control.pending_send_size().load(Ordering::Relaxed);
-        pending_size != 0
-            && ring_free(
-                ring_size,
-                control.inp().load(Ordering::Relaxed),
-                control.outp().load(Ordering::Relaxed),
-            ) >= pending_size
-    })
+    pub fn reader_needs_signal(&self) -> bool {
+        self.interrupt_mask == 0 && self.inp != self.outp
+    }
+
+    pub fn writer_needs_signal(&self, ring_size: u32) -> bool {
+        let threshold = pending_threshold(self.pending_send_size);
+        threshold != 0
+            && self.inp < ring_size
+            && self.outp < ring_size
+            && self.inp.is_multiple_of(8)
+            && self.outp.is_multiple_of(8)
+            && ring_size.is_multiple_of(8)
+            && ring_free(ring_size, self.inp, self.outp) >= threshold
+    }
 }
 
 impl<M: RingMem> Debug for InnerRing<M> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("InnerRing")
-            .field("control", &self.control())
+            .field(
+                "control",
+                &ControlSnapshot::read(|off| self.mem.read_control(off)),
+            )
             .field("size", &self.size)
             .finish()
     }
@@ -1274,7 +1045,7 @@ impl<M: RingMem> Debug for InnerRing<M> {
 impl<M: RingMem> InnerRing<M> {
     pub fn new(mem: M) -> Result<Self, Error> {
         let ring_size = u32::try_from(mem.len()).map_err(|_| Error::InvalidRingMemory)?;
-        if !ring_size.is_multiple_of(4096) {
+        if ring_size == 0 || !ring_size.is_multiple_of(4096) {
             return Err(Error::InvalidRingMemory);
         }
         let ring = InnerRing {
@@ -1284,20 +1055,17 @@ impl<M: RingMem> InnerRing<M> {
         Ok(ring)
     }
 
-    fn control(&self) -> Control<'_> {
-        Control(self.mem.control())
-    }
-
-    fn len(&self) -> u32 {
-        self.size
-    }
-
-    fn validate(&self, p: u32) -> Result<u32, Error> {
+    fn acquire_cursor(&self, offset: usize) -> Result<u32, Error> {
+        let p = self.mem.read_control(offset);
         if p >= self.size || !p.is_multiple_of(8) {
             Err(Error::InvalidRingPointer)
         } else {
             Ok(p)
         }
+    }
+
+    fn len(&self) -> u32 {
+        self.size
     }
 
     fn add_pointer(&self, p: u32, off: u32) -> u32 {
@@ -1323,6 +1091,12 @@ impl<M: RingMem> InnerRing<M> {
     fn free(&self, inp: u32, outp: u32) -> u32 {
         ring_free(self.size, inp, outp)
     }
+}
+
+// Legacy peers request ring size minus one to be woken on an empty ring.
+// Only ring size minus eight bytes can be free, even during wakeup recovery.
+fn pending_threshold(pending_send_size: u32) -> u32 {
+    pending_send_size & !7
 }
 
 fn ring_free(size: u32, inp: u32, outp: u32) -> u32 {

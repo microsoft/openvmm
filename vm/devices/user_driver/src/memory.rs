@@ -3,7 +3,6 @@
 
 //! Traits and types for sharing host memory with the device.
 
-use safeatomic::AtomicSliceOps;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use zerocopy::FromBytes;
@@ -23,8 +22,8 @@ pub const PAGE_SIZE64: u64 = PAGE_SIZE as u64;
 /// is non-null and remains mapped, readable, and writable for the lifetime of
 /// the object, that `base()` and `len()` always return the same values, and
 /// that the region is never accessed through non-atomic Rust references (it is
-/// shared with the device and accessed via [`MemoryBlock`]'s atomic
-/// accessors).
+/// shared with the device and accessed via [`MemoryBlock`]'s mapped I/O
+/// operations or atomic bytes).
 pub unsafe trait MappedDmaTarget: Send + Sync {
     /// The virtual address of the mapped memory.
     fn base(&self) -> *const u8;
@@ -184,35 +183,73 @@ impl MemoryBlock {
     pub fn as_slice(&self) -> &[AtomicU8] {
         // SAFETY: Per the `MappedDmaTarget` contract, `base..base + len` (as
         // captured from `mem`) is non-null, mapped readable and writable while
-        // `mem` (owned by `self`) is alive, and only accessed atomically.
+        // `mem` (owned by `self`) is alive, with no ordinary Rust references.
         // `AtomicU8` has the size and alignment of `u8` and permits the shared
         // mutation that the device and other threads perform.
         unsafe { std::slice::from_raw_parts(self.base.cast(), self.len) }
     }
 
-    /// Reads from the buffer into `data`.
-    pub fn read_at(&self, offset: usize, data: &mut [u8]) {
-        self.as_slice()[offset..][..data.len()].atomic_read(data);
+    fn checked_ptr(&self, offset: usize, len: usize) -> *mut u8 {
+        assert!(offset <= self.len && len <= self.len - offset);
+        self.base.wrapping_add(offset).cast_mut()
     }
 
-    /// Reads an object from the buffer at `offset`.
+    /// Loads an aligned DMA control word with sequential consistency.
+    pub fn load_u32(&self, offset: usize) -> u32 {
+        let src = self.checked_ptr(offset, size_of::<u32>());
+        // SAFETY: The checked word is in the live DMA mapping.
+        unsafe { trycopy::try_atomic_load_u32(src.cast()) }.expect("DMA control load failed")
+    }
+
+    /// Stores an aligned DMA control word with sequential consistency.
+    pub fn store_u32(&self, offset: usize, value: u32) {
+        let dst = self.checked_ptr(offset, size_of::<u32>());
+        // SAFETY: The checked word is in the writable DMA mapping with no ordinary Rust references.
+        unsafe { trycopy::try_atomic_store_u32(dst.cast(), value) }
+            .expect("DMA control store failed")
+    }
+
+    /// Loads an aligned DMA word with acquire ordering.
+    pub fn load_acquire_u64(&self, offset: usize) -> u64 {
+        let src = self.checked_ptr(offset, size_of::<u64>());
+        // SAFETY: The checked word is in the live DMA mapping.
+        unsafe { trycopy::try_atomic_load_u64(src.cast()) }.expect("DMA word load failed")
+    }
+
+    /// Reads from the buffer into `data`. The device may change the contents
+    /// during the copy; synchronize via the device protocol, not the copy.
+    pub fn read_at(&self, offset: usize, data: &mut [u8]) {
+        let src = self.checked_ptr(offset, data.len());
+        // SAFETY: The checked DMA range stays mapped and data is exclusive.
+        unsafe { trycopy::try_copy(src, data.as_mut_ptr(), data.len()) }.expect("DMA read failed");
+    }
+
+    /// Reads an object at `offset`, using a single load for 1, 2, 4 or 8 bytes.
     pub fn read_obj<T: FromBytes + Immutable + KnownLayout>(&self, offset: usize) -> T {
-        self.as_slice()[offset..][..size_of::<T>()].atomic_read_obj()
+        let src = self.checked_ptr(offset, size_of::<T>());
+        // SAFETY: The checked DMA range stays mapped and T accepts all bit patterns.
+        unsafe { trycopy::try_read_volatile(src.cast()) }.expect("DMA read failed")
     }
 
     /// Writes into the buffer from `data`.
     pub fn write_at(&self, offset: usize, data: &[u8]) {
-        self.as_slice()[offset..][..data.len()].atomic_write(data);
+        let dst = self.checked_ptr(offset, data.len());
+        // SAFETY: The checked DMA range stays writable without non-atomic references.
+        unsafe { trycopy::try_copy(data.as_ptr(), dst, data.len()) }.expect("DMA write failed");
     }
 
-    /// Writes an object into the buffer at `offset`.
+    /// Writes an object at `offset`, using a single store for 1, 2, 4 or 8 bytes.
     pub fn write_obj<T: IntoBytes + Immutable + KnownLayout>(&self, offset: usize, data: &T) {
-        self.as_slice()[offset..][..size_of::<T>()].atomic_write_obj(data);
+        let dst = self.checked_ptr(offset, size_of::<T>());
+        // SAFETY: The checked DMA range stays writable and T has no padding.
+        unsafe { trycopy::try_write_volatile(dst.cast(), data) }.expect("DMA write failed");
     }
 
     /// Zeroes `len` bytes in the buffer starting at `offset`.
     pub fn write_zeros(&self, offset: usize, len: usize) {
-        self.as_slice()[offset..][..len].atomic_fill(0);
+        let dst = self.checked_ptr(offset, len);
+        // SAFETY: The checked DMA range stays writable without non-atomic references.
+        unsafe { trycopy::try_write_bytes(dst, 0, len) }.expect("DMA zero failed");
     }
 
     /// Returns the offset of the beginning of the buffer in the first page

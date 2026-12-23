@@ -3,6 +3,7 @@
 
 //! Implements atapi commands handler of optical drive.
 
+use super::CommandBuffer;
 use super::DriveRegister;
 use crate::DmaType;
 use crate::protocol;
@@ -11,16 +12,12 @@ use crate::protocol::DeviceHeadReg;
 use crate::protocol::ErrorReg;
 use crate::protocol::IdeCommand;
 use crate::protocol::Status;
-use guestmem::AlignedHeapMemory;
 use guestmem::GuestMemory;
 use guestmem::GuestMemoryError;
-use guestmem::ranges::PagedRange;
 use ide_resources::IdePath;
 use inspect::Inspect;
-use safeatomic::AtomicSliceOps;
 use scsi::AdditionalSenseCode;
 use scsi::SenseKey;
-use scsi_buffers::RequestBuffers;
 use scsi_core::AsyncScsiDisk;
 use scsi_core::ScsiResult;
 use scsi_defs as scsi;
@@ -31,7 +28,6 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 use zerocopy::FromZeros;
-use zerocopy::IntoBytes;
 
 // This disk supports 12-byte CDBs.
 const COMMAND_PACKET_SIZE: usize = 12;
@@ -117,50 +113,6 @@ impl Registers {
             self.device_head.dev()
         };
         self.device_head = DeviceHeadReg::new().with_dev(dev);
-    }
-}
-
-#[derive(Debug)]
-struct CommandBuffer {
-    buffer: Arc<AlignedHeapMemory>,
-}
-
-#[derive(Debug)]
-struct CommandBufferAccess {
-    memory: GuestMemory,
-}
-
-impl CommandBuffer {
-    fn new() -> Self {
-        Self {
-            buffer: Arc::new(AlignedHeapMemory::new(MAX_TRANSFER_LEN)),
-        }
-    }
-
-    fn access(&self) -> CommandBufferAccess {
-        CommandBufferAccess {
-            memory: GuestMemory::new("atapi_buffer", self.buffer.clone()),
-        }
-    }
-}
-
-impl CommandBufferAccess {
-    fn buffers(&self, offset: usize, len: usize, is_write: bool) -> RequestBuffers<'_> {
-        // The buffer is 32 4KB pages long.
-        static BUFFER_RANGE: Option<PagedRange<'_>> = PagedRange::new(
-            0,
-            MAX_TRANSFER_LEN,
-            &[
-                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                23, 24, 25, 26, 27, 28, 29, 30, 31,
-            ],
-        );
-
-        RequestBuffers::new(
-            &self.memory,
-            BUFFER_RANGE.unwrap().subrange(offset, len),
-            is_write,
-        )
     }
 }
 
@@ -380,16 +332,12 @@ impl AtapiDrive {
             cur_byte = buffer.current_byte,
             "performing dma"
         );
-        let range = buffer.range();
-        let buffer_ptr = &self.command_buffer.buffer[range][..len];
         // Perform the memory access first. If the guest pointed the DMA engine
         // at inaccessible memory, propagate the error without advancing the
         // buffer so the caller can raise the bus master DMA error, just as real
         // hardware would on a failed bus access.
-        match dma_type {
-            DmaType::Write => guest_memory.write_from_atomic(gpa, buffer_ptr),
-            DmaType::Read => guest_memory.read_to_atomic(gpa, buffer_ptr),
-        }?;
+        self.command_buffer
+            .dma_transfer(guest_memory, gpa, buffer.range(), len, dma_type)?;
         if self.state.buffer.as_mut().unwrap().advance(len as u32) {
             match dma_type {
                 DmaType::Write => self.read_data_port_buffer_complete(),
@@ -515,10 +463,8 @@ impl AtapiDrive {
             }
         } as u32;
 
-        let range = buffer_state.range();
-        let current_buffer = &self.command_buffer.buffer[range];
-
-        let length = length.min(current_buffer.len() as u32);
+        let offset = u64::from(buffer_state.current_byte);
+        let length = length.min(buffer_state.len());
         if length == 0 {
             return;
         }
@@ -526,12 +472,18 @@ impl AtapiDrive {
         // Any buffer size errors at this point are fatal.
         match io_type {
             IoPortData::Read(ref mut data) => {
-                current_buffer[..length as usize].atomic_read(&mut data[..length as usize]);
+                self.command_buffer
+                    .memory
+                    .read_at(offset, &mut data[..length as usize])
+                    .unwrap();
                 tracing::trace!(?data, "data payload");
             }
             IoPortData::Write(data) => {
-                current_buffer[..length as usize].atomic_write(&data[..length as usize]);
-                tracing::trace!(?current_buffer, ?data, "data_port_io");
+                self.command_buffer
+                    .memory
+                    .write_at(offset, &data[..length as usize])
+                    .unwrap();
+                tracing::trace!(offset, ?data, "data_port_io");
             }
         }
 
@@ -550,7 +502,7 @@ impl AtapiDrive {
             scsi_disk,
             state: AtapiDriveState::new(),
             disk_path,
-            command_buffer: CommandBuffer::new(),
+            command_buffer: CommandBuffer::new(MAX_TRANSFER_LEN),
             io: None,
             waker: None,
         }
@@ -706,7 +658,10 @@ impl AtapiDrive {
             ..FromZeros::new_zeroed()
         };
 
-        self.command_buffer.buffer[..protocol::IDENTIFY_DEVICE_BYTES].atomic_write_obj(&features);
+        self.command_buffer
+            .memory
+            .write_plain(0, &features)
+            .unwrap();
         self.state.buffer = Some(BufferState::new(
             protocol::IDENTIFY_DEVICE_BYTES as u32,
             None,
@@ -732,13 +687,13 @@ impl AtapiDrive {
         self.state.regs.byte_count_low = 0;
         self.state.regs.sector_count = protocol::ATAPI_COMMAND_COMPLETE;
 
-        let len = COMMAND_PACKET_SIZE;
-        let buffer_ptr = &self.command_buffer.buffer[..len];
-
         let mut cdb = [0_u8; size_of::<scsi::Cdb16>()];
         // Copy from CommandPacket into the CDB.
-        buffer_ptr.atomic_read(&mut cdb[..len]);
-        tracing::debug!(path = ?self.disk_path, ?buffer_ptr, ?cdb, "Handle ATAPI packet command");
+        self.command_buffer
+            .memory
+            .read_at(0, &mut cdb[..COMMAND_PACKET_SIZE])
+            .unwrap();
+        tracing::debug!(path = ?self.disk_path, ?cdb, "Handle ATAPI packet command");
 
         self.state.buffer = None;
         let request = scsi_core::Request { cdb, srb_flags: 0 };
@@ -836,9 +791,9 @@ impl AtapiDrive {
     fn set_io(&mut self, request: scsi_core::Request) {
         assert!(self.io.is_none());
         let scsi_disk = self.scsi_disk.clone();
-        let access = self.command_buffer.access();
+        let access = self.command_buffer.clone();
         let fut = async move {
-            let buffers = access.buffers(0, MAX_TRANSFER_LEN, true);
+            let buffers = access.buffers(MAX_TRANSFER_LEN, true);
             scsi_disk.execute_scsi(&buffers, &request).await
         };
         self.io = Some(Io(Box::pin(fut)));
@@ -869,7 +824,6 @@ pub(crate) mod save_restore {
     use self::state::SavedDmaType;
     use self::state::SavedRegisterState;
     use super::*;
-    use std::sync::atomic::Ordering;
     use vmcore::save_restore::RestoreError;
     use vmcore::save_restore::SaveError;
 
@@ -969,10 +923,7 @@ pub(crate) mod save_restore {
             let scsi = self.scsi_disk.save()?.unwrap();
 
             let command_buffer = if let Some(buffer_state) = &self.state.buffer {
-                self.command_buffer.buffer[buffer_state.range()]
-                    .iter()
-                    .map(|val| val.load(Ordering::Relaxed))
-                    .collect()
+                self.command_buffer.save(buffer_state.range())
             } else {
                 Vec::new()
             };
@@ -1049,8 +1000,7 @@ pub(crate) mod save_restore {
                 buffer: if command_buffer.is_empty() {
                     None
                 } else {
-                    self.command_buffer.buffer[..command_buffer.len()]
-                        .atomic_write(command_buffer.as_bytes());
+                    self.command_buffer.restore(&command_buffer)?;
 
                     Some(BufferState {
                         current_byte: 0,

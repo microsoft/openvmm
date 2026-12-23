@@ -3,9 +3,8 @@
 
 use guestmem::UserLockedPages;
 use parking_lot::RwLock;
-use safeatomic::AtomicSliceOps;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use vmcore::interrupt::Interrupt;
 
@@ -44,7 +43,7 @@ impl ChannelBitmap {
     /// Handles the shared interrupt by signaling all channels whose bit is set in the receive page.
     /// All bits in the receive page are cleared during this operation.
     pub fn handle_shared_interrupt(&self) {
-        let bitmap = AtomicBitmap::new(self.get_recv_page());
+        let bitmap = AtomicBitmap::new(&self.interrupt_page.pages()[0][INTERRUPT_PAGE_SIZE..]);
         let channel_table = self.channel_table.read();
         bitmap.scan_and_clear(|event_flag| {
             let event = channel_table.get(event_flag);
@@ -58,7 +57,7 @@ impl ChannelBitmap {
 
     /// Sets a channel's bit to signal the guest.
     pub fn set_flag(&self, event_flag: u16) {
-        let bitmap = AtomicBitmap::new(self.get_send_page());
+        let bitmap = AtomicBitmap::new(&self.interrupt_page.pages()[0][..INTERRUPT_PAGE_SIZE]);
         bitmap.set(event_flag as usize);
     }
 
@@ -79,52 +78,34 @@ impl ChannelBitmap {
             interrupt
         }
     }
-
-    /// Gets the host-to-guest half of the interrupt page.
-    fn get_send_page(&self) -> &[AtomicU64] {
-        self.interrupt_page.pages()[0][..INTERRUPT_PAGE_SIZE]
-            .as_atomic_slice()
-            .unwrap()
-    }
-
-    /// Gets the guest-to-host half of the interrupt page.
-    fn get_recv_page(&self) -> &[AtomicU64] {
-        self.interrupt_page.pages()[0][INTERRUPT_PAGE_SIZE..]
-            .as_atomic_slice()
-            .unwrap()
-    }
 }
 
 /// Helper class for atomically operating on a large bitmap.
 struct AtomicBitmap<'a> {
-    bits: &'a [AtomicU64],
+    bits: &'a [AtomicU8],
 }
-
-const BITS_PER_WORD: usize = size_of::<AtomicU64>() * 8;
 
 impl<'a> AtomicBitmap<'a> {
     /// Creates a new bitmap using the specified slice as storage.
-    pub fn new(bits: &'a [AtomicU64]) -> Self {
+    pub fn new(bits: &'a [AtomicU8]) -> Self {
         Self { bits }
     }
 
     /// Sets the bit at the specified index.
     pub fn set(&self, index: usize) {
-        let bit = 1 << (index % BITS_PER_WORD);
-        self.bits[index / BITS_PER_WORD].fetch_or(bit, Ordering::SeqCst);
+        self.bits[index / 8].fetch_or(1 << (index % 8), Ordering::SeqCst);
     }
 
     /// Calls the provided callback for all bits currently set, clearing them in the process.
     pub fn scan_and_clear(&self, mut callback: impl FnMut(usize)) {
-        for (word_index, word) in self.bits.iter().enumerate() {
-            // Retrieve and clear the current word atomically.
-            let mut value = word.swap(0, Ordering::SeqCst);
-
-            // Scan the current word.
+        for (byte_index, byte) in self.bits.iter().enumerate() {
+            if byte.load(Ordering::SeqCst) == 0 {
+                continue;
+            }
+            let mut value = byte.swap(0, Ordering::SeqCst);
             while let Some(index) = value.lowest_one() {
-                value &= !(1u64 << index);
-                let index = word_index * BITS_PER_WORD + (index as usize);
-                callback(index);
+                value &= value - 1;
+                callback(byte_index * 8 + index as usize);
             }
         }
     }
@@ -137,41 +118,42 @@ mod tests {
 
     #[test]
     fn scan_preserves_bit_order_and_clears_boundary_bits() {
-        let bits = [
-            AtomicU64::new(1 | (1 << 63)),
-            AtomicU64::new(0),
-            AtomicU64::new(1 | (1 << 63)),
-        ];
+        let bits = [const { AtomicU8::new(0) }; 24];
+        bits[0].store(0x81, Ordering::Relaxed);
+        bits[1].store(1, Ordering::Relaxed);
+        bits[7].store(0x80, Ordering::Relaxed);
+        bits[16].store(1, Ordering::Relaxed);
+        bits[23].store(0x80, Ordering::Relaxed);
         let bitmap = AtomicBitmap::new(&bits);
         let mut indices = Vec::new();
         bitmap.scan_and_clear(|index| indices.push(index));
-        assert_eq!(indices, [0, 63, 128, 191]);
+        assert_eq!(indices, [0, 7, 8, 63, 128, 191]);
         bitmap.scan_and_clear(|_| panic!("bitmap was not cleared"));
     }
 
     #[test]
     fn test_atomic_bitmap() {
-        let bits: [AtomicU64; 128] = [0; 128].map(AtomicU64::new);
+        let bits = [const { AtomicU8::new(0) }; 1024];
         let bitmap = AtomicBitmap::new(&bits);
-        let mut expected_bits = [0u64; 128];
+        let mut expected_bits = [0u8; 1024];
 
         bitmap.set(5);
-        expected_bits[0] = 1u64 << 5;
+        expected_bits[0] = 1 << 5;
         compare_bits(&bits, &expected_bits);
 
         bitmap.set(500);
-        expected_bits[7] = 1u64 << 52;
+        expected_bits[62] = 1 << 4;
         compare_bits(&bits, &expected_bits);
 
         let mut set = vec![];
         bitmap.scan_and_clear(|index| set.push(index));
 
         assert_eq!(set, vec![5, 500]);
-        expected_bits = [0u64; 128];
+        expected_bits.fill(0);
         compare_bits(&bits, &expected_bits);
     }
 
-    fn compare_bits(bits: &[AtomicU64; 128], expected_bits: &[u64; 128]) {
+    fn compare_bits(bits: &[AtomicU8; 1024], expected_bits: &[u8; 1024]) {
         bits.iter().zip(expected_bits).for_each(|(left, right)| {
             assert_eq!(left.load(Ordering::Acquire), *right);
         })

@@ -4,6 +4,7 @@
 //! Implements a generic ATA disk drive with 48-bit LBA support, wrapping a
 //! [`Disk`].
 
+use super::CommandBuffer;
 use super::DriveRegister;
 use crate::DmaType;
 use crate::NewDeviceError;
@@ -15,24 +16,18 @@ use crate::protocol::IdeCommand;
 use crate::protocol::Status;
 use disk_backend::Disk;
 use disk_backend::DiskError;
-use guestmem::AlignedHeapMemory;
 use guestmem::GuestMemory;
 use guestmem::GuestMemoryError;
-use guestmem::ranges::PagedRange;
 use ide_resources::IdePath;
 use inspect::Inspect;
-use safeatomic::AtomicSliceOps;
-use scsi_buffers::RequestBuffers;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 use thiserror::Error;
 use tracing_helpers::ErrorValueExt;
 use zerocopy::FromZeros;
-use zerocopy::IntoBytes;
 
 const MAX_CMD_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -308,47 +303,6 @@ impl MediaGeometry {
     }
 }
 
-#[derive(Debug)]
-struct CommandBuffer {
-    buffer: Arc<AlignedHeapMemory>,
-}
-
-#[derive(Debug)]
-struct CommandBufferAccess {
-    memory: GuestMemory,
-}
-
-impl CommandBuffer {
-    fn new() -> Self {
-        Self {
-            buffer: Arc::new(AlignedHeapMemory::new(MAX_CMD_BUFFER_BYTES)),
-        }
-    }
-
-    fn access(&self) -> CommandBufferAccess {
-        CommandBufferAccess {
-            memory: GuestMemory::new("ata_buffer", self.buffer.clone()),
-        }
-    }
-}
-
-impl CommandBufferAccess {
-    fn buffers(&self, offset: usize, len: usize, is_write: bool) -> RequestBuffers<'_> {
-        // The buffer is 16 4KB pages long.
-        static BUFFER_RANGE: Option<PagedRange<'_>> = PagedRange::new(
-            0,
-            MAX_CMD_BUFFER_BYTES,
-            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-        );
-
-        RequestBuffers::new(
-            &self.memory,
-            BUFFER_RANGE.unwrap().subrange(offset, len),
-            is_write,
-        )
-    }
-}
-
 struct Io(Pin<Box<dyn Send + Future<Output = Result<(), DiskError>>>>);
 
 #[derive(Debug, PartialEq, Eq, Inspect)]
@@ -487,7 +441,7 @@ impl HardDrive {
             geometry,
             disk_path,
             read_only,
-            command_buffer: CommandBuffer::new(),
+            command_buffer: CommandBuffer::new(MAX_CMD_BUFFER_BYTES),
             io: None,
             waker: None,
         })
@@ -641,7 +595,6 @@ impl HardDrive {
         len: usize,
     ) -> Result<(), GuestMemoryError> {
         let buffer = self.state.buffer.as_mut().unwrap();
-        let buffer_ptr = &self.command_buffer.buffer[buffer.range()][..len];
         {
             let dma_type = buffer.dma_type.as_ref().unwrap();
 
@@ -658,10 +611,13 @@ impl HardDrive {
         // at inaccessible memory, propagate the error without advancing the
         // buffer so the caller can raise the bus master DMA error, just as real
         // hardware would on a failed bus access.
-        match buffer.dma_type.as_ref().unwrap() {
-            DmaType::Write => guest_memory.write_from_atomic(gpa, buffer_ptr),
-            DmaType::Read => guest_memory.read_to_atomic(gpa, buffer_ptr),
-        }?;
+        self.command_buffer.dma_transfer(
+            guest_memory,
+            gpa,
+            buffer.range(),
+            len,
+            buffer.dma_type.unwrap(),
+        )?;
 
         if buffer.advance(len as u32) {
             match buffer.dma_type.as_ref().unwrap() {
@@ -1089,7 +1045,10 @@ impl HardDrive {
             ..FromZeros::new_zeroed()
         };
 
-        self.command_buffer.buffer[..protocol::IDENTIFY_DEVICE_BYTES].atomic_write_obj(&features);
+        self.command_buffer
+            .memory
+            .write_plain(0, &features)
+            .unwrap();
 
         self.state.buffer = Some(BufferState::new(
             protocol::IDENTIFY_DEVICE_BYTES as u32,
@@ -1125,9 +1084,8 @@ impl HardDrive {
             }
         } as u32;
 
-        let current_buffer = &self.command_buffer.buffer[buffer_state.range()];
-
-        let length = length.min(current_buffer.len() as u32);
+        let offset = u64::from(buffer_state.current_byte);
+        let length = length.min(buffer_state.len());
         if length == 0 {
             return;
         }
@@ -1135,11 +1093,17 @@ impl HardDrive {
         // Any buffer size errors at this point are fatal.
         match io_type {
             IoPortData::Read(ref mut data) => {
-                current_buffer[..length as usize].atomic_read(&mut data[..length as usize]);
+                self.command_buffer
+                    .memory
+                    .read_at(offset, &mut data[..length as usize])
+                    .unwrap();
                 tracing::trace!(?data, "data payload");
             }
             IoPortData::Write(data) => {
-                current_buffer[..length as usize].atomic_write(&data[..length as usize]);
+                self.command_buffer
+                    .memory
+                    .write_at(offset, &data[..length as usize])
+                    .unwrap();
             }
         }
 
@@ -1186,14 +1150,14 @@ impl HardDrive {
             let write_sector_count = size / protocol::HARD_DRIVE_SECTOR_BYTES;
             let fua = command.fua;
 
-            let command_buffer = self.command_buffer.access();
+            let command_buffer = self.command_buffer.clone();
             tracing::trace!(
                 lba,
                 sector_count = write_sector_count,
                 "starting disk write"
             );
             self.set_io(async move |disk| {
-                let buffers = command_buffer.buffers(0, size as usize, false);
+                let buffers = command_buffer.buffers(size as usize, false);
                 disk.write_vectored(&buffers, lba, fua).await
             });
         }
@@ -1226,13 +1190,12 @@ impl HardDrive {
         // Data is not in track cache. Kick off read on task thread.
         // Request interrupt after read completes on task thread.
 
-        let command_buffer = self.command_buffer.access();
+        let command_buffer = self.command_buffer.clone();
 
         let sector_count = command.sectors_before_interrupt;
         tracing::trace!(lba, sector_count, "starting disk read");
         self.set_io(async move |disk| {
             let buffers = command_buffer.buffers(
-                0,
                 protocol::HARD_DRIVE_SECTOR_BYTES as usize * sector_count as usize,
                 true,
             );
@@ -1389,7 +1352,6 @@ pub(crate) mod save_restore {
     use self::state::SavedDmaType;
     use self::state::SavedRegisterState;
     use super::*;
-    use std::sync::atomic::Ordering;
     use vmcore::save_restore::RestoreError;
     use vmcore::save_restore::SaveError;
 
@@ -1524,10 +1486,7 @@ pub(crate) mod save_restore {
             } = &self.state;
 
             let command_buffer = if let Some(buffer_state) = &self.state.buffer {
-                self.command_buffer.buffer[buffer_state.range()]
-                    .iter()
-                    .map(|val| val.load(Ordering::Relaxed))
-                    .collect()
+                self.command_buffer.save(buffer_state.range())
             } else {
                 Vec::new()
             };
@@ -1664,8 +1623,7 @@ pub(crate) mod save_restore {
                 buffer: if command_buffer.is_empty() {
                     None
                 } else {
-                    self.command_buffer.buffer[..command_buffer.len()]
-                        .atomic_write(command_buffer.as_bytes());
+                    self.command_buffer.restore(&command_buffer)?;
 
                     Some(BufferState {
                         current_byte: 0,

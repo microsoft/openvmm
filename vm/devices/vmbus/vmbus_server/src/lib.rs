@@ -1492,15 +1492,16 @@ impl ServerTask {
         host_to_guest_interrupt: &Interrupt,
     ) -> anyhow::Result<()> {
         let control_page = lock_gpn_with_subrange(gm, in_gpadl.gpns()[0])?;
+        let control = ring::ControlSnapshot::read(|offset| control_page.load_u32(offset));
         if let Some(guest_to_host_event) = guest_to_host_event {
-            if ring::reader_needs_signal(control_page.pages()[0]) {
+            if control.reader_needs_signal() {
                 tracelimit::info_ratelimited!(channel = %channel.key, "waking host for incoming ring");
                 guest_to_host_event.0.deliver();
             }
         }
 
         let ring_size = gpadl_ring_size(&in_gpadl).try_into()?;
-        if ring::writer_needs_signal(control_page.pages()[0], ring_size) {
+        if control.writer_needs_signal(ring_size) {
             tracelimit::info_ratelimited!(channel = %channel.key, "waking guest for incoming ring");
             host_to_guest_interrupt.deliver();
         }
@@ -1515,14 +1516,15 @@ impl ServerTask {
         host_to_guest_interrupt: &Interrupt,
     ) -> anyhow::Result<()> {
         let control_page = lock_gpn_with_subrange(gm, out_gpadl.gpns()[0])?;
-        if ring::reader_needs_signal(control_page.pages()[0]) {
+        let control = ring::ControlSnapshot::read(|offset| control_page.load_u32(offset));
+        if control.reader_needs_signal() {
             tracelimit::info_ratelimited!(channel = %channel.key, "waking guest for outgoing ring");
             host_to_guest_interrupt.deliver();
         }
 
         if let Some(guest_to_host_event) = guest_to_host_event {
             let ring_size = gpadl_ring_size(&out_gpadl).try_into()?;
-            if ring::writer_needs_signal(control_page.pages()[0], ring_size) {
+            if control.writer_needs_signal(ring_size) {
                 tracelimit::info_ratelimited!(channel = %channel.key, "waking host for outgoing ring");
                 guest_to_host_event.0.deliver();
             }
@@ -2180,7 +2182,10 @@ fn inspect_ring(req: inspect::Request<'_>, gpadl: &AlignedGpadlView, gm: &GuestM
     // Lock just the control page. Use a subrange to allow a GuestMemory without a full mapping to
     // create one.
     if let Ok(pages) = lock_gpn_with_subrange(gm, gpadl.gpns()[0]) {
-        ring::inspect_ring(pages.pages()[0], &mut resp);
+        resp.field(
+            "control",
+            ring::ControlSnapshot::read(|offset| pages.load_u32(offset)),
+        );
     }
 }
 

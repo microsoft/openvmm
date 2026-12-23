@@ -24,7 +24,6 @@ inspect.workspace = true
 inspect_counters.workspace = true
 mesh.workspace = true
 pal_async.workspace = true
-safeatomic.workspace = true
 task_control.workspace = true
 
 anyhow.workspace = true

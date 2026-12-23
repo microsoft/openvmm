@@ -13,7 +13,6 @@ use inspect::Inspect;
 use inspect::Response;
 use memory_range::MemoryRange;
 use parking_lot::Mutex;
-use safeatomic::AtomicSliceOps;
 use sparse_mmap::Mappable;
 use sparse_mmap::MappableRef;
 use sparse_mmap::SparseMapping;
@@ -871,7 +870,11 @@ impl user_driver::DmaClient for PagePoolAllocator {
 
         // The VfioDmaBuffer trait requires that newly allocated buffers are
         // zeroed.
-        alloc.mapping().atomic_fill(0);
+        alloc
+            .inner
+            .mapping
+            .fill_at(alloc.mapping_offset, 0, len)
+            .context("failed to zero DMA buffer")?;
         alloc.into_memory_block()
     }
 
@@ -893,7 +896,6 @@ mod test {
     use crate::TestMapper;
     use inspect::Inspect;
     use memory_range::MemoryRange;
-    use safeatomic::AtomicSliceOps;
     use sparse_mmap::MappableRef;
     use vmcore::save_restore::SaveRestore;
 
@@ -1162,14 +1164,14 @@ mod test {
         let alloc = pool.allocator("test".into()).unwrap();
 
         let a1 = alloc.alloc(5.try_into().unwrap(), "alloc1".into()).unwrap();
-        let a1_mapping = a1.mapping();
-        assert_eq!(a1_mapping.len(), 5 * PAGE_SIZE as usize);
-        a1_mapping[123..][..4].atomic_write(&[1, 2, 3, 4]);
+        assert_eq!(a1.mapping().len(), 5 * PAGE_SIZE as usize);
+        let block = a1.into_memory_block().unwrap();
+        block.write_at(123, &[1, 2, 3, 4]);
         let mut data = [0; 4];
-        a1_mapping[123..][..4].atomic_read(&mut data);
+        block.read_at(123, &mut data);
         assert_eq!(data, [1, 2, 3, 4]);
         let mut data = [0; 2];
-        a1_mapping[125..][..2].atomic_read(&mut data);
+        block.read_at(125, &mut data);
         assert_eq!(data, [3, 4]);
     }
 }
