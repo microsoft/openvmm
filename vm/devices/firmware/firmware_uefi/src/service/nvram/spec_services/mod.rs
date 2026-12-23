@@ -278,10 +278,16 @@ impl<S: VmmNvramStorage> NvramSpecServices<S> {
     /// Nvram behavior changes after the guest signals that ExitBootServices has
     /// been called (e.g: hiding variables that are only accessible at
     /// boot-time).
-    pub fn exit_boot_services(&mut self) {
-        assert!(self.runtime_state.is_boot());
+    ///
+    /// Returns `true` if the transition from `Boot` to `Runtime` occurred, or
+    /// `false` if NVRAM was not in `Boot` state.
+    pub fn exit_boot_services(&mut self) -> bool {
+        if !self.runtime_state.is_boot() {
+            return false;
+        }
         tracing::trace!("NVRAM has entered runtime mode");
         self.runtime_state = RuntimeState::Runtime;
+        true
     }
 
     /// Called when the VM resets to return to the preboot state.
@@ -1070,9 +1076,18 @@ impl<S: VmmNvramStorage> NvramSpecServices<S> {
                     if attr.time_based_authenticated_write_access() {
                         use signature_list::SignatureDataPayload;
 
-                        let existing_signatures = ParseSignatureLists::new(&existing_data)
+                        let existing_signatures = match ParseSignatureLists::new(&existing_data)
                             .collect_signature_set()
-                            .expect("existing var must contain valid list of EFI_SIGNATURE_LIST");
+                        {
+                            Ok(sigs) => sigs,
+                            Err(e) => {
+                                return NvramResult(
+                                    (),
+                                    EfiStatus::INVALID_PARAMETER,
+                                    Some(NvramError::SignatureList(e)),
+                                );
+                            }
+                        };
 
                         // NOTE: the Hyper-V implementation filter signature lists in-place. While
                         // that *would* be more efficient, it also makes the code a _lot_ harder to
@@ -1296,10 +1311,7 @@ impl<S: VmmNvramStorage> NvramSpecServices<S> {
                 EfiStatus::SECURITY_VIOLATION,
                 Some(NvramError::AuthError(AuthError::CryptoError)),
             )),
-            Err(e) if e.key_var_error() => {
-                panic!("existing signature list must contain valid data: {}", e)
-            }
-            // all other errors are due to malformed auth_var data
+            // malformed auth_var or stored key variable data
             Err(e) => Err((
                 EfiStatus::SECURITY_VIOLATION,
                 Some(NvramError::AuthError(AuthError::CryptoFormat(e))),
@@ -1945,5 +1957,204 @@ mod test {
         let mut expected = initial_data;
         expected.extend_from_slice(&append_data);
         assert_eq!(data, Some(expected));
+    }
+
+    #[async_test]
+    async fn setup_mode_empty_x509_signature_list_append_returns_invalid_parameter() {
+        use uefi_specs::uefi::nvram::EFI_VARIABLE_AUTHENTICATION_2;
+        use uefi_specs::uefi::nvram::signature_list::EFI_CERT_X509_GUID;
+        use uefi_specs::uefi::nvram::signature_list::EFI_SIGNATURE_LIST;
+        use uefi_specs::uefi::nvram::vars;
+        use uefi_specs::uefi::signing::EFI_CERT_TYPE_PKCS7_GUID;
+        use uefi_specs::uefi::signing::WIN_CERT_TYPE_EFI_GUID;
+        use uefi_specs::uefi::signing::WIN_CERTIFICATE;
+        use uefi_specs::uefi::signing::WIN_CERTIFICATE_UEFI_GUID;
+        use uefi_specs::uefi::time::EfiTimezone;
+        use zerocopy::IntoBytes;
+
+        let mut nvram = NvramSpecServices::new(InMemoryNvram::new());
+        nvram.prepare_for_boot();
+
+        // In SetupMode (no PK enrolled), store a signature list header with
+        // signature_list_size == 28 (header-only) and signature_size == 0.
+        let empty_x509_header = EFI_SIGNATURE_LIST {
+            signature_type: EFI_CERT_X509_GUID,
+            signature_list_size: size_of::<EFI_SIGNATURE_LIST>() as u32,
+            signature_header_size: 0,
+            signature_size: 0,
+        };
+        let empty_x509_bytes = empty_x509_header.as_bytes().to_vec();
+
+        let (db_vendor, db_name) = vars::DB();
+        let auth_attr = EfiVariableAttributes::DEFAULT_ATTRIBUTES
+            .with_time_based_authenticated_write_access(true);
+
+        // Wrap payload with a minimal EFI_VARIABLE_AUTHENTICATION_2 header
+        // (SetupMode skips signature verification and stores the raw payload).
+        let make_auth2 = |payload: &[u8]| {
+            let mut buf = Vec::new();
+            let auth = EFI_VARIABLE_AUTHENTICATION_2 {
+                timestamp: EFI_TIME {
+                    year: 2026,
+                    month: 1,
+                    day: 1,
+                    hour: 0,
+                    minute: 0,
+                    second: 0,
+                    pad1: 0,
+                    nanosecond: 0,
+                    timezone: EfiTimezone(0),
+                    daylight: 0.into(),
+                    pad2: 0,
+                },
+                auth_info: WIN_CERTIFICATE_UEFI_GUID {
+                    header: WIN_CERTIFICATE {
+                        length: size_of::<WIN_CERTIFICATE_UEFI_GUID>() as u32,
+                        revision: 0x0200,
+                        certificate_type: WIN_CERT_TYPE_EFI_GUID,
+                    },
+                    cert_type: EFI_CERT_TYPE_PKCS7_GUID,
+                },
+            };
+            buf.extend_from_slice(auth.as_bytes());
+            buf.extend_from_slice(payload);
+            buf
+        };
+
+        let initial_write = make_auth2(&empty_x509_bytes);
+        nvram
+            .set_variable_ucs2(db_vendor, db_name, auth_attr.into(), initial_write)
+            .await
+            .unwrap();
+
+        // Appending nonempty data to the empty X509 list must return
+        // INVALID_PARAMETER without panicking and leave stored data unchanged.
+        let append_write = make_auth2(&[0xAA; 32]);
+        let res = nvram
+            .set_variable_ucs2(
+                db_vendor,
+                db_name,
+                auth_attr.with_append_write(true).into(),
+                append_write,
+            )
+            .await;
+        assert!(matches!(
+            res,
+            Err((
+                EfiStatus::INVALID_PARAMETER,
+                Some(NvramError::SignatureList(_))
+            ))
+        ));
+
+        let (_, stored) = nvram.get_variable_ucs2(db_vendor, db_name).await.unwrap();
+        assert_eq!(stored, empty_x509_bytes);
+    }
+
+    #[async_test]
+    async fn enrolled_empty_x509_pk_returns_security_violation_on_subsequent_auth_write() {
+        use uefi_specs::uefi::nvram::EFI_VARIABLE_AUTHENTICATION_2;
+        use uefi_specs::uefi::nvram::signature_list::EFI_CERT_X509_GUID;
+        use uefi_specs::uefi::nvram::signature_list::EFI_SIGNATURE_LIST;
+        use uefi_specs::uefi::nvram::vars;
+        use uefi_specs::uefi::signing::EFI_CERT_TYPE_PKCS7_GUID;
+        use uefi_specs::uefi::signing::WIN_CERT_TYPE_EFI_GUID;
+        use uefi_specs::uefi::signing::WIN_CERTIFICATE;
+        use uefi_specs::uefi::signing::WIN_CERTIFICATE_UEFI_GUID;
+        use uefi_specs::uefi::time::EfiTimezone;
+        use zerocopy::IntoBytes;
+
+        let mut nvram = NvramSpecServices::new(InMemoryNvram::new());
+        nvram.prepare_for_boot();
+
+        let make_auth2 = |pkcs7: &[u8], payload: &[u8]| {
+            let mut buf = Vec::new();
+            let auth = EFI_VARIABLE_AUTHENTICATION_2 {
+                timestamp: EFI_TIME {
+                    year: 2026,
+                    month: 1,
+                    day: 1,
+                    hour: 0,
+                    minute: 0,
+                    second: 0,
+                    pad1: 0,
+                    nanosecond: 0,
+                    timezone: EfiTimezone(0),
+                    daylight: 0.into(),
+                    pad2: 0,
+                },
+                auth_info: WIN_CERTIFICATE_UEFI_GUID {
+                    header: WIN_CERTIFICATE {
+                        length: (size_of::<WIN_CERTIFICATE_UEFI_GUID>() + pkcs7.len()) as u32,
+                        revision: 0x0200,
+                        certificate_type: WIN_CERT_TYPE_EFI_GUID,
+                    },
+                    cert_type: EFI_CERT_TYPE_PKCS7_GUID,
+                },
+            };
+            buf.extend_from_slice(auth.as_bytes());
+            buf.extend_from_slice(pkcs7);
+            buf.extend_from_slice(payload);
+            buf
+        };
+
+        // Enroll a header-only X509 Platform Key while in SetupMode (no PK yet).
+        let empty_x509_pk = EFI_SIGNATURE_LIST {
+            signature_type: EFI_CERT_X509_GUID,
+            signature_list_size: size_of::<EFI_SIGNATURE_LIST>() as u32,
+            signature_header_size: 0,
+            signature_size: 0,
+        };
+        let (pk_vendor, pk_name) = vars::PK();
+        let auth_attr = EfiVariableAttributes::DEFAULT_ATTRIBUTES
+            .with_time_based_authenticated_write_access(true);
+        nvram
+            .set_variable_ucs2(
+                pk_vendor,
+                pk_name,
+                auth_attr.into(),
+                make_auth2(&[], empty_x509_pk.as_bytes()),
+            )
+            .await
+            .unwrap();
+
+        // Confirm SetupMode transitioned to 0 (UserMode).
+        let (sm_vendor, sm_name) = vars::SETUP_MODE();
+        let (_, setup_mode) = nvram.get_variable_ucs2(sm_vendor, sm_name).await.unwrap();
+        assert_eq!(setup_mode, vec![0]);
+
+        // Minimal syntactically valid 1-signer DER PKCS#7 ContentInfo(SignedData)
+        // so stage 1 succeeds across all crypto backends and stage 2 parses the
+        // stored header-only PK signature list.
+        const MINIMAL_PKCS7_SIGNED_DATA: &[u8] = &[
+            0x30, 0x6b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+            0x5e, 0x30, 0x5c, 0x02, 0x01, 0x01, 0x31, 0x0f, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
+            0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x30, 0x0b, 0x06, 0x09, 0x2a,
+            0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0x31, 0x39, 0x30, 0x37, 0x02, 0x01,
+            0x01, 0x30, 0x11, 0x30, 0x0c, 0x31, 0x0a, 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x03,
+            0x0c, 0x01, 0x74, 0x02, 0x01, 0x01, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+            0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48,
+            0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00, 0x04, 0x01, 0x00,
+        ];
+
+        // Subsequent authenticated KEK write must return SECURITY_VIOLATION
+        // with FormatError::SignatureList rather than panicking.
+        let (kek_vendor, kek_name) = vars::KEK();
+        let res = nvram
+            .set_variable_ucs2(
+                kek_vendor,
+                kek_name,
+                auth_attr.into(),
+                make_auth2(MINIMAL_PKCS7_SIGNED_DATA, &[0xBB; 32]),
+            )
+            .await;
+        assert!(matches!(
+            res,
+            Err((
+                EfiStatus::SECURITY_VIOLATION,
+                Some(NvramError::AuthError(AuthError::CryptoFormat(
+                    auth_var_crypto::FormatError::SignatureList(_)
+                )))
+            ))
+        ));
     }
 }

@@ -168,7 +168,7 @@ impl<'a> ParseSignatureLists<'a> {
             let list = list?;
             let list = match list {
                 ParseSignatureList::X509(mut certs) => {
-                    let cert = certs.next().unwrap()?;
+                    let cert = certs.next().ok_or(ParseError::X509InvalidHeader)??;
                     assert!(certs.next().is_none());
 
                     if !filter(cert.header, SignatureDataPayload::X509(&cert.data.0)) {
@@ -214,7 +214,7 @@ impl<'a> ParseSignatureLists<'a> {
             let list = list?;
             match list {
                 ParseSignatureList::X509(mut certs) => {
-                    let cert = certs.next().unwrap()?;
+                    let cert = certs.next().ok_or(ParseError::X509InvalidHeader)??;
                     assert!(certs.next().is_none());
                     sig_set.insert((cert.header, cert.data.0));
                 }
@@ -252,7 +252,9 @@ impl<'a> ParseSignatureLists<'a> {
         ) = EFI_SIGNATURE_LIST::read_from_prefix(self.buf)
             .map_err(|_| ParseError::InvalidHeader)?; // TODO: zerocopy: map_err (https://github.com/microsoft/openvmm/issues/759)
 
-        let expected_data_len = signature_list_size as usize - size_of::<EFI_SIGNATURE_LIST>();
+        let expected_data_len = (signature_list_size as usize)
+            .checked_sub(size_of::<EFI_SIGNATURE_LIST>())
+            .ok_or(ParseError::InvalidHeader)?;
         if buf.len() < expected_data_len {
             return Err(ParseError::TruncatedData);
         }
@@ -300,6 +302,9 @@ impl<'a> ParseSignatureX509<'a> {
                 signature_size,
                 buf.len() as u32,
             ));
+        }
+        if buf.len() < size_of::<EFI_SIGNATURE_DATA>() {
+            return Err(ParseError::X509InvalidHeader);
         }
 
         Ok(ParseSignatureX509 { buf })
@@ -476,5 +481,47 @@ mod test {
             .unwrap();
 
         assert_eq!(lists_no_owner_1, new_lists_no_owner_1);
+    }
+
+    #[test]
+    fn rejects_short_and_empty_x509_signature_lists() {
+        let short_header = EFI_SIGNATURE_LIST {
+            signature_type: EFI_CERT_X509_GUID,
+            signature_list_size: (size_of::<EFI_SIGNATURE_LIST>() - 1) as u32,
+            signature_header_size: 0,
+            signature_size: 0,
+        };
+        assert!(matches!(
+            ParseSignatureLists::new(short_header.as_bytes()).collect_signature_set(),
+            Err(ParseError::InvalidHeader)
+        ));
+
+        let empty_x509 = EFI_SIGNATURE_LIST {
+            signature_type: EFI_CERT_X509_GUID,
+            signature_list_size: size_of::<EFI_SIGNATURE_LIST>() as u32,
+            signature_header_size: 0,
+            signature_size: 0,
+        };
+        assert!(matches!(
+            ParseSignatureLists::new(empty_x509.as_bytes()).collect_signature_set(),
+            Err(ParseError::X509InvalidHeader)
+        ));
+        assert!(matches!(
+            ParseSignatureLists::new(empty_x509.as_bytes()).collect_signature_lists(|_, _| true),
+            Err(ParseError::X509InvalidHeader)
+        ));
+
+        let truncated_x509_header = EFI_SIGNATURE_LIST {
+            signature_type: EFI_CERT_X509_GUID,
+            signature_list_size: (size_of::<EFI_SIGNATURE_LIST>() + 8) as u32,
+            signature_header_size: 0,
+            signature_size: 8,
+        };
+        let mut truncated_buf = truncated_x509_header.as_bytes().to_vec();
+        truncated_buf.extend_from_slice(&[0u8; 8]);
+        assert!(matches!(
+            ParseSignatureLists::new(&truncated_buf).collect_signature_set(),
+            Err(ParseError::X509InvalidHeader)
+        ));
     }
 }

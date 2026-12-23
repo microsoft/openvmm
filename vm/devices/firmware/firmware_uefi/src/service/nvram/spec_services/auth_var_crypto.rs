@@ -23,18 +23,6 @@ pub enum FormatError {
     AuthVarPkcs7Verify(#[source] crypto::pkcs7::Pkcs7VerifyError),
 }
 
-impl FormatError {
-    /// Whether the error is due to malformed data in the signature lists
-    pub fn key_var_error(&self) -> bool {
-        match self {
-            FormatError::SignatureList(_) | FormatError::SignatureListX509(_) => true,
-            FormatError::AuthVarPkcs7Der(_)
-            | FormatError::AuthVarPkcs7DerHeader(_)
-            | FormatError::AuthVarPkcs7Verify(_) => false,
-        }
-    }
-}
-
 /// Authenticate the variable against the certs in the provided signature_lists,
 /// returning `true` if the auth was successful.
 pub fn authenticate_variable(
