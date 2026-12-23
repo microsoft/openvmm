@@ -195,8 +195,7 @@ impl PciCapability for MsiCapability {
                         // Enable MSI
                         interrupt.enable(address, data, false);
                     } else if !new_enabled && old_enabled {
-                        // Disable MSI
-                        interrupt.disable();
+                        interrupt.mask();
                     }
                 }
             }
@@ -268,11 +267,9 @@ impl PciCapability for MsiCapability {
     fn reset(&mut self) {
         let mut state = self.state.lock();
 
-        // Disable MSI
-        if state.enabled {
-            if let Some(ref mut interrupt) = state.interrupt {
-                interrupt.disable();
-            }
+        // Clearing MSI Enable leaves the registration intact until teardown.
+        if let Some(interrupt) = &state.interrupt {
+            interrupt.disable();
         }
 
         // Reset to default values
@@ -363,11 +360,9 @@ mod save_restore {
 
             let mut state = self.state.lock();
 
-            // Disable current interrupt if needed
-            if state.enabled {
-                if let Some(ref mut interrupt) = state.interrupt {
-                    interrupt.disable();
-                }
+            // Release the previous registration even if delivery was masked.
+            if let Some(interrupt) = &state.interrupt {
+                interrupt.disable();
             }
 
             // Restore state
@@ -401,6 +396,57 @@ mod tests {
     use crate::test_helpers::TestPciInterruptController;
     use crate::test_helpers::read_cap_u32;
     use crate::test_helpers::write_cap_u32;
+    use test_with_tracing::test;
+
+    #[test]
+    fn msi_disable_retains_registration_until_reset_or_restore() {
+        use vmcore::save_restore::SaveRestore;
+
+        #[derive(Default)]
+        struct Backend(Mutex<Vec<(&'static str, u32)>>);
+
+        impl crate::msi::SignalMsi for Backend {
+            fn register_msi(&self, _: Option<u32>, data: u32) {
+                self.0.lock().push(("register", data));
+            }
+
+            fn unregister_msi(&self, _: Option<u32>, data: u32) {
+                self.0.lock().push(("unregister", data));
+            }
+
+            fn signal_msi(&self, _: Option<u32>, _: u64, data: u32) {
+                self.0.lock().push(("signal", data));
+            }
+        }
+
+        let backend = Arc::new(Backend::default());
+        let conn = MsiConnection::new();
+        conn.connect(backend.clone());
+        let mut cap = MsiCapability::new(0, true, false, &conn.target());
+        let saved = cap.save().unwrap();
+        write_cap_u32(&mut cap, 12, 7);
+        write_cap_u32(&mut cap, 0, 1 << 16);
+        write_cap_u32(&mut cap, 0, 0);
+        cap.interrupt().unwrap().deliver();
+        assert_eq!(*backend.0.lock(), [("register", 7)]);
+
+        write_cap_u32(&mut cap, 0, 1 << 16);
+        assert_eq!(*backend.0.lock(), [("register", 7), ("signal", 7)]);
+
+        write_cap_u32(&mut cap, 0, 0);
+        cap.reset();
+        assert_eq!(
+            *backend.0.lock(),
+            [("register", 7), ("signal", 7), ("unregister", 7)]
+        );
+
+        backend.0.lock().clear();
+        write_cap_u32(&mut cap, 12, 8);
+        write_cap_u32(&mut cap, 0, 1 << 16);
+        write_cap_u32(&mut cap, 0, 0);
+        cap.restore(saved).unwrap();
+        assert_eq!(*backend.0.lock(), [("register", 8), ("unregister", 8)]);
+    }
 
     #[test]
     fn msi_check() {

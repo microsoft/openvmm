@@ -2000,7 +2000,7 @@ mod tests {
     }
 
     async fn mmio_write(device: &mut VirtioMmioDevice, register: VirtioMmioRegister, value: u32) {
-        match device.mmio_write(u64::from(register.0), &value.to_le_bytes()) {
+        match device.mmio_write(0, u64::from(register.0), &value.to_le_bytes()) {
             IoResult::Ok => {}
             IoResult::Defer(mut token) => {
                 std::future::poll_fn(|cx| {

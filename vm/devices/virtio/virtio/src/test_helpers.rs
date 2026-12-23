@@ -64,12 +64,13 @@ impl ConfigInterrupt {
             0x1000,
         )
         .unwrap();
-        mmio.mmio_write(Reg::DRIVER_FEATURES_SEL.0.into(), &1u32.to_le_bytes())
+        mmio.mmio_write(0, Reg::DRIVER_FEATURES_SEL.0.into(), &1u32.to_le_bytes())
             .unwrap();
-        mmio.mmio_write(Reg::DRIVER_FEATURES.0.into(), &1u32.to_le_bytes())
+        mmio.mmio_write(0, Reg::DRIVER_FEATURES.0.into(), &1u32.to_le_bytes())
             .unwrap();
         let status = 15u32; // ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK
-        let IoResult::Defer(token) = mmio.mmio_write(Reg::STATUS.0.into(), &status.to_le_bytes())
+        let IoResult::Defer(token) =
+            mmio.mmio_write(0, Reg::STATUS.0.into(), &status.to_le_bytes())
         else {
             panic!("expected deferred DRIVER_OK");
         };
@@ -96,7 +97,7 @@ impl ConfigInterrupt {
             .unwrap();
         assert_eq!(u32::from_le_bytes(bytes), CONFIG_CHANGE);
         self.mmio
-            .mmio_write(Reg::INTERRUPT_ACK.0.into(), &CONFIG_CHANGE.to_le_bytes())
+            .mmio_write(0, Reg::INTERRUPT_ACK.0.into(), &CONFIG_CHANGE.to_le_bytes())
             .unwrap();
         let IoResult::Defer(token) = self
             .mmio

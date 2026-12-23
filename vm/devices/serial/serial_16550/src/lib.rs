@@ -909,7 +909,7 @@ impl MmioIntercept for Serial16550 {
         self.read(addr, data)
     }
 
-    fn mmio_write(&mut self, addr: u64, data: &[u8]) -> IoResult {
+    fn mmio_write(&mut self, _vp_index: u32, addr: u64, data: &[u8]) -> IoResult {
         self.write(addr, data)
     }
 
