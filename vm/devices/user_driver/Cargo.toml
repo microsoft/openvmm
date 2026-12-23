@@ -10,7 +10,6 @@ rust-version.workspace = true
 default = ["vfio"]
 vfio = [
     "dep:vfio_sys",
-    "dep:trycopy",
     "dep:inspect_counters",
     "dep:mesh",
     "dep:nix",
@@ -25,7 +24,7 @@ mmio_simulate_fallback = []
 [dependencies]
 inspect = { workspace = true, features = ["std"] }
 pal_async.workspace = true
-safeatomic.workspace = true
+trycopy.workspace = true
 event-listener.workspace = true
 guestmem.workspace = true
 
@@ -44,7 +43,6 @@ nix = { workspace = true, optional = true }
 pal_event.workspace = true
 pci_core = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
-trycopy = { workspace = true, optional = true }
 uevent = { workspace = true, optional = true }
 vfio-bindings = { workspace = true, optional = true }
 vfio_sys = { workspace = true, optional = true }

@@ -14,7 +14,6 @@ use guestmem::GuestMemoryError;
 use guestmem::ranges::PagedRange;
 use inspect::Inspect;
 use parking_lot::Mutex;
-use std::sync::atomic::AtomicU8;
 
 #[derive(Inspect)]
 pub struct PageAllocator {
@@ -138,8 +137,17 @@ impl ScopedPages<'_> {
         self.pages[index].physical_address
     }
 
-    pub fn page_as_slice(&self, index: usize) -> &[AtomicU8] {
-        &self.alloc.mem.as_slice()[self.pages[index].page_index * PAGE_SIZE..][..PAGE_SIZE]
+    /// Writes a list of little-endian device addresses into the specified page.
+    pub fn write_page_addresses(
+        &self,
+        index: usize,
+        addresses: impl ExactSizeIterator<Item = u64>,
+    ) {
+        assert!(addresses.len() <= PAGE_SIZE / size_of::<u64>());
+        let start = self.pages[index].page_index * PAGE_SIZE;
+        for (offset, address) in (0..PAGE_SIZE).step_by(size_of::<u64>()).zip(addresses) {
+            self.alloc.mem.write_obj(start + offset, &address.to_le());
+        }
     }
 
     pub fn read(&self, data: &mut [u8]) {

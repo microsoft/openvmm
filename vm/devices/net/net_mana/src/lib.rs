@@ -61,7 +61,6 @@ use net_backend::TxSegment;
 use net_backend::TxSegmentType;
 use net_backend::VlanMetadata;
 use pal_async::task::Spawn;
-use safeatomic::AtomicSliceOps;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -1018,9 +1017,11 @@ impl<T: DeviceBacking + Send> Queue for ManaQueue<T> {
                             // TODO: avoid this allocation by updating
                             // write_data to take a slice of shared memory.
                             let mut data = vec![0; len];
-                            self.rx_bounce_buffer.as_mut().unwrap().as_slice()
-                                [rx.bounce_offset as usize..][..len]
-                                .atomic_read(&mut data);
+                            self.rx_bounce_buffer
+                                .as_ref()
+                                .unwrap()
+                                .mem
+                                .read_at(rx.bounce_offset as usize, &mut data);
                             pool.write_data(rx.id, &data);
                         }
                         self.stats.rx_packets.increment();

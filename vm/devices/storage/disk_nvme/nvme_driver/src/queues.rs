@@ -8,10 +8,6 @@ use crate::driver::save_restore::CompletionQueueSavedState;
 use crate::driver::save_restore::SubmissionQueueSavedState;
 use crate::registers::DeviceRegisters;
 use inspect::Inspect;
-use safeatomic::AtomicSliceOps;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::Acquire;
-use std::sync::atomic::Ordering::Relaxed;
 use user_driver::DeviceBacking;
 use user_driver::memory::MemoryBlock;
 
@@ -139,41 +135,36 @@ impl CompletionQueue {
         self.cqid
     }
 
+    fn read_head(&self) -> (u64, usize) {
+        let offset = self.head as usize * size_of::<spec::Completion>();
+        // The controller publishes the entry with the phase bit. Sample the
+        // entire high word once, before reading any other completion data.
+        let high = self.mem.load_acquire_u64(offset + size_of::<u64>());
+        (high, offset)
+    }
+
     /// Peek at the completion entry at the current head position without
     /// advancing the head or committing. Returns diagnostic info about what
     /// is sitting in CQ DMA memory at the current head position.
     pub fn peek(&self) -> CqPeekResult {
-        let completion_mem = self.mem.as_slice()
-            [self.head as usize * size_of::<spec::Completion>()..][..size_of::<spec::Completion>()]
-            .as_atomic_slice::<AtomicU64>()
-            .unwrap();
-
-        let high = completion_mem[1].load(Acquire);
-        let status = spec::CompletionStatus::from((high >> 48) as u16);
-        let low = completion_mem[0].load(Relaxed);
+        let (high, offset) = self.read_head();
+        let low = self.mem.load_acquire_u64(offset);
         let completion: spec::Completion = zerocopy::transmute!([low, high]);
         CqPeekResult {
+            phase_match: completion.status.phase() == self.phase,
             completion,
-            phase_match: status.phase() == self.phase,
             head: self.head,
             expected_phase: self.phase,
         }
     }
 
     pub fn read(&mut self) -> Option<spec::Completion> {
-        let completion_mem = self.mem.as_slice()
-            [self.head as usize * size_of::<spec::Completion>()..][..size_of::<spec::Completion>()]
-            .as_atomic_slice::<AtomicU64>()
-            .unwrap();
-
-        // Check the phase bit, using an acquire read to ensure the rest of the
-        // completion is read with or after the phase bit.
-        let high = completion_mem[1].load(Acquire);
+        let (high, offset) = self.read_head();
         let status = spec::CompletionStatus::from((high >> 48) as u16);
         if status.phase() != self.phase {
             return None;
         }
-        let low = completion_mem[0].load(Relaxed);
+        let low = self.mem.load_acquire_u64(offset);
         let completion: spec::Completion = zerocopy::transmute!([low, high]);
         self.head += 1;
         if self.head == self.len {

@@ -8,12 +8,10 @@ use futures::FutureExt;
 use pal_async::DefaultDriver;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 use std::sync::mpsc;
 use std::time::Duration;
 use task_control::AsyncRun;
 use task_control::TaskControl;
-use vmbus_ring::CONTROL_WORD_COUNT;
 use vmbus_ring::FlatRingMem;
 use vmbus_ring::RingMem;
 
@@ -73,11 +71,15 @@ pub fn gated_channels(
 }
 
 impl RingMem for GatedRingMem {
-    fn control(&self) -> &[AtomicU32; CONTROL_WORD_COUNT] {
-        self.mem.control()
+    fn read_control(&self, offset: usize) -> u32 {
+        self.mem.read_control(offset)
     }
 
-    fn read_at(&self, addr: usize, data: &mut [u8]) {
+    fn write_control(&self, offset: usize, value: u32) {
+        self.mem.write_control(offset, value)
+    }
+
+    fn read_data(&self, addr: usize, data: &mut [u8]) {
         if let Some(gate) = &self.gate {
             let entered = gate.entered.lock().take();
             if let Some(entered) = entered {
@@ -88,11 +90,11 @@ impl RingMem for GatedRingMem {
                     .unwrap();
             }
         }
-        self.mem.read_at(addr, data);
+        self.mem.read_data(addr, data);
     }
 
-    fn write_at(&self, addr: usize, data: &[u8]) {
-        self.mem.write_at(addr, data);
+    fn write_data(&self, addr: usize, data: &[u8]) {
+        self.mem.write_data(addr, data);
     }
 
     fn len(&self) -> usize {

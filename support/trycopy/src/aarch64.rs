@@ -339,7 +339,7 @@ pub(crate) unsafe fn try_memset(dest: *mut u8, c: u8, length: usize) -> Result<(
 }
 
 macro_rules! try_read {
-    ($vis:vis $func:ident, $ty:ty, $asm:expr) => {
+    ($vis:vis $func:ident, $ty:ty, $asm:expr $(, $option:ident)*) => {
         /// # Safety
         /// `src` must be the start of a reserved address range covering the
         /// value. No alignment is required.
@@ -360,7 +360,7 @@ macro_rules! try_read {
                         out = out(reg) out,
                         src = in(reg) src,
                         width = const size_of::<$ty>(),
-                        options(nostack, readonly, preserves_flags),
+                        options(nostack, preserves_flags $(, $option)*),
                     );
                     // Narrow loads zero-extend; recovery alone sets the sign bit.
                     return if (out as i64) < 0 { Err(Fault) } else { Ok(out as $ty) };
@@ -377,7 +377,7 @@ macro_rules! try_read {
                     src = in(reg) src,
                     width = const size_of::<$ty>(),
                     lateout("x0") result,
-                    options(nostack, readonly),
+                    options(nostack $(, $option)*),
                 );
                 if result == 0 {
                     Ok(out as $ty)
@@ -389,10 +389,14 @@ macro_rules! try_read {
     };
 }
 
-try_read!(pub(crate) try_read8, u8, "ldrb {out:w}, [{src}]");
-try_read!(pub(crate) try_read16, u16, "ldrh {out:w}, [{src}]");
-try_read!(pub(crate) try_read32, u32, "ldr {out:w}, [{src}]");
-try_read!(pub(crate) try_read64, u64, "ldr {out:x}, [{src}]");
+try_read!(pub(crate) try_read8, u8, "ldrb {out:w}, [{src}]", readonly);
+try_read!(pub(crate) try_read16, u16, "ldrh {out:w}, [{src}]", readonly);
+try_read!(pub(crate) try_read32, u32, "ldr {out:w}, [{src}]", readonly);
+try_read!(pub(crate) try_read64, u64, "ldr {out:x}, [{src}]", readonly);
+
+// Use the RCsc load/store pair. Synchronizing loads must not use `readonly`.
+try_read!(pub(crate) try_load32, u32, "ldar {out:w}, [{src}]");
+try_read!(pub(crate) try_load64, u64, "ldar {out:x}, [{src}]");
 
 macro_rules! try_write {
     ($vis:vis $func:ident, $ty:ty, $asm:expr) => {
@@ -427,6 +431,7 @@ try_write!(pub(crate) try_write8, u8, "strb {val:w}, [{dest}]");
 try_write!(pub(crate) try_write16, u16, "strh {val:w}, [{dest}]");
 try_write!(pub(crate) try_write32, u32, "str {val:w}, [{dest}]");
 try_write!(pub(crate) try_write64, u64, "str {val:x}, [{dest}]");
+try_write!(pub(crate) try_store32, u32, "stlr {val:w}, [{dest}]");
 
 macro_rules! try_cmpxchg {
     ($vis:vis $func:ident, $ty:ty, $asm:expr) => {

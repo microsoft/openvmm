@@ -110,12 +110,12 @@ fn test_malformed_gpa_direct_packet() {
         transaction_id: 0,
     };
 
-    rmem.write_aligned(0, desc.as_bytes());
+    rmem.write_at(0, desc.as_bytes());
     let header = GpaDirectHeader {
         reserved: 0,
         range_count: 1,
     };
-    rmem.write_aligned(size_of::<PacketDescriptor>(), header.as_bytes());
+    rmem.write_at(size_of::<PacketDescriptor>(), header.as_bytes());
     let err = parse_packet(&rmem, 0, 16384).unwrap_err();
     assert!(matches!(
         err,
@@ -135,13 +135,13 @@ fn test_malformed_transfer_page_packet() {
         transaction_id: 0,
     };
 
-    rmem.write_aligned(0, desc.as_bytes());
+    rmem.write_at(0, desc.as_bytes());
     let header = TransferPageHeader {
         range_count: 1,
         transfer_page_set_id: 1,
         reserved: 0,
     };
-    rmem.write_aligned(size_of::<PacketDescriptor>(), header.as_bytes());
+    rmem.write_at(size_of::<PacketDescriptor>(), header.as_bytes());
     let err = parse_packet(&rmem, 0, 16384).unwrap_err();
     assert!(matches!(
         err,
@@ -361,7 +361,7 @@ fn malformed_peer_packets_are_rejected() {
             }
             .as_bytes(),
         );
-        Control(memory.control()).inp().store(32, Ordering::Relaxed);
+        memory.write_control(INP, 32);
         let mut incoming = reader.incoming().unwrap();
         let error = reader.read(&mut incoming).unwrap_err();
         assert_eq!(error.to_string(), expected.to_string());
@@ -373,7 +373,7 @@ fn malformed_peer_packets_are_rejected() {
 // Expected: Invalid input is rejected without making a valid ring unusable.
 #[test]
 fn invalid_ring_inputs_do_not_publish_packets() {
-    for size in [8, 4095, 4097] {
+    for size in [0, 8, 4095, 4097] {
         assert!(matches!(
             IncomingRing::new(FlatRingMem::new(size)),
             Err(Error::InvalidRingMemory)
@@ -381,9 +381,7 @@ fn invalid_ring_inputs_do_not_publish_packets() {
     }
     for pointer in [1, 4096, u32::MAX] {
         let memory = FlatRingMem::new(4096);
-        Control(memory.control())
-            .inp()
-            .store(pointer, Ordering::Relaxed);
+        memory.write_control(INP, pointer);
         assert!(matches!(
             IncomingRing::new(&memory).unwrap().incoming(),
             Err(Error::InvalidRingPointer)
@@ -445,64 +443,25 @@ fn invalid_ring_inputs_do_not_publish_packets() {
     assert!(!reader.can_read(&mut incoming).unwrap());
 }
 
-#[repr(C, align(4096))]
-struct TestPages([[AtomicU8; PAGE_SIZE]; 3]);
-
-impl TestPages {
-    fn new() -> Self {
-        Self(core::array::from_fn(|_| {
-            core::array::from_fn(|_| AtomicU8::new(0))
-        }))
+#[test]
+fn notification_checks_reject_invalid_free_space() {
+    let memory = FlatRingMem::new(4096);
+    memory.write_control(PENDING_SEND_SIZE, 16);
+    memory.write_control(INP, 4080);
+    let snapshot = || ControlSnapshot::read(|offset| memory.read_control(offset));
+    assert!(snapshot().reader_needs_signal());
+    assert!(!snapshot().writer_needs_signal(4096));
+    memory.write_control(OUTP, 8);
+    assert!(snapshot().writer_needs_signal(4096));
+    for invalid in [4081, 4096, u32::MAX] {
+        memory.write_control(OUTP, invalid);
+        assert!(!snapshot().writer_needs_signal(4096));
     }
 }
 
-impl AsRef<[AtomicU8]> for TestPages {
-    fn as_ref(&self) -> &[AtomicU8] {
-        self.0.as_flattened()
-    }
-}
-
-impl PagedMemory for TestPages {
-    fn control(&self) -> &[AtomicU8; PAGE_SIZE] {
-        &self.0[0]
-    }
-
-    fn data_page_count(&self) -> usize {
-        2
-    }
-
-    fn data(&self, page: usize) -> &[AtomicU8; PAGE_SIZE] {
-        &self.0[1 + page % 2]
-    }
-}
-
-// Logical data pages occupy slots 1 and 3, with an unmapped sentinel page between them.
-#[repr(C, align(4096))]
-struct GappedTestPages([[AtomicU8; PAGE_SIZE]; 4]);
-
-impl GappedTestPages {
-    fn new() -> Self {
-        Self(core::array::from_fn(|page| {
-            core::array::from_fn(|_| AtomicU8::new(if page == 2 { 0xa5 } else { 0 }))
-        }))
-    }
-}
-
-impl PagedMemory for &GappedTestPages {
-    fn control(&self) -> &[AtomicU8; PAGE_SIZE] {
-        &self.0[0]
-    }
-
-    fn data_page_count(&self) -> usize {
-        2
-    }
-
-    fn data(&self, page: usize) -> &[AtomicU8; PAGE_SIZE] {
-        &self.0[1 + (page % 2) * 2]
-    }
-}
-
-fn check_memory_boundaries(memory: impl RingMem + Sync) {
+#[test]
+fn ring_preserves_wrapped_data() {
+    let memory = FlatRingMem::new(2 * PAGE_SIZE);
     let len = memory.len();
     let mut expected = vec![0; len];
     for (sequence, address) in [0, PAGE_SIZE - 3, len - 5, len, len + 11]
@@ -526,7 +485,7 @@ fn check_memory_boundaries(memory: impl RingMem + Sync) {
     for (sequence, address) in [PAGE_SIZE - 8, len - 8, len + 8].into_iter().enumerate() {
         let payload: [u8; 32] =
             core::array::from_fn(|offset| (0x80 + sequence * 32 + offset) as u8);
-        memory.write_aligned(address, &payload);
+        memory.write_at(address, &payload);
         for (offset, value) in payload.iter().enumerate() {
             expected[(address + offset) % len] = *value;
         }
@@ -534,7 +493,7 @@ fn check_memory_boundaries(memory: impl RingMem + Sync) {
         memory.read_at(0, &mut received);
         assert_eq!(received, expected);
         let mut received = [0; 32];
-        memory.read_aligned(address, &mut received);
+        memory.read_at(address, &mut received);
         assert_eq!(received, payload);
     }
 
@@ -545,26 +504,6 @@ fn check_memory_boundaries(memory: impl RingMem + Sync) {
         write_simple(&mut writer, &payload).unwrap();
         assert_eq!(read_simple(&mut reader).0, payload);
     }
-}
-
-// Test: Copy bytes and exchange packets through a single-mapped ring at boundaries.
-// Expected: Wrapped and aligned accesses preserve bytes without corrupting neighbors.
-#[test]
-fn single_mapped_memory_preserves_wrapped_data() {
-    check_memory_boundaries(SingleMappedRingMem(TestPages::new()));
-}
-
-// Test: Copy bytes and exchange packets across discontiguous pages and ring wrap.
-// Expected: Ordinary and atomic aligned accesses preserve exact bytes and leave the unmapped gap intact.
-#[test]
-fn paged_memory_preserves_wrapped_data() {
-    let pages = GappedTestPages::new();
-    check_memory_boundaries(PagedRingMem::new(&pages));
-    assert!(
-        pages.0[2]
-            .iter()
-            .all(|byte| byte.load(Ordering::Relaxed) == 0xa5)
-    );
 }
 
 // Test: Use advertised packet sizes to fill a ring with unaligned payload lengths.

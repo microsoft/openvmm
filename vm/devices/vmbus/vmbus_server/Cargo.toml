@@ -29,7 +29,6 @@ async-trait.workspace = true
 futures.workspace = true
 futures-concurrency.workspace = true
 parking_lot.workspace = true
-safeatomic.workspace = true
 slab.workspace = true
 thiserror.workspace = true
 tracelimit.workspace = true

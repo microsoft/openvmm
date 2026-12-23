@@ -14,7 +14,6 @@ use net_backend::RxBufferSegment;
 use net_backend::RxChecksumState;
 use net_backend::RxId;
 use net_backend::RxMetadata;
-use safeatomic::AtomicSliceOps;
 use std::ops::Range;
 use std::sync::Arc;
 use thiserror::Error;
@@ -24,7 +23,6 @@ use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
-const PAGE_SIZE: usize = 4096;
 const PAGE_SIZE32: u32 = 4096;
 
 #[derive(Debug, Error)]
@@ -121,16 +119,8 @@ impl GuestBuffers {
         })
     }
 
-    fn write_at(&self, offset: u32, mut buf: &[u8]) {
-        let mut offset = offset as usize;
-        while !buf.is_empty() {
-            let len = (PAGE_SIZE - offset % PAGE_SIZE).min(buf.len());
-            let (this, next) = buf.split_at(len);
-            self.locked_pages.pages()[offset / PAGE_SIZE][offset % PAGE_SIZE..][..len]
-                .atomic_write(this);
-            buf = next;
-            offset += len;
-        }
+    fn write_at(&self, offset: u32, buf: &[u8]) {
+        self.locked_pages.write_at(offset as usize, buf);
     }
 }
 
@@ -157,7 +147,7 @@ fn compute_buffer_segments(v: &mut Vec<RxBufferSegment>, gpns: &[u64], mut range
             end_page += 1;
         }
 
-        let gpa = gpns[start_page as usize] * PAGE_SIZE as u64 + start_offset as u64;
+        let gpa = gpns[start_page as usize] * PAGE_SIZE32 as u64 + start_offset as u64;
         let end = (end_page * PAGE_SIZE32).min(range.end);
 
         v.push(RxBufferSegment {
