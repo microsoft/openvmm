@@ -523,6 +523,14 @@ impl PetriVmConfigOpenVmm {
                 None
             };
 
+        let generation_id_send = if !properties.minimal_mode {
+            let (send, recv) = mesh::channel();
+            chipset = chipset.with_generation_id(recv);
+            Some(send)
+        } else {
+            None
+        };
+
         let layout_config = chipset.layout_config();
         let chipset = chipset
             .build()
@@ -770,6 +778,7 @@ impl PetriVmConfigOpenVmm {
             vpci_resources: vec![],
             debugger_rpc: None,
             rtc_delta_milliseconds: 0,
+            generation_id_send,
         };
 
         // Make the pipette connection listener.
