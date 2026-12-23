@@ -1430,6 +1430,170 @@ async fn tx_bounce_lso_drops_and_remains_ready(driver: DefaultDriver) {
 }
 
 #[async_test]
+async fn tx_direct_dma_invalid_gpa_drops_without_panicking(driver: DefaultDriver) {
+    let (mut queue, mut pool, arena, mut endpoint) =
+        new_test_queue_with_mode(&driver, GuestDmaMode::DirectDma).await;
+
+    let mut invalid = TxPacketBuilder::new();
+    invalid.push(TxSegment {
+        ty: net_backend::TxSegmentType::Head(net_backend::TxMetadata {
+            id: TxId(10),
+            segment_count: 1,
+            len: 64,
+            ..Default::default()
+        }),
+        gpa: 1u64 << 40,
+        len: 64,
+    });
+    assert_eq!(queue.tx_avail(&mut pool, invalid.segments()).unwrap().1, 1);
+    assert_eq!(
+        (
+            queue.posted_tx.len(),
+            queue.dropped_tx.front().map(|id| id.0)
+        ),
+        (0, Some(10))
+    );
+
+    let mut done = [TxId(0)];
+    assert_eq!(queue.tx_poll(&mut pool, &mut done).unwrap(), 1);
+    assert_eq!(done[0].0, 10);
+
+    let mut follow_up = TxPacketBuilder::new();
+    build_tx_segments(110, 2, false, &mut follow_up);
+    set_packet_id_and_mss(&mut follow_up, 11, 0);
+    submit_test_packet(&mut queue, &mut pool, &follow_up, 11);
+
+    drop(queue);
+    endpoint.vport.destroy(arena).await;
+    endpoint.stop().await;
+}
+
+#[async_test]
+async fn tx_bounce_oversized_packet_drops_without_panicking(driver: DefaultDriver) {
+    let (mut queue, mut pool, arena, mut endpoint) =
+        new_test_queue_with_mode(&driver, GuestDmaMode::BounceBuffer).await;
+
+    let mut oversized = TxPacketBuilder::new();
+    oversized.push(TxSegment {
+        ty: net_backend::TxSegmentType::Head(net_backend::TxMetadata {
+            id: TxId(12),
+            segment_count: 1,
+            len: 5000,
+            ..Default::default()
+        }),
+        gpa: 0,
+        len: 5000,
+    });
+    assert_eq!(
+        queue.tx_avail(&mut pool, oversized.segments()).unwrap().1,
+        1
+    );
+    assert_eq!(
+        (
+            queue.posted_tx.len(),
+            queue.dropped_tx.front().map(|id| id.0)
+        ),
+        (0, Some(12))
+    );
+
+    let mut done = [TxId(0)];
+    assert_eq!(queue.tx_poll(&mut pool, &mut done).unwrap(), 1);
+    assert_eq!(done[0].0, 12);
+
+    drop(queue);
+    endpoint.vport.destroy(arena).await;
+    endpoint.stop().await;
+}
+
+#[async_test]
+async fn rx_direct_dma_invalid_then_valid_posts_valid_buffer(driver: DefaultDriver) {
+    struct BadFirstRxPool {
+        inner: net_backend::tests::Bufs,
+    }
+
+    impl BufferAccess for BadFirstRxPool {
+        fn guest_memory(&self) -> &guestmem::GuestMemory {
+            self.inner.guest_memory()
+        }
+        fn write_data(&mut self, id: RxId, data: &[u8]) {
+            self.inner.write_data(id, data);
+        }
+        fn push_guest_addresses(&self, id: RxId, buf: &mut Vec<net_backend::RxBufferSegment>) {
+            if id.0 == 1 {
+                buf.push(net_backend::RxBufferSegment {
+                    gpa: 1u64 << 40,
+                    len: 64,
+                });
+            } else {
+                self.inner.push_guest_addresses(id, buf);
+            }
+        }
+        fn capacity(&self, id: RxId) -> u32 {
+            self.inner.capacity(id)
+        }
+        fn write_header(&mut self, id: RxId, metadata: &net_backend::RxMetadata) {
+            self.inner.write_header(id, metadata);
+        }
+    }
+
+    let (mut queue, pool, arena, mut endpoint) =
+        new_test_queue_with_mode(&driver, GuestDmaMode::DirectDma).await;
+    let mut bad_pool = BadFirstRxPool { inner: pool };
+
+    queue.rx_avail(&mut bad_pool, &[RxId(1), RxId(2)]);
+    assert_eq!(queue.stats.rx_errors.get(), 1);
+    assert_eq!(queue.posted_rx.len(), 1);
+    assert_eq!(queue.posted_rx[0].id.0, 2);
+    assert!(queue.avail_rx.is_empty());
+
+    drop(queue);
+    endpoint.vport.destroy(arena).await;
+    endpoint.stop().await;
+}
+
+#[async_test]
+async fn rx_bounce_jumbo_capacity_posts_without_stalling(driver: DefaultDriver) {
+    struct JumboRxPool {
+        inner: net_backend::tests::Bufs,
+        capacity: u32,
+    }
+
+    impl BufferAccess for JumboRxPool {
+        fn guest_memory(&self) -> &guestmem::GuestMemory {
+            self.inner.guest_memory()
+        }
+        fn write_data(&mut self, id: RxId, data: &[u8]) {
+            self.inner.write_data(id, data);
+        }
+        fn push_guest_addresses(&self, id: RxId, buf: &mut Vec<net_backend::RxBufferSegment>) {
+            self.inner.push_guest_addresses(id, buf);
+        }
+        fn capacity(&self, _id: RxId) -> u32 {
+            self.capacity
+        }
+        fn write_header(&mut self, id: RxId, metadata: &net_backend::RxMetadata) {
+            self.inner.write_header(id, metadata);
+        }
+    }
+
+    let (mut queue, pool, arena, mut endpoint) =
+        new_test_queue_with_mode(&driver, GuestDmaMode::BounceBuffer).await;
+    let mut jumbo_pool = JumboRxPool {
+        inner: pool,
+        capacity: 9000,
+    };
+
+    queue.rx_avail(&mut jumbo_pool, &[RxId(1), RxId(2)]);
+    assert_eq!(queue.stats.rx_errors.get(), 0);
+    assert_eq!(queue.posted_rx.len(), 2);
+    assert!(queue.avail_rx.is_empty());
+
+    drop(queue);
+    endpoint.vport.destroy(arena).await;
+    endpoint.stop().await;
+}
+
+#[async_test]
 #[should_panic(expected = "TX CQE arrived with no matching posted TX")]
 async fn tx_spurious_cqe_panics(driver: DefaultDriver) {
     use gdma_defs::bnic::CQE_TX_OKAY;
