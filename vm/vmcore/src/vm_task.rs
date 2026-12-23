@@ -344,7 +344,7 @@ impl Driver for VmTaskDriver {
     fn new_dyn_process_wait(
         &self,
         pid: i32,
-    ) -> std::io::Result<pal_async::driver::PollImpl<dyn pal_async::process::macos::PollProcessWait>>
+    ) -> io::Result<pal_async::driver::PollImpl<dyn pal_async::process::macos::PollProcessWait>>
     {
         self.inner.driver().new_dyn_process_wait(pid)
     }
