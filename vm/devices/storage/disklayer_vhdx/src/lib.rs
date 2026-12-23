@@ -10,12 +10,14 @@
 //! # Modules
 //!
 //! - [`io`] — `BlockingFile`: async file I/O via `blocking::unblock`
-
 #![forbid(unsafe_code)]
 
 pub mod chain;
 pub mod io;
 pub mod resolver;
+
+#[cfg(target_os = "linux")]
+mod uring;
 
 use disk_backend::DiskError;
 use disk_backend::UnmapBehavior;
@@ -25,7 +27,11 @@ use guestmem::MemoryRead;
 use guestmem::MemoryWrite;
 use inspect::Inspect;
 use io::BlockingFile;
+#[cfg(target_os = "linux")]
+use pal_async::driver::Driver;
 use scsi_buffers::RequestBuffers;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use vhdx::AsyncFile;
 use vhdx::ReadRange;
 use vhdx::VhdxFile;
@@ -42,6 +48,9 @@ pub struct VhdxLayer {
     vhdx: VhdxFile<BlockingFile>,
     #[inspect(skip)]
     file: BlockingFile,
+    #[cfg(target_os = "linux")]
+    #[inspect(skip)]
+    io_uring_driver: Option<Arc<dyn Driver>>,
     sector_size: u32,
     physical_sector_size: u32,
     sector_count: u64,
@@ -66,6 +75,8 @@ impl VhdxLayer {
         Self {
             vhdx,
             file,
+            #[cfg(target_os = "linux")]
+            io_uring_driver: None,
             sector_size,
             physical_sector_size,
             sector_count,
@@ -73,6 +84,66 @@ impl VhdxLayer {
             has_parent,
             read_only,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_io_uring_driver(mut self, driver: Arc<dyn Driver>) -> Self {
+        self.io_uring_driver = Some(driver);
+        self
+    }
+
+    async fn read_data(
+        &self,
+        file_offset: u64,
+        buffers: &RequestBuffers<'_>,
+    ) -> Result<(), DiskError> {
+        #[cfg(target_os = "linux")]
+        if let Some(driver) = &self.io_uring_driver
+            && uring::is_supported(driver.as_ref()).map_err(DiskError::Io)?
+        {
+            if buffers.guest_memory().supports_kernel_lock() {
+                match disk_file_io::read_guest_exact(
+                    driver.as_ref(),
+                    self.file.clone_arc(),
+                    buffers,
+                    file_offset,
+                )
+                .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(disk_file_io::GuestReadError::Access(error)) => return Err(error.into()),
+                    Err(disk_file_io::GuestReadError::Io(error))
+                        if error.kind() == std::io::ErrorKind::Unsupported => {}
+                    Err(disk_file_io::GuestReadError::Io(error)) => {
+                        return Err(DiskError::Io(error));
+                    }
+                }
+            }
+            match disk_file_io::read_owned_exact(
+                driver.as_ref(),
+                self.file.clone_arc(),
+                self.file.alloc_buffer(buffers.len()),
+                file_offset,
+            )
+            .await
+            {
+                Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                    tracelimit::warn_ratelimited!(
+                        %error,
+                        "VHDX io_uring read unsupported, using blocking I/O"
+                    );
+                }
+                Err(error) => return Err(DiskError::Io(error)),
+                Ok(buf) => return buffers.writer().write(&buf).map_err(DiskError::from),
+            }
+        }
+
+        let buf = self
+            .file
+            .read_into(file_offset, self.file.alloc_buffer(buffers.len()))
+            .await
+            .map_err(DiskError::Io)?;
+        buffers.writer().write(&buf).map_err(DiskError::from)
     }
 }
 
@@ -158,19 +229,8 @@ impl LayerIo for VhdxLayer {
                 } => {
                     let buf_offset = (guest_offset - offset) as usize;
 
-                    // Read from the VHDX file into an owned buffer (zero-copy I/O).
-                    let buf = self.file.alloc_buffer(length as usize);
-                    let buf = self
-                        .file
-                        .read_into(file_offset, buf)
-                        .await
-                        .map_err(DiskError::Io)?;
-
-                    // Write data into the request buffers at the correct position.
-                    buffers
-                        .subrange(buf_offset, length as usize)
-                        .writer()
-                        .write(buf.as_ref())?;
+                    self.read_data(file_offset, &buffers.subrange(buf_offset, length as usize))
+                        .await?;
 
                     // Mark these sectors as present.
                     let start_sector = guest_offset / self.sector_size as u64;
@@ -425,6 +485,100 @@ mod tests {
         disk.read_vectored(&owned.buffer(&mem), 1).await.unwrap();
         mem.read_at(0, &mut buf).unwrap();
         assert_eq!(buf, vec![0u8; 512]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn native_layer_read_uses_configured_ring(driver: DefaultDriver) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.vhdx");
+        let layer = create_and_open_layer(&path, &driver)
+            .await
+            .with_io_uring_driver(Arc::new(driver.clone()));
+        let disk = wrap_in_layered_disk(layer).await;
+        let mem = GuestMemory::allocate(512);
+        let pattern = (0..512).map(|n| n as u8).collect::<Vec<_>>();
+        mem.write_at(0, &pattern).unwrap();
+        let writable = OwnedRequestBuffers::linear(0, 512, false);
+        disk.write_vectored(&writable.buffer(&mem), 0, false)
+            .await
+            .unwrap();
+        mem.write_at(0, &[0; 512]).unwrap();
+        let readable = OwnedRequestBuffers::linear(0, 512, true);
+        disk.read_vectored(&readable.buffer(&mem), 0).await.unwrap();
+        let mut actual = [0; 512];
+        mem.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual.as_slice(), pattern);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn native_layer_read_accepts_an_existing_default_ring(driver: DefaultDriver) {
+        driver.io_uring_set_entries(64).unwrap();
+        if !driver.io_uring_probe(io_uring::opcode::Read::CODE) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.vhdx");
+        let layer = create_and_open_layer(&path, &driver)
+            .await
+            .with_io_uring_driver(Arc::new(driver.clone()));
+        let disk = wrap_in_layered_disk(layer).await;
+        let mem = GuestMemory::allocate(512);
+        let pattern = [0x5a; 512];
+        mem.write_at(0, &pattern).unwrap();
+        let writable = OwnedRequestBuffers::linear(0, 512, false);
+        disk.write_vectored(&writable.buffer(&mem), 0, false)
+            .await
+            .unwrap();
+        mem.write_at(0, &[0; 512]).unwrap();
+        let readable = OwnedRequestBuffers::linear(0, 512, true);
+        disk.read_vectored(&readable.buffer(&mem), 0).await.unwrap();
+        let mut actual = [0; 512];
+        mem.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, pattern);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn native_large_reads_preserve_data_and_staging_fallback(driver: DefaultDriver) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.vhdx");
+        let layer = create_and_open_layer_with_params(
+            &path,
+            &driver,
+            vhdx::CreateParams {
+                disk_size: 8 * 1024 * 1024,
+                ..Default::default()
+            },
+        )
+        .await
+        .with_io_uring_driver(Arc::new(driver.clone()));
+        let disk = wrap_in_layered_disk(layer).await;
+        let mem = GuestMemory::allocate(1024 * 1024);
+        let pattern = (0..1024 * 1024).map(|n| n as u8).collect::<Vec<_>>();
+        mem.write_at(0, &pattern).unwrap();
+        let write = OwnedRequestBuffers::linear(0, pattern.len(), false);
+        disk.write_vectored(&write.buffer(&mem), 0, false)
+            .await
+            .unwrap();
+        mem.write_at(0, &vec![0; pattern.len()]).unwrap();
+        let read = OwnedRequestBuffers::linear(0, pattern.len(), true);
+        disk.read_vectored(&read.buffer(&mem), 0).await.unwrap();
+        let mut actual = vec![0; pattern.len()];
+        mem.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, pattern);
+
+        let non_lockable = GuestMemory::new(
+            "vhdx-non-lockable",
+            guestmem::NonLockable(guestmem::AlignedHeapMemory::new(pattern.len())),
+        );
+        let read = OwnedRequestBuffers::linear(0, pattern.len(), true);
+        disk.read_vectored(&read.buffer(&non_lockable), 0)
+            .await
+            .unwrap();
+        non_lockable.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, pattern);
     }
 
     #[async_test]

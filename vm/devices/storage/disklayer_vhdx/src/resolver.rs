@@ -9,6 +9,8 @@ use async_trait::async_trait;
 use disk_backend_resources::layer::VhdxDiskLayerHandle;
 use disk_layered::resolve::ResolveDiskLayerParameters;
 use disk_layered::resolve::ResolvedDiskLayer;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use thiserror::Error;
 use vhdx::VhdxFile;
 use vm_resource::AsyncResolveResource;
@@ -44,6 +46,8 @@ impl AsyncResolveResource<DiskLayerHandleKind, VhdxDiskLayerHandle> for VhdxDisk
         input: ResolveDiskLayerParameters<'_>,
     ) -> Result<Self::Output, Self::Error> {
         let read_only = resource.read_only || input.read_only;
+        #[cfg(target_os = "linux")]
+        let io_uring_driver = Arc::new(input.driver_source.current());
         let file = BlockingFile::new(resource.file);
         let file2 = file.clone();
         let vhdx = if read_only {
@@ -58,8 +62,9 @@ impl AsyncResolveResource<DiskLayerHandleKind, VhdxDiskLayerHandle> for VhdxDisk
                 .await
                 .map_err(ResolveVhdxError::Open)?
         };
-        Ok(ResolvedDiskLayer::new(VhdxLayer::new(
-            vhdx, file2, read_only,
-        )))
+        let layer = VhdxLayer::new(vhdx, file2, read_only);
+        #[cfg(target_os = "linux")]
+        let layer = layer.with_io_uring_driver(io_uring_driver);
+        Ok(ResolvedDiskLayer::new(layer))
     }
 }

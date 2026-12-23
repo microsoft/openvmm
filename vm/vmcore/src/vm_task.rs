@@ -308,6 +308,11 @@ impl Driver for VmTaskDriver {
     }
 
     #[cfg(target_os = "linux")]
+    fn io_uring_set_entries(&self, entries: u32) -> std::io::Result<()> {
+        self.inner.driver().io_uring_set_entries(entries)
+    }
+
+    #[cfg(target_os = "linux")]
     unsafe fn io_uring_submit(
         &self,
         sqe: pal_async::io_uring::Entry,
@@ -585,6 +590,11 @@ pub mod thread {
         #[cfg(target_os = "linux")]
         fn io_uring_probe(&self, opcode: u8) -> bool {
             self.with_driver(|d| d.io_uring_probe(opcode))
+        }
+
+        #[cfg(target_os = "linux")]
+        fn io_uring_set_entries(&self, entries: u32) -> std::io::Result<()> {
+            self.with_driver(|d| d.io_uring_set_entries(entries))
         }
 
         #[cfg(target_os = "linux")]

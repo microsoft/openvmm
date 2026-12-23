@@ -103,6 +103,10 @@ particular strategy.
   opens parent chains automatically.
 - On Windows, OpenVMM uses VHDMP for `.vhdx` files. The native backend
   supports guest trim/unmap when the driver advertises SCSI UNMAP support.
+- On Linux, raw disk I/O requires `io_uring`. VHDX data reads prefer it when
+  available and fall back to blocking I/O. Both request 256 submission entries
+  per executor when creating a ring; an existing ring keeps its capacity.
+  VHDX writes, metadata and flush remain blocking.
 
 ## Parent lookup
 
