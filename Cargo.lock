@@ -9953,6 +9953,7 @@ dependencies = [
  "async-trait",
  "chipset_device",
  "guestmem",
+ "guid",
  "hvdef",
  "inspect",
  "membacking",

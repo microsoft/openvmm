@@ -20,6 +20,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::prelude::*;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Weak;
 use vfio_sys::iommufd::ViommuAlloc;
@@ -827,7 +828,23 @@ impl DirectDeviceObjects {
     }
 }
 
+/// Returns the Hyper-V logical device ID that the host kernel expects as the
+/// vDEVICE ID of a directly attached device.
+///
+/// The root partition identifies a device by PCI segment, bus, device and
+/// function. On an L1VH host the device is a Hyper-V virtual PCI device on
+/// VMBus, and the kernel derives the ID from its VMBus instance GUID
+/// (`hv_pci_vmbus_device_id()`), so the device's sysfs path decides which form
+/// applies.
 fn hyperv_logical_device_id(pci_id: &str) -> anyhow::Result<u64> {
+    // The link target spells out the device's parents in the sysfs tree.
+    let sysfs = Path::new("/sys/bus/pci/devices").join(pci_id);
+    let path = std::fs::read_link(&sysfs)
+        .with_context(|| format!("failed to read {}", sysfs.display()))?;
+    logical_device_id_for_sysfs_path(pci_id, &path)
+}
+
+fn logical_device_id_for_sysfs_path(pci_id: &str, path: &Path) -> anyhow::Result<u64> {
     let (segment, rest) = pci_id.split_once(':').context("missing PCI segment")?;
     let (bus, rest) = rest.split_once(':').context("missing PCI bus")?;
     let (device, function) = rest.split_once('.').context("missing PCI function")?;
@@ -835,8 +852,30 @@ fn hyperv_logical_device_id(pci_id: &str) -> anyhow::Result<u64> {
     let bus = u8::from_str_radix(bus, 16).context("invalid PCI bus")?;
     let device = u8::from_str_radix(device, 16).context("invalid PCI device")?;
     let function = u8::from_str_radix(function, 16).context("invalid PCI function")?;
-    hvdef::hypercall::pci_logical_device_id(segment, bus, device, function)
-        .context("PCI device must be less than 32 and function must be less than 8")
+    let id = hvdef::hypercall::pci_logical_device_id(segment, bus, device, function)
+        .context("PCI device must be less than 32 and function must be less than 8")?;
+
+    match vmbus_pci_instance(path) {
+        // As hv_pci_vmbus_device_id(): GUID bytes 4-5 (data2) form the high
+        // half, bytes 6-7 (data3) without their low three bits the low half,
+        // and the PCI function fills those bits. The PCI segment is not used:
+        // the kernel renumbers it when GUIDs collide.
+        Some(instance) => Ok(u64::from(instance.data2) << 16
+            | u64::from(instance.data3 & 0xfff8)
+            | u64::from(function)),
+        None => Ok(id),
+    }
+}
+
+/// Returns the VMBus instance of a Hyper-V virtual PCI device. Its root bus
+/// directory, `pci<domain>:<bus>`, is a child of the VMBus device, which is
+/// named by the instance GUID.
+fn vmbus_pci_instance(path: &Path) -> Option<guid::Guid> {
+    let names: Vec<&str> = path.iter().filter_map(|name| name.to_str()).collect();
+    names.windows(2).find_map(|pair| {
+        let instance = pair[0].parse::<guid::Guid>().ok()?;
+        (pair[1].starts_with("pci") && pair[1].contains(':')).then_some(instance)
+    })
 }
 
 impl IoasManager {
@@ -1978,9 +2017,40 @@ mod tests {
 
     #[test]
     fn hyperv_identity_uses_physical_segment_and_bdf() {
-        assert_eq!(hyperv_logical_device_id("0008:06:00.0").unwrap(), 0x8_0600);
-        assert_eq!(hyperv_logical_device_id("0001:7f:1f.7").unwrap(), 0x1_7fff);
-        assert!(hyperv_logical_device_id("0001:7f:20.0").is_err());
+        let root = |pci_id: &str| {
+            let path = Path::new("../../../devices/pci0008:00/0008:00:00.0").join(pci_id);
+            logical_device_id_for_sysfs_path(pci_id, &path)
+        };
+        assert_eq!(root("0008:06:00.0").unwrap(), 0x8_0600);
+        assert_eq!(root("0001:7f:1f.7").unwrap(), 0x1_7fff);
+        assert!(root("0001:7f:20.0").is_err());
+    }
+
+    #[test]
+    fn hyperv_identity_uses_vmbus_instance_for_virtual_pci() {
+        const INSTANCE: &str = "7d1f6d3c-1f22-4e8a-b2f1-8a1b3c4d5e6f";
+        let vpci = |pci_id: &str| {
+            let path =
+                Path::new("../../../devices/LNXSYSTM:00/LNXSYBUS:00/ACPI0004:00/MSFT1000:00")
+                    .join(INSTANCE)
+                    .join("pci1f22:00")
+                    .join(pci_id);
+            logical_device_id_for_sysfs_path(pci_id, &path)
+        };
+
+        // The byte formula of hv_pci_vmbus_device_id() over the raw GUID.
+        let b: [u8; 16] = INSTANCE.parse::<guid::Guid>().unwrap().into();
+        let kernel = u64::from(b[5]) << 24
+            | u64::from(b[4]) << 16
+            | u64::from(b[7]) << 8
+            | u64::from(b[6] & 0xf8);
+        assert_eq!(kernel, 0x1f22_4e88);
+
+        assert_eq!(vpci("1f22:00:00.0").unwrap(), kernel);
+        assert_eq!(vpci("1f22:00:00.3").unwrap(), kernel | 3);
+        // A segment renumbered after a GUID collision does not matter.
+        assert_eq!(vpci("1f23:00:00.0").unwrap(), kernel);
+        assert!(vpci("1f22:00:00.8").is_err());
     }
 
     #[test]
