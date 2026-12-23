@@ -24,9 +24,9 @@ pub enum Error {
     #[error("failed to open /dev/tdx_guest")]
     OpenDevTdxGuest(#[source] std::io::Error),
     #[error("TDX_CMD_GET_REPORT0 ioctl failed")]
-    TdxGetReportIoctl(#[source] nix::Error),
+    TdxGetReportIoctl(#[source] nix_ioctl::Errno),
     #[error("TDX_CMD_KEY_GET ioctl failed with TDCALL error code {1:#x}")]
-    TdxGetDerivedKeyIoctl(#[source] nix::Error, u64),
+    TdxGetDerivedKeyIoctl(#[source] nix_ioctl::Errno, u64),
 }
 
 /// Ioctl struct defined by Linux.
@@ -52,7 +52,7 @@ struct TdxKeyGetReq {
     err_code: u64,
 }
 
-nix::ioctl_readwrite!(
+nix_ioctl::ioctl_readwrite!(
     /// `TDX_CMD_GET_REPORT0` ioctl defined by Linux.
     tdx_get_report0,
     TDX_CMD_GET_REPORT0_IOC_TYPE,
@@ -60,7 +60,7 @@ nix::ioctl_readwrite!(
     TdxReportReq
 );
 
-nix::ioctl_readwrite!(
+nix_ioctl::ioctl_readwrite!(
     /// `TDX_CMD_KEY_GET` ioctl defined by Linux.
     tdx_key_get,
     TDX_CMD_GET_REPORT0_IOC_TYPE,

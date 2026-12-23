@@ -52,7 +52,7 @@ pub struct SnpStimer0Update {
 #[expect(missing_docs)]
 pub enum SnpError {
     #[error("operating system error")]
-    Os(#[source] nix::Error),
+    Os(#[source] nix_ioctl::Errno),
     #[error("isa error {0:?}")]
     Isa(u32),
 }

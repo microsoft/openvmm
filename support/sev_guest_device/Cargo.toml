@@ -17,7 +17,7 @@ static_assertions.workspace = true
 zerocopy.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { workspace = true, features = ["ioctl"] }
+nix_ioctl.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 x86defs.workspace = true

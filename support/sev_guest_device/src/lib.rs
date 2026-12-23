@@ -40,11 +40,11 @@ pub enum Error {
     #[error("failed to open /dev/sev-guest")]
     OpenDevSevGuest(#[source] std::io::Error),
     #[error("SNP_GET_REPORT ioctl failed")]
-    SnpGetReportIoctl(#[source] nix::Error),
+    SnpGetReportIoctl(#[source] nix_ioctl::Errno),
     #[error("SNP_GET_DERIVED_KEY ioctl failed")]
-    SnpGetDerivedKeyIoctl(#[source] nix::Error),
+    SnpGetDerivedKeyIoctl(#[source] nix_ioctl::Errno),
     #[error("TIO_GUEST_REQUEST ioctl failed")]
-    TioGuestRequestIoctl(#[source] nix::Error),
+    TioGuestRequestIoctl(#[source] nix_ioctl::Errno),
     #[error(
         "TIO_GUEST_REQUEST reported an ASP/VMM error: msg_type={msg_type} exitinfo1={{fw_error={fw_error:#x}, vmm_error={vmm_error:#x}}} exitinfo2={exitinfo2:#x}"
     )]
@@ -129,7 +129,7 @@ struct VmmErrorCode {
 
 // Ioctl definitions for the SNP and TIO-capable sev-guest driver.
 #[cfg(not(feature = "dev_snp_tio_guest_ioctl_abi"))]
-nix::ioctl_readwrite!(
+nix_ioctl::ioctl_readwrite!(
     /// `SNP_GET_REPORT` ioctl defined by Linux.
     snp_get_report,
     SNP_GUEST_REQ_IOC_TYPE,
@@ -138,7 +138,7 @@ nix::ioctl_readwrite!(
 );
 
 #[cfg(not(feature = "dev_snp_tio_guest_ioctl_abi"))]
-nix::ioctl_readwrite!(
+nix_ioctl::ioctl_readwrite!(
     /// `SNP_GET_DERIVED_KEY` ioctl defined by Linux.
     snp_get_derived_key,
     SNP_GUEST_REQ_IOC_TYPE,
@@ -147,7 +147,7 @@ nix::ioctl_readwrite!(
 );
 
 #[cfg(feature = "dev_snp_tio_guest_ioctl_abi")]
-nix::ioctl_readwrite!(
+nix_ioctl::ioctl_readwrite!(
     /// `SNP_GET_REPORT` ioctl defined by Linux.
     snp_get_report,
     SNP_GUEST_REQ_IOC_TYPE,
@@ -156,7 +156,7 @@ nix::ioctl_readwrite!(
 );
 
 #[cfg(feature = "dev_snp_tio_guest_ioctl_abi")]
-nix::ioctl_readwrite!(
+nix_ioctl::ioctl_readwrite!(
     /// `SNP_GET_DERIVED_KEY` ioctl defined by Linux.
     snp_get_derived_key,
     SNP_GUEST_REQ_IOC_TYPE,
@@ -164,7 +164,7 @@ nix::ioctl_readwrite!(
     TioGuestRequestIoctl
 );
 
-nix::ioctl_readwrite!(
+nix_ioctl::ioctl_readwrite!(
     /// `TIO_GUEST_REQUEST` ioctl defined by TIO compatible Linux sev-guest driver.
     tio_guest_request,
     SNP_GUEST_REQ_IOC_TYPE,

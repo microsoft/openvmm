@@ -96,9 +96,9 @@ mod dev_random_ioctls {
         pub buf: [u8; MAX_ENTROPY_SIZE],
     }
     // RNDADDENTROPY _IOW( 'R', 0x03, int [2] )
-    nix::ioctl_write_ptr_bad!(
+    nix_ioctl::ioctl_write_ptr_bad!(
         rnd_add_entropy_ioctl,
-        nix::request_code_write!(RANDOM_IOC_MAGIC, 0x3, size_of::<std::os::raw::c_int>() * 2),
+        nix_ioctl::request_code_write!(RANDOM_IOC_MAGIC, 0x3, size_of::<std::os::raw::c_int>() * 2),
         RndAddEntropy
     );
 }

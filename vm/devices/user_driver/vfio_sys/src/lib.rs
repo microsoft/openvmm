@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 #![expect(missing_docs)]
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 // UNSAFETY: Manual memory management with mmap and vfio ioctls.
 #![expect(unsafe_code)]
 
@@ -56,7 +56,7 @@ pub fn host_page_size() -> u64 {
 }
 
 mod ioctl {
-    use nix::request_code_none;
+    use nix_ioctl::request_code_none;
     use std::os::raw::c_char;
     use std::os::raw::c_int;
     use vfio_bindings::bindings::vfio::VFIO_BASE;
@@ -71,59 +71,59 @@ mod ioctl {
 
     const VFIO_PRIVATE_BASE: u32 = 200;
 
-    nix::ioctl_write_int_bad!(vfio_set_iommu, request_code_none!(VFIO_TYPE, VFIO_BASE + 2));
-    nix::ioctl_read_bad!(
+    nix_ioctl::ioctl_write_int_bad!(vfio_set_iommu, request_code_none!(VFIO_TYPE, VFIO_BASE + 2));
+    nix_ioctl::ioctl_read_bad!(
         vfio_group_get_status,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 3),
         vfio_group_status
     );
-    nix::ioctl_write_ptr_bad!(
+    nix_ioctl::ioctl_write_ptr_bad!(
         vfio_group_set_container,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 4),
         c_int
     );
-    nix::ioctl_write_ptr_bad!(
+    nix_ioctl::ioctl_write_ptr_bad!(
         vfio_group_get_device_fd,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 6),
         c_char
     );
-    nix::ioctl_read_bad!(
+    nix_ioctl::ioctl_read_bad!(
         vfio_device_get_info,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 7),
         vfio_device_info
     );
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         vfio_device_get_region_info,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 8),
         vfio_region_info
     );
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         vfio_device_get_irq_info,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 9),
         vfio_irq_info
     );
-    nix::ioctl_write_ptr_bad!(
+    nix_ioctl::ioctl_write_ptr_bad!(
         vfio_device_set_irqs,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 10),
         vfio_irq_set
     );
-    nix::ioctl_none_bad!(
+    nix_ioctl::ioctl_none_bad!(
         vfio_device_reset,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 11)
     );
-    nix::ioctl_write_ptr_bad!(
+    nix_ioctl::ioctl_write_ptr_bad!(
         vfio_group_set_keep_alive,
         request_code_none!(VFIO_TYPE, VFIO_PRIVATE_BASE),
         c_char
     );
     // VFIO_IOMMU_MAP_DMA
-    nix::ioctl_write_ptr_bad!(
+    nix_ioctl::ioctl_write_ptr_bad!(
         vfio_iommu_map_dma,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 13),
         vfio_iommu_type1_dma_map
     );
     // VFIO_IOMMU_UNMAP_DMA
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         vfio_iommu_unmap_dma,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 14),
         vfio_iommu_type1_dma_unmap
@@ -131,7 +131,7 @@ mod ioctl {
     // VFIO_DEVICE_FEATURE - _IO(VFIO_TYPE, VFIO_BASE + 17). The GET direction
     // for the dmabuf feature returns a new dmabuf fd as the ioctl return
     // value.
-    nix::ioctl_write_ptr_bad!(
+    nix_ioctl::ioctl_write_ptr_bad!(
         vfio_device_feature_dma_buf,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 17),
         super::VfioDeviceFeatureDmaBuf
@@ -373,7 +373,7 @@ impl Group {
         };
         match result {
             Ok(_) => Ok(true),
-            Err(nix::errno::Errno::EINVAL) => Ok(false),
+            Err(nix_ioctl::Errno::EINVAL) => Ok(false),
             Err(e) => Err(e).context("failed to set container"),
         }
     }
@@ -716,7 +716,7 @@ impl Device {
         match unsafe { ioctl::vfio_device_feature_dma_buf(self.file.as_raw_fd(), &feature) } {
             Ok(_) => Ok(true),
             // The feature is not available on this kernel or device.
-            Err(nix::errno::Errno::ENOTTY | nix::errno::Errno::EOPNOTSUPP) => Ok(false),
+            Err(nix_ioctl::Errno::ENOTTY | nix_ioctl::Errno::EOPNOTSUPP) => Ok(false),
             Err(e) => Err(e).context("VFIO_DEVICE_FEATURE_DMA_BUF probe failed"),
         }
     }

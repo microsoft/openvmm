@@ -97,18 +97,18 @@ mod ioctl {
 
     const VHOST_VIRTIO: u8 = 0xaf;
 
-    nix::ioctl_read!(get_features, VHOST_VIRTIO, 0x00, u64);
-    nix::ioctl_write_ptr!(set_features, VHOST_VIRTIO, 0x00, u64);
-    nix::ioctl_none!(set_owner, VHOST_VIRTIO, 0x01);
-    nix::ioctl_write_ptr!(set_mem_table, VHOST_VIRTIO, 0x03, VhostMemoryHeader);
-    nix::ioctl_write_ptr!(set_vring_num, VHOST_VIRTIO, 0x10, VhostVringState);
-    nix::ioctl_write_ptr!(set_vring_addr, VHOST_VIRTIO, 0x11, VhostVringAddr);
-    nix::ioctl_write_ptr!(set_vring_base, VHOST_VIRTIO, 0x12, VhostVringState);
-    nix::ioctl_readwrite!(get_vring_base, VHOST_VIRTIO, 0x12, VhostVringState);
-    nix::ioctl_write_ptr!(set_vring_kick, VHOST_VIRTIO, 0x20, VhostVringFile);
-    nix::ioctl_write_ptr!(set_vring_call, VHOST_VIRTIO, 0x21, VhostVringFile);
-    nix::ioctl_write_ptr!(set_guest_cid, VHOST_VIRTIO, 0x60, u64);
-    nix::ioctl_write_ptr!(set_running, VHOST_VIRTIO, 0x61, i32);
+    nix_ioctl::ioctl_read!(get_features, VHOST_VIRTIO, 0x00, u64);
+    nix_ioctl::ioctl_write_ptr!(set_features, VHOST_VIRTIO, 0x00, u64);
+    nix_ioctl::ioctl_none!(set_owner, VHOST_VIRTIO, 0x01);
+    nix_ioctl::ioctl_write_ptr!(set_mem_table, VHOST_VIRTIO, 0x03, VhostMemoryHeader);
+    nix_ioctl::ioctl_write_ptr!(set_vring_num, VHOST_VIRTIO, 0x10, VhostVringState);
+    nix_ioctl::ioctl_write_ptr!(set_vring_addr, VHOST_VIRTIO, 0x11, VhostVringAddr);
+    nix_ioctl::ioctl_write_ptr!(set_vring_base, VHOST_VIRTIO, 0x12, VhostVringState);
+    nix_ioctl::ioctl_readwrite!(get_vring_base, VHOST_VIRTIO, 0x12, VhostVringState);
+    nix_ioctl::ioctl_write_ptr!(set_vring_kick, VHOST_VIRTIO, 0x20, VhostVringFile);
+    nix_ioctl::ioctl_write_ptr!(set_vring_call, VHOST_VIRTIO, 0x21, VhostVringFile);
+    nix_ioctl::ioctl_write_ptr!(set_guest_cid, VHOST_VIRTIO, 0x60, u64);
+    nix_ioctl::ioctl_write_ptr!(set_running, VHOST_VIRTIO, 0x61, i32);
 }
 
 struct VhostBackend {

@@ -47,11 +47,11 @@ pub const IOMMU_IOAS_MAP_WRITEABLE: u32 = 1 << 1;
 pub const IOMMU_IOAS_MAP_READABLE: u32 = 1 << 2;
 
 mod ioctl {
-    use nix::request_code_none;
+    use nix_ioctl::request_code_none;
 
     // IOMMUFD ioctls use _IO (no direction, just type + nr).
     // The kernel defines them as _IO(IOMMUFD_TYPE, cmd_nr).
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         iommu_destroy,
         request_code_none!(
             super::IOMMUFD_TYPE as u32,
@@ -59,7 +59,7 @@ mod ioctl {
         ),
         super::IommuDestroy
     );
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         iommu_ioas_alloc,
         request_code_none!(
             super::IOMMUFD_TYPE as u32,
@@ -67,7 +67,7 @@ mod ioctl {
         ),
         super::IommuIoasAlloc
     );
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         iommu_ioas_map,
         request_code_none!(
             super::IOMMUFD_TYPE as u32,
@@ -75,7 +75,7 @@ mod ioctl {
         ),
         super::IommuIoasMap
     );
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         iommu_ioas_map_file,
         request_code_none!(
             super::IOMMUFD_TYPE as u32,
@@ -83,7 +83,7 @@ mod ioctl {
         ),
         super::IommuIoasMapFile
     );
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         iommu_ioas_unmap,
         request_code_none!(
             super::IOMMUFD_TYPE as u32,
@@ -91,7 +91,7 @@ mod ioctl {
         ),
         super::IommuIoasUnmap
     );
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         iommu_hwpt_alloc,
         request_code_none!(
             super::IOMMUFD_TYPE as u32,
@@ -99,7 +99,7 @@ mod ioctl {
         ),
         super::IommuHwptAlloc
     );
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         iommu_get_hw_info,
         request_code_none!(
             super::IOMMUFD_TYPE as u32,
@@ -107,7 +107,7 @@ mod ioctl {
         ),
         super::IommuGetHwInfo
     );
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         iommu_hwpt_invalidate,
         request_code_none!(
             super::IOMMUFD_TYPE as u32,
@@ -115,7 +115,7 @@ mod ioctl {
         ),
         super::IommuHwptInvalidate
     );
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         iommu_viommu_alloc,
         request_code_none!(
             super::IOMMUFD_TYPE as u32,
@@ -123,7 +123,7 @@ mod ioctl {
         ),
         super::IommuViommuAlloc
     );
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         iommu_vdevice_alloc,
         request_code_none!(
             super::IOMMUFD_TYPE as u32,
@@ -131,7 +131,7 @@ mod ioctl {
         ),
         super::IommuVdeviceAlloc
     );
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         iommu_veventq_alloc,
         request_code_none!(
             super::IOMMUFD_TYPE as u32,
@@ -278,7 +278,7 @@ struct IommuHwptInvalidate {
 pub struct HwptInvalidateError {
     /// The underlying `IOMMU_HWPT_INVALIDATE` ioctl errno.
     #[source]
-    pub errno: nix::errno::Errno,
+    pub errno: nix_ioctl::Errno,
     /// The kernel's in/out `entry_num` after the failed call: the number of
     /// leading entries it reports as handled before the failure. See the
     /// caveat on [`IommufdCtx::hwpt_invalidate`] — this is unreliable for early
@@ -631,7 +631,7 @@ impl IommufdCtx {
         entries: &[[u64; 2]],
     ) -> Result<u32, HwptInvalidateError> {
         let entry_num = u32::try_from(entries.len()).map_err(|_| HwptInvalidateError {
-            errno: nix::errno::Errno::EINVAL,
+            errno: nix_ioctl::Errno::EINVAL,
             handled: 0,
         })?;
         let mut cmd = IommuHwptInvalidate {
@@ -692,7 +692,7 @@ impl IommufdCtx {
         let r = unsafe { ioctl::iommu_viommu_alloc(self.file.as_raw_fd(), &mut cmd) };
         match r {
             Ok(_) => Ok(ViommuAlloc::Allocated(cmd.out_viommu_id)),
-            Err(nix::errno::Errno::EINVAL) => Ok(ViommuAlloc::Incompatible),
+            Err(nix_ioctl::Errno::EINVAL) => Ok(ViommuAlloc::Incompatible),
             Err(err) => Err(err).context("IOMMU_VIOMMU_ALLOC failed"),
         }
     }

@@ -19,7 +19,7 @@ use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
 mod ioctl {
-    use nix::ioctl_readwrite;
+    use nix_ioctl::ioctl_readwrite;
 
     #[repr(C)]
     #[derive(Debug)]

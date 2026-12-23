@@ -38,7 +38,7 @@ cfg_select! {
 #[expect(missing_docs)]
 pub enum GetRegError {
     #[error("failed to get VP register from ioctl")]
-    Ioctl(#[source] nix::Error),
+    Ioctl(#[source] nix_ioctl::Errno),
     #[error("failed to get VP register from hypercall")]
     Hypercall(#[source] HvError),
     #[error("failed to get VP register from sidecar")]
@@ -49,7 +49,7 @@ pub enum GetRegError {
 #[expect(missing_docs)]
 pub enum SetRegError {
     #[error("failed to set VP register via ioctl")]
-    Ioctl(#[source] nix::Error),
+    Ioctl(#[source] nix_ioctl::Errno),
     #[error("failed to set VP register via hypercall")]
     Hypercall(#[source] HvError),
     #[error("failed to set VP register via sidecar")]
