@@ -13,6 +13,8 @@ use iced_x86::code_asm::*;
 use test_with_tracing::test;
 use x86defs::RFlags;
 use x86emu::Cpu;
+use x86emu::Gp;
+use x86emu::ReadKind;
 
 #[test]
 fn non_temporal_stores_require_alignment() {
@@ -145,7 +147,6 @@ fn movdqa_unaligned() {
     );
 }
 
-/// Loads zero-extend into the register, and stores write only the operand.
 #[test]
 fn mov_sse_scalar() {
     const XMM_VALUE: u128 = 0x1234567890abcdef13579ace24680bdf;
@@ -153,7 +154,7 @@ fn mov_sse_scalar() {
 
     let mem = MemoryOperand::with_base_displ(Register::RDI, 0x44);
     let init = |cpu: &mut SingleCellCpu<u128>| {
-        cpu.set_gp(x86emu::Gp::RDI.into(), 0x200);
+        cpu.set_gp(Gp::RDI.into(), 0x200);
         cpu.valid_gva = 0x244;
         cpu.mem_val = MEM_VALUE;
         cpu.set_xmm(0, XMM_VALUE);
@@ -161,31 +162,25 @@ fn mov_sse_scalar() {
 
     // Build the instructions directly, since the assembler only uses one of
     // the two movq encodings.
-    for (load, store, mask) in [
-        (
-            Code::Movss_xmm_xmmm32,
-            Code::Movss_xmmm32_xmm,
-            u32::MAX as u128,
-        ),
-        (
-            Code::Movsd_xmm_xmmm64,
-            Code::Movsd_xmmm64_xmm,
-            u64::MAX as u128,
-        ),
-        (Code::Movd_xmm_rm32, Code::Movd_rm32_xmm, u32::MAX as u128),
-        (Code::Movq_xmm_rm64, Code::Movq_rm64_xmm, u64::MAX as u128),
-        (
-            Code::Movq_xmm_xmmm64,
-            Code::Movq_xmmm64_xmm,
-            u64::MAX as u128,
-        ),
+    for (load, store, len) in [
+        (Code::Movss_xmm_xmmm32, Code::Movss_xmmm32_xmm, 4),
+        (Code::Movsd_xmm_xmmm64, Code::Movsd_xmmm64_xmm, 8),
+        (Code::Movd_xmm_rm32, Code::Movd_rm32_xmm, 4),
+        (Code::Movq_xmm_rm64, Code::Movq_rm64_xmm, 8),
+        (Code::Movq_xmm_xmmm64, Code::Movq_xmmm64_xmm, 8),
     ] {
+        let mask = u128::MAX >> (128 - len * 8);
         let mut cpu = run_u128_test(
             RFlags::new(),
             |asm| asm.add_instruction(Instruction::with2(load, Register::XMM0, mem)?),
             init,
         );
         assert_eq!(cpu.xmm(0), MEM_VALUE & mask, "{load:?}");
+        assert_eq!(
+            cpu.memory_reads,
+            [(0x244, len, ReadKind::ReadOnly)],
+            "{load:?}"
+        );
 
         let cpu = run_u128_test(
             RFlags::new(),
@@ -197,5 +192,6 @@ fn mov_sse_scalar() {
             (MEM_VALUE & !mask) | (XMM_VALUE & mask),
             "{store:?}"
         );
+        assert!(cpu.memory_reads.is_empty(), "{store:?}");
     }
 }
