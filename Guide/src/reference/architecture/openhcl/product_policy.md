@@ -84,10 +84,11 @@ the host: the guest isn't isolated, or the image's measured command line enables
 confidential debugging. Otherwise only the measured command line sets it.
 
 `allow_unattested_devices` lets the relay offer devices that can't be attested
-with TDISP, for hosts that don't support it. It defaults to `false`; only the
-SIVM policy sets it, as a temporary solution until TDISP support comes online
-for SIVMs. With it set, OpenHCL sends the host no TDISP command and checks no
-TDI report, so nothing attests the device's identity or configuration.
+with TDISP, for hosts that don't support it. It defaults to `false`, and only
+the SIVM policy sets it. This is a temporary solution until TDISP support comes
+online for SIVMs. With it set, OpenHCL doesn't attest the device, so nothing
+checks the device's identity or configuration. The device's BARs also stay
+shared with the host.
 
 The catalog defines each device once, with any of `vendor_id`, `device_id`,
 `revision_id`, `base_class`, `sub_class`, and `prog_if`. A field that is left

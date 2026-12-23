@@ -3619,6 +3619,7 @@ async fn new_underhill_vm(
                     },
                     isolation,
                     vtom,
+                    vec![chipset_mmio.low, chipset_mmio.high],
                     VpciRelayOptions {
                         // Exercises a mocked TDISP flow for emulated TDISP devices produced by OpenVMM tests.
                         test_tdisp_flow,

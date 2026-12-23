@@ -164,15 +164,15 @@ mod tests {
         );
     }
 
-    /// The device policy decides which PCI devices OpenHCL may pass to the
-    /// guest, and the encoded policy is part of the measured initrd. For each
-    /// in-tree policy, resolving the manifest's device names through the
-    /// catalog and encoding the result must give exactly the expected devices
-    /// and relay mode, and bytes that decode back to the same policy. The
-    /// Azure policies must allow the same devices OpenHCL allowed before
-    /// device policies existed, the SIVM policy only the GPU; only CVMs run
-    /// the relay by default, and only SIVMs require it. Only SIVMs allow
-    /// devices without TDISP attestation.
+    /// Checks every in-tree device policy. The device policy decides which PCI
+    /// devices OpenHCL may pass to the guest, and it's part of the measured
+    /// initrd. Encoding each policy must give exactly the expected devices and
+    /// relay mode, and decoding the bytes must give the same policy back.
+    ///
+    /// The Azure policies allow the same devices OpenHCL allowed before device
+    /// policies existed. The SIVM policy allows only the GPU. Only CVMs run the
+    /// relay by default, and only SIVMs require it. Only SIVMs allow devices
+    /// without TDISP attestation.
     #[test]
     fn device_policy_round_trips_through_initrd() {
         let manifests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../manifests");
