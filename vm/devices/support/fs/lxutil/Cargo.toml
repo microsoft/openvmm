@@ -25,7 +25,6 @@ arrayvec.workspace = true
 bitfield-struct.workspace = true
 headervec.workspace = true
 pal.workspace = true
-parking_lot.workspace = true
 static_assertions.workspace = true
 widestring.workspace = true
 
