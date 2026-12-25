@@ -79,6 +79,8 @@ fn validate_workloads(workloads: &[DiskWorkload]) -> anyhow::Result<()> {
 pub struct DiskIoTest {
     /// Installed QEMU executable, or `None` for OpenVMM.
     pub qemu: Option<PathBuf>,
+    /// Installed OpenVMM executable, or `None` for the artifact binary.
+    pub openvmm: Option<PathBuf>,
     /// Print guest diagnostics.
     pub diag: bool,
     /// Which disk backend to test.
@@ -92,6 +94,9 @@ pub struct DiskIoTest {
     /// If set, record per-phase perf traces in this directory.
     pub perf_dir: Option<PathBuf>,
     pub io_depth: u32,
+    pub num_jobs: u32,
+    pub virtio_queues: u16,
+    pub virtio_io_depth: u16,
     pub block_size_kib: u32,
     pub direct: bool,
     pub runtime_secs: u32,
@@ -152,6 +157,103 @@ pub fn register_artifacts(resolver: &petri::ArtifactResolver<'_>) {
     require_petritools_erofs(resolver);
 }
 
+pub fn register_openvmm_guest_artifacts(resolver: &petri::ArtifactResolver<'_>) {
+    build_firmware(resolver);
+    register_guest_artifacts(resolver);
+}
+
+fn has_vhdx_extension(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "vhdx")
+}
+
+fn has_vhdx_magic(path: &std::path::Path) -> anyhow::Result<bool> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect data disk at {}", path.display()));
+        }
+    };
+    let mut signature = [0; 8];
+    match std::io::Read::read_exact(&mut file, &mut signature) {
+        Ok(()) => Ok(&signature == b"vhdxfile"),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to inspect data disk at {}", path.display()))
+        }
+    }
+}
+
+pub fn is_vhdx(path: &std::path::Path) -> anyhow::Result<bool> {
+    if has_vhdx_extension(path) {
+        return Ok(true);
+    }
+    has_vhdx_magic(path)
+}
+
+async fn prepare_data_disk(path: &std::path::Path, size: u64, reuse: bool) -> anyhow::Result<()> {
+    let named_vhdx = has_vhdx_extension(path);
+    if !named_vhdx && has_vhdx_magic(path)? {
+        anyhow::bail!(
+            "VHDX signature found at {}; rename it to use the .vhdx extension",
+            path.display()
+        );
+    }
+    if named_vhdx {
+        if reuse {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)?;
+            let disk = vhdx::VhdxFile::open(disklayer_vhdx::io::BlockingFile::new(file))
+                .allow_replay(true)
+                .read_only()
+                .await
+                .with_context(|| format!("failed to open VHDX data disk {}", path.display()))?;
+            anyhow::ensure!(
+                disk.disk_size() == size,
+                "reused VHDX disk has virtual size {}, expected {size}",
+                disk.disk_size()
+            );
+        } else {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)?;
+            let file = disklayer_vhdx::io::BlockingFile::new(file);
+            vhdx::create(
+                &file,
+                &mut vhdx::CreateParams {
+                    disk_size: size,
+                    ..Default::default()
+                },
+            )
+            .await
+            .with_context(|| format!("failed to create VHDX data disk {}", path.display()))?;
+        }
+    } else if reuse {
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("failed to inspect data disk at {}", path.display()))?;
+        anyhow::ensure!(
+            metadata.is_file() && metadata.len() == size,
+            "reused data disk must be a regular file of {size} bytes"
+        );
+    } else {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .with_context(|| format!("failed to create data disk at {}", path.display()))?;
+        file.set_len(size)
+            .with_context(|| format!("failed to set data disk size to {size} bytes"))?;
+    }
+    Ok(())
+}
+
 fn build_qemu_firmware(resolver: &petri::ArtifactResolver<'_>) -> petri::Firmware {
     match MachineArch::host() {
         MachineArch::X86_64 => petri::Firmware::linux_direct_bzimage(resolver),
@@ -175,6 +277,10 @@ fn qemu_artifacts(
 /// Register only guest artifacts; QEMU is supplied by the caller, not downloaded.
 pub fn register_qemu_artifacts(resolver: &petri::ArtifactResolver<'_>) {
     build_qemu_firmware(resolver);
+    register_guest_artifacts(resolver);
+}
+
+fn register_guest_artifacts(resolver: &petri::ArtifactResolver<'_>) {
     petri::disk_image::AgentImage::new(petri_artifacts_common::tags::OsFlavor::Linux)
         .with_pipette(resolver, MachineArch::host());
     require_petritools_erofs(resolver);
@@ -254,33 +360,26 @@ impl crate::harness::WarmPerfTest for DiskIoTest {
             !self.direct || matches!(self.backend, DiskBackend::VirtioBlk),
             "--disk-direct currently requires --disk-backend virtio-blk"
         );
+        anyhow::ensure!(
+            !self.direct
+                || !self
+                    .data_disk
+                    .as_deref()
+                    .map(is_vhdx)
+                    .transpose()?
+                    .unwrap_or(false),
+            "direct host I/O is not supported for VHDX data disks"
+        );
+        anyhow::ensure!(
+            self.num_jobs > 0 && self.virtio_queues > 0 && self.virtio_io_depth > 0,
+            "disk job count and virtio queue settings must be nonzero"
+        );
         validate_workloads(&self.workloads)?;
         std::fs::create_dir_all(&self.fio_output_dir)?;
 
         // Create the data disk file if using file-backed storage.
         if let Some(path) = &self.data_disk {
-            if self.reuse {
-                let metadata = std::fs::metadata(path).with_context(|| {
-                    format!("failed to inspect data disk at {}", path.display())
-                })?;
-                anyhow::ensure!(
-                    metadata.is_file() && metadata.len() == disk_size_bytes,
-                    "reused data disk must be a regular file of {disk_size_bytes} bytes"
-                );
-            } else {
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(path)
-                    .with_context(|| format!("failed to create data disk at {}", path.display()))?;
-                file.set_len(disk_size_bytes).with_context(|| {
-                    format!(
-                        "failed to set data disk size to {} GiB",
-                        self.data_disk_size_gib
-                    )
-                })?;
-            }
+            prepare_data_disk(path, disk_size_bytes, self.reuse).await?;
         } else {
             tracing::info!(
                 size_gib = self.data_disk_size_gib,
@@ -329,12 +428,22 @@ impl crate::harness::WarmPerfTest for DiskIoTest {
         } else {
             let firmware = build_firmware(resolver);
 
-            let artifacts = petri::PetriVmArtifacts::<petri::openvmm::OpenVmmPetriBackend>::new(
-                resolver,
-                firmware,
-                MachineArch::host(),
-                true,
-            )
+            let artifacts = if let Some(path) = &self.openvmm {
+                petri::PetriVmArtifacts::new_with_backend(
+                    resolver,
+                    firmware,
+                    MachineArch::host(),
+                    true,
+                    petri::openvmm::OpenVmmPetriBackend::from_binary(path.clone()),
+                )
+            } else {
+                petri::PetriVmArtifacts::<petri::openvmm::OpenVmmPetriBackend>::new(
+                    resolver,
+                    firmware,
+                    MachineArch::host(),
+                    true,
+                )
+            }
             .context("firmware/arch not compatible with OpenVMM backend")?;
 
             let log_source = crate::log_source();
@@ -359,6 +468,10 @@ impl crate::harness::WarmPerfTest for DiskIoTest {
             let data_disk_path = self.data_disk.clone();
             match self.backend {
                 DiskBackend::VirtioBlk => {
+                    let options = virtio_resources::blk::VirtioBlkOptions {
+                        queue_count: self.virtio_queues,
+                        io_depth: self.virtio_io_depth,
+                    };
                     // Build the disk resource before entering the closure (which
                     // can't propagate errors).
                     let disk = make_disk_resource(&data_disk_path, disk_size_bytes, self.direct)
@@ -393,7 +506,7 @@ impl crate::harness::WarmPerfTest for DiskIoTest {
                                             disk,
                                             read_only: false,
                                             serial: None,
-                                            options: Default::default(),
+                                            options,
                                         }
                                         .into_resource(),
                                     )
@@ -485,6 +598,9 @@ impl crate::harness::WarmPerfTest for DiskIoTest {
         }
         tracing::info!(
             io_depth = self.io_depth,
+            num_jobs = self.num_jobs,
+            virtio_queues = self.virtio_queues,
+            virtio_io_depth = self.virtio_io_depth,
             block_size_kib = self.block_size_kib,
             host_direct = self.direct,
             runtime_secs = self.runtime_secs,
@@ -668,9 +784,10 @@ async fn run_fio_job(
     let runtime = config.runtime_secs.to_string();
     let ramp = config.ramp_secs.to_string();
     let depth = config.io_depth.to_string();
+    let jobs = config.num_jobs.to_string();
     let mut command = cmd!(
         sh,
-        "fio --name=test --filename={device} --rw={rw_mode} --bs={bs} --ioengine=io_uring --direct=1 --time_based=1 --runtime={runtime} --ramp_time={ramp} --iodepth={depth} --numjobs=1 --lat_percentiles=1 --output-format=json"
+        "fio --name=test --filename={device} --rw={rw_mode} --bs={bs} --ioengine=io_uring --direct=1 --time_based=1 --runtime={runtime} --ramp_time={ramp} --iodepth={depth} --numjobs={jobs} --group_reporting=1 --lat_percentiles=1 --output-format=json"
     );
     if let Some(cpu) = config.cpu {
         command = command.arg(format!("--cpus_allowed={cpu}"));
@@ -744,11 +861,93 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
 
+    #[pal_async::async_test]
+    async fn vhdx_preparation_uses_virtual_size_and_reuse_preserves_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.vhdx");
+        let size = 8 * 1024 * 1024;
+        prepare_data_disk(&path, size, false).await.unwrap();
+        let physical = std::fs::metadata(&path).unwrap().len();
+        assert!(physical < size);
+        prepare_data_disk(&path, size, true).await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), physical);
+        assert!(prepare_data_disk(&path, size + 512, true).await.is_err());
+        assert!(
+            prepare_data_disk(&dir.path().join("absent.vhdx"), size, true)
+                .await
+                .is_err()
+        );
+        assert!(is_vhdx(&path).unwrap());
+        assert!(!is_vhdx(&dir.path().join("data.raw")).unwrap());
+    }
+
+    #[pal_async::async_test]
+    async fn vhdx_magic_prevents_raw_treatment_with_a_wrong_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("data.vhdx");
+        let size = 8 * 1024 * 1024;
+        prepare_data_disk(&original, size, false).await.unwrap();
+        let contents = std::fs::read(&original).unwrap();
+        for name in ["data.raw", "data"] {
+            let path = dir.path().join(name);
+            std::fs::rename(&original, &path).unwrap();
+            assert!(is_vhdx(&path).unwrap());
+            for reuse in [true, false] {
+                let error = prepare_data_disk(&path, size, reuse).await.unwrap_err();
+                assert!(error.to_string().contains("VHDX signature"));
+                assert_eq!(std::fs::read(&path).unwrap(), contents);
+            }
+            std::fs::rename(&path, &original).unwrap();
+        }
+        prepare_data_disk(&original, size, true).await.unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn raw_preparation_reuses_exact_physical_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.raw");
+        prepare_data_disk(&path, 4096, false).await.unwrap();
+        std::fs::write(&path, [1, 2]).unwrap();
+        assert!(prepare_data_disk(&path, 4096, true).await.is_err());
+        prepare_data_disk(&path, 2, true).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn explicit_openvmm_registers_guest_artifacts_without_default_binary() {
+        let mut requirements = petri::TestArtifactRequirements::new();
+        register_openvmm_guest_artifacts(&petri::ArtifactResolver::collector(&mut requirements));
+        let artifacts: Vec<_> = requirements.required_artifacts().collect();
+        assert!(!artifacts.contains(&petri_artifacts_vmm_test::artifacts::OPENVMM_NATIVE.erase()));
+        if MachineArch::host() == MachineArch::X86_64 {
+            use petri_artifacts_vmm_test::artifacts::loadable::*;
+            assert!(artifacts.contains(&LINUX_DIRECT_TEST_KERNEL_X64.erase()));
+            assert!(!artifacts.contains(&LINUX_DIRECT_TEST_BZIMAGE_X64.erase()));
+        }
+        let tools = match MachineArch::host() {
+            MachineArch::X86_64 => {
+                petri_artifacts_vmm_test::artifacts::petritools::PETRITOOLS_EROFS_X64.erase()
+            }
+            MachineArch::Aarch64 => {
+                petri_artifacts_vmm_test::artifacts::petritools::PETRITOOLS_EROFS_AARCH64.erase()
+            }
+        };
+        assert!(artifacts.contains(&tools));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn qemu_registers_guest_artifacts_without_a_vmm_executable() {
         let mut requirements = petri::TestArtifactRequirements::new();
         register_qemu_artifacts(&petri::ArtifactResolver::collector(&mut requirements));
+        if MachineArch::host() == MachineArch::X86_64 {
+            use petri_artifacts_vmm_test::artifacts::loadable::*;
+            assert!(
+                requirements
+                    .required_artifacts()
+                    .any(|a| a == LINUX_DIRECT_TEST_BZIMAGE_X64.erase())
+            );
+        }
         let pipette = match MachineArch::host() {
             MachineArch::X86_64 => {
                 petri_artifacts_common::artifacts::PIPETTE_LINUX_X64_MUSL.erase()
