@@ -529,6 +529,28 @@ impl HardwareIsolatedMemoryProtector {
     }
 }
 
+fn unaccept_and_flush_snp(
+    isolation: IsolationType,
+    shared: bool,
+    ranges: &[MemoryRange],
+    tlb_access: &mut dyn TlbFlushLockAccess,
+    mut unaccept: impl FnMut(MemoryRange),
+) {
+    if shared {
+        // Unaccept the pages so that the hypervisor can reclaim them.
+        for &range in ranges {
+            unaccept(range);
+        }
+    }
+
+    if let IsolationType::Snp = isolation {
+        // We need to ensure that the guest TLB has been fully flushed since
+        // the unaccept operation is not guaranteed to do so in hardware,
+        // and the hypervisor is also not trusted with TLB hygiene.
+        tlb_access.flush_entire();
+    }
+}
+
 impl ProtectIsolatedMemory for HardwareIsolatedMemoryProtector {
     fn change_host_visibility(
         &self,
@@ -633,19 +655,13 @@ impl ProtectIsolatedMemory for HardwareIsolatedMemoryProtector {
         // also locked), since no bitmap currently allows access.
         guestmem::rcu().synchronize_blocking();
 
-        if let IsolationType::Snp = self.acceptor.isolation {
-            // We need to ensure that the guest TLB has been fully flushed since
-            // the unaccept operation is not guaranteed to do so in hardware,
-            // and the hypervisor is also not trusted with TLB hygiene.
-            tlb_access.flush_entire();
-        }
-
-        if shared {
-            // Unaccept the pages so that the hypervisor can reclaim them.
-            for &range in &ranges {
-                self.acceptor.unaccept_lower_vtl_pages(range);
-            }
-        }
+        unaccept_and_flush_snp(
+            self.acceptor.isolation,
+            shared,
+            &ranges,
+            tlb_access,
+            |range| self.acceptor.unaccept_lower_vtl_pages(range),
+        );
 
         // Ask the hypervisor to update visibility.
         let host_visibility = if shared {
