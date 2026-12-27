@@ -1343,4 +1343,38 @@ mod tests {
 
         assert_eq!(error, Err("failed"));
     }
+
+    #[test]
+    fn snp_unaccepts_pages_before_flushing_tlb() {
+        struct RecordingTlb<'a> {
+            events: &'a std::cell::RefCell<Vec<&'static str>>,
+        }
+
+        impl TlbFlushLockAccess for RecordingTlb<'_> {
+            fn flush(&mut self, _vtl: GuestVtl) {
+                self.events.borrow_mut().push("flush");
+            }
+
+            fn flush_entire(&mut self) {
+                self.events.borrow_mut().push("flush_entire");
+            }
+
+            fn set_wait_for_tlb_locks(&mut self, _vtl: GuestVtl) {}
+        }
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut tlb = RecordingTlb { events: &events };
+        let ranges = [MemoryRange::new(0x1000..0x2000)];
+
+        unaccept_and_flush_snp(IsolationType::Snp, true, &ranges, &mut tlb, |_range| {
+            events.borrow_mut().push("unaccept")
+        });
+        assert_eq!(*events.borrow(), vec!["unaccept", "flush_entire"]);
+
+        events.borrow_mut().clear();
+        unaccept_and_flush_snp(IsolationType::Snp, false, &ranges, &mut tlb, |_range| {
+            events.borrow_mut().push("unaccept")
+        });
+        assert_eq!(*events.borrow(), vec!["flush_entire"]);
+    }
 }
