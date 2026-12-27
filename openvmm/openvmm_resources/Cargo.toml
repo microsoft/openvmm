@@ -64,6 +64,7 @@ vmgs_broker.workspace = true
 cxl.workspace = true
 gdma.workspace = true
 nvme.workspace = true
+psp.workspace = true
 nvme_test.workspace = true
 
 # SCSI
