@@ -291,8 +291,19 @@ pub struct PcieRootComplexConfig {
 pub enum PcieHotplugMode {
     /// Native PCIe hotplug.
     Native,
+    /// Native PCIe hotplug with an attention button, power controller and
+    /// power indicator, so a device can be removed in an orderly way: the
+    /// host presses the button and waits for the guest to power the slot off.
+    NativeAttentionButton,
     /// ACPI-based hotplug.
     Acpi,
+}
+
+impl PcieHotplugMode {
+    /// Whether the guest's PCIe hotplug driver owns the slot.
+    pub fn is_native(self) -> bool {
+        matches!(self, Self::Native | Self::NativeAttentionButton)
+    }
 }
 
 /// Configuration for a single PCIe port — either a root-complex root port or a

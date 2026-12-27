@@ -477,17 +477,37 @@ impl GenericPcieRootComplex {
         root_port.port.hotplug_add_device(device_name, device)
     }
 
+    /// Ask the guest to release the device on a named port (orderly removal).
+    ///
+    /// Returns a receiver signalled once the guest has turned slot power and the power
+    /// indicator off; see `PcieDownstreamPort::request_hotplug_remove_device`.
+    pub fn request_hotplug_remove_device(
+        &mut self,
+        port_name: &str,
+    ) -> anyhow::Result<mesh::OneshotReceiver<()>> {
+        self.hotplug_root_port(port_name)?
+            .request_hotplug_remove_device()
+    }
+
     /// Hot-remove the device from a named port.
-    pub fn hotplug_remove_device(&mut self, port_name: &str) -> anyhow::Result<()> {
-        let root_port = self
-            .devices
+    ///
+    /// `orderly` re-checks, under this lock, that the guest still has the slot powered
+    /// off; see `PcieDownstreamPort::hotplug_remove_device`.
+    pub fn hotplug_remove_device(&mut self, port_name: &str, orderly: bool) -> anyhow::Result<()> {
+        self.hotplug_root_port(port_name)?
+            .hotplug_remove_device(orderly)
+    }
+
+    fn hotplug_root_port(&mut self, port_name: &str) -> anyhow::Result<&mut PcieDownstreamPort> {
+        self.devices
             .iter_mut()
             .find_map(|(_, d)| match d {
-                BusDevice::RootPort { name, port } if name.as_ref() == port_name => Some(port),
+                BusDevice::RootPort { name, port } if name.as_ref() == port_name => {
+                    Some(&mut port.port)
+                }
                 BusDevice::RootPort { .. } | BusDevice::Rciep { .. } => None,
             })
-            .ok_or_else(|| anyhow::anyhow!("port '{}' not found", port_name))?;
-        root_port.port.hotplug_remove_device()
+            .ok_or_else(|| anyhow::anyhow!("port '{}' not found", port_name))
     }
 
     /// Attach a Root Complex Integrated Endpoint (RCiEP) at the given
@@ -893,7 +913,7 @@ impl<'a> PciBusCfgAccessCallbacks for PciBusCfgAccessCallbackView<'a> {
             CfgAccessTarget::Rciep(dev) => dev
                 .pci_cfg_write_with_routing(PciConfigAccessType::Type0, addr, value)
                 .unwrap_or(IoResult::Ok),
-            CfgAccessTarget::RootPort(port) => port.port.cfg_space.write(addr, value),
+            CfgAccessTarget::RootPort(port) => port.port.cfg_write(addr, value),
             CfgAccessTarget::DownstreamDevice(port) => port.forward_cfg_write(addr, value),
         }
     }
@@ -2806,5 +2826,189 @@ mod tests {
         let ports =
             build_with_devfns(vec![("a", Some(5 << 3)), ("b", Some((5 << 3) | 1))], 0).unwrap();
         assert_eq!(ports, vec![("a".into(), 40), ("b".into(), 41)]);
+    }
+
+    fn ecam_read_u32(rc: &mut GenericPcieRootComplex, offset: u64) -> u32 {
+        let mut value = [0; 4];
+        rc.mmio_read(offset, &mut value).unwrap();
+        u32::from_le_bytes(value)
+    }
+
+    /// Offset of the first capability with `id` in the config space at ECAM offset 0.
+    fn ecam_find_cap(rc: &mut GenericPcieRootComplex, id: u32) -> u64 {
+        let mut offset = u64::from(ecam_read_u32(rc, 0x34) & 0xfc);
+        while offset != 0 && ecam_read_u32(rc, offset) & 0xff != id {
+            offset = u64::from((ecam_read_u32(rc, offset) >> 8) & 0xfc);
+        }
+        assert_ne!(offset, 0, "capability {id:#x} not found");
+        offset
+    }
+
+    /// Guest writes to a root port must reach `PcieDownstreamPort::cfg_write`. Through ECAM,
+    /// as a guest does: an add while Hot-Plug Interrupt Enable is off must be signalled when
+    /// the guest's Slot Control write turns it on.
+    #[test]
+    fn test_ecam_slot_control_write_signals_a_pending_hot_add() {
+        let controller = pci_core::test_helpers::TestPciInterruptController::new();
+        let msi_conn = pci_core::msi::MsiConnection::new();
+        msi_conn.connect(controller.signal_msi());
+        let rc_bus_range = AssignedBusRange::new();
+        rc_bus_range.set_bus_range(0, 1);
+        let mut register_mmio = TestPcieMmioRegistration {};
+        let mut register_pio = TestPciePioRegistration;
+        let mut rc = GenericPcieRootComplex::builder(
+            &mut register_mmio,
+            &mut register_pio,
+            0..=1,
+            MemoryRange::new(0..ecam_size_from_bus_numbers(0, 1)),
+        )
+        .root_ports(
+            vec![GenericPciePortDefinition {
+                name: "hp-port".into(),
+                devfn: None,
+                hotplug: true,
+                settings: PciePortSettings::default(),
+            }],
+            &msi_conn.msi_target(rc_bus_range, 0),
+        )
+        .build()
+        .unwrap();
+
+        // Enable the root port's MSI the way a guest driver does, through ECAM.
+        let msi = ecam_find_cap(&mut rc, 0x05);
+        rc.mmio_write(msi + 4, &0xfee0_0000u32.to_le_bytes())
+            .unwrap();
+        rc.mmio_write(msi + 8, &0u32.to_le_bytes()).unwrap();
+        rc.mmio_write(msi + 12, &0x41u32.to_le_bytes()).unwrap();
+        rc.mmio_write(msi, &(1u32 << 16).to_le_bytes()).unwrap();
+        // Slot Control sits at 0x18 in the PCI Express capability.
+        let slot_control = ecam_find_cap(&mut rc, 0x10) + 0x18;
+
+        rc.hotplug_add_device("hp-port", "dev", Box::new(TestPciDevice))
+            .unwrap();
+        assert!(
+            controller.get_next_interrupt().is_none(),
+            "no MSI while Hot-Plug Interrupt Enable is off"
+        );
+
+        // Hot-Plug Interrupt Enable and Presence Detect Changed Enable.
+        let hpie_pdce: u32 = (1 << 5) | (1 << 3);
+        rc.mmio_write(slot_control, &hpie_pdce.to_le_bytes())
+            .unwrap();
+        assert!(
+            controller.get_next_interrupt().is_some(),
+            "the guest's Slot Control write must send the pending add's MSI"
+        );
+        assert!(controller.get_next_interrupt().is_none());
+    }
+
+    /// A card with a fixed Vendor/Device ID that keeps its Command register and counts the
+    /// Command writes it is sent.
+    struct CommandCountingCard {
+        command: u16,
+        command_writes: Arc<Mutex<Vec<u16>>>,
+    }
+
+    impl GenericPciBusDevice for CommandCountingCard {
+        fn pci_cfg_read(
+            &mut self,
+            offset: u16,
+            mut value: ByteEnabledDwordRead<'_>,
+        ) -> Option<IoResult> {
+            value.set(match offset {
+                0x00 => 0x5678_1234,
+                0x04 => self.command.into(),
+                _ => 0,
+            });
+            Some(IoResult::Ok)
+        }
+
+        fn pci_cfg_write(&mut self, offset: u16, value: ByteEnabledDwordWrite) -> Option<IoResult> {
+            if offset == 0x04 && value.valid_mask() & 0xffff != 0 {
+                self.command = value.merge(self.command.into()) as u16;
+                self.command_writes.lock().push(self.command);
+            }
+            Some(IoResult::Ok)
+        }
+    }
+
+    /// The slot-power gate hangs on the root complex routing guest config writes for a
+    /// root port through `PcieDownstreamPort::cfg_write` (the power transition) and requests
+    /// for its secondary bus through `forward_cfg_*_with_routing` (the gate). The port-level
+    /// tests call those methods directly, so this one goes through ECAM like a guest does.
+    #[test]
+    fn test_ecam_slot_power_gates_and_resets_the_card() {
+        let controller = pci_core::test_helpers::TestPciInterruptController::new();
+        let msi_conn = pci_core::msi::MsiConnection::new();
+        msi_conn.connect(controller.signal_msi());
+        let mut register_mmio = TestPcieMmioRegistration {};
+        let mut register_pio = TestPciePioRegistration;
+        let mut rc = GenericPcieRootComplex::builder(
+            &mut register_mmio,
+            &mut register_pio,
+            0..=1,
+            MemoryRange::new(0..ecam_size_from_bus_numbers(0, 1)),
+        )
+        .root_ports(
+            vec![GenericPciePortDefinition {
+                name: "button-port".into(),
+                devfn: None,
+                hotplug: true,
+                settings: PciePortSettings {
+                    attention_button: true,
+                    ..Default::default()
+                },
+            }],
+            &msi_conn.msi_target(AssignedBusRange::new(), 0),
+        )
+        .build()
+        .unwrap();
+        // Secondary and subordinate bus 1, as firmware programs them.
+        rc.mmio_write(0x18, &((1u32 << 16) | (1u32 << 8)).to_le_bytes())
+            .unwrap();
+        let slot_control = ecam_find_cap(&mut rc, 0x10) + 0x18;
+        const CARD: u64 = 1 << 20;
+        const PCC: u32 = 1 << 10;
+        const INDICATOR_ON: u32 = 0b01 << 8;
+
+        let command_writes = Arc::new(Mutex::new(Vec::new()));
+        rc.hotplug_add_device(
+            "button-port",
+            "card",
+            Box::new(CommandCountingCard {
+                command: 0,
+                command_writes: Arc::clone(&command_writes),
+            }),
+        )
+        .unwrap();
+        // An empty attention-button port comes up powered off, so the card added to it
+        // answers nothing until the guest powers the slot on.
+        assert_eq!(ecam_read_u32(&mut rc, CARD), !0);
+
+        rc.mmio_write(slot_control, &INDICATOR_ON.to_le_bytes())
+            .unwrap();
+        assert_eq!(ecam_read_u32(&mut rc, CARD), 0x5678_1234);
+        assert_eq!(*command_writes.lock(), [0], "power on resets Command");
+
+        // The guest enables memory decode and bus mastering, then powers the slot off.
+        rc.mmio_write(CARD + 4, &6u32.to_le_bytes()).unwrap();
+        rc.mmio_write(slot_control, &(INDICATOR_ON | PCC).to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            *command_writes.lock(),
+            [0, 6, 0],
+            "power off resets Command"
+        );
+        assert_eq!(
+            ecam_read_u32(&mut rc, CARD),
+            !0,
+            "an unpowered card reads all-ones"
+        );
+        rc.mmio_write(CARD + 4, &6u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            *command_writes.lock(),
+            [0, 6, 0],
+            "nor takes a config write"
+        );
     }
 }

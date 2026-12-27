@@ -269,10 +269,21 @@ impl VirtioPciDevice {
         update: impl FnOnce(&mut ConfigSpaceType0Emulator) -> T,
     ) -> T {
         let before = self.pci.config_space.bar_address(4);
+        let notify_before = self.pci.config_space.bar_address(0);
         let result = update(&mut self.pci.config_space);
         let after = self.pci.config_space.bar_address(4);
         if before != after {
             self.core.set_shared_memory_address(after);
+        }
+        // The queue doorbells sit at addresses in BAR0. When the guest turns
+        // memory decoding off or moves BAR0, a doorbell left at the old address
+        // would still kick its queue although the device no longer decodes it.
+        let notify_after = self.pci.config_space.bar_address(0);
+        if notify_before != notify_after {
+            self.core.doorbells.clear();
+            if notify_after.is_some() && self.core.device_status.driver_ok() {
+                self.core.install_doorbells(&mut self.pci);
+            }
         }
         result
     }

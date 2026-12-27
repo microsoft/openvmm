@@ -468,6 +468,21 @@ pub mod caps {
         }
     }
 
+    /// The first dword of a capability in the conventional capability list.
+    ///
+    /// | Bits 31-16          | Bits 15-8    | Bits 7-0      |
+    /// |---------------------|--------------|---------------|
+    /// | Capability-specific | Next Pointer | Capability ID |
+    #[bitfield_struct::bitfield(u32)]
+    pub struct CapabilityHeader {
+        /// The [`CapabilityId`] of this capability.
+        pub capability_id: u8,
+        /// Offset of the next capability, 0 at the end of the list. Bits 1:0 are reserved.
+        pub next_pointer: u8,
+        /// Message Control for MSI and MSI-X.
+        pub capability_specific: u16,
+    }
+
     /// Starting offset of the PCIe extended capability region in config space.
     pub const EXT_CAP_START: u16 = 0x100;
     /// Ending offset (exclusive) of the PCIe extended capability region in config space.
