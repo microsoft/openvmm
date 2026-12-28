@@ -112,6 +112,32 @@ impl DioQueue {
     }
 }
 
+/// Writes `frame` to the buffer at the front of `free` and returns the buffer's
+/// ID.
+///
+/// If the frame does not fit, drops it and returns `None`, leaving the buffer in
+/// place for a later frame.
+fn receive_frame(
+    free: &mut VecDeque<RxId>,
+    pool: &mut dyn BufferAccess,
+    frame: &[u8],
+) -> Option<RxId> {
+    let &id = free.front()?;
+    if frame.len() > pool.capacity(id) as usize {
+        return None;
+    }
+    pool.write_packet(
+        id,
+        &RxMetadata {
+            offset: 0,
+            len: frame.len(),
+            ..Default::default()
+        },
+        frame,
+    );
+    free.pop_front()
+}
+
 impl Queue for DioQueue {
     fn poll_ready(&mut self, cx: &mut Context<'_>, _pool: &mut dyn BufferAccess) -> Poll<()> {
         // TX completes synchronously. Without RX buffers, readable input cannot
@@ -136,26 +162,19 @@ impl Queue for DioQueue {
     ) -> anyhow::Result<usize> {
         let mut n_packets = 0;
         if let Some(nic) = &mut self.nic {
-            // Transmit incoming packets to the guest until there are no more available.
-            for done_id in packets {
-                let id = if let Some(&id) = self.free.front() {
-                    id
-                } else {
+            // Transmit incoming packets to the guest until there are no more
+            // available. Dropped frames count towards the limit so that they
+            // cannot keep this loop running.
+            for _ in 0..packets.len() {
+                if self.free.is_empty() {
                     break;
-                };
-                let result = nic.read_with(|buf| {
-                    pool.write_packet(
-                        id,
-                        &RxMetadata {
-                            offset: 0,
-                            len: buf.len(),
-                            ..Default::default()
-                        },
-                        buf,
-                    );
-                });
-                match result {
-                    Ok(()) => self.free.pop_front(),
+                }
+                match nic.read_with(|frame| receive_frame(&mut self.free, pool, frame)) {
+                    Ok(Some(id)) => {
+                        packets[n_packets] = id;
+                        n_packets += 1;
+                    }
+                    Ok(None) => {}
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) => {
                         // The DIO endpoint is in a bad state.
@@ -166,9 +185,7 @@ impl Queue for DioQueue {
                         self.nic = None;
                         break;
                     }
-                };
-                *done_id = id;
-                n_packets += 1;
+                }
             }
         }
         Ok(n_packets)
@@ -212,6 +229,8 @@ impl Queue for DioQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use guestmem::GuestMemory;
+    use net_backend::tests::Bufs;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use test_with_tracing::test;
@@ -238,5 +257,37 @@ mod tests {
             drop(queues);
             endpoint.stop().await;
         }
+    }
+
+    #[test]
+    fn oversized_frame_is_dropped_and_buffer_reused() {
+        let mem = GuestMemory::allocate(0x10000);
+        let mut pool = Bufs::new(mem.clone());
+        let (small, next) = (RxId(1), RxId(2));
+        pool.set_capacity(small, 64);
+        let mut free = VecDeque::from([small, next]);
+
+        // One byte too long: nothing is written, even though `next` has room.
+        assert!(receive_frame(&mut free, &mut pool, &[0xaa; 65]).is_none());
+        assert_eq!(free.len(), 2);
+        assert!(pool.rx_metadata(small).is_none());
+        assert!(pool.rx_metadata(next).is_none());
+        let mut data = [0; 65];
+        mem.read_at(small.0 as u64 * 2048, &mut data).unwrap();
+        assert_eq!(data, [0; 65]);
+
+        // A frame that exactly fills the buffer lands in the one kept above.
+        let id = receive_frame(&mut free, &mut pool, &[0xbb; 64]).unwrap();
+        assert_eq!(id.0, small.0);
+        assert_eq!(pool.rx_metadata(small).unwrap().len, 64);
+        mem.read_at(small.0 as u64 * 2048, &mut data).unwrap();
+        assert_eq!(data[..64], [0xbb; 64]);
+        assert_eq!(data[64], 0);
+
+        // The next frame moves on to the next buffer.
+        let id = receive_frame(&mut free, &mut pool, &[0xcc; 60]).unwrap();
+        assert_eq!(id.0, next.0);
+        assert_eq!(pool.rx_metadata(next).unwrap().len, 60);
+        assert!(free.is_empty());
     }
 }
