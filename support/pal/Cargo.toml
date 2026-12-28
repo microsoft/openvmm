@@ -47,6 +47,10 @@ features = [
     "winerror",
     "winioctl",
     "winnt",
+    # Do not enable "winsock2"; use the windows-sys Win32_Networking_WinSock
+    # feature instead. winapi links its own ws2_32 import library, which
+    # splits the ws2_32.dll delay-import table of DLLs that delay-load it
+    # (such as openvmm_hyperv_adapter), and the first winsock call crashes.
 ]
 
 [target.'cfg(windows)'.dependencies.windows]
