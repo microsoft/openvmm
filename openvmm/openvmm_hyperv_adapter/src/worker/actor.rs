@@ -59,6 +59,10 @@ struct WorkerActorStatus {
     halted: bool,
     /// Suppresses a guest-halt event during or after a host-requested stop.
     expected_stop: bool,
+    /// A guest halt arrived while Start or Resume was in flight. Its event is
+    /// emitted once that operation finishes, so the halt follows the
+    /// operation's completion in sequence order.
+    halt_deferred: bool,
     last_dequeued: OpId,
     next_sequence: u64,
     control_open: bool,
@@ -453,10 +457,7 @@ impl WorkerActor {
             Box::pin(async { Ok(()) })
         } else {
             let trace = self.trace.clone();
-            Box::pin(async move {
-                teardown_vm(&client, &trace).await;
-                Ok(())
-            })
+            Box::pin(async move { teardown_vm(&client, &trace).await })
         }
     }
 
@@ -478,6 +479,7 @@ impl WorkerActor {
             Ok(()) => self.complete_op_success(op_id, op, rpc),
             Err(err) => self.complete_op_failure(op_id, op, rpc, err),
         }
+        self.emit_deferred_halt();
     }
 
     fn complete_op_success(
@@ -518,6 +520,11 @@ impl WorkerActor {
         rpc: Rpc<(), Result<u64, OpError>>,
         source: OpFailure,
     ) {
+        if matches!(op, WorkerOp::Initialize) && source.is_server_rejection() {
+            // `openvmm.exe` commits a VM only when `CreateVM` succeeds, so
+            // there is nothing to tear down.
+            self.status.needs_teardown = false;
+        }
         self.on_op_failed(op);
         self.fail_op(
             rpc,
@@ -563,6 +570,13 @@ impl WorkerActor {
                     reason,
                 },
             );
+            self.emit_deferred_halt();
+        }
+    }
+
+    fn emit_deferred_halt(&mut self) {
+        if std::mem::take(&mut self.status.halt_deferred) {
+            self.emit(WorkerEventKind::GuestHalted);
         }
     }
 
@@ -581,6 +595,17 @@ impl WorkerActor {
                     || self.in_flight.as_ref().is_some_and(|f| f.op.stops_vm());
                 if stopping {
                     self.trace.info("Guest halted during host-requested stop");
+                } else if self
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|f| matches!(f.op, WorkerOp::Start | WorkerOp::Resume))
+                {
+                    // Report the halt after the operation, or a host that
+                    // orders by sequence would end up treating the VM as
+                    // running.
+                    self.trace
+                        .info("Guest halted (WaitVM completed) during Start/Resume");
+                    self.status.halt_deferred = true;
                 } else {
                     self.trace.info("Guest halted (WaitVM completed)");
                     self.emit(WorkerEventKind::GuestHalted);
@@ -650,16 +675,23 @@ impl WorkerActor {
         if child_alive {
             self.request_child_shutdown().await;
         }
-        let process_wait = self.process_wait.take();
-        let driver = self.driver.clone();
+        // Stop `openvmm.exe` before shutting down the client. If it stopped
+        // reading, a request write can still be pending, and the client's
+        // connection task then ends only when the socket closes.
+        let mut child_gone = true;
+        if let Some(wait) = self.process_wait.take() {
+            if child_alive {
+                child_gone =
+                    wait_or_kill_process_async(&self.driver, wait, WORKER_EXIT_WAIT, &self.trace)
+                        .await;
+            }
+        }
         // Every operation future (the only other owner) has been dropped.
         if let Ok(client) = Arc::try_unwrap(self.client) {
-            client.shutdown().await;
-        }
-        if let Some(wait) = process_wait {
-            if child_alive {
-                wait_or_kill_process_async(&driver, wait, WORKER_EXIT_WAIT, &self.trace).await;
+            if child_gone {
+                client.shutdown().await;
             }
+            // Otherwise dropping the client cancels its connection task.
         }
         self.job.take();
         // Release kernel switch ports only after `openvmm.exe` has exited.

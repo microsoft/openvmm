@@ -258,12 +258,20 @@ impl OpenVmmWorker {
     }
 
     /// Aborts operation `op_id` if it is still queued or in flight. A cancel
-    /// for an operation that already completed has no effect.
+    /// for an operation that already completed, or for an ID not yet
+    /// assigned, has no effect.
     ///
     /// An aborted operation fails with a cancellation error. Abort only means
     /// the adapter stopped waiting; a command already sent to `openvmm.exe`
     /// may still take effect.
     pub fn cancel(&self, op_id: OpId) {
+        // The actor remembers cancels for operations it has not dequeued, so
+        // an unassigned ID would otherwise abort the operation that later
+        // receives it.
+        let submit = self.submit.lock();
+        if op_id > submit.last_op_id {
+            return;
+        }
         self.control_tx.send(WorkerControl::Cancel(op_id));
     }
 

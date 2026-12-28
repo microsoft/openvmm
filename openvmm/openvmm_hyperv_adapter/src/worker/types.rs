@@ -291,6 +291,20 @@ pub enum OpFailure {
 }
 
 impl OpFailure {
+    /// Returns whether `openvmm.exe` answered the request with an error.
+    /// A lost connection or an expired deadline leaves it unknown whether
+    /// the server acted on the request.
+    pub(super) fn is_server_rejection(&self) -> bool {
+        use mesh_rpc::service::Code;
+        match self {
+            Self::Rpc(err) => {
+                err.status.code != Code::Unavailable as i32
+                    && err.status.code != Code::DeadlineExceeded as i32
+            }
+            _ => false,
+        }
+    }
+
     fn hr(&self) -> HRESULT {
         match self {
             Self::TimedOut(_) => win32::hr_from_win32(ERROR_TIMEOUT),

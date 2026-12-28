@@ -86,6 +86,7 @@ const ERR_ZERO_PROCESSORS: &str = "ComputeTopology.Processor.Count must be great
 const ERR_BAD_LUN_KEY: &str = "invalid SCSI LUN key";
 const ERR_LUN_RANGE: &str = "SCSI LUN 256 at controller=0 exceeds 255";
 const ERR_DUPLICATE_LUN: &str = "duplicate SCSI LUN 0";
+const ERR_SCSI_CONTROLLER: &str = "SCSI disk at controller=1 lun=0 is not supported";
 const ERR_SCSI_DISK_PATH: &str = "invalid SCSI disk path at controller=0 lun=0";
 const ERR_DUPLICATE_NIC_ID: &str = "duplicate nics[1].nic_id";
 const ERR_DUPLICATE_PORT: &str = "duplicate VMSwitch port";
@@ -535,7 +536,9 @@ fn request_carries_virtual_disks_and_skips_other_attachments() {
 }
 
 // Test: Controller keys "0" and "2" next to two GUID-like keys.
-// Expected: The GUID-like keys take the unused indexes 1 and 3, in key order.
+// Expected: The GUID-like keys take the unused indexes 1 and 3, in key order,
+// so the first disk off controller 0 is the one on "guid-a", at controller 1.
+// It is rejected, because the server has one SCSI controller.
 #[test]
 fn non_numeric_scsi_controller_keys_take_unused_indexes_in_key_order() {
     let [a, b, c, d] = KEYED_DISKS;
@@ -546,30 +549,53 @@ fn non_numeric_scsi_controller_keys_take_unused_indexes_in_key_order() {
         "guid-b": scsi_controller(3, d),
     } } });
 
-    let cfg = parse(vm).expect("valid config");
+    assert_error_contains(
+        parse(vm),
+        "SCSI disk at controller=1 lun=2 is not supported",
+    );
+}
 
+// Test: One SCSI controller with a GUID-like key, and one keyed "1".
+// Expected: The GUID-keyed controller becomes controller 0 and is accepted.
+// The controller keyed "1" is rejected rather than moved to controller 0,
+// which would change the storage layout the guest sees.
+#[test]
+fn only_scsi_controller_zero_is_accepted() {
+    let [a, ..] = KEYED_DISKS;
+    let vm = json!({ "Devices": { "Scsi": { "guid-a": scsi_controller(1, a) } } });
+    let cfg = parse(vm).expect("valid config");
     let slots: Vec<_> = cfg
         .scsi_disks
         .iter()
-        .map(|disk| (disk.controller, disk.host_path.to_str().expect("UTF-8")))
+        .map(|disk| (disk.controller, disk.lun))
         .collect();
-    assert_eq!(slots, [(0, a), (1, c), (2, b), (3, d)]);
+    assert_eq!(slots, [(0, 1)]);
+
+    let vm = json!({ "Devices": { "Scsi": { "1": scsi_controller(0, a) } } });
+    assert_error_contains(parse(vm), ERR_SCSI_CONTROLLER);
 }
 
 // Test: Two disks at LUN 0 on controller keys "0" and "00", which both mean
-// index 0, and on controllers 0 and 1.
-// Expected: Both are rejected, because the server attaches every disk to one
-// controller.
+// index 0.
+// Expected: The second disk is rejected.
 #[test]
 fn two_disks_at_one_scsi_lun_are_rejected() {
-    for second_key in ["00", "1"] {
-        let vm = json!({ "Devices": { "Scsi": {
-            "0": scsi_controller(0, DISK_VHDX),
-            second_key: scsi_controller(0, DISK_VHD),
-        } } });
+    let vm = json!({ "Devices": { "Scsi": {
+        "0": scsi_controller(0, DISK_VHDX),
+        "00": scsi_controller(0, DISK_VHD),
+    } } });
 
-        assert_error_contains(parse(vm), ERR_DUPLICATE_LUN);
-    }
+    assert_error_contains(parse(vm), ERR_DUPLICATE_LUN);
+}
+
+// Test: A SCSI disk with a relative path.
+// Expected: It is rejected, because `openvmm.exe` would resolve it in its own
+// working directory rather than the host's.
+#[test]
+fn relative_scsi_disk_path_is_rejected() {
+    let vm = json!({ "Devices": { "Scsi": { "0": scsi_controller(0, "disk.vhdx") } } });
+
+    assert_error_contains(parse(vm), "scsi_disks[0].host_path must be absolute");
 }
 
 // Test: A disk at LUN 255 and a disk at LUN 256.
@@ -933,8 +959,10 @@ fn validate_rejects_empty_host_paths() {
     }
 }
 
-// Test: A relative `openvmm_path` and a relative `firmware_path`.
-// Expected: Each is rejected, because both must name a fixed host file.
+// Test: A relative `openvmm_path`, `firmware_path`, and `log_directory`.
+// Expected: Each is rejected. The first two must name a fixed host file, and
+// `openvmm.exe` would resolve a relative socket path under `log_directory` in
+// its own working directory, not the host's.
 #[test]
 fn validate_rejects_relative_host_paths() {
     let mut host = sample_host();
@@ -944,6 +972,10 @@ fn validate_rejects_relative_host_paths() {
     let mut host = sample_host();
     host.firmware_path = PathBuf::from("MSVM.fd");
     assert_error_contains(parse_with_host(host), "firmwarePath must be absolute");
+
+    let mut host = sample_host();
+    host.log_directory = PathBuf::from("logs");
+    assert_error_contains(parse_with_host(host), "logDirectory must be absolute");
 }
 
 // Test: A `log_directory` that contains a comma.

@@ -130,10 +130,7 @@ pub(super) async fn graceful_shutdown(
     trace: Arc<VmTrace>,
 ) -> Result<(), OpFailure> {
     let halted = match poll_halt(halted).await {
-        HaltPoll::Halted => {
-            teardown_vm(&client, &trace).await;
-            return Ok(());
-        }
+        HaltPoll::Halted => return teardown_vm(&client, &trace).await,
         HaltPoll::WatcherEnded => return Err(OpFailure::HaltWatcherEnded),
         HaltPoll::Pending(halted) => halted,
     };
@@ -141,10 +138,7 @@ pub(super) async fn graceful_shutdown(
     if let Err(status) = request_acpi_shutdown(&client).await {
         if status.code == mesh_rpc::service::Code::FailedPrecondition as i32 {
             match poll_halt(halted).await {
-                HaltPoll::Halted => {
-                    teardown_vm(&client, &trace).await;
-                    return Ok(());
-                }
+                HaltPoll::Halted => return teardown_vm(&client, &trace).await,
                 HaltPoll::WatcherEnded => return Err(OpFailure::HaltWatcherEnded),
                 HaltPoll::Pending(_) => {}
             }
@@ -153,8 +147,7 @@ pub(super) async fn graceful_shutdown(
     }
 
     wait_for_guest_halt(&driver, halted).await?;
-    teardown_vm(&client, &trace).await;
-    Ok(())
+    teardown_vm(&client, &trace).await
 }
 
 enum HaltPoll {
@@ -199,23 +192,16 @@ async fn wait_for_guest_halt(
     Ok(())
 }
 
-/// Tears down the VM. A failure is logged and otherwise ignored so stopping
-/// stays idempotent.
-pub(super) async fn teardown_vm(client: &Client, trace: &VmTrace) {
-    // TODO: decide whether a TeardownVM failure should fail the stop
-    // operation. Logging it lets the stop report success even when the VM was
-    // not torn down.
+/// Tears down the VM. A failure fails the stop operation, and the worker
+/// keeps the VM and its switch ports so a later stop can retry.
+pub(super) async fn teardown_vm(client: &Client, trace: &VmTrace) -> Result<(), OpFailure> {
     trace.info("TeardownVM");
-    let res = client
+    client
         .call()
         .timeout(Some(RPC_CALL_TIMEOUT))
         .start(vmservice::Vm::TeardownVm, ())
-        .await;
-    if let Err(status) = res {
-        trace.warn(format_args!(
-            "TeardownVM returned {status:?}; proceeding with shutdown"
-        ));
-    }
+        .await
+        .map_err(|status| RpcError::new("TeardownVM", status).into())
 }
 
 /// Connection used for VM state queries that must not queue behind
@@ -272,29 +258,38 @@ impl QueryClient {
     }
 }
 
-/// Waits up to `timeout` for `openvmm.exe` to exit, then kills it.
+/// Waits up to `timeout` for `openvmm.exe` to exit, then kills it and waits
+/// up to `timeout` again. Returns whether the process has exited.
 pub(super) async fn wait_or_kill_process_async(
     driver: &DefaultDriver,
     mut process_wait: PolledWait<Process>,
     timeout: Duration,
     trace: &VmTrace,
-) {
+) -> bool {
     let mut timer = PolledTimer::new(driver);
-    let timed_out = {
-        let wait_fut = std::pin::pin!(process_wait.wait());
-        let timeout_fut = std::pin::pin!(timer.sleep(timeout));
-        matches!(
-            futures::future::select(wait_fut, timeout_fut).await,
-            Either::Right(_)
-        )
-    };
-    if timed_out {
-        trace.warn("openvmm.exe did not exit within timeout; killing");
-
-        // TODO: log a `Process::kill` failure and bound the wait below.
-        // If termination fails, this wait has no timeout and can block the
-        // actor indefinitely.
-        let _ = process_wait.get().kill(1);
-        let _ = process_wait.wait().await;
+    if wait_with_timeout(&mut timer, &mut process_wait, timeout).await {
+        return true;
     }
+    trace.warn("openvmm.exe did not exit within timeout; killing");
+    if let Err(err) = process_wait.get().kill(1) {
+        trace.warn(format_args!("failed to kill openvmm.exe: {err}"));
+    }
+    let exited = wait_with_timeout(&mut timer, &mut process_wait, timeout).await;
+    if !exited {
+        trace.warn("openvmm.exe did not exit after being killed");
+    }
+    exited
+}
+
+async fn wait_with_timeout(
+    timer: &mut PolledTimer,
+    process_wait: &mut PolledWait<Process>,
+    timeout: Duration,
+) -> bool {
+    let wait_fut = std::pin::pin!(process_wait.wait());
+    let timeout_fut = std::pin::pin!(timer.sleep(timeout));
+    matches!(
+        futures::future::select(wait_fut, timeout_fut).await,
+        Either::Left(_)
+    )
 }

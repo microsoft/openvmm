@@ -523,6 +523,51 @@ fn cancel_aborts_queued_and_in_flight_ops_then_power_off_succeeds() {
     harness.shutdown_server();
 }
 
+// Test: The guest halts while Start is in flight, and the `WaitVM` reply is
+// sent before the `ResumeVm` reply.
+// Expected: The Start completion takes a lower sequence number than the
+// GuestHalted event, so a host that orders by sequence ends with the VM
+// halted.
+#[test]
+fn guest_halt_during_start_follows_start_completion() {
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerEvent>();
+    let callback: WorkerEventCallback = Arc::new(move |event| {
+        let _ = tx.send(event);
+    });
+    let harness = test_support::MockServerHarness::start_halt_on_resume(6565, Some(callback));
+    let start = block_on(harness.worker().run(WorkerOp::Start)).expect("start");
+
+    let event = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("guest halt event");
+    assert_eq!(event.kind, WorkerEventKind::GuestHalted);
+    assert!(
+        event.sequence > start.sequence,
+        "halt #{} must follow Start #{}",
+        event.sequence,
+        start.sequence
+    );
+    harness.shutdown_server();
+}
+
+// Test: Cancel the ID that the next submitted operation will receive.
+// Expected: The cancel has no effect, so that operation succeeds.
+#[test]
+fn cancel_of_unassigned_op_id_has_no_effect() {
+    let mut harness = test_support::MockServerHarness::start(9292, true);
+    let worker = harness.worker();
+    block_on(async {
+        let (start_id, start) = worker.submit(WorkerOp::Start);
+        start.await.expect("start");
+        worker.cancel(start_id + 1);
+        let (pause_id, pause) = worker.submit(WorkerOp::Pause);
+        assert_eq!(pause_id, start_id + 1);
+        pause.await.expect("pause is not cancelled");
+    });
+    harness.destroy_worker();
+    harness.shutdown_server();
+}
+
 fn wait_for_shutdown_call(harness: &test_support::MockServerHarness) {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while harness.shutdown_calls.load(Ordering::SeqCst) == 0 {
@@ -564,6 +609,24 @@ fn guest_halt_is_reported_after_cancelled_power_off() {
         .recv_timeout(Duration::from_secs(5))
         .expect("guest halt event after cancelled PowerOff");
     assert_eq!(event.kind, WorkerEventKind::GuestHalted);
+    harness.shutdown_server();
+}
+
+// Test: TeardownVM fails during PowerOff, then PowerOff is retried.
+// Expected: The first PowerOff fails and the VM stays created. The retry
+// sends TeardownVM again and succeeds.
+#[test]
+fn failed_teardown_fails_power_off_and_retry_tears_down() {
+    let harness = test_support::MockServerHarness::start_failing_teardown(6767);
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::Start)).expect("start");
+
+    block_on(worker.run(WorkerOp::PowerOff)).expect_err("power_off with failed teardown");
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
+    block_on(worker.run(WorkerOp::Pause)).expect("VM is still created");
+
+    block_on(worker.run(WorkerOp::PowerOff)).expect("retried power_off");
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 2);
     harness.shutdown_server();
 }
 

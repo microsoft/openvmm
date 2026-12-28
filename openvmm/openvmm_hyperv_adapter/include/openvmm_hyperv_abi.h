@@ -121,8 +121,8 @@ typedef struct OpenVmmHyperVCreateParams {
     PCWSTR openVmmPath;
     // Required NUL-terminated absolute path to UEFI firmware (`MSVM.fd`).
     PCWSTR firmwarePath;
-    // Required NUL-terminated directory for logs and sockets. It must not
-    // contain a comma. Each worker's TTRPC socket is created under
+    // Required NUL-terminated absolute directory for logs and sockets. It
+    // must not contain a comma. Each worker's TTRPC socket is created under
     // `run\<nonce>` in this directory, and the full socket path must fit the
     // Win32 `AF_UNIX` limit of 107 bytes, so keep this path short.
     PCWSTR logDirectory;

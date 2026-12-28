@@ -379,15 +379,9 @@ Each is marked with a `TODO` in the source.
 **Compatibility and reliability:**
 
 - Cap the worker stderr log size.
-- Reject SCSI layouts the OpenVMM server cannot represent: more than one
-  controller or a LUN above 255.
-- Bound the wait after forcibly terminating the worker.
 - Accept remote `\\server\pipe\...` COM pipe paths, which Hyper-V allows
   (GuestBVT's `/uefidebug:<server>` uses one for COM2), once connecting to
   another machine cannot expose the host's credentials.
-
-**Open behavior decision:** Decide whether a `TeardownVM` failure should fail
-the stop operation.
 
 ## Improvements
 
@@ -412,7 +406,7 @@ cargo xtask fmt --fix
 cargo clippy -p openvmm_hyperv_adapter --no-deps --all-targets -- -D warnings
 cargo doc --no-deps -p openvmm_hyperv_adapter
 cargo test -p openvmm_hyperv_adapter
-cargo build -p openvmm_hyperv_adapter
+cargo build --profile hyperv-adapter-dev -p openvmm_hyperv_adapter
 cargo build --profile hyperv-adapter-release -p openvmm_hyperv_adapter
 ```
 

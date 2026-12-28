@@ -25,6 +25,10 @@ struct MockServerOptions {
     halt_on_shutdown: bool,
     /// Never answer `TeardownVm` or `Quit`, like a hung `openvmm.exe`.
     hang_teardown: bool,
+    /// Halt the guest while handling `ResumeVm`, before replying to it.
+    halt_on_resume: bool,
+    /// Fail the first `TeardownVm` and leave the VM running.
+    fail_first_teardown: bool,
 }
 
 #[derive(Clone)]
@@ -99,7 +103,15 @@ impl MockHandlerState {
                 self.hung.push(resp);
             }
             vmservice::Vm::TeardownVm((), resp) => {
-                self.counters.teardown_calls.fetch_add(1, Ordering::SeqCst);
+                let calls = self.counters.teardown_calls.fetch_add(1, Ordering::SeqCst);
+                if self.options.fail_first_teardown && calls == 0 {
+                    resp.send(Err(mesh_rpc::service::Status {
+                        code: mesh_rpc::service::Code::Internal as i32,
+                        message: "mock teardown failure".to_string(),
+                        details: Vec::new(),
+                    }));
+                    return true;
+                }
                 self.state = vmservice::VmState::Uninitialized;
                 resp.send(Ok(()));
                 self.complete_halt();
@@ -118,6 +130,10 @@ impl MockHandlerState {
         match req {
             vmservice::Vm::ResumeVm((), resp) => {
                 self.state = vmservice::VmState::Running;
+                if self.options.halt_on_resume {
+                    self.state = vmservice::VmState::Halted;
+                    self.complete_halt();
+                }
                 resp.send(Ok(()));
             }
             vmservice::Vm::PauseVm((), resp) => {
@@ -318,6 +334,8 @@ impl MockServerHarness {
                 accept_acpi_shutdown,
                 halt_on_shutdown,
                 hang_teardown: false,
+                halt_on_resume: false,
+                fail_first_teardown: false,
             },
             on_event,
         )
@@ -331,8 +349,41 @@ impl MockServerHarness {
                 accept_acpi_shutdown: true,
                 halt_on_shutdown: true,
                 hang_teardown: true,
+                halt_on_resume: false,
+                fail_first_teardown: false,
             },
             on_event,
+        )
+    }
+
+    /// Starts a server whose guest halts as it resumes, so the `WaitVM` reply
+    /// is sent before the `ResumeVm` reply.
+    pub fn start_halt_on_resume(process_id: u32, on_event: Option<WorkerEventCallback>) -> Self {
+        Self::start_inner(
+            process_id,
+            MockServerOptions {
+                accept_acpi_shutdown: true,
+                halt_on_shutdown: true,
+                hang_teardown: false,
+                halt_on_resume: true,
+                fail_first_teardown: false,
+            },
+            on_event,
+        )
+    }
+
+    /// Starts a server whose first `TeardownVm` fails.
+    pub fn start_failing_teardown(process_id: u32) -> Self {
+        Self::start_inner(
+            process_id,
+            MockServerOptions {
+                accept_acpi_shutdown: true,
+                halt_on_shutdown: true,
+                hang_teardown: false,
+                halt_on_resume: false,
+                fail_first_teardown: true,
+            },
+            None,
         )
     }
 

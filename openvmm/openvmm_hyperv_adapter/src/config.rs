@@ -171,6 +171,9 @@ pub enum ConfigError {
     /// `log_directory` is empty.
     #[error("logDirectory must not be empty")]
     EmptyLogDirectory,
+    /// `log_directory` is relative.
+    #[error("logDirectory must be absolute")]
+    RelativeLogDirectory,
     /// `log_directory` is not UTF-8.
     #[error("logDirectory must be valid UTF-8")]
     LogDirectoryNotUtf8,
@@ -206,6 +209,23 @@ pub enum ConfigError {
         /// Disk index.
         idx: usize,
     },
+    /// A SCSI disk path is relative.
+    #[error("scsi_disks[{idx}].host_path must be absolute")]
+    RelativeScsiDiskPath {
+        /// Disk index.
+        idx: usize,
+    },
+    /// A SCSI disk is on a controller other than 0.
+    #[error(
+        "SCSI disk at controller={controller} lun={lun} is not supported \
+         (OpenVMM has one SCSI controller)"
+    )]
+    UnsupportedScsiController {
+        /// Controller index.
+        controller: u32,
+        /// Logical unit number.
+        lun: u32,
+    },
     /// A SCSI LUN does not fit the server's 8-bit LUN.
     #[error("SCSI LUN {lun} at controller={controller} exceeds {max}", max = u8::MAX)]
     ScsiLunOutOfRange {
@@ -214,11 +234,8 @@ pub enum ConfigError {
         /// Logical unit number.
         lun: u32,
     },
-    /// Two SCSI disks use the same LUN, possibly on different controllers.
-    #[error(
-        "duplicate SCSI LUN {lun} at controller={controller} \
-         (OpenVMM attaches every disk to one controller)"
-    )]
+    /// Two SCSI disks use the same LUN.
+    #[error("duplicate SCSI LUN {lun} at controller={controller}")]
     DuplicateScsiLun {
         /// Controller index of the later disk.
         controller: u32,
@@ -827,6 +844,9 @@ impl WorkerConfig {
         if self.log_directory.as_os_str().is_empty() {
             return Err(ConfigError::EmptyLogDirectory);
         }
+        if !self.log_directory.is_absolute() {
+            return Err(ConfigError::RelativeLogDirectory);
+        }
         self.validate_log_directory()?;
 
         self.validate_scsi_disks()?;
@@ -870,20 +890,25 @@ impl WorkerConfig {
 
     /// Rejects disks that the OpenVMM server cannot attach.
     ///
-    /// The server builds one SCSI controller and ignores `controller`, so each
-    /// LUN must be unique across controllers and fit the 8-bit `lun` of
-    /// `storvsp_resources::ScsiPath`. Paths travel as TTRPC strings, so they
-    /// must be UTF-8.
+    /// The server builds one SCSI controller and ignores `controller`, so
+    /// every disk must be on controller 0, at a unique LUN that fits the
+    /// 8-bit `lun` of `storvsp_resources::ScsiPath`. Paths travel as TTRPC
+    /// strings, so they must be UTF-8, and `openvmm.exe` resolves them in its
+    /// own working directory, so they must be absolute.
     fn validate_scsi_disks(&self) -> Result<(), ConfigError> {
-        // TODO: honor `controller` once the server supports more than one
-        // SCSI controller.
         let mut seen_luns = HashSet::with_capacity(self.scsi_disks.len());
 
         for (idx, disk) in self.scsi_disks.iter().enumerate() {
             if disk.host_path.to_str().is_none() {
                 return Err(ConfigError::ScsiDiskPathNotUtf8 { idx });
             }
+            if !disk.host_path.is_absolute() {
+                return Err(ConfigError::RelativeScsiDiskPath { idx });
+            }
             let (controller, lun) = (disk.controller, disk.lun);
+            if controller != 0 {
+                return Err(ConfigError::UnsupportedScsiController { controller, lun });
+            }
             if u8::try_from(lun).is_err() {
                 return Err(ConfigError::ScsiLunOutOfRange { controller, lun });
             }
