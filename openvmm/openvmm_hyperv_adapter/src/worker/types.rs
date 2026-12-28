@@ -133,7 +133,7 @@ impl WorkerOp {
 /// Unsolicited worker event kinds.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum WorkerEventKind {
-    /// The guest halted on its own, outside a host-requested stop.
+    /// The guest halted on its own, or during a host-requested stop that failed.
     GuestHalted,
     /// `openvmm.exe` exited while the worker was still in use.
     WorkerExited {

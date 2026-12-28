@@ -194,14 +194,43 @@ async fn wait_for_guest_halt(
 
 /// Tears down the VM. A failure fails the stop operation, and the worker
 /// keeps the VM and its switch ports so a later stop can retry.
+///
+/// `openvmm.exe` rejects `TeardownVM` when it has no VM, and it finishes a
+/// teardown even when the reply is lost or the call is cancelled. So when
+/// `TeardownVM` fails, the VM state decides: a VM that is already gone counts
+/// as torn down, which lets a retried stop succeed.
 pub(super) async fn teardown_vm(client: &Client, trace: &VmTrace) -> Result<(), OpFailure> {
     trace.info("TeardownVM");
-    client
+    let status = match client
         .call()
         .timeout(Some(RPC_CALL_TIMEOUT))
         .start(vmservice::Vm::TeardownVm, ())
         .await
-        .map_err(|status| RpcError::new("TeardownVM", status).into())
+    {
+        Ok(()) => return Ok(()),
+        Err(status) => status,
+    };
+    let props = client
+        .call()
+        .timeout(Some(RPC_CALL_TIMEOUT))
+        .start(
+            vmservice::Vm::PropertiesVm,
+            vmservice::PropertiesVmRequest { types: Vec::new() },
+        )
+        .await;
+    if let Ok(props) = props {
+        if matches!(
+            VmState::from_rpc_value(props.state),
+            Ok(VmState::Uninitialized)
+        ) {
+            trace.info(format_args!(
+                "TeardownVM failed but the VM is already torn down: {}",
+                status.message
+            ));
+            return Ok(());
+        }
+    }
+    Err(RpcError::new("TeardownVM", status).into())
 }
 
 /// Connection used for VM state queries that must not queue behind

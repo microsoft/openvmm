@@ -510,15 +510,13 @@ impl SmbiosSystemConfig {
     /// Collects the SMBIOS Type 1 overrides, or `None` when the chipset has
     /// none.
     ///
-    /// A non-empty `SystemInformation` UUID or serial number takes precedence
-    /// over the older `BiosGUID` and `BiosSerialNumber` fields. An empty one
-    /// does not hide them.
+    /// A usable `SystemInformation` UUID or a non-empty serial number takes
+    /// precedence over the older `BiosGUID` and `BiosSerialNumber` fields. An
+    /// empty, all-zero, or malformed one does not hide them.
     fn from_chipset(trace: &VmTrace, chipset: hcs_schema::HcsChipset) -> Option<Self> {
         let sys = chipset.system_information.unwrap_or_default();
-        let uuid = Self::parse_uuid(
-            trace,
-            trimmed(sys.uuid.as_deref()).or_else(|| trimmed(chipset.bios_guid.as_deref())),
-        );
+        let uuid = Self::parse_uuid(trace, sys.uuid.as_deref())
+            .or_else(|| Self::parse_uuid(trace, chipset.bios_guid.as_deref()));
         let serial_number = non_empty_string(sys.serial_number)
             .or_else(|| non_empty_string(chipset.bios_serial_number));
 

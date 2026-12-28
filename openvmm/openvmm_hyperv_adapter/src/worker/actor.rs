@@ -57,11 +57,12 @@ struct WorkerActorStatus {
     /// Set once VM creation is attempted because an aborted RPC may succeed remotely.
     needs_teardown: bool,
     halted: bool,
-    /// Suppresses a guest-halt event during or after a host-requested stop.
+    /// Marks a guest halt during a host-requested stop as expected. The halt is
+    /// reported only if the stop fails.
     expected_stop: bool,
-    /// A guest halt arrived while Start or Resume was in flight. Its event is
+    /// A guest halt arrived while an operation was in flight. Its event is
     /// emitted once that operation finishes, so the halt follows the
-    /// operation's completion in sequence order.
+    /// operation's completion in sequence order. A successful stop drops it.
     halt_deferred: bool,
     last_dequeued: OpId,
     next_sequence: u64,
@@ -507,6 +508,7 @@ impl WorkerActor {
     fn on_vm_stopped(&mut self) {
         self.status.vm_created = false;
         self.status.needs_teardown = false;
+        self.status.halt_deferred = false;
         self.wait_vm = None;
         self.halt_waiters.clear();
         // Release ports after the VM has torn down and disconnected its NIC endpoints.
@@ -594,17 +596,19 @@ impl WorkerActor {
                 let stopping = self.status.expected_stop
                     || self.in_flight.as_ref().is_some_and(|f| f.op.stops_vm());
                 if stopping {
+                    // A successful stop drops this halt in `on_vm_stopped`.
+                    // If the stop fails, the VM is still created and halted,
+                    // so the halt is reported after the failure.
                     self.trace.info("Guest halted during host-requested stop");
-                } else if self
-                    .in_flight
-                    .as_ref()
-                    .is_some_and(|f| matches!(f.op, WorkerOp::Start | WorkerOp::Resume))
-                {
+                    self.status.halt_deferred = true;
+                } else if let Some(in_flight) = &self.in_flight {
                     // Report the halt after the operation, or a host that
                     // orders by sequence would end up treating the VM as
-                    // running.
-                    self.trace
-                        .info("Guest halted (WaitVM completed) during Start/Resume");
+                    // running or paused.
+                    self.trace.info(format_args!(
+                        "Guest halted (WaitVM completed) during {}",
+                        in_flight.op.name()
+                    ));
                     self.status.halt_deferred = true;
                 } else {
                     self.trace.info("Guest halted (WaitVM completed)");
@@ -634,6 +638,8 @@ impl WorkerActor {
             .info(format_args!("openvmm.exe exited (exit code: {exit_code})"));
         self.status.vm_created = false;
         self.status.needs_teardown = false;
+        // `WorkerExited` supersedes a halt held back for the in-flight op.
+        self.status.halt_deferred = false;
         self.wait_vm = None;
         self.halt_waiters.clear();
         self.abort_in_flight(AbortReason::ProcessExited(exit_code));

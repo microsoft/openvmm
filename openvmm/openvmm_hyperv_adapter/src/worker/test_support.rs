@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use unix_socket::UnixListener;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct MockServerOptions {
     accept_acpi_shutdown: bool,
     halt_on_shutdown: bool,
@@ -27,8 +27,33 @@ struct MockServerOptions {
     hang_teardown: bool,
     /// Halt the guest while handling `ResumeVm`, before replying to it.
     halt_on_resume: bool,
+    /// Halt the guest while handling `PauseVm`, before replying to it.
+    halt_on_pause: bool,
     /// Fail the first `TeardownVm` and leave the VM running.
     fail_first_teardown: bool,
+    /// Tear down the VM on the first `TeardownVm` but reply with an error,
+    /// like a reply lost to a timeout or cancellation.
+    lose_first_teardown_reply: bool,
+}
+
+impl MockServerOptions {
+    /// A guest that accepts ACPI shutdown and halts on it.
+    fn cooperative() -> Self {
+        Self {
+            accept_acpi_shutdown: true,
+            halt_on_shutdown: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// An error like the ones `openvmm.exe` returns for a failed request.
+fn mock_error(message: &str) -> mesh_rpc::service::Status {
+    mesh_rpc::service::Status {
+        code: mesh_rpc::service::Code::Unknown as i32,
+        message: message.to_owned(),
+        details: Vec::new(),
+    }
 }
 
 #[derive(Clone)]
@@ -104,16 +129,21 @@ impl MockHandlerState {
             }
             vmservice::Vm::TeardownVm((), resp) => {
                 let calls = self.counters.teardown_calls.fetch_add(1, Ordering::SeqCst);
+                if self.state == vmservice::VmState::Uninitialized {
+                    // Like `openvmm.exe`, which rejects teardown without a VM.
+                    resp.send(Err(mock_error("vm not created")));
+                    return true;
+                }
                 if self.options.fail_first_teardown && calls == 0 {
-                    resp.send(Err(mesh_rpc::service::Status {
-                        code: mesh_rpc::service::Code::Internal as i32,
-                        message: "mock teardown failure".to_string(),
-                        details: Vec::new(),
-                    }));
+                    resp.send(Err(mock_error("mock teardown failure")));
                     return true;
                 }
                 self.state = vmservice::VmState::Uninitialized;
-                resp.send(Ok(()));
+                if self.options.lose_first_teardown_reply && calls == 0 {
+                    resp.send(Err(mock_error("mock lost teardown reply")));
+                } else {
+                    resp.send(Ok(()));
+                }
                 self.complete_halt();
             }
             vmservice::Vm::Quit((), resp) => {
@@ -137,7 +167,13 @@ impl MockHandlerState {
                 resp.send(Ok(()));
             }
             vmservice::Vm::PauseVm((), resp) => {
-                self.state = vmservice::VmState::Paused;
+                // Like `openvmm.exe`, pausing does not leave the halted state.
+                if self.options.halt_on_pause {
+                    self.state = vmservice::VmState::Halted;
+                    self.complete_halt();
+                } else if self.state != vmservice::VmState::Halted {
+                    self.state = vmservice::VmState::Paused;
+                }
                 resp.send(Ok(()));
             }
             vmservice::Vm::PropertiesVm(_req, resp) => {
@@ -333,9 +369,7 @@ impl MockServerHarness {
             MockServerOptions {
                 accept_acpi_shutdown,
                 halt_on_shutdown,
-                hang_teardown: false,
-                halt_on_resume: false,
-                fail_first_teardown: false,
+                ..Default::default()
             },
             on_event,
         )
@@ -346,11 +380,8 @@ impl MockServerHarness {
         Self::start_inner(
             process_id,
             MockServerOptions {
-                accept_acpi_shutdown: true,
-                halt_on_shutdown: true,
                 hang_teardown: true,
-                halt_on_resume: false,
-                fail_first_teardown: false,
+                ..MockServerOptions::cooperative()
             },
             on_event,
         )
@@ -362,28 +393,51 @@ impl MockServerHarness {
         Self::start_inner(
             process_id,
             MockServerOptions {
-                accept_acpi_shutdown: true,
-                halt_on_shutdown: true,
-                hang_teardown: false,
                 halt_on_resume: true,
-                fail_first_teardown: false,
+                ..MockServerOptions::cooperative()
+            },
+            on_event,
+        )
+    }
+
+    /// Starts a server whose guest halts as it pauses, so the `WaitVM` reply
+    /// is sent before the `PauseVm` reply.
+    pub fn start_halt_on_pause(process_id: u32, on_event: Option<WorkerEventCallback>) -> Self {
+        Self::start_inner(
+            process_id,
+            MockServerOptions {
+                halt_on_pause: true,
+                ..MockServerOptions::cooperative()
             },
             on_event,
         )
     }
 
     /// Starts a server whose first `TeardownVm` fails.
-    pub fn start_failing_teardown(process_id: u32) -> Self {
+    pub fn start_failing_teardown(process_id: u32, on_event: Option<WorkerEventCallback>) -> Self {
         Self::start_inner(
             process_id,
             MockServerOptions {
-                accept_acpi_shutdown: true,
-                halt_on_shutdown: true,
-                hang_teardown: false,
-                halt_on_resume: false,
                 fail_first_teardown: true,
+                ..MockServerOptions::cooperative()
             },
-            None,
+            on_event,
+        )
+    }
+
+    /// Starts a server whose first `TeardownVm` tears down the VM but replies
+    /// with an error.
+    pub fn start_lost_teardown_reply(
+        process_id: u32,
+        on_event: Option<WorkerEventCallback>,
+    ) -> Self {
+        Self::start_inner(
+            process_id,
+            MockServerOptions {
+                lose_first_teardown_reply: true,
+                ..MockServerOptions::cooperative()
+            },
+            on_event,
         )
     }
 

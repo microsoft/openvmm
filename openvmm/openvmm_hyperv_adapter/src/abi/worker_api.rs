@@ -99,6 +99,8 @@ pub(super) unsafe extern "system" fn duplicate_process_handle(
     process_handle: *mut HANDLE,
 ) -> HRESULT {
     // SAFETY: Guaranteed by the caller.
+    unsafe { clear_handle(process_handle) };
+    // SAFETY: Guaranteed by the caller.
     let abi = unsafe { AbiWorker::from_handle(worker) };
     with_worker(abi, |abi| {
         // SAFETY: Guaranteed by the caller.
@@ -116,6 +118,8 @@ pub(super) unsafe extern "system" fn duplicate_job_handle(
     worker: *const OpenVmmHyperVWorker,
     job_handle: *mut HANDLE,
 ) -> HRESULT {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { clear_handle(job_handle) };
     // SAFETY: Guaranteed by the caller.
     let abi = unsafe { AbiWorker::from_handle(worker) };
     with_worker(abi, |abi| {
@@ -271,6 +275,19 @@ fn with_worker(abi: Option<&AbiWorker>, f: impl FnOnce(&AbiWorker) -> HRESULT) -
     ffi::try_hr(Some(abi.trace()), || f(abi))
 }
 
+/// Sets `*out` to null when `out` is non-null, so that a failure before or
+/// inside the duplication (a null worker or a panic) leaves it null.
+///
+/// # Safety
+///
+/// `out` must be null or writable.
+unsafe fn clear_handle(out: *mut HANDLE) {
+    if !out.is_null() {
+        // SAFETY: `out` is non-null and writable.
+        unsafe { out.write(ptr::null_mut()) };
+    }
+}
+
 /// Writes the handle from `duplicate` to `out`. Checks `out` first, so a null
 /// pointer duplicates nothing.
 ///
@@ -309,5 +326,23 @@ mod tests {
             })
         };
         assert_eq!(hr, win32::HR_POINTER);
+    }
+
+    // Test: Duplicate the process and job handles of a null worker.
+    // Expected: Both calls return `E_POINTER` and set the output to null.
+    #[test]
+    fn duplicate_handles_of_null_worker_null_the_output() {
+        type Duplicate =
+            unsafe extern "system" fn(*const OpenVmmHyperVWorker, *mut HANDLE) -> HRESULT;
+        for duplicate in [
+            duplicate_process_handle as Duplicate,
+            duplicate_job_handle as Duplicate,
+        ] {
+            let mut handle: HANDLE = ptr::dangling_mut();
+            // SAFETY: A null worker is allowed and `handle` is writable.
+            let hr = unsafe { duplicate(ptr::null(), &mut handle) };
+            assert_eq!(hr, win32::HR_POINTER);
+            assert!(handle.is_null());
+        }
     }
 }

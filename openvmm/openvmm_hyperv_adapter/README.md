@@ -126,11 +126,16 @@ The host must not unload the DLL while an adapter thread can still run its
 code. To unload, the host:
 
 1. Invokes `api.worker.destroy` for each worker and waits for its completion,
-   which is the worker's last callback.
+   which is the worker's last callback. The completion can run before the
+   `api.worker.destroy` call returns, so the host also waits for that call to
+   return.
 2. Invokes `api.closeContext` for each context from a thread that is not
    running an adapter callback, because an adapter thread cannot wait for
    itself to exit.
-3. Unloads the DLL only after `api.closeContext` succeeds for every context.
+3. Unloads the DLL only after `api.closeContext` succeeds for every context
+   and every adapter call on every host thread has returned.
+   `api.closeContext` tracks adapter threads, not host threads that are
+   still returning from an adapter call.
 
 A VM's IOCP thread (see [Queue model](#queue-model)) can still be running
 after the `worker.destroy` completion returns. The context keeps each thread's
@@ -213,7 +218,10 @@ pool. A ready TTRPC call, process wait, or timer wakes the waiting task.
 Scheduling within a VM is cooperative, so a blocking callback can stall that
 VM. Other VMs run independently, and their callbacks can run concurrently.
 A panic ends only the task that raised it. That task's pending callback
-reports `E_UNEXPECTED` or `E_ABORT`.
+reports `E_UNEXPECTED` or `E_ABORT`. If a panic ends the VM's pool itself,
+later calls for that VM cannot start a task, so they invoke their callback
+with `E_ABORT` on the calling host thread before returning. A host must not
+hold a lock across an adapter call when the callback takes the same lock.
 
 The pool and its thread exit after the last driver and task are dropped;
 [Unload](#unload) describes how the host waits for them.

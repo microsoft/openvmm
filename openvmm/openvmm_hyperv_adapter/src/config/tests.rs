@@ -455,9 +455,10 @@ fn request_carries_smbios_system_identity() {
 }
 
 // Test: `BiosGUID` and `BiosSerialNumber`, alone, next to `SystemInformation`,
-// and next to empty `SystemInformation` values.
-// Expected: They fill in a missing or empty UUID and serial number, and
-// `SystemInformation` takes precedence when it sets them.
+// and next to empty or unusable `SystemInformation` values.
+// Expected: They fill in a missing, empty, all-zero, or malformed UUID and a
+// missing or empty serial number, and `SystemInformation` takes precedence
+// when it sets usable values.
 #[test]
 fn smbios_prefers_system_information_over_legacy_bios_fields() {
     let mut chipset = json!({ "BiosGUID": BIOS_GUID, "BiosSerialNumber": BIOS_SERIAL });
@@ -475,10 +476,18 @@ fn smbios_prefers_system_information_over_legacy_bios_fields() {
 
     // Empty `SystemInformation` values do not hide the legacy fields.
     chipset["SystemInformation"] = json!({ "UUID": " ", "SerialNumber": "" });
-    let empty = parse(json!({ "Chipset": chipset })).expect("empty system fields");
+    let empty = parse(json!({ "Chipset": chipset.clone() })).expect("empty system fields");
     let smbios = empty.smbios_system.expect("smbios");
     assert_eq!(smbios.uuid, Some(guid(BIOS_GUID)));
     assert_eq!(smbios.serial_number.as_deref(), Some(BIOS_SERIAL));
+
+    // Neither does an all-zero or malformed `SystemInformation` UUID.
+    for uuid in [ZERO_GUID, "not-a-guid"] {
+        chipset["SystemInformation"] = json!({ "UUID": uuid });
+        let unusable = parse(json!({ "Chipset": chipset.clone() })).expect(uuid);
+        let smbios = unusable.smbios_system.expect("smbios");
+        assert_eq!(smbios.uuid, Some(guid(BIOS_GUID)), "{uuid}");
+    }
 }
 
 // Test: A malformed, all-zero, or blank SMBIOS UUID next to a manufacturer.

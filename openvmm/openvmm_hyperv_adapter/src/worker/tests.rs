@@ -617,7 +617,7 @@ fn guest_halt_is_reported_after_cancelled_power_off() {
 // sends TeardownVM again and succeeds.
 #[test]
 fn failed_teardown_fails_power_off_and_retry_tears_down() {
-    let harness = test_support::MockServerHarness::start_failing_teardown(6767);
+    let harness = test_support::MockServerHarness::start_failing_teardown(6767, None);
     let worker = harness.worker();
     block_on(worker.run(WorkerOp::Start)).expect("start");
 
@@ -627,6 +627,76 @@ fn failed_teardown_fails_power_off_and_retry_tears_down() {
 
     block_on(worker.run(WorkerOp::PowerOff)).expect("retried power_off");
     assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 2);
+    harness.shutdown_server();
+}
+
+// Test: `openvmm.exe` tears down the VM but the TeardownVM reply is an error,
+// as when the reply is lost to a timeout or cancellation. `openvmm.exe` then
+// rejects any further TeardownVM because it has no VM.
+// Expected: PowerOff succeeds because the VM is gone, and the halt that the
+// teardown causes is not reported.
+#[test]
+fn power_off_succeeds_when_teardown_reply_is_lost() {
+    let (tx, mut rx) = mesh::channel::<WorkerEvent>();
+    let cb: WorkerEventCallback = Arc::new(move |event| tx.send(event));
+    let mut harness = test_support::MockServerHarness::start_lost_teardown_reply(6868, Some(cb));
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::Start)).expect("start");
+
+    block_on(worker.run(WorkerOp::PowerOff)).expect("power_off with lost teardown reply");
+    block_on(worker.run(WorkerOp::PowerOff)).expect("idempotent power_off");
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
+    harness.destroy_worker();
+    assert_no_queued_events(&mut rx);
+    harness.shutdown_server();
+}
+
+// Test: The guest halts on the ACPI request of a graceful shutdown, then
+// TeardownVM fails.
+// Expected: The shutdown fails and the halt is reported, because the VM is
+// still created and halted.
+#[test]
+fn guest_halt_during_failed_shutdown_is_reported() {
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerEvent>();
+    let callback: WorkerEventCallback = Arc::new(move |event| {
+        let _ = tx.send(event);
+    });
+    let harness = test_support::MockServerHarness::start_failing_teardown(6969, Some(callback));
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::Start)).expect("start");
+
+    block_on(worker.run(WorkerOp::Shutdown { force: false }))
+        .expect_err("shutdown with failed teardown");
+    let event = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("guest halt event after failed shutdown");
+    assert_eq!(event.kind, WorkerEventKind::GuestHalted);
+    harness.shutdown_server();
+}
+
+// Test: The guest halts while Pause is in flight, and the `WaitVM` reply is
+// sent before the `PauseVm` reply.
+// Expected: The halt follows the Pause completion in sequence order.
+#[test]
+fn guest_halt_during_pause_follows_pause_completion() {
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerEvent>();
+    let callback: WorkerEventCallback = Arc::new(move |event| {
+        let _ = tx.send(event);
+    });
+    let harness = test_support::MockServerHarness::start_halt_on_pause(7070, Some(callback));
+    block_on(harness.worker().run(WorkerOp::Start)).expect("start");
+    let pause = block_on(harness.worker().run(WorkerOp::Pause)).expect("pause");
+
+    let event = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("guest halt event");
+    assert_eq!(event.kind, WorkerEventKind::GuestHalted);
+    assert!(
+        event.sequence > pause.sequence,
+        "halt #{} must follow Pause #{}",
+        event.sequence,
+        pause.sequence
+    );
     harness.shutdown_server();
 }
 

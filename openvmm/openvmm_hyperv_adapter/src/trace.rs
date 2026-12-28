@@ -178,8 +178,24 @@ const MAX_MESSAGE_BYTES: usize = 32 * 1024;
 // Field lengths are `UINT16` byte counts.
 const _: () = assert!(MAX_MESSAGE_BYTES <= u16::MAX as usize);
 
-fn bounded(message: &str) -> &str {
-    &message[..message.floor_char_boundary(MAX_MESSAGE_BYTES)]
+/// ETW drops events larger than 64 KiB, headers included. The provider
+/// traits, event metadata, and fields must fit in what the ETW headers and
+/// extended data leave.
+const MAX_EVENT_PAYLOAD_BYTES: usize = 60 * 1024;
+
+fn bounded(message: &str, max: usize) -> &str {
+    &message[..message.floor_char_boundary(max)]
+}
+
+/// Cuts the VM ID and then the message so that the event payload, with
+/// `traits_len` bytes of provider traits, fits [`MAX_EVENT_PAYLOAD_BYTES`].
+fn fit_event_fields<'a>(traits_len: usize, vm_id: &'a str, message: &'a str) -> (&'a str, &'a str) {
+    let fixed = traits_len + EVENT_METADATA.len() + 2 * size_of::<u16>();
+    let mut room = MAX_EVENT_PAYLOAD_BYTES.saturating_sub(fixed);
+    let vm_id = bounded(vm_id, room.min(MAX_MESSAGE_BYTES));
+    room -= vm_id.len();
+    let message = bounded(message, room.min(MAX_MESSAGE_BYTES));
+    (vm_id, message)
 }
 
 impl HostEtw {
@@ -223,7 +239,7 @@ impl HostEtw {
             return;
         }
         let message = message.to_string();
-        let (vm_id, message) = (bounded(vm_id), bounded(&message));
+        let (vm_id, message) = fit_event_fields(self.traits.len(), vm_id, &message);
         let (vm_id_len, message_len) = (vm_id.len() as u16, message.len() as u16);
         let descriptor = EventDescriptor {
             id: 0,
@@ -298,7 +314,26 @@ mod tests {
     #[test]
     fn long_diagnostics_end_at_a_utf8_boundary() {
         let prefix = "a".repeat(MAX_MESSAGE_BYTES - 1);
-        assert_eq!(bounded(&format!("{prefix}\u{e9}")), prefix);
+        assert_eq!(
+            bounded(&format!("{prefix}\u{e9}"), MAX_MESSAGE_BYTES),
+            prefix
+        );
+    }
+
+    // Test: The longest provider name with a VM ID and a message at the cap.
+    // Expected: The payload fits the ETW event limit. A short provider name
+    // leaves the VM ID and the message at the cap.
+    #[test]
+    fn longest_provider_name_keeps_event_within_etw_limit() {
+        let long = "a".repeat(MAX_MESSAGE_BYTES + 1);
+        let payload = |traits_len: usize| {
+            let (vm_id, message) = fit_event_fields(traits_len, &long, &long);
+            traits_len + EVENT_METADATA.len() + 4 + vm_id.len() + message.len()
+        };
+        assert!(payload(MAX_PROVIDER_TRAITS_BYTES) <= MAX_EVENT_PAYLOAD_BYTES);
+
+        let (vm_id, message) = fit_event_fields(32, "vm", &long);
+        assert_eq!((vm_id, message.len()), ("vm", MAX_MESSAGE_BYTES));
     }
 
     // Test: Encode the event metadata and the test provider's traits.
