@@ -900,6 +900,21 @@ impl<'a, T: Cpu> Emulator<'a, T> {
             | Code::Movntps_m128_xmm
             | Code::Movntpd_m128_xmm => self.mov_sse(instr, AlignmentMode::Aligned(16)).await,
 
+            // movss
+            // movsd (SSE2 scalar double, not the string instruction)
+            // movd
+            // movq
+            Code::Movss_xmm_xmmm32
+            | Code::Movss_xmmm32_xmm
+            | Code::Movsd_xmm_xmmm64
+            | Code::Movsd_xmmm64_xmm
+            | Code::Movd_xmm_rm32
+            | Code::Movd_rm32_xmm
+            | Code::Movq_xmm_rm64
+            | Code::Movq_rm64_xmm
+            | Code::Movq_xmm_xmmm64
+            | Code::Movq_xmmm64_xmm => self.mov_sse(instr, AlignmentMode::Standard).await,
+
             Code::Movdir64b_r16_m512 | Code::Movdir64b_r32_m512 | Code::Movdir64b_r64_m512 => {
                 self.movdir64b(instr).await
             }
