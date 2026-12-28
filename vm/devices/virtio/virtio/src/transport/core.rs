@@ -30,6 +30,7 @@ use pal_async::task::Task;
 use pci_core::capabilities::msix::MsixInterrupt;
 use std::sync::Arc;
 use std::task::Poll;
+use tracing::Instrument;
 use vmcore::interrupt::Interrupt;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
@@ -177,9 +178,8 @@ impl VirtioTransportCore {
         let (sender, receiver) = mesh::channel();
         let cursor = config_cursor.clone();
         let task_control = control.clone();
-        let device_task = driver.spawn("virtio-device-task", async move {
-            run_device_task(device, receiver, cursor, task_control, interrupts).await;
-        });
+        let task = run_device_task(device, receiver, cursor, task_control, interrupts);
+        let device_task = driver.spawn("virtio-device-task", task.in_current_span());
 
         Ok(Self {
             device_sender: sender,

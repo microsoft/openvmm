@@ -199,6 +199,7 @@ impl TransportState {
 /// Owns the virtio device and processes commands from the transport.
 struct DeviceTask<'a> {
     device: Box<dyn DynVirtioDevice>,
+    guest_events: tracelimit::RateLimiter,
     control: crate::VirtioDeviceControl,
     max_queues: u16,
     interrupts: &'a [MsixInterrupt],
@@ -230,11 +231,25 @@ impl DeviceTask<'_> {
                     "virtio device start_queue failed"
                 );
                 self.reset().await;
+                self.log_guest_event("reset", "enable_failed");
                 return TransportStateResult::Reset;
             }
         }
         self.device.start_device();
+        self.log_guest_event("activated", "guest");
         TransportStateResult::Enabled
+    }
+
+    fn log_guest_event(&self, event: &str, reason: &str) {
+        if let Ok(dropped_ratelimited) = self.guest_events.event() {
+            tracing::info!(
+                event,
+                device_type = ?self.device.traits().device_id,
+                reason,
+                dropped_ratelimited,
+                "virtio device event"
+            );
+        }
     }
 
     async fn stop(&mut self) -> Vec<Option<QueueState>> {
@@ -319,6 +334,8 @@ async fn run_device_commands(
     interrupts: &[MsixInterrupt],
 ) {
     let mut task = DeviceTask {
+        // A reset loop must not hide other devices' activations.
+        guest_events: tracelimit::RateLimiter::new_default(),
         max_queues: device.traits().max_queues,
         control,
         device,
@@ -331,7 +348,9 @@ async fn run_device_commands(
                 rpc.handle(async |params| task.enable(params).await).await;
             }
             DeviceCommand::Disable(rpc) => {
-                rpc.handle(async |()| task.reset().await).await;
+                task.reset().await;
+                task.log_guest_event("reset", "guest");
+                rpc.complete(());
             }
             DeviceCommand::Stop(rpc) => {
                 rpc.handle(async |()| {
@@ -365,7 +384,14 @@ async fn run_device_commands(
                 task.device.set_shared_memory_address(address);
             }
             DeviceCommand::Reset(rpc) => {
-                rpc.handle(async |()| task.reset().await).await;
+                task.reset().await;
+                tracing::info!(
+                    event = "reset",
+                    device_type = ?task.device.traits().device_id,
+                    reason = "host",
+                    "virtio device event"
+                );
+                rpc.complete(());
             }
             DeviceCommand::Teardown(rpc) => {
                 task.device.stop_device().await;
