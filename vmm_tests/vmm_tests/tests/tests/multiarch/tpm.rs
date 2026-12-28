@@ -84,6 +84,225 @@ fn expected_ak_cert_hex() -> String {
     hex
 }
 
+#[cfg(windows)]
+pub(super) async fn read_windows_attestation_report(
+    agent: &PipetteClient,
+    probe: &Path,
+) -> anyhow::Result<AttestationReport> {
+    let guest_path = TPM_GUEST_TESTS_WINDOWS_GUEST_PATH;
+    TpmGuestTests::send_tpm_guest_tests(agent, probe, guest_path, OsFlavor::Windows).await?;
+    let mut nonce = [0; 64]; // Full vTPM guest input, so the probe does not add padding.
+    getrandom::fill(&mut nonce).context("generating attestation nonce")?;
+    let nonce_hex = hex::encode(nonce);
+    let report_path = format!("{guest_path}.report");
+    let sh = agent.windows_shell();
+    cmd!(sh, "{guest_path} report --output-file {report_path}")
+        .args(["--user-data-hex", &nonce_hex])
+        .run()
+        .await?;
+
+    let bytes = agent.read_file(&report_path).await?;
+    AttestationReport::from_vtpm(&bytes, &nonce_hex)
+}
+
+#[cfg(windows)]
+pub(super) enum AttestationReport {
+    Snp(x86defs::snp::SnpReport),
+    Tdx(x86defs::tdx::TdReport),
+}
+
+#[cfg(windows)]
+impl AttestationReport {
+    fn from_vtpm(bytes: &[u8], nonce_hex: &str) -> anyhow::Result<Self> {
+        use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestHashType;
+        use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestReportType;
+        use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestBase;
+        use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestData;
+        use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestHeader;
+        use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestType;
+        use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestVersion;
+        use sha2::Digest;
+        use zerocopy::FromBytes;
+
+        let (header, _) = IgvmAttestRequestHeader::read_from_prefix(bytes)
+            .ok()
+            .context("truncated guest attestation report header")?;
+        let expected_header =
+            IgvmAttestRequestHeader::new(0, IgvmAttestRequestType::AK_CERT_REQUEST, 0);
+        ensure!(
+            header.signature == expected_header.signature,
+            "unexpected vTPM report signature: {:#x}",
+            header.signature
+        );
+        ensure!(
+            header.version == expected_header.version,
+            "unexpected vTPM report header version: {}",
+            header.version
+        );
+        ensure!(
+            header.request_type == IgvmAttestRequestType::AK_CERT_REQUEST,
+            "unexpected vTPM report request type: {:?}",
+            header.request_type
+        );
+        let (request, tail) = IgvmAttestRequestBase::read_from_prefix(bytes)
+            .ok()
+            .context("truncated guest attestation report")?;
+        let data = &request.request_data;
+        ensure!(
+            data.version == IgvmAttestRequestVersion::VERSION_1,
+            "unexpected vTPM report version: {:?}",
+            data.version
+        );
+        let claims = tail
+            .get(..data.variable_data_size as usize)
+            .context("truncated vTPM runtime claims")?;
+        ensure!(
+            request.header.report_size as usize
+                == size_of::<IgvmAttestRequestBase>() + claims.len()
+                && data.data_size as usize == size_of::<IgvmAttestRequestData>() + claims.len(),
+            "inconsistent vTPM report lengths"
+        );
+        let report = match data.report_type {
+            IgvmAttestReportType::SNP_VM_REPORT => Self::Snp(
+                x86defs::snp::SnpReport::read_from_bytes(&request.attestation_report)
+                    .ok()
+                    .context("invalid SNP report size")?,
+            ),
+            IgvmAttestReportType::TDX_VM_REPORT => {
+                // The vTPM pads a TDREPORT to the size of an SNP report
+                let (report, _) =
+                    x86defs::tdx::TdReport::read_from_prefix(&request.attestation_report)
+                        .ok()
+                        .context("truncated TDX report")?;
+                Self::Tdx(report)
+            }
+            other => anyhow::bail!("expected an SNP or TDX attestation report, got {other:?}"),
+        };
+        let report_data = match &report {
+            Self::Snp(report) => &report.report_data,
+            Self::Tdx(report) => &report.report_mac_struct.report_data,
+        };
+        // REPORT_DATA binds the exact on-wire JSON bytes, not a reserialization.
+        let mut digest = match data.report_data_hash_type {
+            IgvmAttestHashType::SHA_256 => sha2::Sha256::digest(claims).to_vec(),
+            IgvmAttestHashType::SHA_384 => sha2::Sha384::digest(claims).to_vec(),
+            IgvmAttestHashType::SHA_512 => sha2::Sha512::digest(claims).to_vec(),
+            other => anyhow::bail!("unsupported vTPM report data hash: {other:?}"),
+        };
+        digest.resize(report_data.len(), 0);
+        ensure!(
+            report_data.as_slice() == digest,
+            "hardware report does not bind the vTPM runtime claims"
+        );
+        let claims: serde_json::Value =
+            serde_json::from_slice(claims).context("invalid vTPM runtime claims")?;
+        ensure!(
+            claims["user-data"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(nonce_hex)),
+            "vTPM report does not contain the requested nonce"
+        );
+        Ok(report)
+    }
+}
+
+#[cfg(windows)]
+mod attestation_report_tests {
+    use super::AttestationReport;
+    use anyhow::Context;
+    use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestHashType;
+    use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestReportType;
+    use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestBase;
+    use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestData;
+    use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestHeader;
+    use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestType;
+    use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestVersion;
+    use sha2::Digest;
+    use zerocopy::FromZeros;
+    use zerocopy::IntoBytes;
+
+    petri::test_sync!(vtpm_attestation_report_header, |_| Some(()));
+
+    fn vtpm_attestation_report_header(
+        _params: petri::PetriTestParams<'_>,
+        (): (),
+    ) -> anyhow::Result<()> {
+        let nonce_hex = "0123456789abcdef";
+        let claims = br#"{"user-data":"0123456789abcdef"}"#;
+        let mut report_data = [0; 64];
+        report_data[..32].copy_from_slice(&sha2::Sha256::digest(claims));
+
+        for report_type in [
+            IgvmAttestReportType::SNP_VM_REPORT,
+            IgvmAttestReportType::TDX_VM_REPORT,
+        ] {
+            let mut request = IgvmAttestRequestBase::new_zeroed();
+            request.header = IgvmAttestRequestHeader::new(
+                (size_of::<IgvmAttestRequestBase>() + claims.len()) as u32,
+                IgvmAttestRequestType::AK_CERT_REQUEST,
+                0,
+            );
+            request.request_data = IgvmAttestRequestData::new(
+                IgvmAttestRequestVersion::VERSION_1,
+                (size_of::<IgvmAttestRequestData>() + claims.len()) as u32,
+                report_type,
+                IgvmAttestHashType::SHA_256,
+                claims.len() as u32,
+            );
+            match report_type {
+                IgvmAttestReportType::SNP_VM_REPORT => {
+                    let report = x86defs::snp::SnpReport {
+                        report_data,
+                        ..x86defs::snp::SnpReport::new_zeroed()
+                    };
+                    request
+                        .attestation_report
+                        .copy_from_slice(report.as_bytes());
+                }
+                IgvmAttestReportType::TDX_VM_REPORT => {
+                    let mut report = x86defs::tdx::TdReport::new_zeroed();
+                    report.report_mac_struct.report_data = report_data;
+                    request.attestation_report[..size_of::<x86defs::tdx::TdReport>()]
+                        .copy_from_slice(report.as_bytes());
+                }
+                _ => unreachable!(),
+            }
+            let mut bytes = request.as_bytes().to_vec();
+            bytes.extend_from_slice(claims);
+            AttestationReport::from_vtpm(&bytes, nonce_hex)?;
+
+            for (offset, value, expected_error) in [
+                (
+                    std::mem::offset_of!(IgvmAttestRequestHeader, signature),
+                    0u32,
+                    "unexpected vTPM report signature",
+                ),
+                (
+                    std::mem::offset_of!(IgvmAttestRequestHeader, version),
+                    1,
+                    "unexpected vTPM report header version",
+                ),
+                (
+                    std::mem::offset_of!(IgvmAttestRequestHeader, request_type),
+                    IgvmAttestRequestType::KEY_RELEASE_REQUEST.0,
+                    "unexpected vTPM report request type",
+                ),
+            ] {
+                let mut invalid = bytes.clone();
+                invalid[offset..offset + size_of::<u32>()].copy_from_slice(&value.to_ne_bytes());
+                let error = AttestationReport::from_vtpm(&invalid, nonce_hex)
+                    .err()
+                    .context("malformed attestation report header was accepted")?;
+                assert!(
+                    error.to_string().contains(expected_error),
+                    "unexpected error: {error:#}"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 struct TpmGuestTests<'a> {
     os_flavor: OsFlavor,
     guest_binary_path: String,
