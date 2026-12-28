@@ -135,7 +135,8 @@ impl WorkerOp {
 pub enum WorkerEventKind {
     /// The guest halted on its own, or during a host-requested stop that failed.
     GuestHalted,
-    /// `openvmm.exe` exited while the worker was still in use.
+    /// `openvmm.exe` exited while the worker was still in use. The worker
+    /// terminates it when its VM fails.
     WorkerExited {
         /// Process exit code, if it could be read.
         exit_code: Option<u32>,

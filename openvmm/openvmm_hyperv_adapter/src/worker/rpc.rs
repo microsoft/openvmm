@@ -233,9 +233,14 @@ pub(super) async fn teardown_vm(client: &Client, trace: &VmTrace) -> Result<(), 
     Err(RpcError::new("TeardownVM", status).into())
 }
 
-/// Connection used for VM state queries that must not queue behind
-/// long-running state operations on the worker actor, matching vmwp, which
-/// serves these on threads separate from its ordered state dispatcher.
+/// Connection used for VM state queries, so they do not queue behind state
+/// operations on the worker actor.
+///
+/// This only partly matches vmwp, which serves queries on threads separate
+/// from its ordered state dispatcher. `openvmm.exe` handles requests from all
+/// connections one at a time, and finishes some, such as `CreateVM`,
+/// `PauseVM`, `ResumeVM` and `TeardownVM`, before reading the next request. A
+/// query sent during one of those waits for it, bounded by `RPC_CALL_TIMEOUT`.
 pub(super) struct QueryClient {
     client: Client,
     driver: DefaultDriver,
@@ -276,15 +281,30 @@ impl QueryClient {
                 return Err(QueryError::ProcessExited);
             }
         }
-        let call = self.client.call().timeout(Some(RPC_CALL_TIMEOUT)).start(
-            vmservice::Vm::PropertiesVm,
-            vmservice::PropertiesVmRequest { types: Vec::new() },
-        );
-        let props = call_with_timeout(&self.driver, call, RPC_CALL_TIMEOUT)
-            .await
-            .map_err(|status| RpcError::new("PropertiesVM", status))?;
-        VmState::from_rpc_value(props.state)
+        read_vm_state(&self.client, &self.driver).await
     }
+}
+
+/// Reads the VM state with `PropertiesVM`.
+async fn read_vm_state(client: &Client, driver: &DefaultDriver) -> Result<VmState, QueryError> {
+    let call = client.call().timeout(Some(RPC_CALL_TIMEOUT)).start(
+        vmservice::Vm::PropertiesVm,
+        vmservice::PropertiesVmRequest { types: Vec::new() },
+    );
+    let props = call_with_timeout(driver, call, RPC_CALL_TIMEOUT)
+        .await
+        .map_err(|status| RpcError::new("PropertiesVM", status))?;
+    VmState::from_rpc_value(props.state)
+}
+
+/// Waits `delay`, then reads the VM state.
+pub(super) async fn probe_vm_state(
+    client: Arc<Client>,
+    driver: DefaultDriver,
+    delay: Duration,
+) -> Result<VmState, QueryError> {
+    PolledTimer::new(&driver).sleep(delay).await;
+    read_vm_state(&client, &driver).await
 }
 
 /// Waits up to `timeout` for `openvmm.exe` to exit, then kills it and waits

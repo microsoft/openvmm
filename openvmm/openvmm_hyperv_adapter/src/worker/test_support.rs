@@ -34,6 +34,9 @@ struct MockServerOptions {
     /// Tear down the VM on the first `TeardownVm` but reply with an error,
     /// like a reply lost to a timeout or cancellation.
     lose_first_teardown_reply: bool,
+    /// Hold `TeardownVm` without acting on it until
+    /// [`MockSignal::FinishTeardown`].
+    hold_teardown: bool,
 }
 
 impl MockServerOptions {
@@ -77,7 +80,20 @@ impl MockCounters {
 
 enum MockEvent {
     Request(Box<vmservice::Vm>),
+    Signal(MockSignal),
+}
+
+/// Server-side events that tests trigger directly.
+enum MockSignal {
+    /// The guest halts.
     Halt,
+    /// The pending `WaitVm` fails but the VM is unaffected, like a broken
+    /// connection.
+    FailWait,
+    /// The VM worker stops and the VM is gone, as when it crashes.
+    StopVmWorker,
+    /// Finish the held `TeardownVm`.
+    FinishTeardown,
 }
 
 struct MockHandlerState {
@@ -86,6 +102,7 @@ struct MockHandlerState {
     state: vmservice::VmState,
     halted: bool,
     pending_wait: Option<mesh::OneshotSender<Result<(), mesh_rpc::service::Status>>>,
+    held_teardown: Option<mesh::OneshotSender<Result<(), mesh_rpc::service::Status>>>,
     hung: Vec<mesh::OneshotSender<Result<(), mesh_rpc::service::Status>>>,
 }
 
@@ -97,6 +114,7 @@ impl MockHandlerState {
             state: vmservice::VmState::Paused,
             halted: false,
             pending_wait: None,
+            held_teardown: None,
             hung: Vec::new(),
         }
     }
@@ -104,10 +122,29 @@ impl MockHandlerState {
     fn handle_event(&mut self, event: MockEvent) -> bool {
         match event {
             MockEvent::Request(req) => self.handle_request(*req),
-            MockEvent::Halt => {
+            MockEvent::Signal(signal) => {
+                self.handle_signal(signal);
+                true
+            }
+        }
+    }
+
+    fn handle_signal(&mut self, signal: MockSignal) {
+        match signal {
+            MockSignal::Halt => {
                 self.state = vmservice::VmState::Halted;
                 self.complete_halt();
-                true
+            }
+            MockSignal::FailWait => self.fail_wait("mock WaitVM failure"),
+            MockSignal::StopVmWorker => {
+                self.state = vmservice::VmState::Uninitialized;
+                self.fail_wait("VM worker stopped");
+            }
+            MockSignal::FinishTeardown => {
+                if let Some(resp) = self.held_teardown.take() {
+                    self.tear_down();
+                    resp.send(Ok(()));
+                }
             }
         }
     }
@@ -138,13 +175,16 @@ impl MockHandlerState {
                     resp.send(Err(mock_error("mock teardown failure")));
                     return true;
                 }
-                self.state = vmservice::VmState::Uninitialized;
+                if self.options.hold_teardown {
+                    self.held_teardown = Some(resp);
+                    return true;
+                }
+                self.tear_down();
                 if self.options.lose_first_teardown_reply && calls == 0 {
                     resp.send(Err(mock_error("mock lost teardown reply")));
                 } else {
                     resp.send(Ok(()));
                 }
-                self.complete_halt();
             }
             vmservice::Vm::Quit((), resp) => {
                 self.counters.quit_calls.fetch_add(1, Ordering::SeqCst);
@@ -242,11 +282,23 @@ impl MockHandlerState {
             resp.send(Ok(()));
         }
     }
+
+    /// Like `openvmm.exe`, a teardown fails the pending `WaitVm`.
+    fn tear_down(&mut self) {
+        self.state = vmservice::VmState::Uninitialized;
+        self.fail_wait("VM torn down");
+    }
+
+    fn fail_wait(&mut self, message: &str) {
+        if let Some(resp) = self.pending_wait.take() {
+            resp.send(Err(mock_error(message)));
+        }
+    }
 }
 
 struct MockServerTasks {
     cancel_send: Option<mesh::OneshotSender<()>>,
-    halt_send: Option<mesh::Sender<()>>,
+    signal_send: Option<mesh::Sender<MockSignal>>,
     server_task: Option<Task<()>>,
     handler_task: Option<Task<()>>,
     server_driver: Option<DefaultDriver>,
@@ -255,7 +307,7 @@ struct MockServerTasks {
 
 impl MockServerTasks {
     fn shutdown(&mut self) {
-        self.halt_send.take();
+        self.signal_send.take();
         if let Some(send) = self.cancel_send.take() {
             send.send(());
         }
@@ -283,11 +335,11 @@ fn start_mock_server(listener: UnixListener, options: MockServerOptions) -> Mock
     let service_recv = server.add_service::<vmservice::Vm>();
     let (server_task, cancel_send) = spawn_rpc_server(server, &server_driver, listener);
     let counters = MockCounters::new();
-    let (halt_send, halt_recv) = mesh::channel::<()>();
+    let (signal_send, signal_recv) = mesh::channel::<MockSignal>();
     let handler_task = spawn_mock_handler(
         &server_driver,
         service_recv,
-        halt_recv,
+        signal_recv,
         options,
         counters.clone(),
     );
@@ -295,7 +347,7 @@ fn start_mock_server(listener: UnixListener, options: MockServerOptions) -> Mock
         counters,
         tasks: MockServerTasks {
             cancel_send: Some(cancel_send),
-            halt_send: Some(halt_send),
+            signal_send: Some(signal_send),
             server_task: Some(server_task),
             handler_task: Some(handler_task),
             server_driver: Some(server_driver),
@@ -320,7 +372,7 @@ fn spawn_rpc_server(
 fn spawn_mock_handler<S, C>(
     driver: &DefaultDriver,
     service_recv: S,
-    halt_recv: mesh::Receiver<()>,
+    signal_recv: mesh::Receiver<MockSignal>,
     options: MockServerOptions,
     counters: MockCounters,
 ) -> Task<()>
@@ -330,7 +382,7 @@ where
 {
     let events = futures::stream::select(
         service_recv.map(|(_ctx, req)| MockEvent::Request(Box::new(req))),
-        halt_recv.map(|()| MockEvent::Halt),
+        signal_recv.map(MockEvent::Signal),
     );
     driver.spawn("mock-handler", async move {
         let mut state = MockHandlerState::new(options, counters);
@@ -441,6 +493,19 @@ impl MockServerHarness {
         )
     }
 
+    /// Starts a server that holds `TeardownVm` until
+    /// [`Self::finish_teardown`].
+    pub fn start_held_teardown(process_id: u32, on_event: Option<WorkerEventCallback>) -> Self {
+        Self::start_inner(
+            process_id,
+            MockServerOptions {
+                hold_teardown: true,
+                ..MockServerOptions::cooperative()
+            },
+            on_event,
+        )
+    }
+
     fn start_inner(
         process_id: u32,
         options: MockServerOptions,
@@ -469,11 +534,32 @@ impl MockServerHarness {
 
     /// Simulates a guest-initiated halt: completes any pending `WaitVM`.
     pub fn trigger_guest_halt(&self) {
+        self.signal(MockSignal::Halt);
+    }
+
+    /// Fails the pending `WaitVM` without changing the VM, like a broken
+    /// connection.
+    pub fn fail_wait_vm(&self) {
+        self.signal(MockSignal::FailWait);
+    }
+
+    /// Simulates the VM worker inside `openvmm.exe` stopping: the VM is gone
+    /// and the pending `WaitVM` fails.
+    pub fn stop_vm_worker(&self) {
+        self.signal(MockSignal::StopVmWorker);
+    }
+
+    /// Completes a `TeardownVM` held by [`Self::start_held_teardown`].
+    pub fn finish_teardown(&self) {
+        self.signal(MockSignal::FinishTeardown);
+    }
+
+    fn signal(&self, signal: MockSignal) {
         self.server
-            .halt_send
+            .signal_send
             .as_ref()
-            .expect("halt sender")
-            .send(());
+            .expect("signal sender")
+            .send(signal);
     }
 
     /// Destroys the worker and waits for all of its tasks.

@@ -31,6 +31,7 @@ use unix_socket::UnixListener;
 use windows_sys::Win32::Foundation::E_ABORT;
 use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
 use windows_sys::Win32::Foundation::ERROR_NOT_READY;
+use windows_sys::Win32::Foundation::ERROR_PROCESS_ABORTED;
 
 struct TtrpcHarness {
     client: Client,
@@ -423,6 +424,13 @@ fn post_power_off_lifecycle_operations_are_rejected_cleanly() {
             force: true,
         },
     );
+    // Stopping is terminal: the VM cannot be initialized again.
+    let err = block_on(worker.run(WorkerOp::Initialize)).expect_err("initialize after stop");
+    assert!(
+        ErrorChain(&err)
+            .to_string()
+            .contains("already been torn down")
+    );
 
     harness.destroy_worker();
     harness.shutdown_server();
@@ -703,6 +711,131 @@ fn guest_halt_during_pause_follows_pause_completion() {
 fn assert_abort(result: Result<OpCompletion, OpError>) {
     let err = result.expect_err("operation should be aborted");
     assert_eq!(err.hr(), E_ABORT);
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// Test: A PowerOff is cancelled while openvmm.exe is tearing down the VM, and
+// the teardown then finishes, failing WaitVM.
+// Expected: The worker sees that the VM is gone and treats it as stopped, so
+// a graceful Shutdown succeeds instead of failing for lack of a halt watcher.
+#[test]
+fn teardown_finished_after_cancelled_power_off_counts_as_stopped() {
+    let (tx, mut rx) = mesh::channel::<WorkerEvent>();
+    let cb: WorkerEventCallback = Arc::new(move |event| tx.send(event));
+    let mut harness = test_support::MockServerHarness::start_held_teardown(7171, Some(cb));
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::Start)).expect("start");
+
+    let (power_off_id, power_off) = worker.submit(WorkerOp::PowerOff);
+    wait_until("TeardownVM sent", || {
+        harness.teardown_calls.load(Ordering::SeqCst) == 1
+    });
+    worker.cancel(power_off_id);
+    assert_abort(block_on(power_off));
+    harness.finish_teardown();
+
+    wait_until("VM treated as stopped", || {
+        let err = block_on(worker.run(WorkerOp::Initialize)).expect_err("initialize");
+        ErrorChain(&err)
+            .to_string()
+            .contains("already been torn down")
+    });
+    block_on(worker.run(WorkerOp::Shutdown { force: false })).expect("shutdown");
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
+    harness.destroy_worker();
+    assert_no_queued_events(&mut rx);
+    harness.shutdown_server();
+}
+
+// Test: The VM worker inside openvmm.exe stops without a host request.
+// Expected: The worker reports WorkerExited (with no process to kill in this
+// test) and fails further operations as for a crashed worker.
+#[test]
+fn vm_worker_stop_is_reported_as_worker_exit() {
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerEvent>();
+    let callback: WorkerEventCallback = Arc::new(move |event| {
+        let _ = tx.send(event);
+    });
+    let harness =
+        test_support::MockServerHarness::start_with_options(7272, true, true, Some(callback));
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::Start)).expect("start");
+
+    harness.stop_vm_worker();
+    let event = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker exit event");
+    assert_eq!(
+        event.kind,
+        WorkerEventKind::WorkerExited { exit_code: None }
+    );
+    let err = block_on(worker.run(WorkerOp::Pause)).expect_err("pause after exit");
+    assert_eq!(err.hr(), hr_from_win32(ERROR_PROCESS_ABORTED));
+    harness.shutdown_server();
+}
+
+// Test: WaitVM fails while the VM still exists, as on a broken connection.
+// Expected: WaitVM is restarted, a later guest halt is still reported, and
+// after repeated failures the worker is reported as exited.
+#[test]
+fn transient_wait_vm_failure_restarts_wait_vm() {
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerEvent>();
+    let callback: WorkerEventCallback = Arc::new(move |event| {
+        let _ = tx.send(event);
+    });
+    let harness =
+        test_support::MockServerHarness::start_with_options(7373, true, true, Some(callback));
+    block_on(harness.worker().run(WorkerOp::Start)).expect("start");
+
+    for calls in 1..=4 {
+        wait_until("WaitVM sent", || {
+            harness.wait_calls.load(Ordering::SeqCst) == calls
+        });
+        assert!(rx.try_recv().is_err(), "no event while WaitVM recovers");
+        harness.fail_wait_vm();
+    }
+    let event = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker exit event");
+    assert_eq!(
+        event.kind,
+        WorkerEventKind::WorkerExited { exit_code: None }
+    );
+    harness.shutdown_server();
+}
+
+// Test: WaitVM fails once while the VM still exists, then the guest halts.
+// Expected: The restarted WaitVM reports the halt.
+#[test]
+fn guest_halt_after_restarted_wait_vm_is_reported() {
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerEvent>();
+    let callback: WorkerEventCallback = Arc::new(move |event| {
+        let _ = tx.send(event);
+    });
+    let harness =
+        test_support::MockServerHarness::start_with_options(7474, true, true, Some(callback));
+    block_on(harness.worker().run(WorkerOp::Start)).expect("start");
+
+    wait_until("WaitVM sent", || {
+        harness.wait_calls.load(Ordering::SeqCst) == 1
+    });
+    harness.fail_wait_vm();
+    wait_until("WaitVM restarted", || {
+        harness.wait_calls.load(Ordering::SeqCst) == 2
+    });
+    harness.trigger_guest_halt();
+    let event = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("guest halt event");
+    assert_eq!(event.kind, WorkerEventKind::GuestHalted);
+    harness.shutdown_server();
 }
 
 // Test: Runtime nonces are random hexadecimal strings.

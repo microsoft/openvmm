@@ -72,8 +72,10 @@ worker handle returned by `api.createWorker`.
    the worker over AF_UNIX TTRPC and creates the VM paused. The host then
    invokes `api.worker.start`, `api.worker.pause`, or `api.worker.resume` as
    needed. State-changing operations run in submission order.
-   `api.worker.queryState` uses a separate connection so it need not wait for
-   a long-running operation. `api.worker.getProcessId`,
+   `api.worker.queryState` uses a separate connection so it does not queue
+   behind the adapter's operations. `openvmm.exe` still handles requests one
+   at a time, so a query can wait for a VM create, pause, resume, or teardown
+   in progress. `api.worker.getProcessId`,
    `api.worker.duplicateProcessHandle`, and `api.worker.duplicateJobHandle`
    return immediately; the host owns each duplicated handle and closes it
    with `CloseHandle`. The job kills the worker when its last handle,
@@ -85,8 +87,11 @@ worker handle returned by `api.createWorker`.
    IC, to power off, reboot, or hibernate without tearing down the worker. It
    completes when the guest accepts the request, or with
    `HRESULT_FROM_WIN32(ERROR_NOT_READY)` when the guest cannot accept it yet.
-   A guest that then powers off raises a guest-halt event. Once
-   `api.createWorker` succeeds, the host owns the worker even if
+   A guest that then powers off raises a guest-halt event. Stopping is
+   terminal: after a shutdown or power-off, the worker rejects
+   `api.worker.initialize` and the other state operations with
+   `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`, while further stops succeed.
+   Once `api.createWorker` succeeds, the host owns the worker even if
    `api.worker.initialize` fails: it must invoke `api.worker.destroy` and wait
    for its completion, which follows all other operations and event
    callbacks. After destroying all workers, the host invokes
@@ -97,7 +102,9 @@ Accepted asynchronous operations invoke their completion callback exactly
 once, possibly before the call returns; rejected calls invoke none. Callback
 order can differ from operation order, so the host uses the supplied sequence
 numbers. Guest-halt and worker-exit notifications arrive through a separate
-event callback.
+event callback. If the VM fails inside a running `openvmm.exe`, the adapter
+terminates `openvmm.exe` with exit code 1067 (`ERROR_PROCESS_ABORTED`), so
+the host gets a worker-exit notification as for a crash.
 
 ## Load
 
@@ -211,7 +218,9 @@ its queue only when none is in flight. Cancellation can abort a queued or
 in-flight operation; destruction aborts remaining operations and waits for
 their callbacks before its own completion. `api.worker.queryState` bypasses
 these queues, using a separate per-VM RPC connection; its result is not
-ordered with state operations.
+ordered with state operations. `openvmm.exe` serves both connections one
+request at a time, so a query can still wait for a state change it is
+applying.
 
 The actor, queries, and event and completion callbacks all run on that VM's
 pool. A ready TTRPC call, process wait, or timer wakes the waiting task.

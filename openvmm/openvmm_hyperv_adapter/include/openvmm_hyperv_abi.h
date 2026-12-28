@@ -64,7 +64,8 @@ typedef enum OpenVmmHyperVGuestPowerOp {
 typedef enum OpenVmmHyperVEventKind {
     // The guest halted on its own, or during a host-requested stop that failed.
     OpenVmmHyperVEventKind_GuestHalted = 1,
-    // The `openvmm.exe` worker process exited.
+    // The `openvmm.exe` worker process exited. The adapter terminates it with
+    // exit code 1067 (`ERROR_PROCESS_ABORTED`) when its VM fails.
     OpenVmmHyperVEventKind_WorkerExited = 2,
 } OpenVmmHyperVEventKind;
 
@@ -222,7 +223,9 @@ typedef struct OpenVmmHyperVWorkerApiV1 {
     OpenVmmHyperVOpFn resume;
 
     // Requests ACPI shutdown and waits for the guest to halt, or tears the VM
-    // down when `force != 0`.
+    // down when `force != 0`. Stopping is terminal: afterwards `initialize`
+    // and the other state operations fail with
+    // `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`, and further stops succeed.
     HRESULT(WINAPI* shutdown)(
         OpenVmmHyperVWorker* worker,
         uint8_t force,
