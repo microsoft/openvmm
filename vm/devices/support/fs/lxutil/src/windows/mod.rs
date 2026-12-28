@@ -12,7 +12,6 @@ mod xattr;
 
 use super::PathExt;
 use super::SetAttributes;
-use parking_lot::Mutex;
 use std::ffi;
 use std::os::windows::prelude::*;
 use std::path::Component;
@@ -298,7 +297,7 @@ impl LxVolume {
             enumerator: None,
             access: desired_access,
             kill_priv: AtomicBool::new(true),
-            is_app_exec_alias: Mutex::new(is_app_exec_alias),
+            is_app_exec_alias: AtomicBool::new(is_app_exec_alias),
         })
     }
 
@@ -1250,7 +1249,7 @@ pub struct LxFile {
     enumerator: Option<readdir::DirectoryEnumerator>,
     access: W32Fs::FILE_ACCESS_RIGHTS,
     kill_priv: AtomicBool,
-    is_app_exec_alias: Mutex<bool>,
+    is_app_exec_alias: AtomicBool,
 }
 
 impl LxFile {
@@ -1260,7 +1259,8 @@ impl LxFile {
 
     pub fn fstat(&self) -> lx::Result<lx::StatEx> {
         let mut info = self.state.get_attributes_by_handle(&self.handle)?;
-        *self.is_app_exec_alias.lock() = info.is_app_execution_alias;
+        self.is_app_exec_alias
+            .store(info.is_app_execution_alias, Ordering::Relaxed);
         util::file_info_to_stat(
             &self.state.fs_context,
             &mut info,
@@ -1328,7 +1328,7 @@ impl LxFile {
         let buffer_ptr = buffer.as_mut_ptr().cast::<ffi::c_void>();
         let buffer_len: u32 = buffer.len().try_into().map_err(|_| lx::Error::EINVAL)?;
 
-        if *self.is_app_exec_alias.lock() {
+        if self.is_app_exec_alias.load(Ordering::Relaxed) {
             Ok(fs::read_app_exec_link(offset, buffer))
         } else {
             // SAFETY: The handle is owned by `self` and was opened for
