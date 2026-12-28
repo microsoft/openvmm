@@ -43,6 +43,13 @@ pub(crate) enum DiskDrive {
 }
 
 impl DiskDrive {
+    pub async fn teardown(self) -> anyhow::Result<()> {
+        match self {
+            Self::HardDevice(device) => device.teardown().await.map_err(Into::into),
+            Self::OpticalDevice(device) => device.teardown().await,
+        }
+    }
+
     pub fn new(media: DriveMedia, disk_path: IdePath) -> Result<Self, NewDeviceError> {
         match media {
             DriveMedia::HardDrive(device) => {

@@ -675,7 +675,7 @@ impl ScsiCommandQueue {
                 target: request.target_id,
                 lun: request.lun,
             })
-            .cloned();
+            .map(ScsiControllerDisk::start_io);
 
         let result = match op {
             ScsiOp::REPORT_LUNS => {
@@ -737,6 +737,8 @@ impl ScsiCommandQueue {
                 cdb.copy_from_slice(&request.payload[0..storvsp_protocol::CDB16GENERIC_LENGTH]);
                 controller_disk
                     .disk
+                    .as_ref()
+                    .expect("request owns its SCSI disk")
                     .execute_scsi(
                         &external_data,
                         &Request {
@@ -1715,15 +1717,69 @@ impl StorageDevice {
 }
 
 /// A disk that can be added to a SCSI controller.
-#[derive(Clone)]
 pub struct ScsiControllerDisk {
     disk: Arc<dyn AsyncScsiDisk>,
+    pending: Arc<Mutex<PendingScsiRequests>>,
+}
+
+#[derive(Default)]
+struct PendingScsiRequests {
+    count: usize,
+    drained: Option<mesh::OneshotSender<()>>,
+}
+
+struct ScsiDiskRequest {
+    disk: Option<Arc<dyn AsyncScsiDisk>>,
+    pending: Arc<Mutex<PendingScsiRequests>>,
+}
+
+impl Drop for ScsiDiskRequest {
+    fn drop(&mut self) {
+        drop(self.disk.take());
+        let mut pending = self.pending.lock();
+        pending.count -= 1;
+        if pending.count == 0 {
+            if let Some(drained) = pending.drained.take() {
+                drained.send(());
+            }
+        }
+    }
 }
 
 impl ScsiControllerDisk {
     /// Creates a new controller disk from an async SCSI disk.
     pub fn new(disk: Arc<dyn AsyncScsiDisk>) -> Self {
-        Self { disk }
+        Self {
+            disk,
+            pending: Default::default(),
+        }
+    }
+
+    // Called while holding the controller's lookup lock, before removal can
+    // detach this disk and begin waiting for accepted requests.
+    fn start_io(&self) -> ScsiDiskRequest {
+        self.pending.lock().count += 1;
+        ScsiDiskRequest {
+            disk: Some(self.disk.clone()),
+            pending: self.pending.clone(),
+        }
+    }
+
+    async fn close(self) -> anyhow::Result<()> {
+        let drained = {
+            let mut pending = self.pending.lock();
+            if pending.count == 0 {
+                None
+            } else {
+                let (send, recv) = mesh::oneshot();
+                pending.drained = Some(send);
+                Some(recv)
+            }
+        };
+        if let Some(drained) = drained {
+            drained.await?;
+        }
+        self.disk.close().await
     }
 }
 
@@ -1776,17 +1832,17 @@ impl ScsiController {
         Ok(())
     }
 
-    pub fn remove(&self, path: ScsiPath) -> Result<(), ScsiPathNotInUse> {
-        match self.state.disks.write().entry(path) {
-            Entry::Vacant(_) => return Err(ScsiPathNotInUse(path)),
-            Entry::Occupied(entry) => {
-                entry.remove();
-            }
-        }
+    pub async fn remove(&self, path: ScsiPath) -> anyhow::Result<()> {
+        let disk = self
+            .state
+            .disks
+            .write()
+            .remove(&path)
+            .ok_or(ScsiPathNotInUse(path))?;
         for notification in self.state.rescan_notifications.lock().iter() {
             notification.notify();
         }
-        Ok(())
+        disk.close().await
     }
 }
 
@@ -1808,6 +1864,27 @@ impl ScsiControllerState {
 
 #[async_trait]
 impl VmbusDevice for StorageDevice {
+    async fn teardown(&mut self) -> anyhow::Result<()> {
+        for index in (0..self.workers.len()).rev() {
+            self.close(index as u16).await;
+        }
+        let disks = std::mem::take(&mut *self.controller.disks.write());
+        let mut result = Ok(());
+        for (path, disk) in disks {
+            if let Err(error) = disk.close().await {
+                tracing::error!(
+                    %path,
+                    error = error.as_ref() as &dyn std::error::Error,
+                    "failed to close SCSI disk"
+                );
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
+        }
+        result
+    }
+
     fn offer(&self) -> OfferParams {
         if let Some(path) = self.ide_path {
             let offer_properties = storvsp_protocol::OfferProperties {
@@ -2372,6 +2449,87 @@ mod tests {
     }
 
     #[async_test]
+    async fn removal_waits_for_accepted_write_before_closing_disk(driver: DefaultDriver) {
+        let (host, guest) = connected_async_channels(16 * 1024);
+        let memory = GuestMemory::allocate(8192);
+        memory.write_at(4096, &[0x5a; 512]).unwrap();
+        let controller = ScsiController::new();
+        let (started, wait_started) = mesh::oneshot();
+        let (release, wait_release) = mesh::oneshot();
+        let gate = Mutex::new(Some((started, wait_release)));
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let recorded = operations.clone();
+        let disk = disk_hook::HookDisk::new(1 << 20, 512)
+            .with_async_hook(move |operation| {
+                recorded.lock().push(operation);
+                let wait = if matches!(operation, disk_hook::DiskOperation::Write { .. }) {
+                    gate.lock().take()
+                } else {
+                    None
+                };
+                async move {
+                    if let Some((started, release)) = wait {
+                        started.send(());
+                        release.await.unwrap();
+                    }
+                    Ok(())
+                }
+            })
+            .into_disk();
+        controller
+            .attach(
+                ScsiPath::default(),
+                ScsiControllerDisk::new(Arc::new(scsidisk::SimpleScsiDisk::new(
+                    disk,
+                    Default::default(),
+                ))),
+            )
+            .unwrap();
+        let worker = TestWorker::start(controller.clone(), driver, memory, host, None);
+        let mut guest = test_helpers::TestGuest {
+            queue: Queue::new(guest).unwrap(),
+            transaction_id: 0,
+        };
+        guest.perform_protocol_negotiation().await;
+        guest
+            .send_write_packet(ScsiPath::default(), 4096, 0, 512)
+            .await;
+        wait_started.await.unwrap();
+
+        let mut removal = std::pin::pin!(controller.remove(ScsiPath::default()));
+        assert!(futures::poll!(removal.as_mut()).is_pending());
+        assert!(!operations.lock().contains(&disk_hook::DiskOperation::Close));
+        release.send(());
+        removal.await.unwrap();
+        assert_eq!(
+            operations.lock().last(),
+            Some(&disk_hook::DiskOperation::Close)
+        );
+
+        let completed = std::cell::Cell::new(false);
+        let rescanned = std::cell::Cell::new(false);
+        for _ in 0..2 {
+            guest
+                .verify_completion(|packet| {
+                    match packet {
+                        IncomingPacket::Completion(_) => {
+                            assert!(!completed.replace(true));
+                            test_helpers::parse_guest_completed_io(packet, SrbStatus::SUCCESS)?;
+                        }
+                        IncomingPacket::Data(_) => {
+                            assert!(!rescanned.replace(true));
+                            test_helpers::parse_guest_enumerate_bus(packet)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+        assert!(completed.get() && rescanned.get());
+        guest.verify_graceful_close(worker).await;
+    }
+
+    #[async_test]
     async fn test_hot_add_remove(driver: DefaultDriver) {
         // set up channels and worker.
         let (host, guest) = connected_async_channels(16 * 1024);
@@ -2490,6 +2648,7 @@ mod tests {
                     target: 0,
                     lun,
                 })
+                .await
                 .unwrap();
             guest
                 .verify_completion(test_helpers::parse_guest_enumerate_bus)

@@ -345,13 +345,24 @@ impl AdminState {
     }
 
     async fn remove_namespace(&mut self, nsid: u32) {
-        // Update the IO queues.
+        let mut running = Vec::with_capacity(self.io_cqs.len());
         for cq in &mut self.io_cqs {
-            let io_running = cq.task.stop().await;
+            running.push(cq.task.stop().await);
             if let Some(io_state) = cq.task.state_mut() {
                 io_state.remove_namespace(nsid);
             }
-            if io_running {
+        }
+        // Drain concurrently: an I/O on one queue can hold a backend lock
+        // needed by a request on another queue.
+        join_all(
+            self.io_cqs
+                .iter_mut()
+                .filter_map(|cq| cq.task.state_mut())
+                .map(IoState::drain_for_removal),
+        )
+        .await;
+        for (cq, running) in self.io_cqs.iter_mut().zip(running) {
+            if running {
                 cq.task.start();
             }
         }
@@ -465,16 +476,46 @@ impl AdminHandler {
         Ok(())
     }
 
-    pub async fn remove_namespace(&mut self, state: Option<&mut AdminState>, nsid: u32) -> bool {
-        if self.namespaces.remove(&nsid).is_none() {
-            return false;
-        }
+    pub async fn remove_namespace(
+        &mut self,
+        state: Option<&mut AdminState>,
+        nsid: u32,
+    ) -> Result<bool, disk_backend::DiskError> {
+        let Some(mut namespace) = self.namespaces.remove(&nsid) else {
+            return Ok(false);
+        };
 
         if let Some(state) = state {
             state.remove_namespace(nsid).await;
         }
 
-        true
+        Self::close_namespace(&mut namespace).await?;
+        Ok(true)
+    }
+
+    async fn close_namespace(
+        namespace: &mut Arc<Namespace>,
+    ) -> Result<(), disk_backend::DiskError> {
+        Arc::get_mut(namespace)
+            .ok_or_else(|| {
+                disk_backend::DiskError::Io(std::io::Error::other(
+                    "NVMe namespace still has outstanding I/O handles",
+                ))
+            })?
+            .close()
+            .await
+    }
+
+    pub async fn close_namespaces(&mut self) {
+        for (nsid, mut namespace) in std::mem::take(&mut self.namespaces) {
+            if let Err(error) = Self::close_namespace(&mut namespace).await {
+                tracing::error!(
+                    nsid,
+                    error = &error as &dyn std::error::Error,
+                    "failed to close NVMe namespace"
+                );
+            }
+        }
     }
 
     async fn next_event(&mut self, state: &mut AdminState) -> Result<Event, QueueError> {
@@ -1318,6 +1359,94 @@ mod tests {
     use pal_async::timer::PolledTimer;
     use std::time::Duration;
     use vmcore::vm_task::SingleDriverBackend;
+
+    #[async_test]
+    async fn namespace_removal_drains_queues_before_close(driver: DefaultDriver) {
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+        let mem = GuestMemory::allocate(0x6000);
+        let doorbells = Arc::new(RwLock::new(DoorbellMemory::new(6)));
+        let mut handler = AdminHandler::new(
+            driver_source.simple(),
+            AdminConfig {
+                driver_source,
+                mem: mem.clone(),
+                interrupts: vec![Interrupt::null()],
+                doorbells: doorbells.clone(),
+                subsystem_id: Guid::ZERO,
+                max_sqs: 2,
+                max_cqs: 2,
+                qe_sizes: Default::default(),
+            },
+        );
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let recorded = operations.clone();
+        let disk = disk_hook::HookDisk::new(1 << 20, 512)
+            .with_sync_hook(move |operation| {
+                recorded.lock().push(operation);
+                Ok(())
+            })
+            .into_disk();
+        handler.add_namespace(None, 1, disk).await.unwrap();
+        let mut admin = AdminState::new(&handler, 0, 2, 0x1000, 2);
+        let (release, blocked) = mesh::oneshot();
+        let (finished, completion) = mesh::oneshot();
+
+        let first = &mut admin.io_cqs[0];
+        let namespace = handler.namespaces[&1].clone();
+        let mut state = IoState::new(
+            &mem,
+            doorbells.clone(),
+            0x2000,
+            2,
+            1,
+            None,
+            BTreeMap::from([(1, namespace.clone())]),
+        );
+        let sq = state.create_sq(1, 0x3000, 2);
+        state.push_test_io(sq, async move {
+            blocked.await.unwrap();
+            drop(namespace);
+            finished.send(());
+        });
+        first.task.insert(&first.driver, "nvme-test-io", state);
+
+        let second = &mut admin.io_cqs[1];
+        let namespace = handler.namespaces[&1].clone();
+        let mut state = IoState::new(
+            &mem,
+            doorbells,
+            0x4000,
+            2,
+            2,
+            None,
+            BTreeMap::from([(1, namespace.clone())]),
+        );
+        let sq = state.create_sq(2, 0x5000, 2);
+        state.push_test_io(sq, async move {
+            release.send(());
+            drop(namespace);
+        });
+        second.task.insert(&second.driver, "nvme-test-io", state);
+
+        let mut timer = PolledTimer::new(&driver);
+        futures::select! {
+            result = handler.remove_namespace(Some(&mut admin), 1).fuse() => {
+                assert!(result.unwrap());
+            },
+            _ = timer.sleep(Duration::from_secs(2)).fuse() => {
+                panic!("removing NVMe namespace deadlocked");
+            },
+        }
+        completion.await.unwrap();
+        assert_eq!(*operations.lock(), [disk_hook::DiskOperation::Close]);
+        assert!(
+            admin
+                .io_cqs
+                .iter()
+                .all(|cq| cq.task.has_state() && !cq.task.is_running())
+        );
+        admin.drain().await;
+    }
 
     #[async_test]
     async fn drain_polls_io_across_completion_queues(driver: DefaultDriver) {

@@ -132,7 +132,7 @@ impl ScsiSaveRestore for SimpleScsiDisk {
 }
 
 pub struct SimpleScsiDisk {
-    disk: Disk,
+    disk: disk_backend::DiskOwner,
     sector_shift: u8,
     physical_extra_shift: u8,
     sector_size: u32,
@@ -221,7 +221,7 @@ impl SimpleScsiDisk {
         let support_pr = disk.pr().is_some();
 
         SimpleScsiDisk {
-            disk,
+            disk: disk_backend::DiskOwner::new(disk),
             sector_shift,
             physical_extra_shift,
             sector_size,
@@ -1250,6 +1250,16 @@ impl SimpleScsiDisk {
 }
 
 impl AsyncScsiDisk for SimpleScsiDisk {
+    fn close(
+        self: std::sync::Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> {
+        Box::pin(async move {
+            let mut disk = std::sync::Arc::try_unwrap(self)
+                .map_err(|_| anyhow::anyhow!("SCSI disk still has outstanding handles"))?;
+            disk.disk.close().await.map_err(Into::into)
+        })
+    }
+
     fn clear_nexus_state(&self) {
         // last_sector_count is deliberately left alone. It latches a capacity
         // change so the unit attention is reported once; re-latching it here

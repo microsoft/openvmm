@@ -87,7 +87,7 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, ScsiControllerHandle> for Storv
                 .map_err(|err| Error::Device { path, source: err })?;
 
             controller
-                .attach(path, ScsiControllerDisk { disk: device.0 })
+                .attach(path, ScsiControllerDisk::new(device.0))
                 .map_err(Error::ScsiPathInUse)?;
         }
 
@@ -139,14 +139,18 @@ async fn handle_requests(
                 })
                 .await
             }
-            ScsiControllerRequest::RemoveDevice(rpc) => rpc.handle_failable_sync(|path| {
-                if let Some(state) = state.upgrade() {
+            ScsiControllerRequest::RemoveDevice(rpc) => {
+                rpc.handle_failable(async |path| {
+                    let state = state
+                        .upgrade()
+                        .context("SCSI controller has been removed")?;
                     ScsiController { state }
                         .remove(path)
-                        .context("failed to remove device")?;
-                }
-                anyhow::Ok(())
-            }),
+                        .await
+                        .context("failed to remove device")
+                })
+                .await
+            }
         }
     }
 }

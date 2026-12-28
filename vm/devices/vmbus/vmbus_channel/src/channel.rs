@@ -50,6 +50,11 @@ pub type ChannelOpenError = anyhow::Error;
 /// Trait implemented by VMBus devices.
 #[async_trait]
 pub trait VmbusDevice: Send + Any + InspectMut {
+    /// Finalizes a revoked device that will not be reoffered.
+    async fn teardown(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// The offer parameters.
     fn offer(&self) -> OfferParams;
 
@@ -273,6 +278,14 @@ impl ChannelHandle<dyn VmbusDevice> {
 }
 
 impl<T: 'static + VmbusDevice + ?Sized> ChannelHandle<T> {
+    /// Revokes and finalizes a device, waiting for backend cleanup.
+    pub async fn teardown(self) -> anyhow::Result<()> {
+        if let Some(mut device) = self.0.revoke().await {
+            device.teardown().await?;
+        }
+        Ok(())
+    }
+
     /// Starts the device.
     pub fn start(&self) {
         self.0.start()

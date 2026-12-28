@@ -99,6 +99,10 @@ impl DiskWithReservations {
 }
 
 impl DiskIo for DiskWithReservations {
+    async fn close(&mut self) -> Result<(), DiskError> {
+        self.inner.close().await
+    }
+
     fn disk_type(&self) -> &str {
         "prwrap"
     }
