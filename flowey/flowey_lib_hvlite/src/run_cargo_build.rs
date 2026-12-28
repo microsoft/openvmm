@@ -83,6 +83,8 @@ pub enum BuildProfile {
     BootDev,
     BootRelease,
     Light,
+    HyperVAdapterDev,
+    HyperVAdapterRelease,
 }
 
 flowey_request! {
@@ -219,6 +221,12 @@ impl FlowNode for Node {
                     BuildProfile::BootDev => CargoBuildProfile::Custom("boot-dev".into()),
                     BuildProfile::BootRelease => CargoBuildProfile::Custom("boot-release".into()),
                     BuildProfile::Light => CargoBuildProfile::Custom("light".into()),
+                    BuildProfile::HyperVAdapterDev => {
+                        CargoBuildProfile::Custom("hyperv-adapter-dev".into())
+                    }
+                    BuildProfile::HyperVAdapterRelease => {
+                        CargoBuildProfile::Custom("hyperv-adapter-release".into())
+                    }
                 },
                 features,
                 output_kind: crate_type,

@@ -47,7 +47,6 @@ features = [
     "winerror",
     "winioctl",
     "winnt",
-    "winsock2",
 ]
 
 [target.'cfg(windows)'.dependencies.windows]

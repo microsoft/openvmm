@@ -598,15 +598,22 @@ impl MaximumSid {
 }
 
 fn process_user_sid_from_handle(process: HANDLE) -> std::io::Result<MaximumSid> {
-    // SAFETY: the process handle is valid for TOKEN_QUERY and all output
-    // buffers remain live for the documented calls.
-    unsafe {
-        let mut token = null_mut();
-        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let token = OwnedHandle::from_raw_handle(token);
+    let mut token = null_mut();
+    // SAFETY: the process handle is valid for TOKEN_QUERY and `token` is a
+    // valid output pointer.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the successful OpenProcessToken result is uniquely owned here.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    token_user_sid(token.as_handle())
+}
 
+/// Returns the user SID of `token`, which must have `TOKEN_QUERY` access.
+pub fn token_user_sid(token: BorrowedHandle<'_>) -> std::io::Result<MaximumSid> {
+    // SAFETY: the token handle is valid and all output buffers remain live
+    // for the documented calls.
+    unsafe {
         let mut required = 0;
         let _ = GetTokenInformation(
             token.as_raw_handle(),

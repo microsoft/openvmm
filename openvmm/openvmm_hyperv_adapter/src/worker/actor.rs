@@ -1,0 +1,683 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! The per-VM actor that runs state operations in order on the VM's IOCP
+//! thread, and the tasks started with it.
+
+use super::QUIT_TIMEOUT;
+use super::WORKER_EXIT_WAIT;
+use super::WorkerControl;
+use super::WorkerRpc;
+use super::launch::RuntimeDirGuard;
+use super::rpc::QueryClient;
+use super::rpc::call_empty;
+use super::rpc::call_with_timeout;
+use super::rpc::graceful_shutdown;
+use super::rpc::guest_shutdown;
+use super::rpc::initialize_vm;
+use super::rpc::teardown_vm;
+use super::rpc::wait_or_kill_process_async;
+use super::types::AbortReason;
+use super::types::ExitCode;
+use super::types::OpError;
+use super::types::OpFailure;
+use super::types::OpId;
+use super::types::OpRejected;
+use super::types::WorkerEvent;
+use super::types::WorkerEventCallback;
+use super::types::WorkerEventKind;
+use super::types::WorkerOp;
+use crate::config::GuestPowerOp;
+use crate::error::ErrorChain;
+use crate::runtime::spawn_contained;
+use crate::trace::VmTrace;
+use crate::win32;
+use futures::StreamExt as _;
+use futures::future::Either;
+use mesh::rpc::Rpc;
+use mesh_rpc::Client;
+use openvmm_ttrpc_vmservice as vmservice;
+use pal::windows::Process;
+use pal::windows::job::Job;
+use pal_async::DefaultDriver;
+use pal_async::task::Task;
+use pal_async::timer::PolledTimer;
+use pal_async::wait::PolledWait;
+use std::collections::BTreeSet;
+use std::os::windows::io::AsHandle as _;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
+
+#[derive(Default)]
+struct WorkerActorStatus {
+    process_exited: bool,
+    vm_created: bool,
+    /// Set once VM creation is attempted because an aborted RPC may succeed remotely.
+    needs_teardown: bool,
+    halted: bool,
+    /// Suppresses a guest-halt event during or after a host-requested stop.
+    expected_stop: bool,
+    last_dequeued: OpId,
+    next_sequence: u64,
+    control_open: bool,
+}
+
+impl WorkerActorStatus {
+    fn new(vm_created: bool) -> Self {
+        Self {
+            vm_created,
+            needs_teardown: vm_created,
+            next_sequence: 1,
+            control_open: true,
+            ..Self::default()
+        }
+    }
+}
+
+struct ActorBuildResources {
+    driver: DefaultDriver,
+    event_tx: Option<mesh::Sender<WorkerEvent>>,
+    req_rx: mesh::Receiver<WorkerRpc>,
+    control_rx: mesh::Receiver<WorkerControl>,
+}
+
+/// The started actor and the handles the worker keeps to talk to it.
+pub(super) struct ActorComponents {
+    pub(super) trace: Arc<VmTrace>,
+    pub(super) req_tx: mesh::Sender<WorkerRpc>,
+    pub(super) control_tx: mesh::Sender<WorkerControl>,
+    pub(super) query: Arc<QueryClient>,
+    pub(super) actor_task: Task<()>,
+    pub(super) event_task: Option<Task<()>>,
+}
+
+impl ActorComponents {
+    /// Starts the actor and, if there is a callback, the event forwarder on
+    /// `driver`.
+    pub(super) fn new(
+        driver: &DefaultDriver,
+        init: ActorInit,
+        on_event: Option<WorkerEventCallback>,
+        name_suffix: &str,
+    ) -> Self {
+        let trace = init.trace.clone();
+        let query = QueryClient::new(driver, &init);
+        let (req_tx, req_rx) = mesh::channel();
+        let (control_tx, control_rx) = mesh::channel();
+        let (event_tx, event_task) = create_event_forwarder(driver, &trace, on_event, name_suffix);
+        let actor = WorkerActor::new(
+            init,
+            ActorBuildResources {
+                driver: driver.clone(),
+                event_tx,
+                req_rx,
+                control_rx,
+            },
+        );
+        let actor_task = spawn_contained(
+            driver,
+            trace.clone(),
+            format!("openvmm-worker-{name_suffix}"),
+            actor.run(),
+        );
+
+        Self {
+            trace,
+            req_tx,
+            control_tx,
+            query,
+            actor_task,
+            event_task,
+        }
+    }
+}
+
+fn create_event_forwarder(
+    driver: &DefaultDriver,
+    trace: &Arc<VmTrace>,
+    callback: Option<WorkerEventCallback>,
+    name_suffix: &str,
+) -> (Option<mesh::Sender<WorkerEvent>>, Option<Task<()>>) {
+    match callback {
+        Some(callback) => {
+            let (tx, mut rx) = mesh::channel::<WorkerEvent>();
+            let task = spawn_contained(
+                driver,
+                trace.clone(),
+                format!("openvmm-events-{name_suffix}"),
+                async move {
+                    while let Some(event) = rx.next().await {
+                        callback(event);
+                    }
+                },
+            );
+            (Some(tx), Some(task))
+        }
+        None => (None, None),
+    }
+}
+
+/// Everything the actor takes ownership of when it starts.
+pub(super) struct ActorInit {
+    pub(super) process_wait: Option<PolledWait<Process>>,
+    pub(super) job: Option<Job>,
+    pub(super) switch_ports: Vec<vmswitch::kernel::SwitchPort>,
+    /// `None` when the VM already exists (test connections).
+    pub(super) create_req: Option<vmservice::CreateVmRequest>,
+    pub(super) trace: Arc<VmTrace>,
+    pub(super) runtime: RuntimeDirGuard,
+}
+
+type OpFuture = Pin<Box<dyn Future<Output = Result<(), OpFailure>> + Send>>;
+
+struct InFlight {
+    op_id: OpId,
+    op: WorkerOp,
+    rpc: Rpc<(), Result<u64, OpError>>,
+    fut: OpFuture,
+}
+
+enum Wake {
+    Control(Option<WorkerControl>),
+    ProcessExited,
+    WaitVm(Result<(), mesh_rpc::service::Status>),
+    OpDone(Result<(), OpFailure>),
+    Request(Option<WorkerRpc>),
+}
+
+/// Per-VM actor. Runs at most one state operation at a time, in submission
+/// order, while it keeps handling cancellation, guest halt, and process exit.
+struct WorkerActor {
+    driver: DefaultDriver,
+    client: Arc<Client>,
+    process_wait: Option<PolledWait<Process>>,
+    job: Option<Job>,
+    switch_ports: Vec<vmswitch::kernel::SwitchPort>,
+    create_req: Option<vmservice::CreateVmRequest>,
+    status: WorkerActorStatus,
+    /// Outstanding `WaitVM` call; resolves when the guest halts.
+    wait_vm: Option<mesh_rpc::client::Call<()>>,
+    halt_waiters: Vec<mesh::OneshotSender<()>>,
+    in_flight: Option<InFlight>,
+    /// Cancel requests for operations that are still queued.
+    cancelled: BTreeSet<OpId>,
+    event_tx: Option<mesh::Sender<WorkerEvent>>,
+    trace: Arc<VmTrace>,
+    /// Removes the RPC endpoint and runtime directory when dropped.
+    runtime: RuntimeDirGuard,
+    req_rx: mesh::Receiver<WorkerRpc>,
+    control_rx: mesh::Receiver<WorkerControl>,
+}
+
+impl WorkerActor {
+    fn new(init: ActorInit, resources: ActorBuildResources) -> Self {
+        let status = WorkerActorStatus::new(init.create_req.is_none());
+        Self {
+            client: Arc::new(init.runtime.endpoint().client(&resources.driver)),
+            driver: resources.driver,
+            process_wait: init.process_wait,
+            job: init.job,
+            switch_ports: init.switch_ports,
+            create_req: init.create_req,
+            status,
+            wait_vm: None,
+            halt_waiters: Vec::new(),
+            in_flight: None,
+            cancelled: BTreeSet::new(),
+            event_tx: resources.event_tx,
+            trace: init.trace,
+            runtime: init.runtime,
+            req_rx: resources.req_rx,
+            control_rx: resources.control_rx,
+        }
+    }
+
+    async fn run(mut self) {
+        if self.status.vm_created {
+            self.on_vm_created();
+        }
+        let destroy = loop {
+            match std::future::poll_fn(|cx| self.poll_wake(cx)).await {
+                Wake::Control(Some(WorkerControl::Cancel(op_id))) => self.cancel(op_id),
+                Wake::Control(Some(WorkerControl::Destroy(rpc))) => break Some(rpc),
+                Wake::Control(None) => self.status.control_open = false,
+                Wake::ProcessExited => self.on_process_exited(),
+                Wake::WaitVm(res) => self.on_wait_vm(res),
+                Wake::OpDone(res) => self.finish_op(res),
+                Wake::Request(Some(WorkerRpc::Op(rpc))) => self.begin_op(rpc),
+                // The handle was dropped without `destroy`.
+                Wake::Request(None) => break None,
+            }
+        };
+
+        self.trace.info("Destroy: tearing down worker");
+        self.abort_in_flight(AbortReason::Destroyed);
+        while let Ok(WorkerRpc::Op(rpc)) = self.req_rx.try_recv() {
+            let ((op_id, op), rpc) = rpc.split();
+            self.fail_op(
+                rpc,
+                OpError::Aborted {
+                    op_id,
+                    op: op.name(),
+                    reason: AbortReason::Destroyed,
+                },
+            );
+        }
+        self.event_tx = None;
+        self.cleanup().await;
+        if let Some(rpc) = destroy {
+            rpc.complete(());
+        }
+    }
+
+    fn poll_wake(&mut self, cx: &mut Context<'_>) -> Poll<Wake> {
+        if self.status.control_open {
+            if let Poll::Ready(msg) = self.control_rx.poll_next_unpin(cx) {
+                return Poll::Ready(Wake::Control(msg));
+            }
+        }
+        if !self.status.process_exited {
+            if let Some(wait) = &mut self.process_wait {
+                if wait.poll_wait(cx).is_ready() {
+                    return Poll::Ready(Wake::ProcessExited);
+                }
+            }
+        }
+        if let Some(call) = &mut self.wait_vm {
+            if let Poll::Ready(res) = Pin::new(call).poll(cx) {
+                self.wait_vm = None;
+                return Poll::Ready(Wake::WaitVm(res));
+            }
+        }
+        if let Some(in_flight) = &mut self.in_flight {
+            if let Poll::Ready(res) = in_flight.fut.as_mut().poll(cx) {
+                return Poll::Ready(Wake::OpDone(res));
+            }
+        } else if let Poll::Ready(req) = self.req_rx.poll_next_unpin(cx) {
+            return Poll::Ready(Wake::Request(req));
+        }
+        Poll::Pending
+    }
+
+    fn next_sequence(&mut self) -> u64 {
+        let sequence = self.status.next_sequence;
+        self.status.next_sequence += 1;
+        sequence
+    }
+
+    fn emit(&mut self, kind: WorkerEventKind) {
+        let sequence = self.next_sequence();
+        self.trace.info(format_args!("Event #{sequence}: {kind:?}"));
+        if let Some(tx) = &self.event_tx {
+            tx.send(WorkerEvent { sequence, kind });
+        }
+    }
+
+    /// Traces `err` and completes the operation with it.
+    fn fail_op(&self, rpc: Rpc<(), Result<u64, OpError>>, err: OpError) {
+        self.trace.error(ErrorChain(&err));
+        rpc.complete(Err(err));
+    }
+
+    fn take_cancelled(&mut self, op_id: OpId) -> bool {
+        let was_cancelled = self.cancelled.remove(&op_id);
+        // IDs arrive in increasing order, so older entries can never match.
+        self.cancelled = self.cancelled.split_off(&op_id);
+        was_cancelled
+    }
+
+    fn begin_op(&mut self, rpc: Rpc<(OpId, WorkerOp), Result<u64, OpError>>) {
+        let ((op_id, op), rpc) = rpc.split();
+        self.status.last_dequeued = op_id;
+        if self.take_cancelled(op_id) {
+            self.fail_op(
+                rpc,
+                OpError::Aborted {
+                    op_id,
+                    op: op.name(),
+                    reason: AbortReason::Cancelled,
+                },
+            );
+            return;
+        }
+        self.trace
+            .info(format_args!("Op {op_id}: {} begin", op.name()));
+        match self.build_op(op) {
+            Ok(fut) => {
+                let fut = with_op_timeout(&self.driver, op, fut);
+                self.in_flight = Some(InFlight {
+                    op_id,
+                    op,
+                    rpc,
+                    fut,
+                });
+            }
+            Err(source) => self.fail_op(
+                rpc,
+                OpError::Rejected {
+                    op_id,
+                    op: op.name(),
+                    source,
+                },
+            ),
+        }
+    }
+
+    fn reject_unless_created(&self) -> Result<(), OpRejected> {
+        if self.status.process_exited {
+            return Err(OpRejected::ProcessExited);
+        }
+        if !self.status.vm_created {
+            if self.create_req.is_some() {
+                return Err(OpRejected::NotInitialized);
+            }
+            return Err(OpRejected::TornDown);
+        }
+        Ok(())
+    }
+
+    fn build_op(&mut self, op: WorkerOp) -> Result<OpFuture, OpRejected> {
+        let client = self.client.clone();
+        Ok(match op {
+            WorkerOp::Initialize => self.build_initialize_op(client)?,
+            WorkerOp::Start | WorkerOp::Resume => self.build_resume_op(client)?,
+            WorkerOp::Pause => self.build_pause_op(client)?,
+            WorkerOp::GuestShutdown { operation, force } => {
+                self.build_guest_shutdown_op(client, operation, force)?
+            }
+            WorkerOp::Shutdown { force: false } => self.build_graceful_shutdown_op(client)?,
+            WorkerOp::Shutdown { force: true } | WorkerOp::PowerOff => {
+                self.build_forced_shutdown_op(client)
+            }
+        })
+    }
+
+    fn build_initialize_op(&mut self, client: Arc<Client>) -> Result<OpFuture, OpRejected> {
+        if self.status.process_exited {
+            return Err(OpRejected::ProcessExited);
+        }
+        let req = self
+            .create_req
+            .take()
+            .ok_or(OpRejected::AlreadyInitialized)?;
+        self.status.needs_teardown = true;
+        Ok(Box::pin(initialize_vm(client, req, self.trace.clone())))
+    }
+
+    fn build_resume_op(&self, client: Arc<Client>) -> Result<OpFuture, OpRejected> {
+        self.reject_unless_created()?;
+        Ok(Box::pin(call_empty(
+            client,
+            vmservice::Vm::ResumeVm,
+            "ResumeVM",
+        )))
+    }
+
+    fn build_pause_op(&self, client: Arc<Client>) -> Result<OpFuture, OpRejected> {
+        self.reject_unless_created()?;
+        Ok(Box::pin(call_empty(
+            client,
+            vmservice::Vm::PauseVm,
+            "PauseVM",
+        )))
+    }
+
+    fn build_guest_shutdown_op(
+        &self,
+        client: Arc<Client>,
+        operation: GuestPowerOp,
+        force: bool,
+    ) -> Result<OpFuture, OpRejected> {
+        self.reject_unless_created()?;
+        Ok(Box::pin(guest_shutdown(client, operation, force)))
+    }
+
+    fn build_graceful_shutdown_op(&mut self, client: Arc<Client>) -> Result<OpFuture, OpRejected> {
+        self.reject_unless_created()?;
+        let halted = self.register_halt_waiter()?;
+        self.status.expected_stop = true;
+        Ok(Box::pin(graceful_shutdown(
+            client,
+            self.driver.clone(),
+            halted,
+            self.trace.clone(),
+        )))
+    }
+
+    fn build_forced_shutdown_op(&mut self, client: Arc<Client>) -> OpFuture {
+        self.status.expected_stop = true;
+        if !self.status.needs_teardown || self.status.process_exited {
+            // Already torn down (or nothing left to tear down): stopping is idempotent.
+            Box::pin(async { Ok(()) })
+        } else {
+            let trace = self.trace.clone();
+            Box::pin(async move {
+                teardown_vm(&client, &trace).await;
+                Ok(())
+            })
+        }
+    }
+
+    fn register_halt_waiter(&mut self) -> Result<mesh::OneshotReceiver<()>, OpRejected> {
+        let (tx, rx) = mesh::oneshot();
+        if self.status.halted {
+            tx.send(());
+        } else if self.wait_vm.is_some() {
+            self.halt_waiters.push(tx);
+        } else {
+            return Err(OpRejected::NoHaltWatcher);
+        }
+        Ok(rx)
+    }
+
+    fn finish_op(&mut self, res: Result<(), OpFailure>) {
+        let InFlight { op_id, op, rpc, .. } = self.in_flight.take().expect("op in flight");
+        match res {
+            Ok(()) => self.complete_op_success(op_id, op, rpc),
+            Err(err) => self.complete_op_failure(op_id, op, rpc, err),
+        }
+    }
+
+    fn complete_op_success(
+        &mut self,
+        op_id: OpId,
+        op: WorkerOp,
+        rpc: Rpc<(), Result<u64, OpError>>,
+    ) {
+        match op {
+            WorkerOp::Initialize => {
+                self.status.vm_created = true;
+                self.on_vm_created();
+            }
+            WorkerOp::Shutdown { .. } | WorkerOp::PowerOff => self.on_vm_stopped(),
+            _ => {}
+        }
+        let sequence = self.next_sequence();
+        self.trace.info(format_args!(
+            "Op {op_id}: {} completed (#{sequence})",
+            op.name()
+        ));
+        rpc.complete(Ok(sequence));
+    }
+
+    fn on_vm_stopped(&mut self) {
+        self.status.vm_created = false;
+        self.status.needs_teardown = false;
+        self.wait_vm = None;
+        self.halt_waiters.clear();
+        // Release ports after the VM has torn down and disconnected its NIC endpoints.
+        self.switch_ports.clear();
+    }
+
+    fn complete_op_failure(
+        &mut self,
+        op_id: OpId,
+        op: WorkerOp,
+        rpc: Rpc<(), Result<u64, OpError>>,
+        source: OpFailure,
+    ) {
+        self.on_op_failed(op);
+        self.fail_op(
+            rpc,
+            OpError::Failed {
+                op_id,
+                op: op.name(),
+                source,
+            },
+        );
+    }
+
+    fn on_op_failed(&mut self, op: WorkerOp) {
+        if matches!(op, WorkerOp::Shutdown { .. } | WorkerOp::PowerOff) {
+            // The VM may still be running; a later halt is guest-initiated
+            // again.
+            self.status.expected_stop = false;
+        }
+    }
+
+    fn cancel(&mut self, op_id: OpId) {
+        if self.in_flight.as_ref().is_some_and(|f| f.op_id == op_id) {
+            self.abort_in_flight(AbortReason::Cancelled);
+        } else if op_id > self.status.last_dequeued {
+            self.cancelled.insert(op_id);
+        }
+    }
+
+    fn abort_in_flight(&mut self, reason: AbortReason) {
+        if let Some(InFlight {
+            op_id,
+            op,
+            rpc,
+            fut,
+        }) = self.in_flight.take()
+        {
+            drop(fut);
+            self.on_op_failed(op);
+            self.fail_op(
+                rpc,
+                OpError::Aborted {
+                    op_id,
+                    op: op.name(),
+                    reason,
+                },
+            );
+        }
+    }
+
+    fn on_vm_created(&mut self) {
+        self.wait_vm = Some(self.client.call().start(vmservice::Vm::WaitVm, ()));
+    }
+
+    fn on_wait_vm(&mut self, res: Result<(), mesh_rpc::service::Status>) {
+        match res {
+            Ok(()) => {
+                self.status.halted = true;
+                for waiter in self.halt_waiters.drain(..) {
+                    waiter.send(());
+                }
+                let stopping = self.status.expected_stop
+                    || self.in_flight.as_ref().is_some_and(|f| f.op.stops_vm());
+                if stopping {
+                    self.trace.info("Guest halted during host-requested stop");
+                } else {
+                    self.trace.info("Guest halted (WaitVM completed)");
+                    self.emit(WorkerEventKind::GuestHalted);
+                }
+            }
+            Err(status) => {
+                // Dropping the waiters fails any graceful shutdown waiting on
+                // the halt.
+                self.halt_waiters.clear();
+                if self.status.vm_created && !self.status.process_exited {
+                    self.trace
+                        .warn(format_args!("WaitVM terminated unexpectedly: {status:?}"));
+                }
+            }
+        }
+    }
+
+    fn on_process_exited(&mut self) {
+        self.status.process_exited = true;
+        let exit_code = ExitCode(
+            self.process_wait
+                .as_ref()
+                .and_then(|w| win32::try_get_exit_code(w.get().as_handle()).ok().flatten()),
+        );
+        self.trace
+            .info(format_args!("openvmm.exe exited (exit code: {exit_code})"));
+        self.status.vm_created = false;
+        self.status.needs_teardown = false;
+        self.wait_vm = None;
+        self.halt_waiters.clear();
+        self.abort_in_flight(AbortReason::ProcessExited(exit_code));
+        self.emit(WorkerEventKind::WorkerExited {
+            exit_code: exit_code.0,
+        });
+    }
+
+    fn child_is_alive(&self) -> bool {
+        !self.status.process_exited
+            && self
+                .process_wait
+                .as_ref()
+                .is_none_or(|w| matches!(win32::try_get_exit_code(w.get().as_handle()), Ok(None)))
+    }
+
+    async fn request_child_shutdown(&mut self) {
+        if self.status.needs_teardown {
+            let call = self
+                .client
+                .call()
+                .timeout(Some(WORKER_EXIT_WAIT))
+                .start(vmservice::Vm::TeardownVm, ());
+            let _ = call_with_timeout(&self.driver, call, WORKER_EXIT_WAIT).await;
+            self.status.needs_teardown = false;
+            self.status.vm_created = false;
+        }
+        let call = self
+            .client
+            .call()
+            .timeout(Some(QUIT_TIMEOUT))
+            .start(vmservice::Vm::Quit, ());
+        let _ = call_with_timeout(&self.driver, call, QUIT_TIMEOUT).await;
+    }
+
+    async fn cleanup(mut self) {
+        self.wait_vm = None;
+        let child_alive = self.child_is_alive();
+        if child_alive {
+            self.request_child_shutdown().await;
+        }
+        let process_wait = self.process_wait.take();
+        let driver = self.driver.clone();
+        // Every operation future (the only other owner) has been dropped.
+        if let Ok(client) = Arc::try_unwrap(self.client) {
+            client.shutdown().await;
+        }
+        if let Some(wait) = process_wait {
+            if child_alive {
+                wait_or_kill_process_async(&driver, wait, WORKER_EXIT_WAIT, &self.trace).await;
+            }
+        }
+        self.job.take();
+        // Release kernel switch ports only after `openvmm.exe` has exited.
+        self.switch_ports.clear();
+        drop(self.runtime);
+        self.trace.info("Destroy: worker torn down");
+    }
+}
+
+fn with_op_timeout(driver: &DefaultDriver, op: WorkerOp, fut: OpFuture) -> OpFuture {
+    let mut timer = PolledTimer::new(driver);
+    let timeout = op.timeout();
+    Box::pin(async move {
+        let fut = std::pin::pin!(fut);
+        let sleep = std::pin::pin!(timer.sleep(timeout));
+        match futures::future::select(fut, sleep).await {
+            Either::Left((res, _)) => res,
+            Either::Right(_) => Err(OpFailure::TimedOut(timeout)),
+        }
+    })
+}
