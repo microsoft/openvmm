@@ -1062,7 +1062,7 @@ fn synthetic_root_open_dir_rejects_unsupported_flags() {
         open.flags = flags as u32;
         let mut data = header.as_bytes().to_vec();
         data.extend_from_slice(open.as_bytes());
-        let request = Request::new(data.as_slice()).unwrap();
+        let request = Request::new(data.as_slice(), &mut fuse::IoBuffer::new()).unwrap();
 
         assert_eq!(
             Fuse::open_dir(&fs, &request, open.flags).unwrap_err(),

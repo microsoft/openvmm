@@ -11,11 +11,13 @@ use test_with_tracing::test;
 #[test]
 fn initialized_session_state_restores_without_a_second_init() {
     let mut init_sender = MockSender::default();
+    let mut io_buf = IoBuffer::new();
     let source = Session::new(TestFs::default());
     source.dispatch(
-        Request::new(FUSE_INIT_REQUEST).unwrap(),
+        Request::new(FUSE_INIT_REQUEST, &mut IoBuffer::new()).unwrap(),
         &mut init_sender,
         None,
+        &mut io_buf,
     );
     let saved = source.save_state();
     assert!(matches!(saved, SessionState::Initialized(_)));
@@ -33,9 +35,10 @@ fn initialized_session_state_restores_without_a_second_init() {
 
     let mut sender = MockSender { state: 1 };
     destination.dispatch(
-        Request::new(FUSE_GETATTR_REQUEST).unwrap(),
+        Request::new(FUSE_GETATTR_REQUEST, &mut IoBuffer::new()).unwrap(),
         &mut sender,
         None,
+        &mut io_buf,
     );
     assert_eq!(state.lock().called, GETATTR_CALLED);
 }
@@ -51,9 +54,10 @@ fn invalid_filesystem_limit_is_a_host_bug() {
     }
 
     Session::new(InvalidLimit).dispatch(
-        Request::new(FUSE_INIT_REQUEST).unwrap(),
+        Request::new(FUSE_INIT_REQUEST, &mut IoBuffer::new()).unwrap(),
         &mut CapturingSender::default(),
         None,
+        &mut IoBuffer::new(),
     );
 }
 
@@ -81,14 +85,15 @@ fn failed_init_reply_rolls_back_before_retry() {
 
     let mounted = Arc::new(Mutex::new(false));
     let session = Session::new(Mount(mounted.clone()));
-    let init = || Request::new(FUSE_INIT_REQUEST).unwrap();
+    let mut io_buf = IoBuffer::new();
+    let init = || Request::new(FUSE_INIT_REQUEST, &mut IoBuffer::new()).unwrap();
     for error in [io::ErrorKind::NotFound, io::ErrorKind::BrokenPipe] {
-        session.dispatch(init(), &mut FailReply(error), None);
+        session.dispatch(init(), &mut FailReply(error), None, &mut io_buf);
         assert_eq!(session.save_state(), SessionState::Uninitialized);
         assert!(!*mounted.lock());
     }
 
-    session.dispatch(init(), &mut CapturingSender::default(), None);
+    session.dispatch(init(), &mut CapturingSender::default(), None, &mut io_buf);
     let saved = session.save_state();
     saved.validate().unwrap();
     let SessionState::Initialized(info) = saved else {
@@ -159,9 +164,10 @@ fn init_newer_minor_is_capped_to_the_supported_version() {
     let mut sender = CapturingSender::default();
 
     session.dispatch(
-        Request::new(request_data.as_slice()).unwrap(),
+        Request::new(request_data.as_slice(), &mut IoBuffer::new()).unwrap(),
         &mut sender,
         None,
+        &mut IoBuffer::new(),
     );
 
     let SessionState::Initialized(info) = session.save_state() else {

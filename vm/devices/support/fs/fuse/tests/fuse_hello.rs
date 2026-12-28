@@ -100,15 +100,25 @@ impl Fuse for TestFs {
         })
     }
 
-    fn read(&self, request: &Request, arg: &fuse_read_in) -> lx::Result<Vec<u8>> {
+    fn read(
+        &self,
+        request: &Request,
+        arg: &fuse_read_in,
+        buf: &mut ReplyBuf<'_>,
+    ) -> lx::Result<usize> {
         assert!(request.node_id() == 2);
         let len = Self::HELLO_CONTENTS.len() as u64;
         if arg.offset >= len {
-            return Ok(Vec::new());
+            return Ok(0);
         }
 
+        let start = arg.offset as usize;
         let end = std::cmp::min(arg.offset + arg.size as u64, len) as usize;
-        Ok(Vec::from(&Self::HELLO_CONTENTS[arg.offset as usize..end]))
+        let data = &Self::HELLO_CONTENTS[start..end];
+        let slice = buf.prepare(data.len())?;
+        let n = slice.len();
+        slice.copy_from_slice(&data[..n]);
+        Ok(n)
     }
 
     fn read_dir(&self, request: &Request, arg: &fuse_read_in) -> lx::Result<Vec<u8>> {

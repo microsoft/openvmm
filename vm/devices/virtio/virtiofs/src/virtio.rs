@@ -221,6 +221,7 @@ impl VirtioDevice for VirtioFsDevice {
             VirtioFsQueue {
                 queue,
                 mem: resources.guest_memory,
+                io_buf: fuse::IoBuffer::new(),
             },
         );
         tc.start();
@@ -275,6 +276,7 @@ struct VirtioFsWorker {
 struct VirtioFsQueue {
     queue: VirtioQueue,
     mem: GuestMemory,
+    io_buf: fuse::IoBuffer,
 }
 
 impl AsyncRun<VirtioFsQueue> for VirtioFsWorker {
@@ -290,7 +292,8 @@ impl AsyncRun<VirtioFsQueue> for VirtioFsWorker {
             let Some(work) = work else { break };
             match work {
                 Ok(work) => {
-                    let bytes = process_virtiofs_request(self, &state.mem, &work);
+                    let bytes =
+                        process_virtiofs_request(self, &state.mem, &work, &mut state.io_buf);
                     state.queue.complete(work, bytes);
                 }
                 Err(err) => {
@@ -336,10 +339,11 @@ fn process_virtiofs_request(
     worker: &VirtioFsWorker,
     mem: &GuestMemory,
     work: &VirtioQueueCallbackWork,
+    io_buf: &mut fuse::IoBuffer,
 ) -> u32 {
     // Parse the request.
     let reader = VirtioPayloadReader::new(mem, work);
-    let request = match fuse::Request::new(reader) {
+    let request = match fuse::Request::new(reader, io_buf) {
         Ok(request) => request,
         Err(e) => {
             tracing::error!(
@@ -375,6 +379,7 @@ fn process_virtiofs_request(
         request,
         &mut sender,
         mapper.as_ref().map(|x| x as &dyn fuse::Mapper),
+        io_buf,
     );
     sender.bytes_written
 }
@@ -389,6 +394,17 @@ struct VirtioReplySender<'a> {
 }
 
 impl fuse::ReplySender for VirtioReplySender<'_> {
+    fn max_reply_len(&self) -> Option<usize> {
+        Some(
+            self.work
+                .payload
+                .iter()
+                .filter(|p| p.writeable)
+                .map(|p| p.length as usize)
+                .fold(0usize, usize::saturating_add),
+        )
+    }
+
     fn send(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
         let mut writer = VirtioPayloadWriter::new(self.mem, self.work);
         let mut size = 0;

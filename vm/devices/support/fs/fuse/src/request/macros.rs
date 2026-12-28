@@ -22,11 +22,15 @@ macro_rules! fuse_operations {
         impl FuseOperation {
             /// Create a FuseOperation for the specified opcode, reading the arguments from the
             /// reader.
-            pub fn read(opcode: u32, mut reader: impl RequestReader) -> lx::Result<Self> {
+            pub fn read(
+                opcode: u32,
+                mut reader: impl RequestReader,
+                io_buf: &mut crate::IoBuffer,
+            ) -> lx::Result<Self> {
                 let op = match opcode {
                     $($opcode => {
                         $(
-                            let $arg_name: fuse_operations!(@to_type $arg_type) = fuse_operations!(@to_read reader $arg_type);
+                            let $arg_name: fuse_operations!(@to_type $arg_type) = fuse_operations!(@to_read reader io_buf $arg_type);
                         )*
                         Self::$name {
                             $(
@@ -67,17 +71,22 @@ macro_rules! fuse_operations {
     (@to_type name) => { lx::LxString };
     (@to_type str) => { lx::LxString };
     (@to_type [u8; $arg:ident.$field:ident]) => { Box<[u8]> };
+    (@to_type (io_buf $arg:ident.$field:ident)) => { crate::IoSliceBuf };
     (@to_type [u8]) => { Box<[u8]> };
     (@to_type $t:tt) => { $t };
 
     // Convert type name to the associated reader method.
-    (@to_read $name:ident name) => { $name.name()? };
-    (@to_read $name:ident str) => { $name.string()? };
-    (@to_read $name:ident [u8]) => { $name.read_all()? };
-    (@to_read $name:ident [u8; $arg:ident.$field:ident]) => { $name.read_count($arg.$field as usize)? };
-    (@to_read $name:ident $t:tt) => { $name.read_type()? };
+    (@to_read $name:ident $io_buf:ident name) => { $name.name()? };
+    (@to_read $name:ident $io_buf:ident str) => { $name.string()? };
+    (@to_read $name:ident $io_buf:ident [u8]) => { $name.read_all()? };
+    (@to_read $name:ident $io_buf:ident [u8; $arg:ident.$field:ident]) => { $name.read_count($arg.$field as usize)? };
+    (@to_read $name:ident $io_buf:ident (io_buf $arg:ident.$field:ident)) => {
+        $io_buf.read_from(&mut $name, $arg.$field as usize)?
+    };
+    (@to_read $name:ident $io_buf:ident $t:tt) => { $name.read_type()? };
 
     (@to_debug $debug:ident $name:ident [u8]) => { $debug.field(stringify!($name), &$name.len()) };
     (@to_debug $debug:ident $name:ident [u8; $arg:ident.$field:ident]) => { $debug.field(stringify!($name), &$name.len()) };
+    (@to_debug $debug:ident $name:ident (io_buf $arg:ident.$field:ident)) => { $debug.field(stringify!($name), &$name.len()) };
     (@to_debug $debug:ident $name:ident $t:tt) => { $debug.field(stringify!($name), $name); };
 }

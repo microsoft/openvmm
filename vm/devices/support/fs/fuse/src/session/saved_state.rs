@@ -122,10 +122,16 @@ impl Session {
             return Err(SessionStateError::AlreadyInitialized);
         }
         *current = state;
-        self.initialized.store(
-            matches!(state, SessionState::Initialized(_)),
-            atomic::Ordering::Release,
-        );
+        let (initialized, max_io_size) = match state {
+            SessionState::Initialized(info) => {
+                (true, super::negotiated_max_io_size(info.max_write))
+            }
+            SessionState::Uninitialized => (false, 0),
+        };
+        self.max_io_size
+            .store(max_io_size, atomic::Ordering::Release);
+        self.initialized
+            .store(initialized, atomic::Ordering::Release);
         Ok(())
     }
 }

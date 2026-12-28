@@ -28,7 +28,7 @@ fuse_operations! {
     FUSE_LINK Link arg:fuse_link_in name:name;
     FUSE_OPEN Open arg:fuse_open_in;
     FUSE_READ Read arg:fuse_read_in;
-    FUSE_WRITE Write arg:fuse_write_in data:[u8; arg.size];
+    FUSE_WRITE Write arg:fuse_write_in data:(io_buf arg.size);
     FUSE_STATFS StatFs;
     FUSE_RELEASE Release arg:fuse_release_in;
     FUSE_FSYNC FSync arg:fuse_fsync_in;
@@ -75,11 +75,19 @@ pub struct Request {
 }
 
 impl Request {
-    /// Create a new request from the specified data.
-    pub fn new(mut reader: impl RequestReader) -> lx::Result<Self> {
+    /// Create a new request from the specified data, reusing `io_buf` for
+    /// `FUSE_WRITE` payloads instead of allocating a fresh buffer.
+    pub fn new(mut reader: impl RequestReader, io_buf: &mut crate::IoBuffer) -> lx::Result<Self> {
         let header: fuse_in_header = reader.read_type()?;
-        let operation = Self::read_operation(&header, reader);
+        let operation = Self::read_operation(&header, reader, io_buf);
         Ok(Self { header, operation })
+    }
+
+    /// Returns any reusable I/O buffer owned by this request back to `io_buf`.
+    pub(crate) fn recycle_buffer(self, io_buf: &mut crate::IoBuffer) {
+        if let FuseOperation::Write { data, .. } = self.operation {
+            io_buf.restore(data);
+        }
     }
 
     /// Gets the FUSE opcode for this request.
@@ -130,7 +138,11 @@ impl Request {
         );
     }
 
-    fn read_operation(header: &fuse_in_header, mut reader: impl RequestReader) -> FuseOperation {
+    fn read_operation(
+        header: &fuse_in_header,
+        mut reader: impl RequestReader,
+        io_buf: &mut crate::IoBuffer,
+    ) -> FuseOperation {
         if header.len as usize > reader.remaining_len() + size_of_val(header) {
             tracelimit::error_ratelimited!(
                 opcode = header.opcode,
@@ -171,7 +183,7 @@ impl Request {
             return FuseOperation::Init { arg: init };
         }
 
-        match FuseOperation::read(header.opcode, reader) {
+        match FuseOperation::read(header.opcode, reader, io_buf) {
             Ok(operation) => operation,
             Err(e) => {
                 tracelimit::error_ratelimited!(
@@ -272,7 +284,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_init() {
-        let request = Request::new(FUSE_INIT_REQUEST).unwrap();
+        let request = Request::new(FUSE_INIT_REQUEST, &mut crate::IoBuffer::new()).unwrap();
         check_header(&request, 1, FUSE_INIT, 0);
         if let FuseOperation::Init { arg } = request.operation {
             assert_eq!(arg.major, 7);
@@ -302,7 +314,7 @@ pub(crate) mod tests {
         let mut data = Vec::new();
         data.extend_from_slice(header.as_bytes());
         data.extend_from_slice(&[7, 0, 0, 0, 27, 0, 0, 0]); // only major + minor
-        let request = Request::new(data.as_slice()).unwrap();
+        let request = Request::new(data.as_slice(), &mut crate::IoBuffer::new()).unwrap();
         assert!(matches!(request.operation, FuseOperation::Invalid));
     }
 
@@ -331,7 +343,7 @@ pub(crate) mod tests {
         let mut data = Vec::new();
         data.extend_from_slice(header.as_bytes());
         data.extend_from_slice(init_in.as_bytes());
-        let request = Request::new(data.as_slice()).unwrap();
+        let request = Request::new(data.as_slice(), &mut crate::IoBuffer::new()).unwrap();
         check_header(&request, 1, FUSE_INIT, 0);
         if let FuseOperation::Init { arg } = request.operation {
             assert_eq!(arg.major, 7);
@@ -346,7 +358,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_get_attr() {
-        let request = Request::new(FUSE_GETATTR_REQUEST).unwrap();
+        let request = Request::new(FUSE_GETATTR_REQUEST, &mut crate::IoBuffer::new()).unwrap();
         check_header(&request, 2, FUSE_GETATTR, 1);
         if let FuseOperation::GetAttr { arg } = request.operation {
             assert_eq!(arg.fh, 0);
@@ -358,7 +370,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_statx() {
-        let request = Request::new(FUSE_STATX_REQUEST).unwrap();
+        let request = Request::new(FUSE_STATX_REQUEST, &mut crate::IoBuffer::new()).unwrap();
         check_header(&request, 2, FUSE_STATX, 1);
         if let FuseOperation::StatX { arg } = request.operation {
             assert_eq!(arg.fh, 0);
@@ -386,7 +398,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_lookup() {
-        let request = Request::new(FUSE_LOOKUP_REQUEST).unwrap();
+        let request = Request::new(FUSE_LOOKUP_REQUEST, &mut crate::IoBuffer::new()).unwrap();
         check_header(&request, 3, FUSE_LOOKUP, 1);
         if let FuseOperation::Lookup { name } = request.operation {
             assert_eq!(name, "hello");
@@ -397,7 +409,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_open() {
-        let request = Request::new(FUSE_OPEN_REQUEST).unwrap();
+        let request = Request::new(FUSE_OPEN_REQUEST, &mut crate::IoBuffer::new()).unwrap();
         check_header(&request, 4, FUSE_OPEN, 2);
         if let FuseOperation::Open { arg } = request.operation {
             assert_eq!(arg.flags, 0x8000);
@@ -408,7 +420,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_read() {
-        let request = Request::new(FUSE_READ_REQUEST).unwrap();
+        let request = Request::new(FUSE_READ_REQUEST, &mut crate::IoBuffer::new()).unwrap();
         check_header(&request, 5, FUSE_READ, 2);
         if let FuseOperation::Read { arg } = request.operation {
             assert_eq!(arg.fh, 1);
@@ -424,7 +436,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_flush() {
-        let request = Request::new(FUSE_FLUSH_REQUEST).unwrap();
+        let request = Request::new(FUSE_FLUSH_REQUEST, &mut crate::IoBuffer::new()).unwrap();
         check_header(&request, 7, FUSE_FLUSH, 2);
         if let FuseOperation::Flush { arg } = request.operation {
             assert_eq!(arg.fh, 1);
@@ -438,7 +450,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_release() {
-        let request = Request::new(FUSE_RELEASE_REQUEST).unwrap();
+        let request = Request::new(FUSE_RELEASE_REQUEST, &mut crate::IoBuffer::new()).unwrap();
         check_header(&request, 8, FUSE_RELEASE, 2);
         if let FuseOperation::Release { arg } = request.operation {
             assert_eq!(arg.fh, 1);
@@ -452,7 +464,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_opendir() {
-        let request = Request::new(FUSE_OPENDIR_REQUEST).unwrap();
+        let request = Request::new(FUSE_OPENDIR_REQUEST, &mut crate::IoBuffer::new()).unwrap();
         check_header(&request, 9, FUSE_OPENDIR, 1);
         if let FuseOperation::OpenDir { arg } = request.operation {
             assert_eq!(arg.flags, 0x18800);
@@ -463,7 +475,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_readdir() {
-        let request = Request::new(FUSE_READDIR_REQUEST).unwrap();
+        let request = Request::new(FUSE_READDIR_REQUEST, &mut crate::IoBuffer::new()).unwrap();
         check_header(&request, 11, FUSE_READDIR, 1);
         if let FuseOperation::ReadDir { arg } = request.operation {
             assert_eq!(arg.fh, 0);
@@ -479,7 +491,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_releasedir() {
-        let request = Request::new(FUSE_RELEASEDIR_REQUEST).unwrap();
+        let request = Request::new(FUSE_RELEASEDIR_REQUEST, &mut crate::IoBuffer::new()).unwrap();
         check_header(&request, 12, FUSE_RELEASEDIR, 1);
         if let FuseOperation::ReleaseDir { arg } = request.operation {
             assert_eq!(arg.fh, 0);
