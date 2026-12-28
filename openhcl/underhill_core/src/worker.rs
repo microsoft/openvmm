@@ -300,6 +300,8 @@ pub struct UnderhillEnvCfg {
     pub mana_keep_alive: KeepAliveConfig,
     /// Don't skip FLR for NVMe devices.
     pub nvme_always_flr: bool,
+    /// Reset NVMe controllers that report a Persistent Internal Error.
+    pub nvme_controller_reset: bool,
     /// test configuration
     pub test_configuration: Option<TestScenarioConfig>,
     /// Disable the UEFI front page.
@@ -2618,6 +2620,7 @@ async fn new_underhill_vm(
             servicing_state.nvme_state.unwrap_or(None),
             Arc::new(VfioNvmeDriverSpawner {
                 nvme_always_flr: env_cfg.nvme_always_flr,
+                nvme_controller_reset: env_cfg.nvme_controller_reset,
                 is_isolated: isolation.is_isolated(),
                 dma_client_spawner: dma_manager.client_spawner(),
             }),

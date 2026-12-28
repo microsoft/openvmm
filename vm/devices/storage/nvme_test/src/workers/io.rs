@@ -363,6 +363,15 @@ impl IoHandler {
                         );
                         self.timer.sleep(duration).await;
                     }
+                    IoQueueFaultBehavior::Drop(notify) => {
+                        tracing::info!(
+                            sqid = self.sqid,
+                            cid,
+                            "configured fault: dropping I/O completion"
+                        );
+                        notify.send(());
+                        continue;
+                    }
                 }
             }
 

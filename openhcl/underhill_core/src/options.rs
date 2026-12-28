@@ -296,6 +296,12 @@ pub struct Options {
     /// even if we would otherwise attempt to use VFIO's NoReset support.
     pub nvme_always_flr: bool,
 
+    /// (OPENHCL_NVME_CONTROLLER_RESET=1)
+    /// Reset an NVMe controller that reports a Persistent Internal Error, and
+    /// transparently replay outstanding I/O. Never applies to fused keepalive
+    /// devices.
+    pub nvme_controller_reset: bool,
+
     /// (OPENHCL_TEST_CONFIG=\<TestScenarioConfig\>)
     /// Test configurations are designed to replicate specific behaviors and
     /// conditions in order to simulate various test scenarios.
@@ -504,6 +510,7 @@ impl Options {
                     })
                     .unwrap_or(KeepAliveConfig::Disabled);
         let nvme_always_flr = parse_env_bool("OPENHCL_NVME_ALWAYS_FLR");
+        let nvme_controller_reset = parse_env_bool("OPENHCL_NVME_CONTROLLER_RESET");
         let test_configuration = read_env("OPENHCL_TEST_CONFIG").and_then(|x| {
             x.to_string_lossy()
                 .parse::<TestScenarioConfig>()
@@ -614,6 +621,7 @@ impl Options {
             nvme_keep_alive,
             mana_keep_alive,
             nvme_always_flr,
+            nvme_controller_reset,
             test_configuration,
             disable_uefi_frontpage,
             default_boot_always_attempt,

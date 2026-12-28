@@ -82,6 +82,7 @@ impl FuzzNvmeDriver {
             device,
             false,
             fused_keepalive_device,
+            false,
         )
         .await?;
         let namespace = nvme_driver.namespace(1).await?;
