@@ -262,6 +262,8 @@ pub enum OpRejected {
     TornDown,
     #[error("guest halt watcher is not running")]
     NoHaltWatcher,
+    #[error("guest has halted")]
+    Halted,
 }
 
 impl OpRejected {

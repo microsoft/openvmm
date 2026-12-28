@@ -95,7 +95,7 @@ int main(void) {
     module = LoadLibraryExW(
         L"openvmm_hyperv_adapter.dll",
         NULL,
-        LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     CHECK(module != NULL);
     getApi = (OpenVmmHyperVGetApiFn)GetProcAddress(
         module, OPENVMM_HYPERV_GET_API_EXPORT_NAME);

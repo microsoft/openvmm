@@ -781,6 +781,35 @@ fn vm_worker_stop_is_reported_as_worker_exit() {
     harness.shutdown_server();
 }
 
+// Test: A graceful shutdown fails before TeardownVM, then the VM worker
+// inside openvmm.exe stops.
+// Expected: The stop is not mistaken for the host's teardown; the worker
+// reports WorkerExited.
+#[test]
+fn vm_worker_stop_after_rejected_shutdown_is_reported_as_worker_exit() {
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerEvent>();
+    let callback: WorkerEventCallback = Arc::new(move |event| {
+        let _ = tx.send(event);
+    });
+    let harness =
+        test_support::MockServerHarness::start_with_options(7575, false, true, Some(callback));
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::Start)).expect("start");
+    block_on(worker.run(WorkerOp::Shutdown { force: false }))
+        .expect_err("unsupported graceful shutdown");
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 0);
+
+    harness.stop_vm_worker();
+    let event = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker exit event");
+    assert_eq!(
+        event.kind,
+        WorkerEventKind::WorkerExited { exit_code: None }
+    );
+    harness.shutdown_server();
+}
+
 // Test: WaitVM fails while the VM still exists, as on a broken connection.
 // Expected: WaitVM is restarted, a later guest halt is still reported, and
 // after repeated failures the worker is reported as exited.
@@ -886,12 +915,15 @@ fn guest_halt_and_op_completions_share_one_sequence() {
     harness.trigger_guest_halt();
     let halt = block_on(rx.next()).expect("halt event");
     assert_eq!(halt.kind, WorkerEventKind::GuestHalted);
-    let pause = block_on(worker.run(WorkerOp::Pause)).expect("pause");
+    // `openvmm.exe` would accept these and keep the VM halted, so a success
+    // sequenced after the halt would tell the host the VM is running again.
+    assert_rejected(worker, WorkerOp::Pause);
+    assert_rejected(worker, WorkerOp::Resume);
+    assert_rejected(worker, WorkerOp::Start);
     // A host stop after the guest halted completes without waiting.
     let shutdown = block_on(worker.run(WorkerOp::Shutdown { force: false })).expect("shutdown");
     assert!(start.sequence < halt.sequence, "{start:?} {halt:?}");
-    assert!(halt.sequence < pause.sequence, "{halt:?} {pause:?}");
-    assert!(pause.sequence < shutdown.sequence);
+    assert!(halt.sequence < shutdown.sequence, "{halt:?} {shutdown:?}");
 
     harness.destroy_worker();
     // The halt is not re-reported, and nothing follows destroy.
