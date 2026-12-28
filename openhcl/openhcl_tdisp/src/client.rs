@@ -79,8 +79,8 @@ impl TdispClient {
     ///   assigned to, which decides the guest protocol to negotiate.
     /// * `target_vtl` - The VTL the device is assigned to.
     /// * `bar_masks` - Which BARs the device implements.
-    /// * `allow_unattested_devices` - Measured policy temporarily allowing VBS
-    ///   devices without TDISP attestation. Must be false for SNP and TDX.
+    /// * `allow_unattested_devices` - Use the device without attesting it.
+    ///   Only VBS allows this, until its hosts support TDISP.
     pub fn new(
         transport: Box<dyn TdispCommandTransport>,
         resource_validator: Arc<dyn TdispResourceValidationInterface>,
@@ -124,9 +124,8 @@ impl TdispClient {
     /// partition's isolation type, and otherwise an error saying why the device
     /// is not suitable for TDISP.
     ///
-    /// With the temporary unattested VBS policy enabled, returns a placeholder
-    /// with an Invalid protocol, no features, and device ID zero instead of
-    /// querying the host. This is not evidence of TDISP support or attestation.
+    /// If unattested devices are allowed, this returns empty interface info
+    /// without asking the host. That doesn't mean the device supports TDISP.
     pub async fn query_capabilities(&self) -> anyhow::Result<TdispDeviceInterfaceInfo> {
         self.0.lock().await.query_capabilities().await
     }
@@ -138,8 +137,8 @@ impl TdispClient {
     /// Device resources are not accessible on return. They are unblocked later,
     /// when the guest enables MMIO.
     ///
-    /// With the temporary unattested VBS policy enabled, only prepares the
-    /// local activation state. No attestation or report retrieval occurs.
+    /// If unattested devices are allowed, nothing is attested. The device just
+    /// moves to Run, so the guest can enable it as usual.
     ///
     /// * `interface_info` - The negotiated capabilities for this device.
     pub async fn attest(&self, interface_info: TdispDeviceInterfaceInfo) -> anyhow::Result<()> {
@@ -190,7 +189,8 @@ impl TdispClient {
 
     /// Classify BAR and DMA isolation for this device as it stands right now.
     ///
-    /// Returns `NotReady` if no TDI interface report is cached.
+    /// Returns `NotReady` if the device needs a TDI interface report and none
+    /// is cached.
     pub async fn isolation_snapshot(&self) -> TdispIsolationReport {
         self.0.lock().await.isolation_snapshot()
     }
@@ -334,8 +334,8 @@ struct TdispClientState {
     /// Platform hooks used to gate attestation and unblock device resources.
     #[inspect(skip)]
     resource_validator: Arc<dyn TdispResourceValidationInterface>,
-    /// Temporary measured policy for unattested VBS devices; false for SNP/TDX.
-    /// Remove this flag and its bypass helpers when VBS supports TDISP.
+    /// Use devices without attesting them. This is a stopgap for VBS until its
+    /// hosts support TDISP. See <https://github.com/microsoft/openvmm/issues/5325>.
     allow_unattested_devices: bool,
 }
 
@@ -773,7 +773,10 @@ impl TdispClientState {
     /// panic.
     async fn unbind(&mut self, reason: TdispGuestUnbindReason) {
         if self.allow_unattested_devices {
-            // Nothing was bound on the host, and DMA stays unblocked.
+            // The host never bound the device, so there's nothing to undo.
+            // DMA stays unblocked. The host unmaps the BARs, so they're
+            // accepted again on the next activation.
+            self.mutable_state.validated_mmio_bars.clear();
             return;
         }
 
@@ -991,17 +994,16 @@ impl TdispClientState {
         Ok(())
     }
 
-    /// Placeholder for the temporary VBS path, not host-discovered capabilities.
-    /// The protocol is Invalid, features are absent, and the device ID is zero.
-    /// The VBS validator ignores this ID and uses its stored logical device ID.
+    /// Returns empty interface info for an unattested VBS device, instead of
+    /// asking the host. The VBS validator doesn't use the device ID, so zero is
+    /// fine.
     fn unattested_vbs_interface_info() -> TdispDeviceInterfaceInfo {
         TdispDeviceInterfaceInfo::default()
     }
 
-    /// Temporary VBS preparation without host bind/start commands or a report.
-    /// Synthetic TDI states preserve the existing MMIO activation contract;
-    /// they do not mean that the device has been attested. DMA remains blocked
-    /// until on_mmio_reconfigured calls unblock_unattested_dma.
+    /// Moves an unattested device to Run without involving the host. This lets
+    /// the guest enable it the same way as an attested device, but nothing was
+    /// attested. DMA stays blocked until the guest enables MMIO.
     fn prepare_unattested_device(
         &mut self,
         interface_info: TdispDeviceInterfaceInfo,
@@ -1221,17 +1223,19 @@ impl TdispClientState {
             return TdispResourceIsolation::Shared;
         }
 
-        // No cached report yet (attestation hasn't run) → we don't know
-        // if this BAR is claimed at all, so INVALID rather than SHARED.
-        let Some(report) = self.mutable_state.tdi_report.as_ref() else {
+        // Without a report, the device hasn't been attested yet, so we can't
+        // tell whether it claims this BAR. An unattested device never gets a
+        // report, so all of its BARs count as unlisted below.
+        let report = self.mutable_state.tdi_report.as_ref();
+        if report.is_none() && !self.allow_unattested_devices {
             return TdispResourceIsolation::Invalid;
-        };
+        }
 
         // Match range_id to BAR index and only report BARs that were physically
         // probed on the device.
         let Some(range) = report
-            .mmio_interface_info
-            .iter()
+            .into_iter()
+            .flat_map(|report| &report.mmio_interface_info)
             .find(|r| r.range_id == bar_id)
         else {
             return if self.bar_masks[usize::from(bar_id)] {
@@ -1253,11 +1257,11 @@ impl TdispClientState {
     /// Classify BAR and DMA isolation for this device at this instant in the
     /// flow.
     ///
-    /// Returns `NotReady` iff no TDI interface report is currently cached.
-    /// Callers that need a classification from an unattested device have to
-    /// attest it first.
+    /// Returns `NotReady` if no TDI interface report is cached, which means the
+    /// device hasn't been attested yet. An unattested device never has a
+    /// report, so it's always ready.
     fn isolation_snapshot(&self) -> TdispIsolationReport {
-        if self.mutable_state.tdi_report.is_none() {
+        if self.mutable_state.tdi_report.is_none() && !self.allow_unattested_devices {
             return TdispIsolationReport::NotReady;
         }
 
@@ -1281,12 +1285,11 @@ impl TdispClientState {
     }
 
     /// Called when a BAR MMIO range is reconfigured by the guest, to make the
-    /// range accessible to the guest if it is private memory.
+    /// range accessible to the guest.
     ///
-    /// Only ranges the device reports as TEE memory are unblocked. Ranges the
-    /// device reports as non-TEE memory, BARs the paravisor has marked
-    /// intercepted, and BARs the device implements but the report does not list
-    /// are all skipped.
+    /// Only ranges the device reports as TEE memory are made private. Every
+    /// other BAR the device implements stays shared with the host, and is
+    /// accepted as shared memory.
     ///
     /// Note: We have chosen to only allow MMIO reconfiguration only after the
     /// Run state is reached. This is an implementation decision.
@@ -1312,11 +1315,6 @@ impl TdispClientState {
                 "ignoring MMIO reconfiguration callback because device is not in Run state"
             );
             return Ok(());
-        }
-
-        if self.allow_unattested_devices {
-            // There's no TDI report to classify the BAR by, so only unblock DMA.
-            return self.unblock_unattested_dma();
         }
 
         if self.mutable_state.validated_mmio_bars.contains_key(&bar_id) {
@@ -1357,6 +1355,9 @@ impl TdispClientState {
                          interface report; treating it as SHARED and skipping the MMIO unblock"
                     );
                 }
+                self.resource_validator
+                    .tdisp_accept_shared_mmio(self.target_vtl, base_address, length, bar_id)
+                    .context("tdisp_on_mmio_reconfigured: failed to accept shared MMIO")?;
                 // Record the range so we don't repeatedly fall through here
                 // on subsequent reconfigurations. Marked `Shared`, which
                 // tells the unbind path there is no block call to undo.
@@ -1368,6 +1369,11 @@ impl TdispClientState {
                         isolation: TdispResourceIsolation::Shared,
                     },
                 );
+                // An unattested device has no private BARs, so unblock its DMA
+                // here.
+                if self.allow_unattested_devices {
+                    self.unblock_unattested_dma()?;
+                }
                 return Ok(());
             }
             TdispResourceIsolation::Invalid => {
@@ -1440,8 +1446,10 @@ impl TdispClientState {
 
         Ok(())
     }
-    /// Temporary DMA-only authorization without a TDI report or BAR validation.
-    /// Authorization persists across unbind; a failed authorization can retry.
+
+    /// Unblocks DMA for an unattested device. Its BARs are all shared, so
+    /// there's nothing to check. DMA stays unblocked after unbind. If
+    /// unblocking fails, it's tried again the next time the guest enables MMIO.
     fn unblock_unattested_dma(&mut self) -> anyhow::Result<()> {
         if !self.mutable_state.dma_unblocked {
             let device_id = self
@@ -1462,6 +1470,8 @@ impl TdispClientState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::noop::AcceptedSharedMmioRange;
+    use pal_async::async_test;
 
     use tdisp::devicereport::TdispTdiReportInterfaceInfo;
     use tdisp::devicereport::TdispTdiReportMmioFlags;
@@ -1731,8 +1741,8 @@ mod tests {
         }
     }
 
-    /// With the host checks bypassed, attestation sends the host no TDISP
-    /// command, and DMA is unblocked and stays unblocked across an unbind.
+    /// An unattested device reaches Run without sending the host any TDISP
+    /// command, and its DMA stays unblocked after unbind.
     #[test]
     fn bypassed_host_checks_unblock_dma_without_the_host() {
         let validator = Arc::new(crate::noop::TdispNoopResourceValidator::new());
@@ -1774,8 +1784,7 @@ mod tests {
         });
     }
 
-    /// A validator whose first DMA unblock fails, and that otherwise behaves
-    /// like the no-op validator.
+    /// A validator that fails the first DMA unblock and otherwise does nothing.
     struct FailFirstDmaUnblock {
         inner: crate::noop::TdispNoopResourceValidator,
         dma_unblock_attempts: std::sync::atomic::AtomicUsize,
@@ -1863,8 +1872,8 @@ mod tests {
         }
     }
 
-    /// A failed DMA authorization for an unattested device leaves DMA blocked,
-    /// so the next activation, after the no-op unbind, tries again.
+    /// If unblocking an unattested device's DMA fails, DMA stays blocked, and
+    /// enabling MMIO again retries it.
     #[test]
     fn unattested_dma_authorization_retries_after_failure() {
         let validator = Arc::new(FailFirstDmaUnblock {
@@ -1907,5 +1916,75 @@ mod tests {
                 2
             );
         });
+    }
+
+    /// An unattested device's BARs are accepted as shared at the address the
+    /// guest picked. After unbind, the host maps them again, so they're
+    /// accepted again.
+    #[async_test]
+    async fn unattested_device_bars_are_accepted_shared() {
+        let validator = Arc::new(crate::noop::TdispNoopResourceValidator::new());
+        let mut state = TdispClientState::new(
+            Box::new(PanickingTransport),
+            validator.clone(),
+            IsolationType::Vbs,
+            Vtl::Vtl0,
+            [true, true, false, false, false, false],
+            true,
+        );
+        let info = state.query_capabilities().await.unwrap();
+        state.attest(info).await.unwrap();
+        state
+            .on_mmio_reconfigured(0, 0x1000_0000, 0x1000)
+            .await
+            .unwrap();
+        state
+            .on_mmio_reconfigured(1, 0x2000_0000, 0x1000)
+            .await
+            .unwrap();
+        state.unbind(TdispGuestUnbindReason::Graceful).await;
+        state
+            .on_mmio_reconfigured(0, 0x3000_0000, 0x1000)
+            .await
+            .unwrap();
+
+        let shared = |range_id, base_gpa| AcceptedSharedMmioRange {
+            target_vtl: Vtl::Vtl0,
+            base_gpa,
+            length_in_bytes: 0x1000,
+            range_id,
+        };
+        assert_eq!(
+            validator.accepted_shared_mmio_ranges(),
+            [
+                shared(0, 0x1000_0000),
+                shared(1, 0x2000_0000),
+                shared(0, 0x3000_0000)
+            ]
+        );
+    }
+
+    /// The guest can ask for an unattested device's isolation even though it
+    /// has no TDI report. The BARs it implements and its DMA are reported as
+    /// shared.
+    #[async_test]
+    async fn unattested_device_isolation_is_shared() {
+        use TdispResourceIsolation::Invalid;
+        use TdispResourceIsolation::Shared;
+
+        let client = TdispClient::new(
+            Box::new(PanickingTransport),
+            Arc::new(crate::noop::TdispNoopResourceValidator::new()),
+            IsolationType::Vbs,
+            Vtl::Vtl0,
+            [true, true, false, false, false, false],
+            true,
+        );
+        let report = client.isolation_snapshot_attested().await;
+        let TdispIsolationReport::Ready { bars, dma } = report else {
+            panic!("expected a ready report, got {report:?}");
+        };
+        assert_eq!(bars, [Shared, Shared, Invalid, Invalid, Invalid, Invalid]);
+        assert_eq!(dma, Shared);
     }
 }
