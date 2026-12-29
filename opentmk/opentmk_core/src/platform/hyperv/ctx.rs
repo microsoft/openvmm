@@ -22,18 +22,12 @@ use crate::platform::hyperv::arch::hypercall::HvCall;
 use crate::tmkdefs::TmkError;
 use crate::tmkdefs::TmkResult;
 
-type CommandTable = BTreeMap<u32, LinkedList<(Box<dyn FnOnce(&mut HvTestCtx) + 'static>, Vtl)>>;
-static mut CMD: Mutex<CommandTable> = Mutex::new(BTreeMap::new());
+type CommandTable = BTreeMap<u32, LinkedList<(Box<dyn FnOnce(&mut HvTestCtx) + Send>, Vtl)>>;
+static CMD: Mutex<CommandTable> = Mutex::new(BTreeMap::new());
 static VP_SET: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 pub(crate) fn cmdt() -> &'static Mutex<CommandTable> {
-    // SAFETY: No code creates a mutable reference to `CMD`, so shared
-    // references to it never alias a mutable one, and all access to the table
-    // goes through the `Mutex`. `CMD` is `static mut` only because the queued
-    // closures are not `Send`, so the `Mutex` is not `Sync`. The VPs run
-    // closures that other VPs queued, so the tests must not capture state in
-    // them that is unsafe to use from another VP.
-    unsafe { (&raw const CMD).as_ref_unchecked() }
+    &CMD
 }
 
 pub(crate) fn get_vp_set() -> &'static Mutex<BTreeSet<u32>> {
@@ -125,7 +119,7 @@ impl HvTestCtx {
         ctx.init(vtl).expect("error: failed to init on a VP");
         loop {
             let mut vtl: Option<Vtl> = None;
-            let mut cmd: Option<Box<dyn FnOnce(&mut HvTestCtx) + 'static>> = None;
+            let mut cmd = None;
 
             {
                 let mut cmdt = cmdt().lock();

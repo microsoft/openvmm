@@ -65,39 +65,22 @@ pub unsafe extern "C" fn read_vmgs(
     in_buf: *mut u8,
     in_len: u64,
 ) -> VmgsError {
-    // SAFETY: `file_path` is checked to be non-null, and the caller guarantees
-    // it points to a null-terminated string that is not modified during the call.
-    let file_path = unsafe {
-        if file_path.is_null() {
-            return VmgsError::NullParam;
-        }
-        match CStr::from_ptr(file_path).to_str() {
-            Ok(res) => res,
-            Err(_res) => return VmgsError::InvalidString,
-        }
+    if file_path.is_null() {
+        return VmgsError::NullParam;
+    }
+    // SAFETY: the non-null path is a live, immutable C string per the caller.
+    let Ok(file_path) = unsafe { CStr::from_ptr(file_path) }.to_str() else {
+        return VmgsError::InvalidString;
     };
 
     if in_buf.is_null() {
         return VmgsError::NullParam;
     }
 
-    let key = match use_encryption {
-        // SAFETY: `encryption_key` is checked to be non-null, and the caller
-        // guarantees it is null-terminated if using encryption.
-        true => unsafe {
-            if encryption_key.is_null() {
-                return VmgsError::NullParam;
-            }
-            let bytes = match CStr::from_ptr(encryption_key).to_str() {
-                Ok(res) => res.as_bytes(),
-                Err(_res) => return VmgsError::InvalidString,
-            };
-            match bytes.try_into() {
-                Ok(key) => Some(key),
-                Err(_) => return VmgsError::InvalidString,
-            }
-        },
-        false => None,
+    // SAFETY: the caller guarantees a live C string or null when encrypted.
+    let key = match unsafe { parse_key(encryption_key, use_encryption) } {
+        Ok(key) => key,
+        Err(err) => return err,
     };
 
     let data = match block_on(do_read(file_path, file_id, key)) {
@@ -116,6 +99,30 @@ pub unsafe extern "C" fn read_vmgs(
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), in_buf, data.len()) };
 
     VmgsError::Ok
+}
+
+/// # Safety
+/// If encryption is enabled, `key` must be null or point to a readable,
+/// immutable NUL-terminated string for `'a`.
+unsafe fn parse_key<'a>(
+    key: *const c_char,
+    use_encryption: bool,
+) -> Result<Option<&'a [u8; VMGS_ENCRYPTION_KEY_SIZE]>, VmgsError> {
+    if !use_encryption {
+        return Ok(None);
+    }
+    if key.is_null() {
+        return Err(VmgsError::NullParam);
+    }
+    // SAFETY: the caller guarantees the non-null string is valid for `'a`.
+    let key = unsafe { CStr::from_ptr(key) }
+        .to_str()
+        .map_err(|_| VmgsError::InvalidString)?;
+    Ok(Some(
+        key.as_bytes()
+            .try_into()
+            .map_err(|_| VmgsError::InvalidString)?,
+    ))
 }
 
 fn open_disk(file_path: &str, read_only: bool) -> Result<Disk, VmgsError> {
@@ -177,38 +184,19 @@ pub unsafe extern "C" fn write_vmgs(
     encryption_key: *const c_char,
     use_encryption: bool,
 ) -> VmgsError {
-    // SAFETY: Both pointers are checked to be non-null, and the caller
-    // guarantees they point to null-terminated strings that are not modified
-    // during the call.
-    let (file_path, data_path) = unsafe {
-        if file_path.is_null() || data_path.is_null() {
-            return VmgsError::NullParam;
-        }
-
-        let file = CStr::from_ptr(file_path).to_str();
-        let data = CStr::from_ptr(data_path).to_str();
-        match (file, data) {
-            (Ok(f), Ok(d)) => (f, d),
-            _ => return VmgsError::InvalidString,
-        }
+    if file_path.is_null() || data_path.is_null() {
+        return VmgsError::NullParam;
+    }
+    // SAFETY: both non-null paths are live, immutable C strings per the caller.
+    let (file, data) = unsafe { (CStr::from_ptr(file_path), CStr::from_ptr(data_path)) };
+    let (Ok(file_path), Ok(data_path)) = (file.to_str(), data.to_str()) else {
+        return VmgsError::InvalidString;
     };
 
-    let key = match use_encryption {
-        true => {
-            if encryption_key.is_null() {
-                return VmgsError::NullParam;
-            }
-            // SAFETY: `encryption_key` guaranteed by caller to be null-terminated and nonnull if using encryption
-            let bytes = match unsafe { CStr::from_ptr(encryption_key) }.to_str() {
-                Ok(res) => res.as_bytes(),
-                Err(_res) => return VmgsError::InvalidString,
-            };
-            match bytes.try_into() {
-                Ok(key) => Some(key),
-                Err(_) => return VmgsError::InvalidString,
-            }
-        }
-        false => None,
+    // SAFETY: the caller guarantees a live C string or null when encrypted.
+    let key = match unsafe { parse_key(encryption_key, use_encryption) } {
+        Ok(key) => key,
+        Err(err) => return err,
     };
     match block_on(do_write(file_path, data_path, key, file_id)) {
         Ok(_) => VmgsError::Ok,
@@ -274,30 +262,24 @@ pub unsafe extern "C" fn create_vmgs(
     encryption_key: *const c_char,
     use_encryption: bool,
 ) -> VmgsError {
-    // SAFETY: `path` is checked to be non-null, and the caller guarantees it
-    // points to a null-terminated string that is not modified during the call.
-    let path = unsafe {
-        if path.is_null() {
+    if path.is_null() {
+        return VmgsError::NullParam;
+    }
+    // SAFETY: the non-null path is a live, immutable C string per the caller.
+    let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+        return VmgsError::InvalidString;
+    };
+    let key = if use_encryption {
+        if encryption_key.is_null() {
             return VmgsError::NullParam;
         }
-        match CStr::from_ptr(path).to_str() {
-            Ok(res) => res,
-            Err(_res) => return VmgsError::InvalidString,
-        }
-    };
-    let key = match use_encryption {
-        // SAFETY: `encryption_key` is checked to be non-null, and the caller
-        // guarantees it is null-terminated if using encryption.
-        true => unsafe {
-            if encryption_key.is_null() {
-                return VmgsError::NullParam;
-            }
-            match CStr::from_ptr(encryption_key).to_str() {
-                Ok(res) => Some(res.as_bytes()),
-                Err(_res) => return VmgsError::InvalidString,
-            }
-        },
-        false => None,
+        // SAFETY: the caller guarantees a live C string when encrypted.
+        let Ok(key) = unsafe { CStr::from_ptr(encryption_key) }.to_str() else {
+            return VmgsError::InvalidString;
+        };
+        Some(key.as_bytes())
+    } else {
+        None
     };
     let file_path = PathBuf::from(path);
     match block_on(do_create(file_path, file_size, force_create, key)) {
@@ -374,16 +356,12 @@ pub unsafe extern "C" fn query_size_vmgs(
     file_id: FileId,
     out_size: *mut u64,
 ) -> VmgsError {
-    // SAFETY: `path` is checked to be non-null, and the caller guarantees it
-    // points to a null-terminated string that is not modified during the call.
-    let path = unsafe {
-        if path.is_null() || out_size.is_null() {
-            return VmgsError::NullParam;
-        }
-        match CStr::from_ptr(path).to_str() {
-            Ok(res) => res,
-            Err(_res) => return VmgsError::InvalidString,
-        }
+    if path.is_null() || out_size.is_null() {
+        return VmgsError::NullParam;
+    }
+    // SAFETY: the non-null path is a live, immutable C string per the caller.
+    let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+        return VmgsError::InvalidString;
     };
 
     let size = match block_on(do_query_size(path, file_id)) {
@@ -444,6 +422,10 @@ mod tests {
                 VmgsError::FileExists
             ));
             assert!(matches!(
+                query_size_vmgs(vmgs_path.as_ptr(), file_id, &mut size),
+                VmgsError::FileInfoNotAllocated
+            ));
+            assert!(matches!(
                 write_vmgs(
                     vmgs_path.as_ptr(),
                     data_path.as_ptr(),
@@ -498,12 +480,11 @@ mod tests {
 
     #[test]
     fn ffi_rejects_bad_arguments() {
-        let dir = tempfile::tempdir().unwrap();
-        let vmgs_path = c_path(&dir.path().join("test.vmgs"));
+        // Argument checks must run before any file access.
+        let vmgs_path = c"";
         let invalid_utf8 = CString::new(vec![0xff, 0xfe]).unwrap();
         let short_key = CString::new("too short").unwrap();
         let mut buf = [0u8; 4];
-        let mut size = 0;
 
         // SAFETY: All pointers are null or valid NUL-terminated strings and
         // correctly sized buffers that outlive the calls.
@@ -520,11 +501,6 @@ mod tests {
                 create_vmgs(vmgs_path.as_ptr(), 0, false, null(), true),
                 VmgsError::NullParam
             ));
-            assert!(matches!(
-                create_vmgs(vmgs_path.as_ptr(), 0, false, null(), false),
-                VmgsError::Ok
-            ));
-
             assert!(matches!(
                 read_vmgs(
                     vmgs_path.as_ptr(),
@@ -562,12 +538,18 @@ mod tests {
                 VmgsError::NullParam
             ));
             assert!(matches!(
-                query_size_vmgs(vmgs_path.as_ptr(), FileId::TPM_NVRAM, null_mut()),
+                write_vmgs(
+                    vmgs_path.as_ptr(),
+                    c"data".as_ptr(),
+                    FileId::TPM_NVRAM,
+                    null(),
+                    true
+                ),
                 VmgsError::NullParam
             ));
             assert!(matches!(
-                query_size_vmgs(vmgs_path.as_ptr(), FileId::TPM_NVRAM, &mut size),
-                VmgsError::FileInfoNotAllocated
+                query_size_vmgs(vmgs_path.as_ptr(), FileId::TPM_NVRAM, null_mut()),
+                VmgsError::NullParam
             ));
         }
     }

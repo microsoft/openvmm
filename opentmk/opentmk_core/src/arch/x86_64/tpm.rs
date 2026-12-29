@@ -102,15 +102,12 @@ impl<'a> TpmDevice<'a> for Tpm<'a> {
         }
     }
 
-    fn map_shared_memory(gpa: u32) -> u32 {
+    unsafe fn map_shared_memory(gpa: u32) -> u32 {
         let control_port = TPM_DEVICE_IO_PORT_RANGE_BEGIN + TPM_DEVICE_IO_PORT_CONTROL_OFFSET;
         let data_port = TPM_DEVICE_IO_PORT_RANGE_BEGIN + TPM_DEVICE_IO_PORT_DATA_OFFSET;
+        // SAFETY: these are the vTPM's control and data ports. The caller
+        // reserves the buffers at `gpa` for the duration of device access.
         unsafe {
-            // SAFETY: These are the vTPM's control and data ports. Note that this
-            // tells the device to use `gpa` as its shared command and response
-            // buffer, which it then writes when a command runs, so `gpa` must be
-            // memory that nothing else uses. This safe trait method cannot
-            // enforce that; its callers must.
             super::io::outl(control_port, 0x1);
             super::io::outl(data_port, gpa);
             super::io::outl(control_port, 0x2);

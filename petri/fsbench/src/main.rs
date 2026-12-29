@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![forbid(unsafe_code)]
+
 //! Runs the same filesystem workloads as Burette against an existing Linux mount.
 
 #[cfg(target_os = "linux")]

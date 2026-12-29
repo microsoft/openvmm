@@ -103,7 +103,8 @@ impl SparseMapping {
         assert!(self.is_local(), "cannot read from remote mappings");
 
         self.check(offset, size_of::<T>())?;
-        // SAFETY: the bounds have been checked above.
+        // SAFETY: the range is within the local reservation and `FromBytes`
+        // accepts every possible value read from it.
         unsafe { trycopy::try_read_volatile(self.as_ptr().byte_add(offset).cast()) }
             .map_err(SparseMappingError::Memory)
     }
@@ -120,7 +121,8 @@ impl SparseMapping {
         assert!(self.is_local(), "cannot write to remote mappings");
 
         self.check(offset, size_of::<T>())?;
-        // SAFETY: the bounds have been checked above.
+        // SAFETY: the local reservation permits shared writes within the
+        // checked range, and `IntoBytes` guarantees initialized source bytes.
         unsafe { trycopy::try_write_volatile(self.as_ptr().byte_add(offset).cast(), value) }
             .map_err(SparseMappingError::Memory)
     }
@@ -130,11 +132,11 @@ impl SparseMapping {
         assert!(self.is_local(), "cannot write to remote mappings");
 
         self.check(offset, data.len())?;
-        // SAFETY: the bounds have been checked above.
-        unsafe {
-            let dest = self.as_ptr().cast::<u8>().add(offset);
-            trycopy::try_copy(data.as_ptr(), dest, data.len()).map_err(SparseMappingError::Memory)
-        }
+        let dest = self.as_ptr().cast::<u8>().wrapping_add(offset);
+        // SAFETY: the local reservation permits shared writes to the checked
+        // range, and `data` supplies the same number of readable bytes.
+        unsafe { trycopy::try_copy(data.as_ptr(), dest, data.len()) }
+            .map_err(SparseMappingError::Memory)
     }
 
     /// Tries to read from the sparse mapping.
@@ -142,12 +144,11 @@ impl SparseMapping {
         assert!(self.is_local(), "cannot read from remote mappings");
 
         self.check(offset, data.len())?;
-        // SAFETY: the bounds have been checked above.
-        unsafe {
-            let src = (self.as_ptr() as *const u8).add(offset);
-            trycopy::try_copy(src, data.as_mut_ptr(), data.len())
-                .map_err(SparseMappingError::Memory)
-        }
+        let src = self.as_ptr().cast::<u8>().wrapping_add(offset);
+        // SAFETY: the source is within the local reservation and `data`
+        // provides exclusive access to a destination of the same length.
+        unsafe { trycopy::try_copy(src, data.as_mut_ptr(), data.len()) }
+            .map_err(SparseMappingError::Memory)
     }
 
     /// Tries to read a type `T` from `offset`.
@@ -163,11 +164,9 @@ impl SparseMapping {
         assert!(self.is_local(), "cannot fill remote mappings");
 
         self.check(offset, len)?;
-        // SAFETY: the bounds have been checked above.
-        unsafe {
-            let dest = self.as_ptr().cast::<u8>().add(offset);
-            trycopy::try_write_bytes(dest, val, len).map_err(SparseMappingError::Memory)
-        }
+        let dest = self.as_ptr().cast::<u8>().wrapping_add(offset);
+        // SAFETY: the local reservation permits shared writes to the checked range.
+        unsafe { trycopy::try_write_bytes(dest, val, len) }.map_err(SparseMappingError::Memory)
     }
 
     /// Gets a slice for accessing the mapped data directly.

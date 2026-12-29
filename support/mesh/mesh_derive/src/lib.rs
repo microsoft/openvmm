@@ -962,7 +962,10 @@ fn derive_enum(
                     // The fields are within `self`, so these do not underflow.
                     let offsets = &[#(::core::ptr::from_ref(#field_idents).addr() - ::core::ptr::from_ref(&self).addr(),)*];
                     writer.field(#variant_index).sequence().field().message(|message| {
-                        // SAFETY: the encoders and offsets are correct for this enum variant.
+                        // SAFETY: each encoder matches the corresponding field
+                        // whose offset was measured on this variant. Moving
+                        // `self` into MaybeUninit preserves its layout and
+                        // prevents a second drop after the fields are moved out.
                         unsafe {
                             #protobuf_mod::table::encode::write_fields(
                                 NUMBERS,
@@ -983,7 +986,9 @@ fn derive_enum(
                     // The fields are within `*self`, so these do not underflow.
                     let offsets = &[#(::core::ptr::from_ref(#field_idents).addr() - ::core::ptr::from_ref::<Self>(self).addr(),)*];
                     sizer.field(#variant_index).sequence().field().message(|message| {
-                        // SAFETY: the encoders and offsets are correct for this enum variant.
+                        // SAFETY: each encoder matches the corresponding field
+                        // of this variant. The offsets were measured on the
+                        // same exclusively borrowed enum, which remains live.
                         unsafe {
                             #protobuf_mod::table::encode::compute_size_fields::<#resource_type>(
                                 NUMBERS,
@@ -1014,7 +1019,10 @@ fn derive_enum(
                     const NUMBERS: &[u32] = &[#(#field_number,)*];
                     let offsets = const { &[#(::core::mem::offset_of!(#tuple, #field_index),)*] };
                     let entries = const { &[#(<#field_encoding as #protobuf_mod::FieldDecode<'encoding, #field_types, #resource_type>>::ENTRY.erase(),)*] };
-                    // SAFETY: the encoders and offsets are correct for this enum variant.
+                    // SAFETY: the offsets and decoders cover each tuple field
+                    // in order, using its exact type and decoding lifetime.
+                    // `tuple` is exclusively borrowed and `init` records
+                    // whether we moved the previous variant's fields into it.
                     let r = unsafe {
                         #protobuf_mod::table::decode::read_message(
                             NUMBERS,

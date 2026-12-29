@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![forbid(unsafe_code)]
+
 //! Shared SMBIOS (DMI) identity configuration.
 //!
 //! These types describe the SMBIOS identity overrides a host can apply to a

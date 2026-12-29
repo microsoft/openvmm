@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![forbid(unsafe_code)]
+
 //! This is a small test program of the VNC server functionality.
 
 use pal_async::local::block_with_io;

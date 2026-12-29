@@ -31,7 +31,6 @@ use crate::terminate;
 use core::cell::RefCell;
 use core::cell::RefMut;
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
 use core::mem::offset_of;
 use core::ops::Deref;
 use core::ptr::with_exposed_provenance;
@@ -45,7 +44,6 @@ use uefi_specs::uefi::boot::LOAD_FILE2_PROTOCOL_GUID;
 use uefi_specs::uefi::boot::TPL_APPLICATION;
 use uefi_specs::uefi::boot::boot_service_index as bs;
 use uefi_specs::uefi::common::EfiStatus;
-use zerocopy::IntoBytes;
 
 const DESCRIPTOR_SIZE: usize = size_of::<EfiMemoryDescriptor>();
 
@@ -71,9 +69,8 @@ impl<T> Deref for SingleThreaded<T> {
     }
 }
 
-/// The tables start zeroed. `Efi` is `FromZeros`, so that is a valid value.
-static EFI: SingleThreaded<RefCell<MaybeUninit<Efi>>> =
-    SingleThreaded(RefCell::new(MaybeUninit::zeroed()));
+static EFI: SingleThreaded<RefCell<Efi>> =
+    SingleThreaded(RefCell::new(zerocopy::transmute!([0u8; size_of::<Efi>()])));
 static STATE: SingleThreaded<RefCell<Option<State>>> = SingleThreaded(RefCell::new(None));
 
 /// Borrows a static. A nested borrow stops the guest instead of panicking.
@@ -94,9 +91,7 @@ fn efi_field(offset: usize) -> u64 {
 }
 
 fn with_efi<R>(f: impl FnOnce(&mut Efi) -> R) -> R {
-    let mut efi = borrow(&EFI);
-    // SAFETY: `EFI` starts zeroed, and `Efi` derives `FromZeros`.
-    f(unsafe { efi.assume_init_mut() })
+    f(&mut borrow(&EFI))
 }
 
 /// Runs `f` with the boot-services state, which `enter_linux` sets.
@@ -234,33 +229,37 @@ unsafe extern "efiapi" fn get_memory_map(
     with_state(|state| {
         let memory_map = &state.map;
         let needed = memory_map.descriptors().len() * DESCRIPTOR_SIZE;
-        // SAFETY: Each pointer is written only if it is non-null, so the caller
-        // guarantees that it is valid. The capacity is read before any output
-        // is written, so an output that overlaps `map_size` cannot change it.
-        // `map` is written only if that capacity is at least the `needed`
-        // bytes that the loop copies.
+        // SAFETY: `map_size` is non-null and readable by the caller's contract.
+        // Read it before any potentially overlapping output is written.
+        let capacity = unsafe { map_size.read() };
+        // SAFETY: The caller guarantees that non-null outputs are writable.
         unsafe {
-            let capacity = map_size.read();
             if !descriptor_size.is_null() {
                 descriptor_size.write(DESCRIPTOR_SIZE);
             }
             if !descriptor_version.is_null() {
                 descriptor_version.write(EFI_MEMORY_DESCRIPTOR_VERSION);
             }
-            if map.is_null() || capacity < needed {
-                map_size.write(needed);
-                return code(EfiStatus::BUFFER_TOO_SMALL);
+        }
+        if map.is_null() || capacity < needed {
+            // SAFETY: `map_size` is non-null and writable.
+            unsafe { map_size.write(needed) };
+            return code(EfiStatus::BUFFER_TOO_SMALL);
+        }
+        if map_key.is_null() {
+            return code(EfiStatus::INVALID_PARAMETER);
+        }
+        for (index, descriptor) in memory_map.descriptors().enumerate() {
+            // SAFETY: The caller's buffer has at least `needed` bytes, so it
+            // holds every descriptor. Its alignment is unspecified.
+            unsafe {
+                map.cast::<EfiMemoryDescriptor>()
+                    .add(index)
+                    .write_unaligned(descriptor);
             }
-            if map_key.is_null() {
-                return code(EfiStatus::INVALID_PARAMETER);
-            }
-            for (index, descriptor) in memory_map.descriptors().enumerate() {
-                core::ptr::copy_nonoverlapping(
-                    descriptor.as_bytes().as_ptr(),
-                    map.add(index * DESCRIPTOR_SIZE),
-                    DESCRIPTOR_SIZE,
-                );
-            }
+        }
+        // SAFETY: Both outputs are non-null and writable.
+        unsafe {
             map_size.write(needed);
             map_key.write(memory_map.key() as usize);
         }
@@ -723,6 +722,7 @@ pub fn enter_linux(map: MemoryMap, boot: &Boot) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::mem::MaybeUninit;
     use memory_range::MemoryRange;
     use parking_lot::Mutex;
     use parking_lot::MutexGuard;
@@ -732,6 +732,7 @@ mod tests {
     use uefi_specs::uefi::boot::EfiDevicePathProtocol;
     use uefi_specs::uefi::boot::LOADED_IMAGE_PROTOCOL_GUID;
     use uefi_specs::uefi::boot::boot_service_index;
+    use zerocopy::IntoBytes;
 
     const PAGES: usize = 32;
     const INITRD: &[u8] = b"initrd contents";
@@ -832,29 +833,31 @@ mod tests {
         assert_eq!(result, status(EfiStatus::BUFFER_TOO_SMALL));
         assert_eq!(descriptor_size, DESCRIPTOR_SIZE);
         assert_eq!(version, EFI_MEMORY_DESCRIPTOR_VERSION);
-        let mut buffer = vec![0u8; size + DESCRIPTOR_SIZE];
-        size = buffer.len();
-        // SAFETY: The pointers are to locals, and `buffer` has `size` bytes.
+        let mut descriptors = Vec::new();
+        descriptors.resize_with(size / DESCRIPTOR_SIZE + 1, || EfiMemoryDescriptor {
+            typ: EfiMemoryType::EFI_RESERVED_MEMORY_TYPE,
+            _pad: 0,
+            physical_start: 0,
+            virtual_start: 0,
+            number_of_pages: 0,
+            attribute: 0,
+        });
+        size = size_of_val(descriptors.as_slice());
+        // SAFETY: The pointers are to locals, and `descriptors` has `size` bytes.
         let result = unsafe {
             get_memory_map(
                 &mut size,
-                buffer.as_mut_ptr(),
+                descriptors.as_mut_ptr().cast(),
                 &mut key,
                 &mut descriptor_size,
                 &mut version,
             )
         };
         assert_eq!(result, status(EfiStatus::SUCCESS));
-        let descriptors = buffer[..size]
-            .chunks_exact(DESCRIPTOR_SIZE)
-            // SAFETY: Each chunk is one descriptor that `get_memory_map` wrote.
-            .map(|chunk| unsafe {
-                chunk
-                    .as_ptr()
-                    .cast::<EfiMemoryDescriptor>()
-                    .read_unaligned()
-            })
-            .collect();
+        assert!(
+            size.is_multiple_of(DESCRIPTOR_SIZE) && size <= size_of_val(descriptors.as_slice())
+        );
+        descriptors.truncate(size / DESCRIPTOR_SIZE);
         (descriptors, key)
     }
 

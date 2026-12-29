@@ -8,6 +8,9 @@
 //! handshake and data transfer through the descriptor rings, just as a guest
 //! driver would.
 
+// UNSAFETY: Implementing GuestMemoryAccess for a fault-injecting test backing.
+#![expect(unsafe_code)]
+
 use crate::VirtioVsockDevice;
 use crate::spec::*;
 use core::panic;
@@ -30,7 +33,6 @@ use std::net::Shutdown;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -148,13 +150,8 @@ unsafe impl GuestMemoryAccess for FaultMemory {
                 std::io::Error::other("injected read fault"),
             ));
         }
-        // SAFETY: The caller guarantees that `dest[..len]` is valid for writes.
-        // It may be aliased, so view it as atomics, which have the same layout
-        // as `u8` and permit shared mutation.
-        let dest = unsafe { std::slice::from_raw_parts(dest.cast::<AtomicU8>(), len) };
-        self.memory
-            .read_to_atomic(address, dest)
-            .map_err(|err| GuestMemoryBackingError::other(address, err))
+        // SAFETY: forwarding the caller's writable range unchanged.
+        unsafe { self.memory.read_ptr(address, dest, len) }
     }
 
     unsafe fn write_fallback(
@@ -169,13 +166,8 @@ unsafe impl GuestMemoryAccess for FaultMemory {
                 std::io::Error::other("injected write fault"),
             ));
         }
-        // SAFETY: The caller guarantees that `src[..len]` is valid for reads. It
-        // may be aliased, so view it as atomics, which have the same layout as
-        // `u8` and permit shared mutation.
-        let src = unsafe { std::slice::from_raw_parts(src.cast::<AtomicU8>(), len) };
-        self.memory
-            .write_from_atomic(address, src)
-            .map_err(|err| GuestMemoryBackingError::other(address, err))
+        // SAFETY: forwarding the caller's readable range unchanged.
+        unsafe { self.memory.write_ptr(address, src, len) }
     }
 
     fn expose_va(&self, _address: u64, _len: u64) -> Result<(), GuestMemoryBackingError> {
@@ -230,7 +222,7 @@ impl TestHarness {
             TestMemoryMode::NonLockable => {
                 self.mem = GuestMemory::new(
                     "nonlockable vsock test",
-                    crate::tests::NonLockableMemory(self.mem),
+                    guestmem::NonLockable(self.mem.into_inner_buf().unwrap()),
                 );
             }
         }
@@ -2087,11 +2079,7 @@ async fn host_send_respects_credit_inner(driver: DefaultDriver, memory_mode: Tes
 }
 
 /// Host sends data to the guest through an established connection using a
-/// fragmented RX descriptor chain that forces the bounce buffer fallback.
-///
-/// The bounce buffer path is exercised when the writable descriptors in the
-/// RX queue form a non-contiguous, non-page-aligned memory layout that cannot
-/// be directly mapped. This test splits the RX buffer into two fragments
+/// fragmented RX descriptor chain. This splits the RX buffer into two fragments
 /// separated by a gap at non-page-aligned offsets.
 #[async_test]
 async fn bounce_buffer_rx_fragmented_descriptor(driver: DefaultDriver) {
@@ -2210,12 +2198,8 @@ async fn bounce_buffer_rx_fragmented_descriptor(driver: DefaultDriver) {
     );
 }
 
-/// Guest sends data to the host using a fragmented TX descriptor chain that
-/// forces the bounce buffer fallback.
-///
-/// The bounce buffer path is exercised when the readable descriptors in the
-/// TX queue form a non-contiguous, non-page-aligned memory layout that cannot
-/// be directly mapped. This test splits the TX packet's data payload into two
+/// Guest sends data to the host using a fragmented TX descriptor chain.
+/// This test splits the TX packet's data payload into two
 /// fragments separated by a gap at non-page-aligned offsets (the header is in
 /// its own descriptor).
 #[async_test]

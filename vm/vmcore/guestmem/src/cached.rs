@@ -668,12 +668,8 @@ mod tests {
                 len: usize,
             ) -> Result<(), GuestMemoryBackingError> {
                 self.ordinary_accesses.fetch_add(1, Ordering::Relaxed);
-                // SAFETY: the caller guarantees `dest[..len]` is valid for
-                // writes; in these tests it is always a private buffer.
-                let dest = unsafe { std::slice::from_raw_parts_mut(dest, len) };
-                self.memory
-                    .read_at(address, dest)
-                    .map_err(|error| GuestMemoryBackingError::other(address, error))
+                // SAFETY: forwarding the caller's writable range unchanged.
+                unsafe { self.memory.read_ptr(address, dest, len) }
             }
             unsafe fn write_fallback(
                 &self,
@@ -682,11 +678,8 @@ mod tests {
                 len: usize,
             ) -> Result<(), GuestMemoryBackingError> {
                 self.ordinary_accesses.fetch_add(1, Ordering::Relaxed);
-                // SAFETY: the caller supplies initialized source bytes.
-                let src = unsafe { std::slice::from_raw_parts(src, len) };
-                self.memory
-                    .write_at(address, src)
-                    .map_err(|error| GuestMemoryBackingError::other(address, error))
+                // SAFETY: forwarding the caller's readable range unchanged.
+                unsafe { self.memory.write_ptr(address, src, len) }
             }
         }
 
@@ -853,11 +846,8 @@ mod tests {
             dest: *mut u8,
             len: usize,
         ) -> Result<(), GuestMemoryBackingError> {
-            // SAFETY: the tests supply unaliased destination buffers.
-            let dest = unsafe { std::slice::from_raw_parts_mut(dest, len) };
-            self.memory
-                .read_at(address, dest)
-                .map_err(|err| GuestMemoryBackingError::other(address, err))
+            // SAFETY: forwarding the caller's writable range unchanged.
+            unsafe { self.memory.read_ptr(address, dest, len) }
         }
         unsafe fn write_fallback(
             &self,
@@ -871,11 +861,8 @@ mod tests {
                     std::io::Error::other("injected cached fallback failure"),
                 ));
             }
-            // SAFETY: the tests supply initialized source buffers.
-            let src = unsafe { std::slice::from_raw_parts(src, len) };
-            self.memory
-                .write_at(address, src)
-                .map_err(|err| GuestMemoryBackingError::other(address, err))
+            // SAFETY: forwarding the caller's readable range unchanged.
+            unsafe { self.memory.write_ptr(address, src, len) }
         }
     }
 

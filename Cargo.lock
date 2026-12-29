@@ -10846,7 +10846,6 @@ dependencies = [
  "pal_async",
  "pal_event",
  "parking_lot",
- "smallvec",
  "sparse_mmap",
  "task_control",
  "tempfile",

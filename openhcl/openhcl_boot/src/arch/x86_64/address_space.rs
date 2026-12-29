@@ -13,6 +13,7 @@
 use crate::single_threaded::SingleThreaded;
 use core::arch::asm;
 use core::cell::Cell;
+use core::sync::atomic::AtomicU8;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering;
 use core::sync::atomic::compiler_fence;
@@ -148,15 +149,10 @@ impl<'a> LocalMap<'a> {
     /// `range` specifies the address range to map.
     /// `confidential` indicates whether a confidential mapping is required.
     ///
+    /// Establishing a mapping doesn't imply that the memory is accessible:
+    /// PVALIDATE needs the address even for unaccepted pages.
     /// Panics if the range crosses a 2MB boundary.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that the memory in `range` is not used by
-    /// anything else (in particular, by Rust code via the identity map) while
-    /// the returned mapping is live, and that it is accessible with the
-    /// requested `confidential` setting.
-    pub unsafe fn map_pages<'b>(
+    pub fn map_pages<'b>(
         &'b mut self,
         range: MemoryRange,
         confidential: bool,
@@ -172,14 +168,9 @@ impl<'a> LocalMap<'a> {
         // Prevent the compiler from moving any subsequent accesses to the local mapped pages to before
         // the mapping has actually been established in the page tables.
         compiler_fence(Ordering::SeqCst);
-        // SAFETY: The va for the local map is part of the measured build. We've validated the range
-        // is within bounds. We've checked that no entry is already present, so uniqueness is guaranteed.
-        // The mapping is removed only when the returned value is dropped, after this reference is
-        // dead, and the caller guarantees the memory is not otherwise in use.
-        let buffer =
-            unsafe { core::slice::from_raw_parts_mut(va as *mut u8, range.len() as usize) };
         LocalMapMapping {
-            data: buffer,
+            va,
+            len: range.len() as usize,
             local_map: self,
         }
     }
@@ -188,19 +179,33 @@ impl<'a> LocalMap<'a> {
 /// A live mapping created by [`LocalMap::map_pages`]. The mapping is removed
 /// when this is dropped.
 pub struct LocalMapMapping<'a> {
-    data: &'a mut [u8],
+    va: u64,
+    len: usize,
     local_map: &'a LocalMap<'a>,
 }
 
 impl LocalMapMapping<'_> {
-    /// Returns the mapped memory.
-    pub fn data(&self) -> &[u8] {
-        self.data
+    pub fn address(&self) -> u64 {
+        self.va
     }
 
-    /// Returns the mapped memory, mutably.
-    pub fn data_mut(&mut self) -> &mut [u8] {
-        self.data
+    /// # Safety
+    /// The mapped range must be readable and writable, private, and not
+    /// accessed through any other mapping while the borrow is live.
+    pub unsafe fn data_mut(&mut self) -> &mut [u8] {
+        // SAFETY: The caller guarantees exclusive access. The range fits
+        // within the 2MB window, which stays mapped until `self` is dropped.
+        unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, self.len) }
+    }
+
+    /// # Safety
+    /// The mapped range must be accessible as host-shared RAM and not
+    /// otherwise in use by the boot shim.
+    pub unsafe fn data_atomic(&self) -> &[AtomicU64] {
+        // SAFETY: The mapping is page-aligned and page-sized, remains live
+        // for this borrow and, by the caller's guarantee, is accessible.
+        // Atomic loads allow the host to modify the data concurrently.
+        unsafe { core::slice::from_raw_parts(self.va as *const AtomicU64, self.len / 8) }
     }
 }
 
@@ -278,18 +283,12 @@ static LOCAL_MAP_INITIALIZED: SingleThreaded<Cell<bool>> = SingleThreaded(Cell::
 pub unsafe fn init_local_map(va: u64) -> LocalMap<'static> {
     assert!(va.is_multiple_of(X64_LARGE_PAGE_SIZE));
 
+    assert!(!LOCAL_MAP_INITIALIZED.replace(true));
     // SAFETY: The caller guarantees that `va` is the local map region, whose
-    // paging hierarchy was built by the file loader. The boot shim is a single
-    // threaded environment, the contained assertion is sufficient to enforce
-    // that the routine is not called more than once.
-    let local_map = unsafe {
-        assert!(!LOCAL_MAP_INITIALIZED.get());
-        LOCAL_MAP_INITIALIZED.set(true);
-        let entry = get_pde_for_va(va);
-        assert!(entry.is_present() && entry.is_large_page());
-
-        LocalMap { pde: entry, va }
-    };
+    // paging hierarchy was built by the file loader.
+    let entry = unsafe { get_pde_for_va(va) };
+    assert!(entry.is_present() && entry.is_large_page());
+    let local_map = LocalMap { pde: entry, va };
 
     unmap_page_helper(&local_map);
     local_map
@@ -309,14 +308,12 @@ impl TdxHypercallPage {
     /// identity-mapped page with a loader-built paging hierarchy, which has
     /// been shared with the hypervisor and is reserved for hypercall I/O.
     pub unsafe fn new(va: u64) -> Self {
-        // SAFETY: Caller has guaranteed the va is a valid pagetable mapping
-        unsafe {
-            let entry = get_pde_for_va(va);
-            assert!(entry.is_present() & entry.is_large_page());
-            assert!(va.is_multiple_of(X64_LARGE_PAGE_SIZE));
-            assert!(entry.tdx_is_shared());
-            TdxHypercallPage(va)
-        }
+        // SAFETY: The caller guarantees a loader-built hierarchy for `va`.
+        let entry = unsafe { get_pde_for_va(va) };
+        assert!(entry.is_present() && entry.is_large_page());
+        assert!(va.is_multiple_of(X64_LARGE_PAGE_SIZE));
+        assert!(entry.tdx_is_shared());
+        TdxHypercallPage(va)
     }
 
     /// Returns the VA of the large page containing the I/O buffers
@@ -327,6 +324,19 @@ impl TdxHypercallPage {
     /// Returns the VA of the hypercall input buffer
     pub fn input(&self) -> u64 {
         self.0
+    }
+
+    /// Writes the hypercall header without borrowing host-visible memory
+    /// exclusively.
+    pub fn write_input(&self, bytes: &[u8]) {
+        assert!(bytes.len() <= HV_PAGE_SIZE as usize);
+        // SAFETY: `new` reserves this mapped page for hypercall I/O until it
+        // is unshared. Atomic stores allow concurrent access by the host.
+        let input =
+            unsafe { core::slice::from_raw_parts(self.input() as *const AtomicU8, bytes.len()) };
+        for (dst, &byte) in input.iter().zip(bytes) {
+            dst.store(byte, Ordering::Relaxed);
+        }
     }
 
     /// Returns the VA of the hypercall output buffer
@@ -344,18 +354,14 @@ impl TdxHypercallPage {
 /// code).
 pub unsafe fn tdx_share_large_page(va: u64) {
     // SAFETY: The caller guarantees that the paging hierarchy for `va` exists.
-    unsafe {
-        let entry = get_pde_for_va(va);
-        entry.tdx_set_shared();
-    }
+    let entry = unsafe { get_pde_for_va(va) };
+    entry.tdx_set_shared();
 }
 
 /// Clear the shared bit in the PDE of the local map for a given VA.
 pub fn tdx_unshare_large_page(va: TdxHypercallPage) {
     // SAFETY: The va passed in is guaranteed by the type to be a present large page,
     // which is shared with the hypervisor
-    unsafe {
-        let entry = get_pde_for_va(va.base());
-        entry.tdx_set_private();
-    }
+    let entry = unsafe { get_pde_for_va(va.base()) };
+    entry.tdx_set_private();
 }

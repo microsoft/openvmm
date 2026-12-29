@@ -132,18 +132,16 @@ pub fn open_pty() -> std::io::Result<(std::fs::File, std::fs::File)> {
     if primary_fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: primary_fd is valid from the successful posix_openpt call.
+    // SAFETY: posix_openpt returned a new descriptor that we own.
     let primary = unsafe { std::fs::File::from_raw_fd(primary_fd) };
 
-    // SAFETY: the fd is valid. grantpt/unlockpt have no preconditions
-    // beyond a valid primary fd.
-    unsafe {
-        if libc::grantpt(primary.as_raw_fd()) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if libc::unlockpt(primary.as_raw_fd()) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+    // SAFETY: `primary` owns the open PTY primary descriptor.
+    if unsafe { libc::grantpt(primary.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the same PTY primary descriptor remains open.
+    if unsafe { libc::unlockpt(primary.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
 
     // ptsname_r is missing from libc for macos, despite being present, and

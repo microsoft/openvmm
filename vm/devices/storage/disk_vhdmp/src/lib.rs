@@ -27,6 +27,7 @@ use vm_resource::ResourceId;
 use vm_resource::declare_static_resolver;
 use vm_resource::kind::DiskHandleKind;
 use widestring::U16CString;
+use zerocopy::FromZeros;
 
 mod scsi;
 
@@ -343,7 +344,7 @@ mod virtdisk {
     }
 
     #[repr(C)]
-    #[derive(Copy, Clone)]
+    #[derive(Copy, Clone, zerocopy::FromZeros)]
     pub struct GET_VIRTUAL_DISK_INFO_Size {
         pub VirtualSize: u64,
         pub PhysicalSize: u64,
@@ -668,66 +669,49 @@ impl Vhd {
     }
 
     fn info_static(&self, info_type: u32) -> std::io::Result<virtdisk::GET_VIRTUAL_DISK_INFO> {
+        let mut info = virtdisk::GET_VIRTUAL_DISK_INFO {
+            Version: info_type,
+            u: virtdisk::GET_VIRTUAL_DISK_INFO_u {
+                Size: virtdisk::GET_VIRTUAL_DISK_INFO_Size::new_zeroed(),
+            },
+        };
+        let mut size = size_of_val(&info) as u32;
         // SAFETY: `self.0` is an open virtual disk handle, `info` is a
         // writable buffer of `size` bytes, and `size` is a valid in/out
         // pointer, all for the duration of this synchronous call.
-        unsafe {
-            let mut info = virtdisk::GET_VIRTUAL_DISK_INFO {
-                Version: info_type,
-                ..std::mem::zeroed()
-            };
-            let mut size = size_of_val(&info) as u32;
-            chk_win32(virtdisk::GetVirtualDiskInformation(
+        chk_win32(unsafe {
+            virtdisk::GetVirtualDiskInformation(
                 self.0.as_raw_handle(),
                 &mut size,
                 Some(&mut info),
                 None,
-            ))?;
-
-            Ok(info)
-        }
+            )
+        })?;
+        Ok(info)
     }
 
     fn get_size(&self) -> std::io::Result<virtdisk::GET_VIRTUAL_DISK_INFO_Size> {
-        // SAFETY: Accessing the right union field for this call.
-        unsafe {
-            Ok(self
-                .info_static(virtdisk::GET_VIRTUAL_DISK_INFO_SIZE)?
-                .u
-                .Size)
-        }
+        let info = self.info_static(virtdisk::GET_VIRTUAL_DISK_INFO_SIZE)?;
+        // SAFETY: The successful SIZE query initialized `Size`.
+        Ok(unsafe { info.u.Size })
     }
 
     fn get_physical_sector_size(&self) -> std::io::Result<u32> {
-        // SAFETY: Accessing the right union field for this call.
-        unsafe {
-            Ok(self
-                .info_static(virtdisk::GET_VIRTUAL_DISK_INFO_VHD_PHYSICAL_SECTOR_SIZE)?
-                .u
-                .VhdPhysicalSectorSize)
-        }
+        let info = self.info_static(virtdisk::GET_VIRTUAL_DISK_INFO_VHD_PHYSICAL_SECTOR_SIZE)?;
+        // SAFETY: The successful sector size query initialized `VhdPhysicalSectorSize`.
+        Ok(unsafe { info.u.VhdPhysicalSectorSize })
     }
 
     fn get_disk_id(&self) -> std::io::Result<Guid> {
-        // SAFETY: Accessing the right union field for this call.
-        unsafe {
-            Ok(self
-                .info_static(virtdisk::GET_VIRTUAL_DISK_INFO_VIRTUAL_DISK_ID)?
-                .u
-                .VirtualDiskId
-                .into())
-        }
+        let info = self.info_static(virtdisk::GET_VIRTUAL_DISK_INFO_VIRTUAL_DISK_ID)?;
+        // SAFETY: The successful disk ID query initialized `VirtualDiskId`.
+        Ok(unsafe { info.u.VirtualDiskId }.into())
     }
 
     fn is_attached(&self) -> std::io::Result<bool> {
-        // SAFETY: Accessing the right union field for this call.
-        unsafe {
-            Ok(self
-                .info_static(virtdisk::GET_VIRTUAL_DISK_INFO_IS_LOADED)?
-                .u
-                .IsLoaded
-                != 0)
-        }
+        let info = self.info_static(virtdisk::GET_VIRTUAL_DISK_INFO_IS_LOADED)?;
+        // SAFETY: The successful IS_LOADED query initialized `IsLoaded`.
+        Ok(unsafe { info.u.IsLoaded } != 0)
     }
 }
 

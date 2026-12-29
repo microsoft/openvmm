@@ -223,6 +223,7 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use std::boxed::Box;
 
     const SIZE: usize = 0x1000 * 20;
 
@@ -231,38 +232,23 @@ mod tests {
     }
 
     /// A page-aligned host buffer, because `MemoryRange` must be page-aligned.
-    struct Buffer(*mut u8);
+    #[repr(C, align(4096))]
+    struct Buffer([u8; SIZE]);
 
-    impl Buffer {
-        fn new() -> Self {
-            // SAFETY: The layout has a nonzero size.
-            let ptr = unsafe { std::alloc::alloc(layout(SIZE, 0x1000)) };
-            assert!(!ptr.is_null());
-            Self(ptr)
-        }
-
-        fn allocator(&self) -> BumpAllocator {
-            // SAFETY: Only this test's thread uses the allocator.
-            let allocator = unsafe { BumpAllocator::new() };
-            let start = self.0 as u64;
-            // SAFETY: The buffer is valid and unused, and it outlives the
-            // allocator in each test.
-            unsafe { allocator.init(MemoryRange::new(start..start + SIZE as u64)) };
-            allocator
-        }
-    }
-
-    impl Drop for Buffer {
-        fn drop(&mut self) {
-            // SAFETY: The buffer came from `std::alloc::alloc` with this layout.
-            unsafe { std::alloc::dealloc(self.0, layout(SIZE, 0x1000)) };
-        }
+    fn allocator(buffer: &mut core::mem::MaybeUninit<Buffer>) -> BumpAllocator {
+        // SAFETY: Only this test's thread uses the allocator.
+        let allocator = unsafe { BumpAllocator::new() };
+        let start = buffer.as_mut_ptr() as u64;
+        // SAFETY: Each test keeps the buffer alive and exclusively available
+        // to the allocator for the duration of all allocations.
+        unsafe { allocator.init(MemoryRange::new(start..start + SIZE as u64)) };
+        allocator
     }
 
     #[test]
     fn allocates_aligned_memory_until_full() {
-        let buffer = Buffer::new();
-        let allocator = buffer.allocator();
+        let mut buffer = Box::<Buffer>::new_uninit();
+        let allocator = allocator(&mut buffer);
         allocator.with_alloc(|| {
             for (size, align) in [(100, 8), (200, 16), (300, 32)] {
                 // SAFETY: The layout has a nonzero size.
@@ -285,21 +271,18 @@ mod tests {
 
     #[test]
     fn pads_to_alignment_and_failed_allocations_consume_nothing() {
-        let buffer = Buffer::new();
-        let allocator = buffer.allocator();
+        let mut buffer = Box::<Buffer>::new_uninit();
+        let start = buffer.as_ptr().addr();
+        let allocator = allocator(&mut buffer);
         allocator.with_alloc(|| {
-            // SAFETY: The layout has a nonzero size.
-            let first = unsafe { allocator.alloc(layout(1, 1)) };
-            assert_eq!(first, buffer.0);
-            // SAFETY: The layout has a nonzero size.
-            let page = unsafe { allocator.alloc(layout(1, 0x1000)) };
-            assert_eq!(page as usize, buffer.0 as usize + 0x1000);
-            // SAFETY: The layout has a nonzero size.
-            let too_large = unsafe { allocator.alloc(layout(SIZE, 1)) };
+            let first = allocator.alloc_block(layout(1, 1));
+            assert_eq!(first.addr(), start);
+            let page = allocator.alloc_block(layout(1, 0x1000));
+            assert_eq!(page.addr(), start + 0x1000);
+            let too_large = allocator.alloc_block(layout(SIZE, 1));
             assert!(too_large.is_null());
-            // SAFETY: The layout has a nonzero size.
-            let next = unsafe { allocator.alloc(layout(1, 1)) };
-            assert_eq!(next as usize, buffer.0 as usize + 0x1001);
+            let next = allocator.alloc_block(layout(1, 1));
+            assert_eq!(next.addr(), start + 0x1001);
         });
 
         let stats = allocator.stats();
@@ -313,8 +296,8 @@ mod tests {
     #[cfg(nightly)]
     #[test]
     fn vec_grows_in_the_allocator() {
-        let buffer = Buffer::new();
-        let allocator = buffer.allocator();
+        let mut buffer = Box::<Buffer>::new_uninit();
+        let allocator = allocator(&mut buffer);
         allocator.with_alloc(|| {
             let mut vec: std::vec::Vec<u8, &BumpAllocator> = std::vec::Vec::new_in(&allocator);
             // Push 4096 bytes, which forces the vec to reallocate.
@@ -328,10 +311,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "allocations are not allowed")]
     fn allocation_outside_the_window_panics() {
-        let buffer = Buffer::new();
-        let allocator = buffer.allocator();
+        let mut buffer = Box::<Buffer>::new_uninit();
+        let allocator = allocator(&mut buffer);
         allocator.with_alloc(|| ());
-        // SAFETY: The layout has a nonzero size.
-        unsafe { allocator.alloc(layout(8, 8)) };
+        allocator.alloc_block(layout(8, 8));
     }
 }

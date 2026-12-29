@@ -16,6 +16,7 @@ use crate::memory::AllocationPolicy;
 use crate::memory::AllocationType;
 use crate::off_stack;
 use arrayvec::ArrayVec;
+use core::sync::atomic::Ordering;
 use loader_defs::shim::MemoryVtlType;
 use memory_range::MemoryRange;
 use page_table::x64::MappedRange;
@@ -159,12 +160,12 @@ pub fn setup_vtl2_memory(
         assert_eq!(page_table_region.range.start() % X64_LARGE_PAGE_SIZE, 0);
 
         let mut local_map = local_map.expect("must be present on TDX");
+        let mut mapping = local_map.map_pages(page_table_region.range, false);
         // SAFETY: The page table region was just allocated for the AP page
         // tables and is not in use by Rust code. On TDX, private memory is
         // accessed through mappings without the shared bit.
-        let mut page_table_region_mapping =
-            unsafe { local_map.map_pages(page_table_region.range, false) };
-        page_table_region_mapping.data_mut().fill(0);
+        let page_table_data = unsafe { mapping.data_mut() };
+        page_table_data.fill(0);
 
         const MAX_RANGE_COUNT: usize = 64;
         let mut ranges = off_stack!(
@@ -214,7 +215,7 @@ pub fn setup_vtl2_memory(
         PageTableBuilder::new(
             page_table_region.range.start(),
             page_table_work_buffer.as_mut_slice(),
-            page_table_region_mapping.data_mut(),
+            page_table_data,
             ranges.as_slice(),
         )
         .expect("page table builder must return no error")
@@ -311,20 +312,20 @@ fn accept_pending_vtl2_memory(
                         range
                     };
 
+                    let mapping = local_map.map_pages(map_range, false);
                     // SAFETY: The pending pages are not yet accepted, so they
                     // are not in use by Rust code, and they are host visible,
                     // so they are accessible through this shared mapping.
-                    let mapping = unsafe { local_map.map_pages(map_range, false) };
-                    ram_buffer.copy_from_slice(mapping.data());
+                    let shared = unsafe { mapping.data_atomic() };
+                    for (dst, src) in ram_buffer.chunks_exact_mut(8).zip(shared) {
+                        dst.copy_from_slice(&src.load(Ordering::Relaxed).to_ne_bytes());
+                    }
 
                     // On SNP, evict the shared (C=0) cache lines for these
                     // pages while the C=0 mapping is still live.
                     if isolation_type == IsolationType::Snp {
-                        let mapping_va = mapping.data().as_ptr() as u64;
-                        for page_offset in
-                            (0..mapping.data().len() as u64).step_by(hvdef::HV_PAGE_SIZE as usize)
-                        {
-                            super::snp::cache_lines_flush_page(mapping_va + page_offset);
+                        for page_offset in (0..range.len()).step_by(hvdef::HV_PAGE_SIZE as usize) {
+                            super::snp::cache_lines_flush_page(mapping.address() + page_offset);
                         }
                     }
                 }

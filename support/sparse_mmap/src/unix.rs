@@ -561,16 +561,15 @@ fn new_memfd(_name: &str) -> io::Result<File> {
     // macOS limits the name length to 31 bytes, which is sufficient to ensure uniqueness.
     name.truncate(31);
     let name = std::ffi::CString::new(name).unwrap();
-    // SAFETY: `name` is a valid NUL-terminated string that outlives the calls,
-    // and `fd` is a newly created file descriptor that nothing else owns.
-    unsafe {
-        // Create a new shared memory object.
-        let fd = libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_EXCL | libc::O_CREAT)
-            .syscall_result()?;
-        // Unlink it to make it anonymous.
-        let _ = libc::shm_unlink(name.as_ptr());
-        Ok(File::from_raw_fd(fd))
-    }
+    let flags = libc::O_RDWR | libc::O_EXCL | libc::O_CREAT;
+    // SAFETY: `name` is a live C string. O_CREAT requires a mode argument,
+    // passed as a promoted int on macOS.
+    let fd = unsafe { libc::shm_open(name.as_ptr(), flags, 0o600) }.syscall_result()?;
+    // SAFETY: successful shm_open returned a new descriptor owned by us.
+    let file = unsafe { File::from_raw_fd(fd) };
+    // SAFETY: `name` is still valid. Unlinking leaves the open fd usable.
+    unsafe { libc::shm_unlink(name.as_ptr()) }.syscall_result()?;
+    Ok(file)
 }
 
 /// Allocates a mappable shared memory object of `size` bytes.
@@ -654,8 +653,7 @@ pub fn alloc_shared_memory_hugetlb_sparse(
         )
     })?;
 
-    // SAFETY: ftruncate borrows the fd and does not access userspace pointers.
-    unsafe { libc::ftruncate(fd.as_raw_fd(), size).syscall_result()? };
+    fd.set_len(size as u64)?;
     Ok(fd.into())
 }
 

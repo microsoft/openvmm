@@ -67,24 +67,22 @@ impl RunContext<'_> {
         // Map guest memory.
         for r in self.state.memory_layout.ram() {
             let range = r.range;
-            // SAFETY: the guest memory is left alive as long as the partition
-            // is using it.
+            let bytes =
+                &guest_memory.inner_buf().unwrap()[range.start() as usize..range.end() as usize];
+            let mapper = partition.memory_mapper(Vtl::Vtl0);
+            // SAFETY: Each RAM range is a page-aligned subslice of the
+            // shared guest allocation, which remains alive while mapped.
+            // The bytes are atomic to permit concurrent guest writes.
             unsafe {
-                partition
-                    .memory_mapper(Vtl::Vtl0)
-                    .map_range(
-                        guest_memory.inner_buf().unwrap()
-                            [range.start() as usize..range.end() as usize]
-                            .as_ptr()
-                            .cast_mut()
-                            .cast(),
-                        range.len() as usize,
-                        range.start(),
-                        true,
-                        true,
-                    )
-                    .context("failed to map memory")
-            }?;
+                mapper.map_range(
+                    bytes.as_ptr().cast_mut().cast(),
+                    bytes.len(),
+                    range.start(),
+                    true,
+                    true,
+                )
+            }
+            .context("failed to map memory")?;
         }
 
         let mut threads = Vec::new();

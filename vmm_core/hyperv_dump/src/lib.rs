@@ -45,6 +45,8 @@
 //! # }
 //! ```
 
+#![forbid(unsafe_code)]
+
 mod defs;
 mod partition_state;
 mod vmrs_writer;

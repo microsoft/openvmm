@@ -10,6 +10,9 @@
 //! This backend requires file-backed guest RAM and identity-mapped DMA
 //! addresses. It does not configure a vhost IOTLB for a virtual IOMMU.
 
+// UNSAFETY: Issuing vhost ioctls, and implementing GuestMemoryAccess in tests.
+#![expect(unsafe_code)]
+
 use crate::spec::VsockConfig;
 use anyhow::Context as _;
 use guestmem::GuestMemory;

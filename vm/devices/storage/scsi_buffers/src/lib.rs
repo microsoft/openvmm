@@ -37,7 +37,7 @@
 //!   own `RequestBuffers`. If a descriptor boundary falls mid-sector,
 //!   bounce buffering or coalescing is needed to issue correct IO.
 
-// UNSAFETY: Handling raw pointers and transmuting between types for different use cases.
+// UNSAFETY: Borrowing raw I/O buffers and holding guest memory locks.
 #![expect(unsafe_code)]
 
 use guestmem::AccessError;
@@ -83,10 +83,10 @@ impl AtomicIoVec {
     /// Returns a slice backed by the buffer.
     ///
     /// # Safety
-    /// The caller must ensure that `address` is non-null and points to `len`
-    /// bytes that are [valid](std::ptr#safety) for reads and writes for the
-    /// lifetime of the returned slice, and that no `&mut` reference to that
-    /// memory exists during that lifetime.
+    /// `address` must be non-null even for an empty buffer. The `len` bytes
+    /// must be initialized, within a single allocation, and valid for atomic
+    /// reads and writes for the lifetime of the returned slice. No `&mut`
+    /// reference to the memory may exist during that lifetime.
     pub unsafe fn as_slice_unchecked(&self) -> &[AtomicU8] {
         // SAFETY: the caller guarantees that `address..address + len` is a
         // valid, non-null allocation that is not mutably aliased for the
@@ -129,8 +129,9 @@ impl<'a> IoBuffer<'a> {
     /// `io_vec` must satisfy the requirements of
     /// [`AtomicIoVec::as_slice_unchecked`] for the lifetime `'a`.
     pub unsafe fn from_io_vec(io_vec: &AtomicIoVec) -> &Self {
-        // SAFETY: IoBuffer is #[repr(transparent)] over AtomicIoVec
-        unsafe { std::mem::transmute(io_vec) }
+        // SAFETY: The caller guarantees the sole buffer is valid for `'a`.
+        let buffers = unsafe { Self::from_io_vecs(std::slice::from_ref(io_vec)) };
+        &buffers[0]
     }
 
     /// Reinterprets the `io_vecs` slice as `[IoBuffer]`.
@@ -253,30 +254,31 @@ impl BounceBuffer {
 /// Longer lists use a separate heap allocation. This capacity does not limit
 /// the number of memory ranges that can be locked.
 pub struct LockedIoBuffers<'a, const INLINE_CAPACITY: usize = 64>(
-    LockedRangeImpl<'a, LockedIoVecs<INLINE_CAPACITY>>,
+    LockedRangeImpl<'a, LockedIoVecs<'a, INLINE_CAPACITY>>,
 );
 
 impl<const INLINE_CAPACITY: usize> LockedIoBuffers<'_, INLINE_CAPACITY> {
     /// Returns the slice of IO buffers.
     pub fn io_vecs(&self) -> &[IoBuffer<'_>] {
-        // SAFETY: LockedRangeImpl guarantees that only vectors with valid lifetimes
-        // were passed to LockedIoVecs::push_sub_range.
-        unsafe { IoBuffer::from_io_vecs(&self.0.get().0) }
+        &self.0.get().0
     }
 }
 
-struct LockedIoVecs<const INLINE_CAPACITY: usize = 64>(SmallVec<[AtomicIoVec; INLINE_CAPACITY]>);
+struct LockedIoVecs<'a, const INLINE_CAPACITY: usize>(SmallVec<[IoBuffer<'a>; INLINE_CAPACITY]>);
 
-impl<const INLINE_CAPACITY: usize> LockedIoVecs<INLINE_CAPACITY> {
+impl<const INLINE_CAPACITY: usize> LockedIoVecs<'_, INLINE_CAPACITY> {
     fn new() -> Self {
         Self(Default::default())
     }
 }
 
-// SAFETY: descriptors are only exposed through the owning LockedIoBuffers guard.
-unsafe impl<'a, const INLINE_CAPACITY: usize> LockedRange<'a> for LockedIoVecs<INLINE_CAPACITY> {
+// SAFETY: `LockedIoBuffers::io_vecs` shortens the lifetime of each descriptor
+// to the borrow of the guard. No descriptors escape during construction.
+unsafe impl<'a, const INLINE_CAPACITY: usize> LockedRange<'a>
+    for LockedIoVecs<'a, INLINE_CAPACITY>
+{
     fn push_sub_range(&mut self, sub_range: &'a [AtomicU8]) {
-        self.0.push(sub_range.into());
+        self.0.push(IoBuffer::new(sub_range));
     }
 }
 

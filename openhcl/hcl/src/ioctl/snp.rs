@@ -250,50 +250,57 @@ impl<'a> ProcessorRunner<'a, Snp<'a>> {
         unsafe { (&raw mut (*self.run.get()).context).cast() }
     }
 
+    fn stimer0_flags(&self) -> &AtomicU32 {
+        // SAFETY: The SNP context is mapped for the runner's lifetime. The
+        // naturally aligned u32 flags are also accessed atomically by the
+        // kernel's timer callback.
+        unsafe { AtomicU32::from_ptr(&raw mut (*self.snp_context_ptr()).stimer0_flags) }
+    }
+
     /// Publishes the current STIMER0 configuration to the kernel.
     pub fn set_stimer0_config(&mut self, config: Option<u64>) {
-        // SAFETY: The kernel does not access these fields while the run ioctl
-        // is not active. The flags remain atomic for the timer callback.
-        unsafe {
-            let context = self.snp_context_ptr();
-            let flags = &*((&raw mut (*context).stimer0_flags).cast::<AtomicU32>());
-            if let Some(config) = config {
-                (&raw mut (*context).stimer0_config).write(config);
-                flags.fetch_or(
-                    crate::protocol::MSHV_VTL_SNP_STIMER0_CONFIG_VALID,
-                    Ordering::Release,
-                );
-            } else {
-                flags.fetch_and(
-                    !crate::protocol::MSHV_VTL_SNP_STIMER0_CONFIG_VALID,
-                    Ordering::Release,
-                );
-            }
+        let flags = self.stimer0_flags();
+        if let Some(config) = config {
+            // SAFETY: Only this runner accesses the configuration field of
+            // its mapped context while the run ioctl is inactive.
+            unsafe { (*self.snp_context_ptr()).stimer0_config = config };
+            flags.fetch_or(
+                crate::protocol::MSHV_VTL_SNP_STIMER0_CONFIG_VALID,
+                Ordering::Release,
+            );
+        } else {
+            flags.fetch_and(
+                !crate::protocol::MSHV_VTL_SNP_STIMER0_CONFIG_VALID,
+                Ordering::Release,
+            );
         }
     }
 
     /// Takes a synthetic timer count write handled by the kernel.
     pub fn take_stimer0_update(&mut self) -> Option<SnpStimer0Update> {
-        // SAFETY: The kernel cancels its timer before returning from the run
-        // ioctl and publishes state before setting KERNEL_UPDATE.
-        unsafe {
-            let context = self.snp_context_ptr();
-            let flags = &*((&raw mut (*context).stimer0_flags).cast::<AtomicU32>());
-            let value = flags.fetch_and(
-                !(crate::protocol::MSHV_VTL_SNP_STIMER0_KERNEL_UPDATE
-                    | crate::protocol::MSHV_VTL_SNP_STIMER0_EXPIRED),
-                Ordering::AcqRel,
-            );
-            if value & crate::protocol::MSHV_VTL_SNP_STIMER0_KERNEL_UPDATE == 0 {
-                return None;
-            }
-
-            Some(SnpStimer0Update {
-                count: (&raw const (*context).stimer0_count).read(),
-                programmed_ref_time: (&raw const (*context).stimer0_programmed_ref_time).read(),
-                expired: value & crate::protocol::MSHV_VTL_SNP_STIMER0_EXPIRED != 0,
-            })
+        let value = self.stimer0_flags().fetch_and(
+            !(crate::protocol::MSHV_VTL_SNP_STIMER0_KERNEL_UPDATE
+                | crate::protocol::MSHV_VTL_SNP_STIMER0_EXPIRED),
+            Ordering::AcqRel,
+        );
+        if value & crate::protocol::MSHV_VTL_SNP_STIMER0_KERNEL_UPDATE == 0 {
+            return None;
         }
+
+        let context = self.snp_context_ptr();
+        // SAFETY: The kernel cancels its timer before returning from the run
+        // ioctl and publishes these fields before setting KERNEL_UPDATE.
+        let (count, programmed_ref_time) = unsafe {
+            (
+                (*context).stimer0_count,
+                (*context).stimer0_programmed_ref_time,
+            )
+        };
+        Some(SnpStimer0Update {
+            count,
+            programmed_ref_time,
+            expired: value & crate::protocol::MSHV_VTL_SNP_STIMER0_EXPIRED != 0,
+        })
     }
 
     /// Gets a reference to the VMSA and backing state of a VTL

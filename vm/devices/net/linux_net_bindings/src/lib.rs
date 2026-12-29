@@ -4,6 +4,7 @@
 // C API bindings based on /usr/include/linux/if.h and
 // /usr/include/linux/if_tun.h.
 
+#![forbid(unsafe_code)]
 #![expect(missing_docs)]
 #![cfg(unix)]
 

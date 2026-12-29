@@ -42,7 +42,7 @@
 //! assert_eq!(print_name(), "stored nowhere");
 //! ```
 
-// UNSAFETY: this is needed to work around the borrow checker.
+// UNSAFETY: Store a scoped loan without tying its lifetime to the longer-lived cell.
 #![expect(unsafe_code)]
 #![no_std]
 

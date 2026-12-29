@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![forbid(unsafe_code)]
+
 //! Supported command-line interface for creating and inspecting vTPM artifacts.
 
 #[cfg(not(test))]

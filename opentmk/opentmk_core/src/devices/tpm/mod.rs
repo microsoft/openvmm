@@ -30,7 +30,12 @@ pub trait TpmDevice<'a> {
     where
         Self: Sized;
     /// Maps the shared memory to the given GPA.
-    fn map_shared_memory(gpa: u32) -> u32
+    ///
+    /// # Safety
+    /// The caller must reserve the entire command and response buffer region
+    /// at `gpa` for the TPM until it is unmapped and all pending device accesses
+    /// have completed. CPU accesses must be synchronized with device writes.
+    unsafe fn map_shared_memory(gpa: u32) -> u32
     where
         Self: Sized;
     /// Submits a command to the TPM and returns the response.

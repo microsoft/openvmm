@@ -475,18 +475,10 @@ impl HvCall {
         };
         assert!(self.initialized);
 
-        let input_page_addr = self
-            .tdx_io_page
+        self.tdx_io_page
             .as_ref()
             .expect("an initialized instance of HvCall on TDX must have an io page")
-            .input();
-        // SAFETY: the input page passed into the initialization of HvCall is a
-        // free buffer that is not concurrently accessed because openhcl_boot
-        // is single threaded
-        let input_page = unsafe { &mut *(input_page_addr as *mut [u8; 4096]) };
-        header
-            .write_to_prefix(input_page)
-            .expect("unable to write to hypercall page");
+            .write_input(header.as_bytes());
 
         let output = self.dispatch_hvcall(hvdef::HypercallCode::HvCallEnableVpVtl, None);
         match output.result() {
@@ -508,17 +500,10 @@ impl HvCall {
         };
         assert!(self.initialized);
 
-        let input_page_addr = self
-            .tdx_io_page
+        self.tdx_io_page
             .as_ref()
             .expect("an initialized instance of HvCall on TDX must have an io page")
-            .input();
-        // SAFETY: the input page passed into the initialization of HvCall is a
-        // free buffer that is not concurrently accessed
-        let input_page = unsafe { &mut *(input_page_addr as *mut [u8; 4096]) };
-        header
-            .write_to_prefix(input_page)
-            .expect("unable to write to hypercall page");
+            .write_input(header.as_bytes());
 
         let output = self.dispatch_hvcall(hvdef::HypercallCode::HvCallStartVirtualProcessor, None);
         match output.result() {

@@ -201,11 +201,9 @@ mod tests {
 
     #[test]
     fn test_alloc_free() -> Result<(), Box<dyn std::error::Error>> {
+        let x = sys::alloc(4096)?;
         // SAFETY: `x` was just allocated with this size and is not used again.
-        unsafe {
-            let x = sys::alloc(4096)?;
-            sys::free(x, 4096);
-            Ok(())
-        }
+        unsafe { sys::free(x, 4096) };
+        Ok(())
     }
 }

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![forbid(unsafe_code)]
+
 //! CPIO newc archive builder and merger.
 //!
 //! Provides tools to inject files into an existing gzip-compressed CPIO
