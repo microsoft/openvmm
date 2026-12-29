@@ -8,8 +8,7 @@
 use crate::rfb;
 use zerocopy::IntoBytes;
 
-/// Pre-computed pixel conversion parameters, cached per-connection to avoid
-/// recomputing from the PixelFormat on every `convert_pixels` call.
+/// Pre-computed pixel conversion parameters, cached per-connection.
 #[derive(Clone, Copy)]
 pub(crate) struct PixelConversion {
     pub(crate) dest_depth: usize,
@@ -23,6 +22,14 @@ pub(crate) struct PixelConversion {
     /// True when the client's format matches our internal 0x00RRGGBB layout
     /// and we can emit pixels as-is without per-pixel conversion.
     pub(crate) no_convert: bool,
+    /// Bytes per ZRLE CPIXEL: 3 for a 32bpp true-colour format whose RGB fields
+    /// fit in the low or high 3 bytes (the spare byte is dropped on the wire),
+    /// otherwise equal to `dest_depth`.
+    pub(crate) cpixel_depth: usize,
+    /// When `cpixel_depth == 3`, whether the RGB fields sit in the high 3 bytes
+    /// (drop the least-significant byte) rather than the low 3 (drop the most-
+    /// significant byte).
+    pub(crate) cpixel_high: bool,
 }
 
 impl PixelConversion {
@@ -31,51 +38,127 @@ impl PixelConversion {
         // Use bit width, not count_ones.
         // count_ones gives wrong results for non-conforming max values
         // (e.g., max=5 → count_ones=2, but actual width is 3).
-        // Guard against max=0 (would produce bit_width=0, shift underflow).
-        let red_bits = if fmt.red_max.get() > 0 {
-            fmt.red_max.get().bit_width()
-        } else {
-            8
-        };
-        let green_bits = if fmt.green_max.get() > 0 {
-            fmt.green_max.get().bit_width()
-        } else {
-            8
-        };
-        let blue_bits = if fmt.blue_max.get() > 0 {
-            fmt.blue_max.get().bit_width()
-        } else {
-            8
-        };
+        // A zero max gives width 0: the client declared that channel absent.
+        let red_bits = fmt.red_max.get().bit_width();
+        let green_bits = fmt.green_max.get().bit_width();
+        let blue_bits = fmt.blue_max.get().bit_width();
         // Shift to align each channel from the internal 0x00RRGGBB layout
         // (R at bits 23..16, G at 15..8, B at 7..0) down to the client's
-        // bit width before placing at the client's shift position.
+        // bit width before placing at the client's shift position. A
+        // zero-width channel shifts out all of its source bits, so it
+        // contributes nothing to the pixel.
         let shift_r = 24 - red_bits;
         let shift_g = 16 - green_bits;
         let shift_b = 8 - blue_bits;
+        // A zero-width channel is placed at bit 0 instead of the client's
+        // shift: its value is always 0, and SetPixelFormat accepts a shift of
+        // 32 for it, which would overflow the u32 shift.
+        let out_shift = |shift: u8, bits: u32| if bits > 0 { shift } else { 0 };
         let big_endian = fmt.big_endian_flag != 0;
+        // A verbatim copy carries all 8 bits of every channel, so it is only
+        // valid when no channel is absent.
         let no_convert = dest_depth == 4
             && !big_endian
+            && red_bits > 0
+            && green_bits > 0
+            && blue_bits > 0
             && shift_r == fmt.red_shift as u32
             && shift_g == fmt.green_shift as u32
             && shift_b == fmt.blue_shift as u32;
+        // A ZRLE CPIXEL is 3 bytes (not 4) when the format is 32bpp true-colour
+        // with depth <= 24 and every RGB field sits within either the low 3 bytes
+        // (drop the most-significant byte) or the high 3 bytes (drop the least-
+        // significant byte). Depth 32 keeps all four bytes significant and uses a
+        // full 4-byte CPIXEL. Only channels with bits count: a zero-max channel
+        // occupies no position, whatever its shift says.
+        let (cpixel_depth, cpixel_high) = if dest_depth == 4 && fmt.depth <= 24 {
+            let channels = [
+                (fmt.red_shift as u32, red_bits),
+                (fmt.green_shift as u32, green_bits),
+                (fmt.blue_shift as u32, blue_bits),
+            ];
+            let present = || channels.iter().filter(|&&(_, bits)| bits > 0);
+            let max_bit = present().map(|&(shift, bits)| shift + bits).max();
+            let min_bit = present().map(|&(shift, _)| shift).min();
+            // With no channel present every pixel is 0, so either 3-byte
+            // layout is right; the low one is picked.
+            let (max_bit, min_bit) = (max_bit.unwrap_or(0), min_bit.unwrap_or(0));
+            if max_bit <= 24 {
+                (3, false)
+            } else if min_bit >= 8 {
+                (3, true)
+            } else {
+                (4, false)
+            }
+        } else {
+            (dest_depth, false)
+        };
         Self {
             dest_depth,
             shift_r,
             shift_g,
             shift_b,
-            out_shift_r: fmt.red_shift,
-            out_shift_g: fmt.green_shift,
-            out_shift_b: fmt.blue_shift,
+            out_shift_r: out_shift(fmt.red_shift, red_bits),
+            out_shift_g: out_shift(fmt.green_shift, green_bits),
+            out_shift_b: out_shift(fmt.blue_shift, blue_bits),
             big_endian,
             no_convert,
+            cpixel_depth,
+            cpixel_high,
+        }
+    }
+
+    /// Convert one internal 0x00RRGGBB pixel to the client's packed pixel value.
+    #[inline]
+    fn convert_one(&self, p: u32) -> u32 {
+        let (r, g, b) = (p & 0xff0000, p & 0xff00, p & 0xff);
+        r >> self.shift_r << self.out_shift_r
+            | g >> self.shift_g << self.out_shift_g
+            | b >> self.shift_b << self.out_shift_b
+    }
+
+    /// Append the ZRLE CPIXEL form of one internal 0x00RRGGBB pixel to `out`.
+    /// For 32bpp true-colour formats this emits 3 bytes (the unused byte
+    /// dropped, in the client's byte order); otherwise the full `dest_depth`
+    /// bytes.
+    pub(crate) fn push_cpixel(&self, src: u32, out: &mut Vec<u8>) {
+        let p2 = self.convert_one(src);
+        match self.cpixel_depth {
+            3 => {
+                // Drop the padding byte; emit the three significant bytes in the
+                // client's byte order.
+                let three: [u8; 3] = match (self.big_endian, self.cpixel_high) {
+                    (false, false) => {
+                        let x = p2.to_le_bytes();
+                        [x[0], x[1], x[2]]
+                    }
+                    (false, true) => {
+                        let x = p2.to_le_bytes();
+                        [x[1], x[2], x[3]]
+                    }
+                    (true, false) => {
+                        let x = p2.to_be_bytes();
+                        [x[1], x[2], x[3]]
+                    }
+                    (true, true) => {
+                        let x = p2.to_be_bytes();
+                        [x[0], x[1], x[2]]
+                    }
+                };
+                out.extend_from_slice(&three);
+            }
+            2 if self.big_endian => out.extend_from_slice(&(p2 as u16).to_be_bytes()),
+            2 => out.extend_from_slice(&(p2 as u16).to_le_bytes()),
+            1 => out.push(p2 as u8),
+            4 if self.big_endian => out.extend_from_slice(&p2.to_be_bytes()),
+            4 => out.extend_from_slice(&p2.to_le_bytes()),
+            _ => unreachable!(),
         }
     }
 }
 
 /// Convert source pixels (0x00RRGGBB layout) to the client's negotiated
-/// pixel format and append the result to `out`. Uses pre-computed conversion
-/// params to avoid recomputing shifts on every call.
+/// pixel format and append the result to `out`.
 pub(crate) fn convert_pixels(src: &[u32], pc: &PixelConversion, out: &mut Vec<u8>) {
     if pc.no_convert {
         out.extend_from_slice(src.as_bytes());
@@ -83,10 +166,7 @@ pub(crate) fn convert_pixels(src: &[u32], pc: &PixelConversion, out: &mut Vec<u8
     }
 
     for &p in src {
-        let (r, g, b) = (p & 0xff0000, p & 0xff00, p & 0xff);
-        let p2 = r >> pc.shift_r << pc.out_shift_r
-            | g >> pc.shift_g << pc.out_shift_g
-            | b >> pc.shift_b << pc.out_shift_b;
+        let p2 = pc.convert_one(p);
         match (pc.dest_depth, pc.big_endian) {
             (1, _) => out.push(p2 as u8),
             (2, false) => out.extend_from_slice(&(p2 as u16).to_le_bytes()),
@@ -223,8 +303,8 @@ mod tests {
 
     #[test]
     fn convert_pixels_zero_max_handled() {
-        // A buggy client sends blue_max=0. Should not panic.
-        // With our guard (default to 8 bits), shift_b = 0, so blue passes through.
+        // A client sends blue_max=0. Should not panic, and blue, declared as
+        // having no bits, contributes nothing to the pixel.
         let pc = PixelConversion::from_format(&rfb::PixelFormat {
             bits_per_pixel: 32,
             depth: 24,
@@ -238,11 +318,55 @@ mod tests {
             blue_shift: 0,
             padding: [0; 3],
         });
-        // Should not panic or produce garbage
         let src = [0x00112233u32];
         let mut out = Vec::new();
         convert_pixels(&src, &pc, &mut out);
-        assert_eq!(out, src.as_bytes());
+        assert_eq!(out, 0x00112200u32.to_le_bytes());
+    }
+
+    #[test]
+    fn zero_max_channel_carries_no_bits() {
+        // A zero max declares a channel with no bits. It must not decide the
+        // CPIXEL size or land in the pixel: here RGB fits the low 3 bytes once
+        // the zero-max blue at bit 24 is ignored, so a CPIXEL is 3 bytes.
+        let pc = PixelConversion::from_format(&rfb::PixelFormat {
+            depth: 16,
+            blue_max: 0.into(),
+            red_shift: 16,
+            green_shift: 0,
+            blue_shift: 24,
+            ..default_pixel_format()
+        });
+        assert_eq!(pc.cpixel_depth, 3);
+        assert!(!pc.cpixel_high);
+        let mut out = Vec::new();
+        pc.push_cpixel(0x00112233, &mut out);
+        assert_eq!(out, [0x22, 0x00, 0x11]);
+        out.clear();
+        convert_pixels(&[0x00112233], &pc, &mut out);
+        assert_eq!(out, 0x00110022u32.to_le_bytes());
+
+        // A zero-max channel whose shift happens to match the internal layout
+        // must not take the verbatim-copy path, which would send its bits.
+        let pc = PixelConversion::from_format(&rfb::PixelFormat {
+            blue_max: 0.into(),
+            blue_shift: 8,
+            ..default_pixel_format()
+        });
+        assert!(!pc.no_convert);
+        out.clear();
+        convert_pixels(&[0x00112233], &pc, &mut out);
+        assert_eq!(out, 0x00112200u32.to_le_bytes());
+
+        // SetPixelFormat accepts shift 32 for a zero-bit channel.
+        let pc = PixelConversion::from_format(&rfb::PixelFormat {
+            blue_max: 0.into(),
+            blue_shift: 32,
+            ..default_pixel_format()
+        });
+        out.clear();
+        convert_pixels(&[0x00112233], &pc, &mut out);
+        assert_eq!(out, 0x00112200u32.to_le_bytes());
     }
 
     #[test]
@@ -258,5 +382,141 @@ mod tests {
         let mut out = Vec::new();
         convert_pixels(&[0x00ffffff], &pc, &mut out);
         assert_eq!(out, 0x00070707u32.to_le_bytes());
+    }
+
+    #[test]
+    fn cpixel_32bpp_drops_padding_byte() {
+        // Standard 32bpp R@16 G@8 B@0 LE: RGB in the low 3 bytes, so a CPIXEL is
+        // 3 bytes [B, G, R] (the zero MSB dropped).
+        let pc = default_pc();
+        assert_eq!(pc.cpixel_depth, 3);
+        assert!(!pc.cpixel_high);
+        let mut out = Vec::new();
+        pc.push_cpixel(0x00FF0000, &mut out); // pure red
+        assert_eq!(out, [0x00, 0x00, 0xFF]);
+        out.clear();
+        pc.push_cpixel(0x000000FF, &mut out); // pure blue
+        assert_eq!(out, [0xFF, 0x00, 0x00]);
+        out.clear();
+        pc.push_cpixel(0x00112233, &mut out);
+        assert_eq!(out, [0x33, 0x22, 0x11]);
+    }
+
+    #[test]
+    fn cpixel_high_three_bytes_drops_lsb() {
+        // RGB packed in the high 3 bytes (R@24 G@16 B@8): CPIXEL drops the LSB.
+        let pc = PixelConversion::from_format(&rfb::PixelFormat {
+            bits_per_pixel: 32,
+            depth: 24,
+            big_endian_flag: 0,
+            true_color_flag: 1,
+            red_max: 255.into(),
+            green_max: 255.into(),
+            blue_max: 255.into(),
+            red_shift: 24,
+            green_shift: 16,
+            blue_shift: 8,
+            padding: [0; 3],
+        });
+        assert_eq!(pc.cpixel_depth, 3);
+        assert!(pc.cpixel_high);
+        let mut out = Vec::new();
+        pc.push_cpixel(0x00FF0000, &mut out); // pure red -> high byte
+        assert_eq!(out, [0x00, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn cpixel_16bpp_is_two_bytes() {
+        let pc = PixelConversion::from_format(&rfb::PixelFormat {
+            bits_per_pixel: 16,
+            depth: 16,
+            big_endian_flag: 0,
+            true_color_flag: 1,
+            red_max: 31.into(),
+            green_max: 63.into(),
+            blue_max: 31.into(),
+            red_shift: 11,
+            green_shift: 5,
+            blue_shift: 0,
+            padding: [0; 3],
+        });
+        assert_eq!(pc.cpixel_depth, 2);
+        let mut out = Vec::new();
+        pc.push_cpixel(0x00FF0000, &mut out); // red -> 0xF800
+        assert_eq!(out, 0xF800u16.to_le_bytes());
+    }
+
+    #[test]
+    fn cpixel_8bpp_is_one_byte() {
+        let pc = PixelConversion::from_format(&rfb::PixelFormat {
+            bits_per_pixel: 8,
+            depth: 8,
+            big_endian_flag: 0,
+            true_color_flag: 1,
+            red_max: 7.into(),
+            green_max: 7.into(),
+            blue_max: 3.into(),
+            red_shift: 5,
+            green_shift: 2,
+            blue_shift: 0,
+            padding: [0; 3],
+        });
+        assert_eq!(pc.cpixel_depth, 1);
+        let mut out = Vec::new();
+        pc.push_cpixel(0x00FFFFFF, &mut out); // white -> 0xFF
+        assert_eq!(out, [0xFF]);
+    }
+
+    #[test]
+    fn cpixel_big_endian_low_three_bytes() {
+        // 32bpp R@16 G@8 B@0 with the big-endian flag set: RGB still in the low
+        // 3 bytes, but emitted most-significant byte first.
+        let pc = PixelConversion::from_format(&rfb::PixelFormat {
+            bits_per_pixel: 32,
+            depth: 24,
+            big_endian_flag: 1,
+            true_color_flag: 1,
+            red_max: 255.into(),
+            green_max: 255.into(),
+            blue_max: 255.into(),
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+            padding: [0; 3],
+        });
+        assert_eq!(pc.cpixel_depth, 3);
+        assert!(!pc.cpixel_high);
+        assert!(pc.big_endian);
+        let mut out = Vec::new();
+        pc.push_cpixel(0x00112233, &mut out);
+        assert_eq!(out, [0x11, 0x22, 0x33]); // [R, G, B]
+        out.clear();
+        pc.push_cpixel(0x00FF0000, &mut out); // pure red
+        assert_eq!(out, [0xFF, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn cpixel_big_endian_high_three_bytes() {
+        // Big-endian with RGB packed in the high 3 bytes (R@24 G@16 B@8): the
+        // padding byte is the least-significant one, dropped before the BE bytes.
+        let pc = PixelConversion::from_format(&rfb::PixelFormat {
+            bits_per_pixel: 32,
+            depth: 24,
+            big_endian_flag: 1,
+            true_color_flag: 1,
+            red_max: 255.into(),
+            green_max: 255.into(),
+            blue_max: 255.into(),
+            red_shift: 24,
+            green_shift: 16,
+            blue_shift: 8,
+            padding: [0; 3],
+        });
+        assert_eq!(pc.cpixel_depth, 3);
+        assert!(pc.cpixel_high);
+        assert!(pc.big_endian);
+        let mut out = Vec::new();
+        pc.push_cpixel(0x00112233, &mut out);
+        assert_eq!(out, [0x11, 0x22, 0x33]); // [R, G, B] from the high 3 bytes
     }
 }
