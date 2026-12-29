@@ -3,9 +3,6 @@
 
 //! Implementation of a type-erased vector-based queue.
 
-// UNSAFETY: Needed to erase types to avoid monomorphization overhead.
-#![expect(unsafe_code)]
-
 use core::fmt;
 use std::alloc::Layout;
 use std::marker::PhantomData;
@@ -20,10 +17,19 @@ use std::ptr::drop_in_place;
 /// The use of this type is precarious, because the various operations are not
 /// type-checked with the element type. Use with care.
 ///
-/// Additionally, this type is `Send` and `Sync` even though the underlying
-/// element types may not be. It is the caller's responsibility to ensure that
-/// this is wrapped in something with the appropriate `PhantomData` to prevent
-/// it from being `Send` or `Sync` when it shouldn't be.
+/// This type is `Send` even when the erased type is not. The caller must
+/// enforce the threading and lifetime requirements of every inserted value.
+//
+// Invariants (all quantities are in bytes):
+// * For non-zero-sized elements, `cap`, `head`, and `len` are multiples of the
+//   element size, `head < cap` (or both are 0), and `len <= cap`. If `cap > 0`,
+//   `buf` is a live allocation from the global allocator with layout
+//   `(cap, align)`; otherwise it is dangling but aligned.
+// * For zero-sized elements, `buf` is dangling but aligned, `cap` is
+//   `isize::MAX`, `head` is 0, and `len` counts elements in units of
+//   `element_len`.
+// * The `len / element_len` elements starting at `head` (wrapping at `cap`)
+//   are initialized, owned values of the vtable's element type.
 pub struct ErasedVecDeque {
     buf: NonNull<u8>,
     cap: usize,
@@ -42,12 +48,10 @@ impl fmt::Debug for ErasedVecDeque {
     }
 }
 
-// SAFETY: `ErasedVecDeque` is `Send` and `Sync` even though the underlying
-// element types may not be. It is the caller's responsibility to ensure that
-// they don't send or share this across threads when it shouldn't be.
+// SAFETY: an empty queue owns only its allocation and static vtable.
+// Both insertion paths require the caller to prevent sending a queue
+// containing non-Send values to another thread, including after `take`.
 unsafe impl Send for ErasedVecDeque {}
-// SAFETY: see above.
-unsafe impl Sync for ErasedVecDeque {}
 
 /// The vtable for a type-erased element type.
 pub struct ElementVtable {
@@ -60,8 +64,9 @@ impl ElementVtable {
     /// Creates a new vtable for the given element type.
     pub const fn new<T>() -> Self {
         /// # Safety
-        /// The caller must ensure that `p` is a valid pointer to a `T`, the type
-        /// that this vtable was created with.
+        /// The caller must ensure that `p` is a valid, aligned pointer to an
+        /// initialized `T`, the type that this vtable was created with, that it
+        /// owns and will not use again.
         unsafe fn drop_fn<T>(p: *mut ()) {
             // SAFETY: `p` is a valid owned pointer to a `T`.
             unsafe {
@@ -72,7 +77,7 @@ impl ElementVtable {
         Self {
             layout: Layout::new::<T>(),
             element_len: if size_of::<T>() == 0 {
-                align_of::<T>()
+                1 // Count elements; offset() always returns 0 for ZSTs.
             } else {
                 assert!(size_of::<T>() >= align_of::<T>());
                 size_of::<T>()
@@ -105,15 +110,15 @@ impl ReservedElement<'_> {
     /// Returns a pointer to the reserved element.
     pub fn as_ptr(&self) -> *mut () {
         let Self(ref deque, offset) = *self;
-        // SAFETY: `offset` is a valid offset into `buf`.
-        let ptr = unsafe { deque.buf.add(offset).cast() };
-        ptr.as_ptr()
+        deque.buf.as_ptr().wrapping_add(offset).cast()
     }
 
     /// Commits the reserved element.
     ///
     /// # Safety
-    /// The caller must ensure that the element has been written to the buffer.
+    /// The reserved slot must contain an initialized, owned value of the
+    /// vtable's exact type. The value must remain valid while queued and the
+    /// queue must not cross threads while holding it unless that type is `Send`.
     pub unsafe fn commit(self) {
         let Self(deque, _) = self;
         deque.len += deque.vtable.element_len;
@@ -161,15 +166,6 @@ impl ErasedVecDeque {
         offset
     }
 
-    /// # Safety
-    /// The caller must ensure that `i` is in bounds.
-    unsafe fn buf_at(&mut self, i: usize) -> InPlaceElement<'_> {
-        let offset = self.offset(i);
-        // SAFETY: `i` is a valid index into `buf`.
-        let ptr = unsafe { self.buf.add(offset).cast() };
-        InPlaceElement(ptr, PhantomData)
-    }
-
     /// Reserves space for one element and returns a reference to it.
     ///
     /// The caller must write the element to the returned pointer and then call
@@ -185,21 +181,24 @@ impl ErasedVecDeque {
     /// Pushes a new element to the back of the queue.
     ///
     /// # Safety
-    /// The caller must ensure that `value` is a valid owned pointer to the
-    /// element type that this queue was created with.
+    /// The caller must ensure that `value` is a valid, aligned pointer to an
+    /// initialized value of the element type that this queue was created with,
+    /// not within this queue's buffer. Ownership of the value is transferred to
+    /// the queue (the caller must not use or drop it afterwards).
     ///
-    /// Additionally, once at least one element has been pushed to this
-    /// queue, the caller must ensure that the queue is not sent/shared across
-    /// threads unless the element type is `Send` and `Sync`.
+    /// The value must remain valid while queued and the queue must not cross
+    /// threads while holding it unless the element type is `Send`.
     pub unsafe fn push_back(&mut self, value: *const ()) {
         let len = self.vtable.layout.size();
         let dst = self.reserve_one();
-        // SAFETY: the caller ensures that `value` is a valid owned pointer to the
-        // element type.
+        // SAFETY: the caller ensures that `value` is valid for reads of an
+        // element and is outside the queue's buffer, and `dst` is valid for
+        // writes of an element.
         unsafe {
             std::ptr::copy_nonoverlapping(value.cast(), dst.as_ptr().cast::<u8>(), len);
         }
-        // SAFETY: the value has been written.
+        // SAFETY: the copied element is initialized and its ownership,
+        // lifetime, and threading restrictions are guaranteed by the caller.
         unsafe { dst.commit() };
     }
 
@@ -220,32 +219,40 @@ impl ErasedVecDeque {
     }
 
     /// Clears the queue of elements.
+    ///
+    /// If an element's destructor panics, the remaining elements are leaked.
     pub fn clear(&mut self) {
-        let mut i = 0;
+        // Forget the elements before dropping them so that a panicking
+        // destructor cannot cause them to be dropped again.
+        let len = std::mem::take(&mut self.len);
         if let Some(drop_fn) = self.vtable.drop {
-            while i < self.len {
-                // SAFETY: the element at `i` is valid.
+            let mut i = 0;
+            while i < len {
+                let offset = self.offset(i);
+                // SAFETY: `i` advances by one element through the former
+                // contents. `offset` wraps at `cap` (and is zero for a ZST),
+                // so this is an aligned, initialized element, now owned only
+                // by this loop and dropped exactly once.
                 unsafe {
-                    drop_fn(self.buf_at(i).as_ptr());
+                    drop_fn(self.buf.as_ptr().add(offset).cast());
                 }
-                i += self.vtable.layout.size();
+                // `element_len` (rather than the size) also advances through
+                // zero-sized elements.
+                i += self.vtable.element_len;
             }
         }
-        self.len = 0;
+        self.head = 0;
     }
 
     /// Clears the queue and frees the underlying buffer.
     pub fn clear_and_shrink(&mut self) {
         self.clear();
         if self.cap > 0 && self.vtable.layout.size() != 0 {
+            let layout = Layout::from_size_align(self.cap, self.vtable.layout.align()).unwrap();
             // SAFETY: `buf` contains a valid unaliased allocation with the
             // given size and alignment.
-            unsafe {
-                std::alloc::dealloc(
-                    self.buf.as_ptr(),
-                    Layout::from_size_align_unchecked(self.cap, self.vtable.layout.align()),
-                );
-            }
+            unsafe { std::alloc::dealloc(self.buf.as_ptr(), layout) };
+            self.buf = self.vtable.layout.dangling_ptr();
             self.cap = 0;
         }
     }
@@ -253,39 +260,35 @@ impl ErasedVecDeque {
     fn grow(&mut self) {
         assert!(self.vtable.layout.size() != 0, "zst overflow");
         let align = self.vtable.layout.align();
-        let (new_cap, buf) = if self.cap == 0 {
+        let new_cap = if self.cap == 0 {
             let element_size = self.vtable.layout.size();
             // Start with 4 elements, but only if the element size is not too
             // big (these constants are arbitrary).
-            let new_cap = if element_size >= 256 {
+            if element_size >= 256 {
                 element_size
             } else {
                 element_size * 4
-            };
-            // SAFETY: `new_cap` is non-zero and at least as big as `align`,
-            // which is a power of 2.
-            let buf =
-                unsafe { std::alloc::alloc(Layout::from_size_align_unchecked(new_cap, align)) };
-            (new_cap, buf)
+            }
         } else {
             // Double the capacity (geometric growth) to ensure amortized O(1)
             // push_back.
-            let new_cap = self.cap.strict_mul(2);
-            // SAFETY: `buf` is a valid allocation with the given layout, and
-            // `new_cap` is non-zero.
-            let buf = unsafe {
-                std::alloc::realloc(
-                    self.buf.as_ptr(),
-                    Layout::from_size_align_unchecked(self.cap, align),
-                    new_cap,
-                )
-            };
-            (new_cap, buf)
+            self.cap.strict_mul(2)
+        };
+        let new_layout = Layout::from_size_align(new_cap, align).expect("capacity overflow");
+        let buf = if self.cap == 0 {
+            // SAFETY: `new_layout` has a non-zero size since the element size
+            // is non-zero.
+            unsafe { std::alloc::alloc(new_layout) }
+        } else {
+            let layout = Layout::from_size_align(self.cap, align).unwrap();
+            // SAFETY: `buf` is a live allocation with layout `(cap, align)`,
+            // which was valid when it was allocated. `new_layout` (checked
+            // above) shows that `new_cap` is non-zero and does not overflow
+            // `isize` when rounded up to `align`.
+            unsafe { std::alloc::realloc(self.buf.as_ptr(), layout, new_cap) }
         };
         let Some(buf) = NonNull::new(buf) else {
-            // SAFETY: these layout parameters were validated above.
-            let layout = unsafe { Layout::from_size_align_unchecked(new_cap, align) };
-            std::alloc::handle_alloc_error(layout);
+            std::alloc::handle_alloc_error(new_layout);
         };
         // Move the trailing elements to the end of the new buffer.
         if self.len > 0 && self.head + self.len > self.cap {
@@ -312,9 +315,15 @@ impl Drop for ErasedVecDeque {
 mod tests {
     use super::ElementVtable;
     use super::ErasedVecDeque;
+    use std::cell::Cell;
     use std::fmt::Debug;
     use std::mem::MaybeUninit;
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
     use std::ptr::from_ref;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use test_with_tracing::test;
 
     #[test]
@@ -416,6 +425,159 @@ mod tests {
             }
         }
         drop(deque);
+    }
+
+    // Test: Leave owned elements in a queue whose contents have wrapped
+    //       around and then grown, then drop the queue.
+    // Expected: Elements pop in FIFO order across the wraparound and growth,
+    //       and every element still queued is dropped exactly once.
+    #[test]
+    fn test_drop_unreceived_after_wrap_and_growth() {
+        let values: Vec<_> = (0..8u32).map(Arc::new).collect();
+        let mut deque = ErasedVecDeque::new(const { &ElementVtable::new::<Arc<u32>>() });
+        let push = |deque: &mut ErasedVecDeque, value: &Arc<u32>| {
+            // SAFETY: moving a valid `Arc<u32>` into the queue.
+            unsafe { deque.push_back(MaybeUninit::new(value.clone()).as_ptr().cast()) };
+        };
+        let pop = |deque: &mut ErasedVecDeque| {
+            // SAFETY: the queue contains owned `Arc<u32>` values.
+            unsafe {
+                deque
+                    .pop_front_in_place()
+                    .unwrap()
+                    .as_ptr()
+                    .cast::<Arc<u32>>()
+                    .read()
+            }
+        };
+        for value in &values[..4] {
+            push(&mut deque, value);
+        }
+        let cap = deque.cap;
+        assert_eq!(*pop(&mut deque), 0);
+        assert_eq!(*pop(&mut deque), 1);
+        // Wrap around, then grow while wrapped.
+        for value in &values[4..7] {
+            push(&mut deque, value);
+        }
+        assert!(deque.cap > cap);
+        assert_eq!(*pop(&mut deque), 2);
+        push(&mut deque, &values[7]);
+        assert_eq!(*pop(&mut deque), 3);
+        assert_eq!(*pop(&mut deque), 4);
+        assert!(values[..5].iter().all(|v| Arc::strong_count(v) == 1));
+        assert!(values[5..].iter().all(|v| Arc::strong_count(v) == 2));
+        drop(deque);
+        assert!(values.iter().all(|v| Arc::strong_count(v) == 1));
+    }
+
+    // Test: Drop a queue holding zero-sized elements that have destructors.
+    // Expected: Each remaining element is dropped exactly once.
+    #[test]
+    fn test_drop_zst_with_destructor() {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct ZstDrop;
+        impl Drop for ZstDrop {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mut deque = ErasedVecDeque::new(const { &ElementVtable::new::<ZstDrop>() });
+        for _ in 0..5 {
+            // SAFETY: moving a valid `ZstDrop` into the queue.
+            unsafe { deque.push_back(MaybeUninit::new(ZstDrop).as_ptr().cast()) };
+        }
+        // SAFETY: the queue contains owned `ZstDrop` values.
+        drop(unsafe {
+            deque
+                .pop_front_in_place()
+                .unwrap()
+                .as_ptr()
+                .cast::<ZstDrop>()
+                .read()
+        });
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+        deque.clear();
+        assert!(deque.is_empty());
+        assert_eq!(DROPS.load(Ordering::SeqCst), 5);
+        // SAFETY: moving a valid `ZstDrop` into the queue.
+        unsafe { deque.push_back(MaybeUninit::new(ZstDrop).as_ptr().cast()) };
+        drop(deque);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn test_reuse_after_clear_panics() {
+        struct PanicOnce<'a> {
+            id: usize,
+            drops: &'a [Cell<usize>; 4],
+        }
+
+        impl Drop for PanicOnce<'_> {
+            fn drop(&mut self) {
+                let count = self.drops[self.id].get() + 1;
+                self.drops[self.id].set(count);
+                assert!(self.id != 0 || count != 1, "destructor panic");
+            }
+        }
+
+        let drops = [const { Cell::new(0) }; 4];
+        let mut deque = ErasedVecDeque::new(const { &ElementVtable::new::<PanicOnce<'_>>() });
+        for id in 0..3 {
+            let value = MaybeUninit::new(PanicOnce { id, drops: &drops });
+            // SAFETY: moving a valid `PanicOnce` into the queue.
+            unsafe { deque.push_back(value.as_ptr().cast()) };
+        }
+
+        assert!(catch_unwind(AssertUnwindSafe(|| deque.clear())).is_err());
+        assert!(deque.is_empty());
+        assert_eq!(drops.each_ref().map(Cell::get), [1, 0, 0, 0]);
+
+        let value = MaybeUninit::new(PanicOnce {
+            id: 3,
+            drops: &drops,
+        });
+        // SAFETY: moving a valid `PanicOnce` into the queue.
+        unsafe { deque.push_back(value.as_ptr().cast()) };
+        drop(deque);
+        assert_eq!(drops.each_ref().map(Cell::get), [1, 0, 0, 1]);
+    }
+
+    // Test: Reuse a queue after freeing its buffer while its head was not at
+    //       the start of the buffer.
+    // Expected: The queue reallocates and stores and returns new elements
+    //       correctly.
+    #[test]
+    fn test_reuse_after_clear_and_shrink() {
+        let mut deque = ErasedVecDeque::new(const { &ElementVtable::new::<u64>() });
+        for i in 0..12u64 {
+            // SAFETY: copying a valid `u64` into the queue.
+            unsafe { deque.push_back(from_ref(&i).cast()) };
+        }
+        for _ in 0..10 {
+            deque.pop_front_in_place().unwrap();
+        }
+        deque.clear_and_shrink();
+        assert!(deque.is_empty());
+        assert_eq!(deque.cap, 0);
+        for i in 100..103u64 {
+            // SAFETY: copying a valid `u64` into the queue.
+            unsafe { deque.push_back(from_ref(&i).cast()) };
+        }
+        for i in 100..103u64 {
+            // SAFETY: the queue contains `u64` values.
+            let value = unsafe {
+                deque
+                    .pop_front_in_place()
+                    .unwrap()
+                    .as_ptr()
+                    .cast::<u64>()
+                    .read()
+            };
+            assert_eq!(value, i);
+        }
+        assert!(deque.is_empty());
     }
 
     #[test]

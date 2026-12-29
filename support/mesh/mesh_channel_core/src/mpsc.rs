@@ -19,9 +19,6 @@
 //! but this makes it practical to use this channel in space-constrained
 //! environments.
 
-// UNSAFETY: Needed to erase types to avoid monomorphization overhead.
-#![expect(unsafe_code)]
-
 use crate::deque::ElementVtable;
 use crate::deque::ErasedVecDeque;
 use crate::error::ChannelError;
@@ -59,7 +56,7 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
         // Count the initial sender up front to avoid the extra lock acquisition
         // in SenderCore::new.
         let receiver = ReceiverCore::new(vtable, 1);
-        let sender = SenderCore(ManuallyDrop::new(receiver.queue.0.clone()));
+        let sender = SenderCore(Some(receiver.queue.0.clone()));
         (sender, receiver)
     }
     let (sender, receiver) = channel_core(const { &ElementVtable::new::<T>() });
@@ -110,7 +107,7 @@ impl<T> Sender<T> {
     pub fn send(&self, message: T) {
         // SAFETY: the queue is for `T` and `message` is a valid owned `T`.
         // Additionally, the sender/receiver is only `Send`/`Sync` if `T` is
-        // `Send`/`Sync`.
+        // `Send`.
         unsafe { self.0.send(message) }
     }
 
@@ -134,7 +131,8 @@ impl MessagePtr {
     }
 
     /// # Safety
-    /// The caller must ensure that `self` is a valid owned `T`.
+    /// The pointer must be aligned and point to an initialized `T` owned by
+    /// the caller. The storage must not be read or dropped again after the move.
     unsafe fn read<T>(self) -> T {
         // SAFETY: The caller guarantees `self` is a valid owned `T`.
         unsafe { self.0.cast::<T>().read() }
@@ -152,11 +150,11 @@ unsafe fn send_message<T: MeshField>(port: &Port, message: MessagePtr) {
 }
 
 #[derive(Debug)]
-struct SenderCore(ManuallyDrop<Arc<Queue>>);
+struct SenderCore(Option<Arc<Queue>>);
 
 impl Clone for SenderCore {
     fn clone(&self) -> Self {
-        Self::new(Arc::clone(&self.0))
+        Self::new(self.queue().clone())
     }
 }
 
@@ -165,25 +163,38 @@ impl SenderCore {
         if let QueueAccess::Local(mut local) = queue.access() {
             local.senders += 1;
         }
-        Self(ManuallyDrop::new(queue))
+        Self(Some(queue))
+    }
+
+    fn queue(&self) -> &Arc<Queue> {
+        self.0.as_ref().unwrap()
     }
 
     /// Sends `message`.
     ///
     /// # Safety
-    /// The caller must ensure that the message is a valid owned `T` for the `T`
-    /// the queue was created with. It also must ensure that the queue is not
-    /// sent/shared across threads unless `T` is `Send`/`Sync`.
+    /// The caller must ensure that `T` is the element type the queue was
+    /// created with. It also must ensure that the queue is not sent/shared
+    /// across threads unless `T` is `Send`.
     unsafe fn send<T>(&self, message: T) {
-        fn send(queue: &Queue, message: MessagePtr) -> bool {
+        /// Moves the message out of `message` and returns true, unless the
+        /// receiver is gone, in which case it returns false and leaves the
+        /// message in place.
+        ///
+        /// # Safety
+        /// `message` must be a valid owned value of the queue's element type,
+        /// and the caller must uphold `SenderCore::send`'s threading
+        /// requirement.
+        unsafe fn send(queue: &Queue, message: MessagePtr) -> bool {
             match queue.access() {
                 QueueAccess::Local(mut local) => {
                     if local.receiver_gone {
                         return false;
                     }
-                    // SAFETY: The caller guarantees `message` is a valid owned `T`,
-                    // and that the queue will not be sent/shared across threads
-                    // unless `T` is `Send`/`Sync`.
+                    // SAFETY: The caller guarantees `message` is a valid owned
+                    // value of the element type (on the caller's stack, so not
+                    // in the queue), and that the queue will not be
+                    // sent/shared across threads unless `T` is `Send`.
                     unsafe { local.messages.push_back(message.0) };
                     if let Some(waker) = local.waker.take() {
                         drop(local);
@@ -191,7 +202,10 @@ impl SenderCore {
                     }
                 }
                 QueueAccess::Remote(remote) => {
-                    // SAFETY: The caller guarantees `message` is a valid owned `T`.
+                    // SAFETY: The caller guarantees `message` is a valid owned
+                    // value of the queue's element type, which is the type
+                    // `remote.send` was instantiated with when the queue
+                    // became remote.
                     unsafe { (remote.send)(&remote.port, message) };
                 }
             }
@@ -199,7 +213,10 @@ impl SenderCore {
         }
 
         let mut message = MaybeUninit::new(message);
-        let sent = send(&self.0, MessagePtr::new(&mut message));
+        // SAFETY: `message` is an initialized `T`, which the caller guarantees
+        // is the queue's element type, and ownership passes to `send` if it
+        // returns true.
+        let sent = unsafe { send(self.queue(), MessagePtr::new(&mut message)) };
         if !sent {
             // SAFETY: `message` was not dropped.
             unsafe { message.assume_init_drop() };
@@ -207,22 +224,20 @@ impl SenderCore {
     }
 
     fn is_closed(&self) -> bool {
-        match self.0.access() {
+        match self.queue().access() {
             QueueAccess::Local(local) => local.receiver_gone,
             QueueAccess::Remote(remote) => remote.port.is_closed().unwrap_or(true),
         }
     }
 
-    fn into_queue(self) -> Arc<Queue> {
-        let Self(ref queue) = *ManuallyDrop::new(self);
-        // SAFETY: copying from a field that won't be dropped.
-        unsafe { <*const _>::read(&**queue) }
+    fn into_queue(mut self) -> Arc<Queue> {
+        self.0.take().unwrap()
     }
 
     /// Creates a new queue with element type `T` for sending to `port`.
     fn from_port<T: MeshField>(port: Port) -> Self {
         fn from_port(port: Port, vtable: &'static ElementVtable, send: SendFn) -> SenderCore {
-            SenderCore(ManuallyDrop::new(Arc::new(Queue {
+            SenderCore(Some(Arc::new(Queue {
                 local: Mutex::new(LocalQueue {
                     remote: true,
                     ..LocalQueue::new(vtable, 0)
@@ -287,8 +302,10 @@ impl SenderCore {
 
 impl Drop for SenderCore {
     fn drop(&mut self) {
-        // SAFETY: the queue won't be referenced after this.
-        let queue = unsafe { ManuallyDrop::take(&mut self.0) };
+        let Some(queue) = self.0.take() else {
+            // Transferred to into_port, which accounts for this sender.
+            return;
+        };
         let waker = match queue.access() {
             QueueAccess::Local(mut local) => {
                 // Publish closure before releasing the lock, so the receiver cannot
@@ -454,7 +471,8 @@ impl<T> Future for Recv<'_, T> {
     type Output = Result<T, RecvError>;
 
     fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: there are no actual pinning invariants.
+        // SAFETY: polling only reborrows the receiver. Neither the pinned
+        // future nor any of its fields are moved.
         let this = unsafe { self.get_unchecked_mut() };
         this.0.poll_recv(cx)
     }
@@ -492,6 +510,11 @@ impl Drop for ReceiverQueue {
     }
 }
 
+// The `receiver` state of a `Queue` is only ever accessed through the queue's
+// single `ReceiverQueue` (one is created only alongside a new `Queue`, and it is
+// not `Clone`); senders and port handlers only access `local` and `remote`. So
+// borrows of the state follow borrows of the `ReceiverQueue`. The state is
+// live until `ReceiverQueue::drop`.
 impl ReceiverQueue {
     fn state(&self) -> &ReceiverState {
         // SAFETY: `receiver` is exclusively owned by this receiver.
@@ -636,7 +659,10 @@ impl ReceiverCore {
     /// # Safety
     /// The caller must ensure that the queue has element type `T`.
     unsafe fn into_port<T: MeshField>(self) -> Port {
-        fn into_port(mut this: ReceiverCore, send: SendFn) -> Port {
+        /// # Safety
+        /// `send` must be `send_message::<T>` for the queue's element type
+        /// `T`.
+        unsafe fn into_port(mut this: ReceiverCore, send: SendFn) -> Port {
             let ports = std::mem::take(&mut this.queue.state_mut().ports).into_ports();
             if ports.len() == 1 {
                 if let Some(queue) = Arc::get_mut(&mut this.queue.0) {
@@ -655,7 +681,9 @@ impl ReceiverCore {
                 sender.send_protobuf(ChannelPayload::<()>::Port(port));
             }
             while let Some(message) = local.messages.pop_front_in_place() {
-                // SAFETY: `message` is a valid owned `T`.
+                // SAFETY: `message` was removed from the queue, so it is a
+                // valid owned value of the queue's element type, which the
+                // caller guarantees `send` is for.
                 unsafe { send(&sender, MessagePtr(message.as_ptr())) };
             }
             local.remote = true;
@@ -668,7 +696,8 @@ impl ReceiverCore {
 
             recv
         }
-        into_port(self, send_message::<T>)
+        // SAFETY: the caller guarantees `T` is the queue's element type.
+        unsafe { into_port(self, send_message::<T>) }
     }
 
     /// Creates a new queue with element type `T` for receiving from `port`.
@@ -826,6 +855,9 @@ struct LocalQueue {
     remote: bool,
     receiver_gone: bool,
     remove_closed: bool,
+    /// Creates handlers for `ports`. Must be safe to call with this queue,
+    /// i.e., `RemotePortHandler::new::<T>` for the queue's element type, by
+    /// the time any port is added to `ports`.
     new_handler: NewHandlerFn,
 }
 
@@ -853,6 +885,7 @@ fn missing_handler(_: Arc<Queue>) -> RemotePortHandler {
 #[derive(Debug)]
 struct RemoteQueueState {
     port: Port,
+    /// `send_message::<T>` for the queue's element type `T`.
     send: SendFn,
 }
 
@@ -869,6 +902,7 @@ enum ChannelPayload<T> {
 
 struct RemotePortHandler {
     queue: Arc<Queue>,
+    /// `Self::parse::<T>` for the queue's element type `T`.
     parse: unsafe fn(Message<'_>, *mut ()) -> Result<Option<Port>, ChannelError>,
 }
 
@@ -887,7 +921,8 @@ impl RemotePortHandler {
     /// Parses a message into a `T` or a `Port`.
     ///
     /// # Safety
-    /// The caller must ensure that `p` is valid for writing a `T`.
+    /// `p` must be aligned and exclusively writable for a `T`. On `Ok(None)`
+    /// ownership of the newly written value passes to the caller.
     unsafe fn parse<T: MeshField>(
         message: Message<'_>,
         p: *mut (),
@@ -921,7 +956,8 @@ impl HandlePortEvent for RemotePortHandler {
         let port = r.map_err(HandleMessageError::new)?;
         match port {
             None => {
-                // SAFETY: `p` has been written to.
+                // SAFETY: `parse` returned `Ok(None)`, transferring the
+                // initialized value of the queue's element type to the queue.
                 unsafe { p.commit() };
             }
             Some(port) => {
@@ -1038,14 +1074,16 @@ mod tests {
         woken: AtomicBool,
     }
 
-    impl ReentrantWaker {
-        const VTABLE: RawWakerVTable = RawWakerVTable::new(
-            Self::clone_waker,
-            Self::wake_waker,
-            Self::wake_by_ref,
-            Self::drop_waker,
-        );
+    // A `static` (rather than a `const`) so that every waker uses the same
+    // vtable address, which `Waker::will_wake` compares.
+    static REENTRANT_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+        ReentrantWaker::clone_waker,
+        ReentrantWaker::wake_waker,
+        ReentrantWaker::wake_by_ref,
+        ReentrantWaker::drop_waker,
+    );
 
+    impl ReentrantWaker {
         fn make(
             receiver: &Receiver<u32>,
             sender: Sender<u32>,
@@ -1061,7 +1099,7 @@ mod tests {
             let data = Arc::into_raw(state.clone()).cast();
             // SAFETY: the vtable manages the owned Arc and only accesses
             // thread-safe state.
-            (unsafe { Waker::new(data, &Self::VTABLE) }, state)
+            (unsafe { Waker::new(data, &REENTRANT_WAKER_VTABLE) }, state)
         }
 
         /// # Safety
@@ -1079,7 +1117,7 @@ mod tests {
             // SAFETY: the calling waker owns a strong reference, and the new
             // waker takes ownership of this additional reference.
             unsafe { Arc::increment_strong_count(data.cast::<Self>()) };
-            RawWaker::new(data, &Self::VTABLE)
+            RawWaker::new(data, &REENTRANT_WAKER_VTABLE)
         }
 
         /// # Safety
@@ -1215,6 +1253,121 @@ mod tests {
                 Poll::Ready(Err(RecvError::Closed))
             ));
         });
+    }
+
+    // Test: Send zero-sized and heap messages with destructors, leaving some
+    //       unreceived when the receiver is dropped and sending more
+    //       afterwards.
+    // Expected: Every message is dropped exactly once, whether it was
+    //       received, left in the queue, or sent after the receiver was gone.
+    #[test]
+    fn test_unreceived_messages_dropped_once() {
+        assert_completes(|| {
+            thread_local! {
+                static DROPS: Cell<usize> = const { Cell::new(0) };
+            }
+            struct ZstDrop;
+            impl Drop for ZstDrop {
+                fn drop(&mut self) {
+                    DROPS.set(DROPS.get() + 1);
+                }
+            }
+
+            let (sender, mut receiver) = channel();
+            for _ in 0..3 {
+                sender.send(ZstDrop);
+            }
+            drop(receiver.try_recv().unwrap());
+            assert_eq!(DROPS.get(), 1);
+            drop(receiver);
+            assert_eq!(DROPS.get(), 3);
+            sender.send(ZstDrop);
+            assert_eq!(DROPS.get(), 4);
+
+            let held = Arc::new(());
+            let (sender, mut receiver) = channel();
+            for _ in 0..5 {
+                sender.send(held.clone());
+            }
+            assert_eq!(Arc::strong_count(&held), 6);
+            drop(receiver.try_recv().unwrap());
+            assert_eq!(Arc::strong_count(&held), 5);
+            drop(receiver);
+            assert_eq!(Arc::strong_count(&held), 1);
+            sender.send(held.clone());
+            assert_eq!(Arc::strong_count(&held), 1);
+        });
+    }
+
+    const STRESS_THREADS: usize = 3;
+    const STRESS_MESSAGES: u32 = if cfg!(miri) { 20 } else { 1000 };
+
+    // Test: Send from several threads (each with its own cloned sender) while
+    //       the receiver drains concurrently.
+    // Expected: Each thread's messages arrive in order and exactly once, the
+    //       receiver observes closure after the last sender is dropped, and
+    //       every message is dropped exactly once.
+    #[test]
+    fn test_concurrent_senders() {
+        let (sender, mut receiver) = channel::<(usize, u32, Arc<()>)>();
+        let held = Arc::new(());
+        let threads: Vec<_> = (0..STRESS_THREADS)
+            .map(|thread| {
+                let sender = sender.clone();
+                let held = held.clone();
+                std::thread::spawn(move || {
+                    for i in 0..STRESS_MESSAGES {
+                        sender.send((thread, i, held.clone()));
+                    }
+                })
+            })
+            .collect();
+        drop(sender);
+        let mut next = [0; STRESS_THREADS];
+        block_on(async {
+            loop {
+                match receiver.recv().await {
+                    Ok((thread, i, _)) => {
+                        assert_eq!(next[thread], i);
+                        next[thread] += 1;
+                    }
+                    Err(RecvError::Closed) => break,
+                    Err(err) => panic!("{err}"),
+                }
+            }
+        });
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(next, [STRESS_MESSAGES; STRESS_THREADS]);
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    // Test: Drop the receiver while other threads are sending.
+    // Expected: Every message is dropped exactly once, whether it was queued
+    //       before the receiver was dropped or sent afterwards.
+    #[test]
+    fn test_receiver_dropped_during_concurrent_sends() {
+        let (sender, mut receiver) = channel::<Arc<()>>();
+        let held = Arc::new(());
+        let threads: Vec<_> = (0..STRESS_THREADS)
+            .map(|_| {
+                let sender = sender.clone();
+                let held = held.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..STRESS_MESSAGES {
+                        sender.send(held.clone());
+                    }
+                })
+            })
+            .collect();
+        drop(sender);
+        drop(block_on(receiver.recv()));
+        drop(receiver);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     #[test]
