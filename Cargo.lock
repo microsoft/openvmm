@@ -6467,6 +6467,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "openvmm_hyperv_adapter"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "getrandom 0.4.2",
+ "guid",
+ "mesh",
+ "mesh_rpc",
+ "openvmm_ttrpc_vmservice",
+ "pal",
+ "pal_async",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "unix_socket",
+ "vmswitch",
+ "win_etw_provider",
+ "windows-result 0.4.0",
+ "windows-sys 0.61.0",
+]
+
+[[package]]
 name = "openvmm_hypervisors"
 version = "0.0.0"
 dependencies = [

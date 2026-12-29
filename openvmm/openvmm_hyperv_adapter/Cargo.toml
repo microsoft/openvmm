@@ -1,0 +1,55 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "openvmm_hyperv_adapter"
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(windows)'.dependencies]
+openvmm_ttrpc_vmservice.workspace = true
+vmswitch.workspace = true
+
+guid.workspace = true
+mesh.workspace = true
+mesh_rpc.workspace = true
+pal.workspace = true
+pal_async.workspace = true
+
+futures.workspace = true
+getrandom.workspace = true
+parking_lot.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["std"] }
+thiserror.workspace = true
+win_etw_provider.workspace = true
+windows-result.workspace = true
+windows-sys = { workspace = true, features = [
+    "Wdk_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Kernel",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+unix_socket.workspace = true
+
+tempfile.workspace = true
+test_with_tracing.workspace = true
+
+[lints]
+workspace = true
