@@ -12,6 +12,7 @@ use super::*;
 use crate::config::GuestPowerOp;
 use crate::config::SerialPipeMode;
 use crate::config::SerialPipeRole;
+use crate::context::tests::test_trace;
 use crate::win32::hr_from_win32;
 use futures::Future;
 use futures::StreamExt as _;
@@ -1076,4 +1077,67 @@ fn guest_shutdown_rejected_by_unready_guest_reports_not_ready() {
 
     harness.destroy_worker();
     harness.shutdown_server();
+}
+
+/// Spawns a long-running `ping.exe` in a kill-on-close job, as the worker
+/// launch does for `openvmm.exe`.
+fn spawn_child_in_job(dir: &Path) -> win32::SpawnedProcess {
+    let system_root = std::env::var_os("SystemRoot").expect("SystemRoot is set");
+    let ping = PathBuf::from(system_root).join("System32").join("ping.exe");
+    let args = ["-n", "120", "127.0.0.1"].map(OsStr::new);
+    let log =
+        win32::create_worker_stderr_log(&dir.join("child-stderr.log")).expect("create stderr log");
+    win32::spawn_worker_process(&ping, &args, dir, None, log.as_handle()).expect("spawn child")
+}
+
+// Test: The actor's child kill guard is dropped while still armed, as when a
+// contained panic drops the actor before `cleanup`. Another handle to the job
+// is still open, as `OpenVmmWorker` and the host keep duplicates.
+// Expected: The child is terminated anyway. Closing the guard's job handle
+// alone would not fire kill-on-close.
+#[test]
+fn armed_child_kill_guard_kills_child_despite_duplicate_job_handle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let child = spawn_child_in_job(dir.path());
+    let _duplicate =
+        win32::duplicate_handle_owned(child.job_handle.as_handle()).expect("duplicate job handle");
+
+    drop(actor::ChildKillGuard::new(
+        Some(child.job_handle),
+        test_trace("kill-guard-armed"),
+    ));
+
+    assert!(
+        win32::wait_signaled(child.process_handle.as_handle(), Duration::from_secs(10))
+            .expect("wait for child")
+    );
+}
+
+// Test: The child kill guard is disarmed, as `cleanup` does after stopping the
+// child, and then dropped while another job handle is open.
+// Expected: The child keeps running.
+#[test]
+fn disarmed_child_kill_guard_leaves_child_running() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let child = spawn_child_in_job(dir.path());
+    let duplicate =
+        win32::duplicate_handle_owned(child.job_handle.as_handle()).expect("duplicate job handle");
+
+    let mut guard =
+        actor::ChildKillGuard::new(Some(child.job_handle), test_trace("kill-guard-disarmed"));
+    let job = guard.disarm().expect("armed guard has a job");
+    drop(guard);
+    drop(job);
+
+    assert!(
+        !win32::wait_signaled(child.process_handle.as_handle(), Duration::from_millis(500))
+            .expect("wait for child")
+    );
+
+    // Closing the last job handle kills the child.
+    drop(duplicate);
+    assert!(
+        win32::wait_signaled(child.process_handle.as_handle(), Duration::from_secs(10))
+            .expect("wait for child")
+    );
 }

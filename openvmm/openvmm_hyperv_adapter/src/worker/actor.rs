@@ -213,6 +213,55 @@ struct InFlight {
     fut: OpFuture,
 }
 
+/// Kills `openvmm.exe` if the actor is dropped without running `cleanup`, as
+/// after a panic that `spawn_contained` caught. Closing the actor's job handle
+/// is not enough: `OpenVmmWorker` and the host can hold duplicates of it, so
+/// `KILL_ON_JOB_CLOSE` would not fire and the guest would keep running.
+pub(super) struct ChildKillGuard {
+    job: Option<Job>,
+    trace: Arc<VmTrace>,
+}
+
+impl ChildKillGuard {
+    pub(super) fn new(job: Option<Job>, trace: Arc<VmTrace>) -> Self {
+        Self { job, trace }
+    }
+
+    /// Returns the job without terminating it, once `cleanup` has stopped the
+    /// child.
+    pub(super) fn disarm(&mut self) -> Option<Job> {
+        self.job.take()
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        let Some(job) = self.job.take() else {
+            return;
+        };
+        self.trace
+            .error("worker actor ended without cleanup; terminating openvmm.exe");
+        match job.terminate(VM_FAILED_EXIT_CODE) {
+            // Wait, bounded, so the switch ports dropped after this guard are
+            // released only once `openvmm.exe` has exited.
+            Ok(termination) => {
+                match win32::wait_signaled(termination.as_handle(), WORKER_EXIT_WAIT) {
+                    Ok(true) => {}
+                    Ok(false) => self
+                        .trace
+                        .error("openvmm.exe did not exit after its job was terminated"),
+                    Err(err) => self.trace.error(format_args!(
+                        "waiting for the worker job to terminate failed: {err}"
+                    )),
+                }
+            }
+            Err(err) => self
+                .trace
+                .error(format_args!("failed to terminate the worker job: {err}")),
+        }
+    }
+}
+
 /// The event returned by [`WorkerActor::poll_wake`] for [`WorkerActor::run`]
 /// to handle.
 enum Wake {
@@ -237,7 +286,9 @@ struct WorkerActor {
     driver: DefaultDriver,
     client: Arc<Client>,
     process_wait: Option<PolledWait<Process>>,
-    job: Option<Job>,
+    /// Declared before `switch_ports` so that, when the actor is dropped
+    /// without `cleanup`, the child is killed before the ports are released.
+    job: ChildKillGuard,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     create_req: Option<vmservice::CreateVmRequest>,
     status: WorkerActorStatus,
@@ -279,7 +330,7 @@ impl WorkerActor {
             client: Arc::new(init.runtime.endpoint().client(&resources.driver)),
             driver: resources.driver,
             process_wait: init.process_wait,
-            job: init.job,
+            job: ChildKillGuard::new(init.job, init.trace.clone()),
             switch_ports: init.switch_ports,
             create_req: init.create_req,
             status,
@@ -887,7 +938,7 @@ impl WorkerActor {
             }
             // Otherwise dropping the client cancels its connection task.
         }
-        self.job.take();
+        drop(self.job.disarm());
         // Release kernel switch ports only after `openvmm.exe` has exited.
         self.switch_ports.clear();
         drop(self.runtime);

@@ -691,8 +691,17 @@ pub fn create_worker_stderr_log(path: &Path) -> io::Result<std::fs::File> {
 /// Returns whether `object` is signaled, without waiting. The handle needs
 /// `SYNCHRONIZE` access.
 pub fn is_signaled(object: BorrowedHandle<'_>) -> io::Result<bool> {
+    wait_signaled(object, std::time::Duration::ZERO)
+}
+
+/// Waits up to `timeout` for `object` to be signaled and returns whether it
+/// was. Blocks the calling thread. The handle needs `SYNCHRONIZE` access.
+pub fn wait_signaled(object: BorrowedHandle<'_>, timeout: std::time::Duration) -> io::Result<bool> {
+    // Clamp below `INFINITE` (`u32::MAX`) so a long timeout stays bounded.
+    let timeout_ms =
+        u32::try_from(timeout.as_millis()).map_or(u32::MAX - 1, |ms| ms.min(u32::MAX - 1));
     // SAFETY: `object` is a valid borrowed handle.
-    match unsafe { WaitForSingleObject(object.as_raw_handle() as HANDLE, 0) } {
+    match unsafe { WaitForSingleObject(object.as_raw_handle() as HANDLE, timeout_ms) } {
         WAIT_TIMEOUT => Ok(false),
         WAIT_OBJECT_0 => Ok(true),
         _ => Err(io::Error::last_os_error()),
