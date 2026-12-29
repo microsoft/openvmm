@@ -1724,6 +1724,12 @@ async fn new_underhill_vm(
         dps
     };
 
+    // Validate host-provided config for isolated VMs before initializing VMGS.
+    if isolation.is_isolated() {
+        validate_isolated_configuration(&dps)
+            .context("invalid host-provided configuration for isolated VM")?;
+    }
+
     let driver_source = VmTaskDriverSource::new(ThreadpoolBackend::new(tp.clone()));
 
     let is_restoring = servicing_state.is_some();
@@ -2323,12 +2329,6 @@ async fn new_underhill_vm(
         }
         virt::IsolationType::None => None,
     };
-
-    // Validate host-provided config for isolated VMs.
-    if isolation.is_isolated() {
-        validate_isolated_configuration(&dps)
-            .context("invalid host-provided configuration for isolated VM")?;
-    }
 
     // Decrypt VMGS state before the VMGS file is used for anything.
     //
@@ -4184,13 +4184,13 @@ fn validate_isolated_configuration(dps: &DevicePlatformSettings) -> Result<(), a
     let General {
         // Attested to
         secure_boot_enabled,
-        tpm_enabled: _,
+        tpm_enabled,
         ipmi_enabled: _,
         com1_enabled: _,
         com1_vmbus_redirector: _,
         com2_enabled: _,
         com2_vmbus_redirector: _,
-        suppress_attestation: _,
+        suppress_attestation,
         bios_guid: _,
         vpci_boot_enabled: _,
         hardware_sealing_policy: _,
@@ -4206,6 +4206,7 @@ fn validate_isolated_configuration(dps: &DevicePlatformSettings) -> Result<(), a
         firmware_mode_is_pcat,
         psp_enabled,
         default_boot_always_attempt,
+        guest_state_lifetime,
 
         // Minimum level enforced by UEFI loader
         memory_protection_mode: _,
@@ -4238,7 +4239,6 @@ fn validate_isolated_configuration(dps: &DevicePlatformSettings) -> Result<(), a
         // TODO: decide whether these need to be validated here
         efi_diagnostics_log_level: _,
         guest_state_encryption_policy: _,
-        guest_state_lifetime: _,
         management_vtl_features: _,
         force_dma_bounce_enabled: _,
         battery_enabled: _, // TODO: Add this to attestation later
@@ -4273,6 +4273,12 @@ fn validate_isolated_configuration(dps: &DevicePlatformSettings) -> Result<(), a
     }
     if *default_boot_always_attempt {
         anyhow::bail!("default_boot_always_attempt is not supported");
+    }
+    if *tpm_enabled
+        && !suppress_attestation.unwrap_or(false)
+        && matches!(guest_state_lifetime, GuestStateLifetime::Ephemeral)
+    {
+        anyhow::bail!("ephemeral guest state lifetime is incompatible with a stateful TPM");
     }
 
     Ok(())
@@ -4622,10 +4628,52 @@ mesh_worker::register_workers! {
 mod tests {
     use super::VpciRelayInputs;
     use super::resolve_vpci_relay;
+    use super::validate_isolated_configuration;
+    use get_protocol::dps_json::GuestStateLifetime;
     use product_policy::AllowedPciDevice;
     use product_policy::VpciRelayMode;
     use test_with_tracing::test;
     use virt::IsolationType;
+
+    #[test]
+    fn isolated_config_guest_state_lifetime() {
+        let dps = |tpm_enabled, suppress_attestation, guest_state_lifetime| {
+            let mut dps = crate::loader::test_platform(vec![]);
+            dps.general.measure_additional_pcrs = true;
+            dps.general.tpm_enabled = tpm_enabled;
+            dps.general.suppress_attestation = suppress_attestation;
+            dps.general.guest_state_lifetime = guest_state_lifetime;
+            dps
+        };
+
+        assert!(
+            validate_isolated_configuration(&dps(true, Some(false), GuestStateLifetime::Ephemeral))
+                .is_err()
+        );
+        assert!(
+            validate_isolated_configuration(&dps(true, None, GuestStateLifetime::Ephemeral))
+                .is_err()
+        );
+        assert!(
+            validate_isolated_configuration(&dps(true, Some(true), GuestStateLifetime::Ephemeral))
+                .is_ok()
+        );
+        assert!(
+            validate_isolated_configuration(&dps(
+                false,
+                Some(false),
+                GuestStateLifetime::Ephemeral
+            ))
+            .is_ok()
+        );
+        for lifetime in [
+            GuestStateLifetime::Default,
+            GuestStateLifetime::ReprovisionOnFailure,
+            GuestStateLifetime::Reprovision,
+        ] {
+            assert!(validate_isolated_configuration(&dps(true, Some(false), lifetime)).is_ok());
+        }
+    }
 
     /// Resolves the VPCI relay for an SNP guest that has everything the relay
     /// needs and a policy that turns it on by default, after `change`.
