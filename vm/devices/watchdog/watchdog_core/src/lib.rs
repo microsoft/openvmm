@@ -340,6 +340,14 @@ mod save_restore {
                 configured_count,
             };
 
+            // The saved state doesn't hold the deadline. Start over with a full
+            // count, as if the guest had just petted the watchdog, so that a
+            // guest that hangs before it does so again is still caught.
+            if self.state.config.configured() && self.state.config.enabled() {
+                self.start_timer()
+                    .map_err(|err| RestoreError::InvalidSavedState(err.into()))?;
+            }
+
             Ok(())
         }
     }
@@ -362,6 +370,7 @@ mod tests {
     use std::task::Wake;
     use std::task::Waker;
     use test_with_tracing::test;
+    use vmcore::save_restore::SaveRestore;
     use vmcore::vmtime::SavedState as VmTimeSavedState;
     use vmcore::vmtime::VmTime;
     use vmcore::vmtime::VmTimeKeeper;
@@ -637,6 +646,60 @@ mod tests {
         assert_eq!(watchdog.read(Register::Config).unwrap() & 0b11, 0);
         assert_eq!(started.load(Ordering::SeqCst), 0);
         assert_eq!(completed.load(Ordering::SeqCst), 0);
+    }
+
+    /// A restored device starts with no deadline, so a guest that hangs before
+    /// it pets the watchdog again is only caught if restore arms the timer.
+    #[async_test]
+    async fn restore_arms_the_timer_of_a_running_watchdog(driver: DefaultDriver) {
+        let mut source = test_watchdog(&driver).await;
+        arm(&mut source.watchdog);
+        let saved = source.watchdog.save().unwrap();
+
+        let TestWatchdog {
+            mut watchdog,
+            mut keeper,
+            permit,
+            started,
+            completed,
+        } = test_watchdog(&driver).await;
+        permit.send(());
+        // VM time is restored before the devices.
+        advance_to(&mut keeper, 10).await;
+        watchdog.restore(saved).unwrap();
+
+        // The guest gets a full count from the restored time.
+        poll_once(&mut watchdog);
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        assert_eq!(watchdog.read(Register::Config).unwrap() & 0b11, 0b11);
+
+        advance_to(&mut keeper, 12).await;
+        poll_once(&mut watchdog);
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+        assert_eq!(watchdog.read(Register::Config).unwrap() & 0b11, 0);
+    }
+
+    /// Restore must not start a watchdog that the guest had suspended.
+    #[async_test]
+    async fn restore_leaves_a_suspended_watchdog_stopped(driver: DefaultDriver) {
+        let mut source = test_watchdog(&driver).await;
+        arm(&mut source.watchdog);
+        source.watchdog.write(Register::Config, 0b01).unwrap();
+        let saved = source.watchdog.save().unwrap();
+
+        let TestWatchdog {
+            mut watchdog,
+            mut keeper,
+            permit: _permit,
+            started,
+            ..
+        } = test_watchdog(&driver).await;
+        watchdog.restore(saved).unwrap();
+        advance_to(&mut keeper, 10).await;
+        poll_once(&mut watchdog);
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        assert_eq!(watchdog.read(Register::Config).unwrap() & 0b11, 0b01);
     }
 
     /// Reset relies on stop having finished the action.
