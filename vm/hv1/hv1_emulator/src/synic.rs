@@ -23,8 +23,8 @@ use hvdef::NUM_SINTS;
 use hvdef::TimerMessagePayload;
 use inspect::Inspect;
 use parking_lot::RwLock;
-use safeatomic::AtomicSliceOps;
 use std::array;
+use std::mem::offset_of;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use virt::x86::MsrError;
@@ -284,7 +284,7 @@ impl GlobalSynic {
         }
         let byte_offset = sint_index * (HV_PAGE_SIZE_USIZE / NUM_SINTS) + flag / 8;
         let mask = 1 << (flag % 8);
-        if vp.siefp_page[byte_offset].fetch_or(mask, Ordering::SeqCst) & mask != 0 {
+        if vp.siefp_page.pages()[0][byte_offset].fetch_or(mask, Ordering::SeqCst) & mask != 0 {
             return Ok(false);
         }
         sint_interrupt(interrupt, sint);
@@ -723,8 +723,11 @@ impl SintState {
         );
 
         let offset = sint_index as usize * HV_MESSAGE_SIZE;
-        let data = message.as_bytes();
-        self.simp_page[offset..offset + data.len()].atomic_write(data);
+        // The nonzero message type publishes the slot to the guest.
+        let start = size_of::<HvMessageType>();
+        self.simp_page
+            .write_at(offset + start, &message.as_bytes()[start..]);
+        self.simp_page.store_u32(offset, message.header.typ.0);
         self.ready_sints &= !(1 << sint_index);
         sint_interrupt(interrupt, sint);
     }
@@ -734,17 +737,20 @@ impl SintState {
             return true;
         }
         let offset = sint as usize * HV_MESSAGE_SIZE;
-        let mut header: HvMessageHeader =
-            self.simp_page[offset..offset + size_of::<HvMessageHeader>()].atomic_read_obj();
-
-        if header.typ != HvMessageType::HvMessageTypeNone {
-            // The slot is full. Mark the message pending so that the guest forces an EOM.
-            if !header.flags.message_pending() {
-                header.flags.set_message_pending(true);
-                let data = header.as_bytes();
-                self.simp_page[offset..offset + data.len()].atomic_write(data);
+        if HvMessageType(self.simp_page.load_u32(offset)) != HvMessageType::HvMessageTypeNone {
+            // Only set the pending bit. Rewriting a stale header could undo a
+            // guest's concurrent clear of the type. Recheck in case it already
+            // cleared the slot without seeing the pending bit.
+            let flags = &self.simp_page.pages()[0][offset + offset_of!(HvMessageHeader, flags)];
+            flags.fetch_or(
+                hvdef::HvMessageFlags::new()
+                    .with_message_pending(true)
+                    .into(),
+                Ordering::SeqCst,
+            );
+            if HvMessageType(self.simp_page.load_u32(offset)) != HvMessageType::HvMessageTypeNone {
+                return false;
             }
-            return false;
         }
         self.ready_sints |= 1 << sint;
         true
@@ -759,6 +765,33 @@ impl SintState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
+
+    #[test]
+    fn occupied_message_slot_retains_payload_until_guest_clears_type() {
+        let mut sints = SintState::default();
+        sints.sint[3] = hvdef::HvSynicSint::new().with_vector(48);
+        let offset = 3 * HV_MESSAGE_SIZE;
+        let mut interrupts = Vec::new();
+        let mut message = HvMessage::new(HvMessageType::HvMessageTypeTimerExpired, 42, &[1, 2, 3]);
+        assert!(sints.check_sint_ready(3));
+        sints.post_message(3, &message, &mut |vector, _| interrupts.push(vector));
+        assert_eq!(interrupts, [48]);
+        assert_eq!(
+            &sints.simp_page.save_page()[offset..offset + HV_MESSAGE_SIZE],
+            message.as_bytes()
+        );
+        assert!(!sints.check_sint_ready(3));
+        message.header.flags.set_message_pending(true);
+        assert_eq!(
+            &sints.simp_page.save_page()[offset..offset + HV_MESSAGE_SIZE],
+            message.as_bytes()
+        );
+        sints
+            .simp_page
+            .store_u32(offset, HvMessageType::HvMessageTypeNone.0);
+        assert!(sints.check_sint_ready(3));
+    }
 
     #[test]
     fn restored_periodic_timer_preserves_program_time() {

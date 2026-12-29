@@ -14,7 +14,6 @@ inspect.workspace = true
 mesh.workspace = true
 open_enum.workspace = true
 pci_core.workspace = true
-safeatomic.workspace = true
 scsi_buffers.workspace = true
 scsi_core.workspace = true
 scsi_defs.workspace = true

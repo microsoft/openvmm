@@ -2741,6 +2741,70 @@ impl UserLockedPages {
     pub fn pages(&self) -> &[&Page] {
         self.0.pages()
     }
+
+    /// Iterates a byte range in lock order, not necessarily GPA or VA order.
+    fn chunks(&self, offset: usize, len: usize) -> impl Iterator<Item = (*mut u8, usize)> + '_ {
+        let end = offset.strict_add(len);
+        let pages = &self.0.pages[offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE)];
+        let mut start = offset % PAGE_SIZE;
+        let mut remaining = len;
+        pages.iter().map(move |page| {
+            let count = remaining.min(PAGE_SIZE - start);
+            let ptr = page.0.wrapping_add(start).cast_mut().cast();
+            start = 0;
+            remaining -= count;
+            (ptr, count)
+        })
+    }
+
+    /// Reads bytes from the concatenation of the locked pages.
+    pub fn read_at(&self, offset: usize, mut data: &mut [u8]) {
+        for (src, count) in self.chunks(offset, data.len()) {
+            let (chunk, rest) = data.split_at_mut(count);
+            // SAFETY: Each chunk is within a locked page and the output is exclusive.
+            unsafe { trycopy::try_copy(src, chunk.as_mut_ptr(), count) }
+                .expect("locked page read failed");
+            data = rest;
+        }
+    }
+
+    /// Writes bytes to the concatenation of the pages locked for writing.
+    pub fn write_at(&self, offset: usize, mut data: &[u8]) {
+        for (dst, count) in self.chunks(offset, data.len()) {
+            let (chunk, rest) = data.split_at(count);
+            // SAFETY: Each chunk is within a locked mapping with no ordinary Rust references.
+            unsafe { trycopy::try_copy(chunk.as_ptr(), dst, count) }
+                .expect("locked page write failed");
+            data = rest;
+        }
+    }
+
+    fn in_page(&self, offset: usize, len: usize) -> *mut u8 {
+        let start = offset % PAGE_SIZE;
+        assert!(len <= PAGE_SIZE - start);
+        self.0.pages[offset / PAGE_SIZE]
+            .0
+            .wrapping_add(start)
+            .cast_mut()
+            .cast()
+    }
+
+    /// Loads an aligned control word with sequential consistency.
+    pub fn load_u32(&self, offset: usize) -> u32 {
+        let src = self.in_page(offset, size_of::<u32>());
+        // SAFETY: The checked word is contained in one locked page.
+        unsafe { trycopy::try_atomic_load_u32(src.cast()) }
+            .expect("locked page control load failed")
+    }
+
+    /// Stores an aligned control word in a page locked for writing with
+    /// sequential consistency.
+    pub fn store_u32(&self, offset: usize, value: u32) {
+        let dst = self.in_page(offset, size_of::<u32>());
+        // SAFETY: The word fits in a locked page with no ordinary Rust references.
+        unsafe { trycopy::try_atomic_store_u32(dst.cast(), value) }
+            .expect("locked page control store failed")
+    }
 }
 
 /// Represents a range of locked guest pages as an ordered list of the VA sub-ranges
@@ -2976,6 +3040,25 @@ mod tests {
                 assert_eq!(backing.take_operations(), operations);
             }
         }
+    }
+
+    #[test]
+    fn locked_page_io_follows_lock_order_across_boundaries() {
+        let gm = GuestMemory::allocate(3 * PAGE_SIZE);
+        let pages = gm.lock_user_gpns(AccessType::Write, &[2, 0, 2]).unwrap();
+        pages.write_at(PAGE_SIZE - 2, &[1, 2, 3, 4]);
+        assert_eq!(
+            gm.read_plain::<[u8; 2]>((3 * PAGE_SIZE - 2) as u64)
+                .unwrap(),
+            [1, 2]
+        );
+        assert_eq!(gm.read_plain::<[u8; 2]>(0).unwrap(), [3, 4]);
+        assert_eq!(gm.read_plain::<u8>(PAGE_SIZE as u64).unwrap(), 0);
+        pages.store_u32(2 * PAGE_SIZE, 0x12345678);
+        assert_eq!(pages.load_u32(0), 0x12345678);
+        let mut data = [0; 6];
+        pages.read_at(PAGE_SIZE - 3, &mut data);
+        assert_eq!(data, [0, 1, 2, 3, 4, 0]);
     }
 
     #[test]

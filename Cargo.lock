@@ -3656,7 +3656,7 @@ dependencies = [
  "hvdef",
  "inspect",
  "parking_lot",
- "safeatomic",
+ "test_with_tracing",
  "tracelimit",
  "tracing",
  "virt",
@@ -3976,7 +3976,6 @@ dependencies = [
  "open_enum",
  "pal_async",
  "pci_core",
- "safeatomic",
  "scsi_buffers",
  "scsi_core",
  "scsi_defs",
@@ -5313,7 +5312,6 @@ dependencies = [
  "page_pool_alloc",
  "pal_async",
  "pci_core",
- "safeatomic",
  "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
@@ -5386,7 +5384,6 @@ dependencies = [
  "netvsp_resources",
  "pal_async",
  "parking_lot",
- "safeatomic",
  "static_assertions",
  "task_control",
  "test_with_tracing",
@@ -5588,7 +5585,6 @@ dependencies = [
  "parking_lot",
  "pci_core",
  "safe_intrinsics",
- "safeatomic",
  "scsi_buffers",
  "slab",
  "task_control",
@@ -6630,7 +6626,6 @@ dependencies = [
  "memory_range",
  "mesh",
  "parking_lot",
- "safeatomic",
  "sparse_mmap",
  "thiserror 2.0.16",
  "tracing",
@@ -7806,14 +7801,6 @@ checksum = "28d3b2b1366ec20994f1fd18c3c594f05c5dd4bc44d8bb0c1c632c8d6829481f"
 [[package]]
 name = "safe_intrinsics"
 version = "0.0.0"
-
-[[package]]
-name = "safeatomic"
-version = "0.0.0"
-dependencies = [
- "test_with_tracing",
- "zerocopy",
-]
 
 [[package]]
 name = "same-file"
@@ -10044,7 +10031,6 @@ dependencies = [
  "pal_event",
  "parking_lot",
  "pci_core",
- "safeatomic",
  "tracing",
  "trycopy",
  "uevent",
@@ -10450,7 +10436,6 @@ dependencies = [
  "pal_uring",
  "parking_lot",
  "safe_intrinsics",
- "safeatomic",
  "sidecar_client",
  "test_with_tracing",
  "thiserror 2.0.16",
@@ -11018,6 +11003,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "criterion",
  "futures",
  "guestmem",
  "guid",
@@ -11027,6 +11013,7 @@ dependencies = [
  "pal_event",
  "parking_lot",
  "task_control",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -11054,6 +11041,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "user_driver",
+ "user_driver_emulated_mock",
  "vmbus_async",
  "vmbus_channel",
  "vmbus_core",
@@ -11146,7 +11134,6 @@ dependencies = [
  "mesh",
  "pal_async",
  "pal_event",
- "safeatomic",
  "task_control",
  "tracing",
  "user_driver",
@@ -11163,10 +11150,8 @@ dependencies = [
 name = "vmbus_ring"
 version = "0.0.0"
 dependencies = [
- "criterion",
  "guestmem_core",
  "inspect",
- "safeatomic",
  "test_with_tracing",
  "thiserror 2.0.16",
  "zerocopy",
@@ -11259,7 +11244,6 @@ dependencies = [
  "pal_async",
  "pal_event",
  "parking_lot",
- "safeatomic",
  "slab",
  "tempfile",
  "test_with_tracing",
@@ -11288,7 +11272,6 @@ dependencies = [
  "libc",
  "pal_async",
  "parking_lot",
- "safeatomic",
  "sparse_mmap",
  "thiserror 2.0.16",
  "tracing",

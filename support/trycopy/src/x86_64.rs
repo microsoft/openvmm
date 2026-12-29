@@ -425,7 +425,7 @@ pub(crate) unsafe fn try_memset(dest: *mut u8, c: u8, length: usize) -> Result<(
 }
 
 macro_rules! try_read {
-    ($vis:vis $func:ident, $ty:ty, $asm:expr) => {
+    ($vis:vis $func:ident, $ty:ty, $asm:expr $(, $option:ident)*) => {
         /// # Safety
         /// `src` must be the start of a reserved address range covering the
         /// value. No alignment is required.
@@ -446,7 +446,7 @@ macro_rules! try_read {
                         out = out(reg) out,
                         src = in(reg) src,
                         width = const size_of::<$ty>(),
-                        options(nostack, readonly, preserves_flags),
+                        options(nostack, preserves_flags $(, $option)*),
                     );
                     // Narrow loads zero-extend; recovery alone sets the sign bit.
                     return if (out as i64) < 0 { Err(Fault) } else { Ok(out as $ty) };
@@ -463,7 +463,7 @@ macro_rules! try_read {
                     src = in(reg) src,
                     width = const size_of::<$ty>(),
                     lateout("rcx") result,
-                    options(nostack, readonly),
+                    options(nostack $(, $option)*),
                 );
                 if result == 0 {
                     Ok(out as $ty)
@@ -475,13 +475,18 @@ macro_rules! try_read {
     };
 }
 
-try_read!(pub(crate) try_read8, u8, "movzx {out:e}, byte ptr [{src}]");
-try_read!(pub(crate) try_read16, u16, "movzx {out:e}, word ptr [{src}]");
-try_read!(pub(crate) try_read32, u32, "mov {out:e}, dword ptr [{src}]");
-try_read!(pub(crate) try_read64, u64, "mov {out:r}, qword ptr [{src}]");
+try_read!(pub(crate) try_read8, u8, "movzx {out:e}, byte ptr [{src}]", readonly);
+try_read!(pub(crate) try_read16, u16, "movzx {out:e}, word ptr [{src}]", readonly);
+try_read!(pub(crate) try_read32, u32, "mov {out:e}, dword ptr [{src}]", readonly);
+try_read!(pub(crate) try_read64, u64, "mov {out:r}, qword ptr [{src}]", readonly);
+
+// Aligned MOV is an atomic load on x86-64. Unlike volatile reads, these
+// synchronize with stores, so the compiler must see a full memory clobber.
+try_read!(pub(crate) try_load32, u32, "mov {out:e}, dword ptr [{src}]");
+try_read!(pub(crate) try_load64, u64, "mov {out:r}, qword ptr [{src}]");
 
 macro_rules! try_write {
-    ($vis:vis $func:ident, $ty:ty, $asm:expr) => {
+    ($vis:vis $func:ident, $ty:ty, $asm:expr, $operand:ident $(=> $out:tt)?) => {
         /// # Safety
         /// `dest` must be the start of a reserved address range covering the
         /// value, which can be written without violating Rust's aliasing
@@ -498,7 +503,7 @@ macro_rules! try_write {
                     "3:",
                     recovery_descriptor!("2b", "3b", "{bail}", "{dest}", "-", 0, "{width}", 1, "-"),
                     dest = in(reg) dest,
-                    val = in(reg) val as u64,
+                    val = $operand(reg) val as u64 $(=> $out)?,
                     width = const size_of::<$ty>(),
                     bail = label { return Err(Fault) },
                     options(nostack, preserves_flags),
@@ -509,10 +514,13 @@ macro_rules! try_write {
     };
 }
 
-try_write!(pub(crate) try_write8, u8, "mov byte ptr [{dest}], {val:l}");
-try_write!(pub(crate) try_write16, u16, "mov word ptr [{dest}], {val:x}");
-try_write!(pub(crate) try_write32, u32, "mov dword ptr [{dest}], {val:e}");
-try_write!(pub(crate) try_write64, u64, "mov qword ptr [{dest}], {val:r}");
+try_write!(pub(crate) try_write8, u8, "mov byte ptr [{dest}], {val:l}", in);
+try_write!(pub(crate) try_write16, u16, "mov word ptr [{dest}], {val:x}", in);
+try_write!(pub(crate) try_write32, u32, "mov dword ptr [{dest}], {val:e}", in);
+try_write!(pub(crate) try_write64, u64, "mov qword ptr [{dest}], {val:r}", in);
+
+// XCHG with memory is implicitly locked and orders subsequent loads.
+try_write!(pub(crate) try_store32, u32, "xchg dword ptr [{dest}], {val:e}", inout => _);
 
 macro_rules! try_cmpxchg {
     ($vis:vis $func:ident, $ty:ty, $ax:tt, $reg_kind:tt, $asm:expr) => {

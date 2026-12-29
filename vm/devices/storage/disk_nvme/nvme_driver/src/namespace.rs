@@ -9,6 +9,7 @@ use crate::NVME_PAGE_SHIFT;
 use crate::driver::IoIssuers;
 use crate::driver::save_restore::SavedNamespaceData;
 use crate::queue_pair::Issuer;
+use crate::queue_pair::PRP_LIST_ENTRIES;
 use crate::queue_pair::RequestError;
 use crate::queue_pair::admin_cmd;
 use futures::StreamExt;
@@ -95,6 +96,22 @@ struct DynamicState {
     identify: Mutex<nvm::IdentifyNamespace>,
 }
 
+fn max_transfer_blocks(mdts: u8, block_shift: u8) -> Result<u32, NamespaceError> {
+    // PRP1 may cover only a partial first page. Limit the whole transfer to
+    // the capacity of one list so that any starting offset fits.
+    let list_limit = PRP_LIST_ENTRIES.ilog2() as u8;
+    let pages_shift = if mdts == 0 {
+        list_limit
+    } else {
+        mdts.min(list_limit)
+    };
+    let max_transfer_bits = pages_shift + NVME_PAGE_SHIFT;
+    Ok(1 << max_transfer_bits
+        .checked_sub(block_shift)
+        .ok_or(NamespaceError::MdtsInvalid(mdts))?
+        .min(16))
+}
+
 impl Namespace {
     pub(super) async fn new(
         driver: &VmTaskDriver,
@@ -151,18 +168,7 @@ impl Namespace {
             return Err(NamespaceError::LbaFormatInvalid(lbaf));
         }
 
-        let max_transfer_block_count = {
-            let mdts = if controller_identify.mdts != 0 {
-                controller_identify.mdts
-            } else {
-                u8::MAX
-            };
-            let max_transfer_bits = mdts.saturating_add(NVME_PAGE_SHIFT);
-            1 << max_transfer_bits
-                .checked_sub(block_shift)
-                .ok_or(NamespaceError::MdtsInvalid(mdts))?
-                .min(16)
-        };
+        let max_transfer_block_count = max_transfer_blocks(controller_identify.mdts, block_shift)?;
 
         let preferred_deallocate_granularity = if identify.nsfeat.optperf() {
             identify.npdg
@@ -265,7 +271,9 @@ impl Namespace {
         if block_count == 0 {
             return Ok(());
         }
-        assert!(block_count <= self.max_transfer_block_count);
+        if block_count > self.max_transfer_block_count {
+            return Err(RequestError::TooLarge);
+        }
         let len = (block_count as usize) << self.block_shift;
         if len > mem.len() {
             panic!(
@@ -307,7 +315,9 @@ impl Namespace {
         if block_count == 0 {
             return Ok(());
         }
-        assert!(block_count <= self.max_transfer_block_count);
+        if block_count > self.max_transfer_block_count {
+            return Err(RequestError::TooLarge);
+        }
         let len = (block_count as usize) << self.block_shift;
         if len > mem.len() {
             panic!(
@@ -677,5 +687,29 @@ fn nvm_cmd(opcode: nvm::NvmOpcode, nsid: u32) -> spec::Command {
         cdw0: spec::Cdw0::new().with_opcode(opcode.0),
         nsid,
         ..FromZeros::new_zeroed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    #[test]
+    fn transfer_limit_respects_controller_and_single_prp_list() {
+        // MDTS 0 is unlimited. Even starting at the last byte of a page,
+        // PRP1 and one page of list entries must describe the full request.
+        for mdts in [0, 10, u8::MAX] {
+            for shift in [9, 12, 16] {
+                let bytes = max_transfer_blocks(mdts, shift).unwrap() << shift;
+                assert_eq!(bytes, 2 * 1024 * 1024);
+                assert_eq!((4095 + bytes).div_ceil(4096), 513);
+            }
+        }
+        assert_eq!(max_transfer_blocks(6, 9).unwrap(), 512);
+        assert!(matches!(
+            max_transfer_blocks(1, 16),
+            Err(NamespaceError::MdtsInvalid(1))
+        ));
     }
 }

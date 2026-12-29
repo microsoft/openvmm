@@ -92,6 +92,26 @@ impl SparseMapping {
         Ok(())
     }
 
+    /// Loads an aligned shared RAM control word with sequential consistency.
+    pub fn load_u32(&self, offset: usize) -> Result<u32, SparseMappingError> {
+        assert!(self.is_local(), "cannot read from remote mappings");
+        self.check(offset, size_of::<u32>())?;
+        // SAFETY: The checked word is within this local reservation.
+        unsafe { trycopy::try_atomic_load_u32(self.as_ptr().byte_add(offset).cast()) }
+            .map_err(SparseMappingError::Memory)
+    }
+
+    /// Stores an aligned shared RAM control word with sequential consistency.
+    /// Not for MMIO: this may issue a read-modify-write instruction.
+    pub fn store_u32(&self, offset: usize, value: u32) -> Result<(), SparseMappingError> {
+        assert!(self.is_local(), "cannot write to remote mappings");
+        self.check(offset, size_of::<u32>())?;
+        // SAFETY: The checked word is within this local reservation, which
+        // is not accessed through ordinary Rust references.
+        unsafe { trycopy::try_atomic_store_u32(self.as_ptr().byte_add(offset).cast(), value) }
+            .map_err(SparseMappingError::Memory)
+    }
+
     /// Reads a type `T` from `offset` in the sparse mapping.
     ///
     /// If `T` is 1, 2, 4, or 8 bytes in size, exactly one read instruction is
@@ -367,6 +387,33 @@ mod tests {
         assert_eq!(mapping.read_plain::<u16>(page_size).unwrap(), 0);
         mapping.write_volatile(page_size, &0x1234u16).unwrap();
         assert_eq!(mapping.read_plain::<u16>(page_size).unwrap(), 0x1234);
+    }
+
+    #[test]
+    fn control_word_publication_cannot_miss_both_wakeups() {
+        let mapping = SparseMapping::new(SparseMapping::page_size()).unwrap();
+        mapping.alloc(0, mapping.len()).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let run = |local, peer| {
+            let mut observed = Vec::new();
+            for _ in 0..512 {
+                mapping.store_u32(local, 0).unwrap();
+                barrier.wait();
+                // As on a ring, each endpoint publishes before polling its peer.
+                mapping.store_u32(local, 1).unwrap();
+                observed.push(mapping.load_u32(peer).unwrap());
+                barrier.wait();
+            }
+            observed
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| run(0, 64));
+            let b = run(64, 0);
+            (a.join().unwrap(), b)
+        });
+        for (a, b) in a.into_iter().zip(b) {
+            assert!(a == 1 || b == 1);
+        }
     }
 
     #[test]

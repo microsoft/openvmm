@@ -18,15 +18,12 @@ use guestmem::UserLockedPages;
 use pal_async::driver::Driver;
 use ring::IncomingRing;
 use ring::OutgoingRing;
-use std::fmt::Debug;
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::AtomicU32;
 use vmbus_ring as ring;
 use vmcore::interrupt::Interrupt;
 use vmcore::notify::PolledNotify;
 
 /// A GPADL view that has exactly one page-aligned range.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct AlignedGpadlView {
     gpadl: GpadlView,
     offset: u32,
@@ -79,94 +76,100 @@ impl AlignedGpadlView {
     }
 }
 
-struct GpadlPagedMemory {
-    _gpadl: AlignedGpadlView,
-    pages: UserLockedPages,
-}
-
-impl GpadlPagedMemory {
-    fn new(gpadl: AlignedGpadlView, mem: &GuestMemory) -> Result<Self, GuestMemoryError> {
-        // Store the data gpns twice in a row to make lookup easier.
-        let gpns: Vec<u64> = gpadl
-            .gpns()
-            .iter()
-            .chain(gpadl.gpns().iter().skip(1))
-            .copied()
-            .collect();
-        let pages = mem.lock_user_gpns(guestmem::AccessType::Write, &gpns)?;
-        Ok(Self {
-            _gpadl: gpadl,
-            pages,
-        })
-    }
-}
-
-impl ring::PagedMemory for GpadlPagedMemory {
-    fn control(&self) -> &[AtomicU8; ring::PAGE_SIZE] {
-        self.pages.pages()[0]
-    }
-
-    #[inline]
-    fn data(&self, page: usize) -> &[AtomicU8; ring::PAGE_SIZE] {
-        self.pages.pages()[page + 1]
-    }
-
-    fn data_page_count(&self) -> usize {
-        (self.pages.pages().len() - 1) / 2
-    }
-}
-
-impl Debug for GpadlPagedMemory {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GpadlPagedMemory").finish_non_exhaustive()
-    }
-}
-
 /// An implementation of [`vmbus_ring::RingMem`] backed by an aligned GPADL
 /// view.
 #[derive(Debug)]
 pub struct GpadlRingMem {
-    ring: ring::PagedRingMem<GpadlPagedMemory>,
+    pages: UserLockedPages,
+    _gpadl: AlignedGpadlView,
 }
 
 impl GpadlRingMem {
     /// Creates a new ring memory backed by `gpadl` and `mem`.
     pub fn new(gpadl: AlignedGpadlView, mem: &GuestMemory) -> Result<Self, GuestMemoryError> {
         Ok(Self {
-            ring: ring::PagedRingMem::new(GpadlPagedMemory::new(gpadl, mem)?),
+            pages: mem.lock_user_gpns(guestmem::AccessType::Write, gpadl.gpns())?,
+            _gpadl: gpadl,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpadl::GpadlId;
+    use crate::gpadl::GpadlMap;
+    use ring::PAGE_SIZE;
+    use ring::RingMem;
+    use ring::gparange::MultiPagedRangeBuf;
+    use test_with_tracing::test;
+
+    #[test]
+    fn gpadl_wraps_across_discontiguous_pages() {
+        let gm = GuestMemory::allocate(4 * PAGE_SIZE);
+        gm.fill_at(2 * PAGE_SIZE as u64, 0xa5, PAGE_SIZE).unwrap();
+        let map = GpadlMap::new();
+        let id = GpadlId(1);
+        let buf = vec![3 * PAGE_SIZE as u64, 0, 1, 3];
+        map.add(id, MultiPagedRangeBuf::from_range_buffer(1, buf).unwrap());
+        let gpadl = AlignedGpadlView::new(map.view().map(id).unwrap()).unwrap();
+        let mem = GpadlRingMem::new(gpadl, &gm).unwrap();
+        let reader = IncomingRing::new(&mem).unwrap();
+        let writer = OutgoingRing::new(&mem).unwrap();
+        assert!(reader.supports_pending_send_size());
+        assert_eq!(gm.read_plain::<u32>(8).unwrap(), 1);
+        assert_eq!(gm.read_plain::<u32>(64).unwrap(), 1);
+        writer.set_pending_send_size(17).unwrap();
+        assert_eq!(gm.read_plain::<u32>(12).unwrap(), 24);
+        let mut expected = vec![0; 2 * PAGE_SIZE];
+        for addr in [PAGE_SIZE - 3, 2 * PAGE_SIZE - 5, 2 * PAGE_SIZE + 11] {
+            let payload: [u8; 32] = std::array::from_fn(|i| (addr + i) as u8);
+            mem.write_at(addr, &payload);
+            for (i, &value) in payload.iter().enumerate() {
+                expected[(addr + i) % (2 * PAGE_SIZE)] = value;
+            }
+            let mut actual = vec![0; 2 * PAGE_SIZE];
+            gm.read_at(PAGE_SIZE as u64, &mut actual[..PAGE_SIZE])
+                .unwrap();
+            gm.read_at(3 * PAGE_SIZE as u64, &mut actual[PAGE_SIZE..])
+                .unwrap();
+            assert_eq!(actual, expected);
+            let mut read = [0; 32];
+            mem.read_at(addr, &mut read);
+            assert_eq!(read, payload);
+        }
+        assert_eq!(
+            gm.read_plain::<[u8; PAGE_SIZE]>(2 * PAGE_SIZE as u64)
+                .unwrap(),
+            [0xa5; PAGE_SIZE]
+        );
     }
 }
 
 impl ring::RingMem for GpadlRingMem {
     #[inline]
     fn len(&self) -> usize {
-        self.ring.len()
+        (self.pages.pages().len() - 1) * ring::PAGE_SIZE
     }
 
     #[inline]
-    fn read_at(&self, addr: usize, data: &mut [u8]) {
-        self.ring.read_at(addr, data)
+    fn read_data(&self, addr: usize, data: &mut [u8]) {
+        self.pages.read_at(ring::PAGE_SIZE + addr, data)
     }
 
     #[inline]
-    fn write_at(&self, addr: usize, data: &[u8]) {
-        self.ring.write_at(addr, data)
+    fn write_data(&self, addr: usize, data: &[u8]) {
+        self.pages.write_at(ring::PAGE_SIZE + addr, data)
     }
 
     #[inline]
-    fn read_aligned(&self, addr: usize, data: &mut [u8]) {
-        self.ring.read_aligned(addr, data)
+    fn read_control(&self, offset: usize) -> u32 {
+        self.pages.load_u32(offset)
     }
 
     #[inline]
-    fn write_aligned(&self, addr: usize, data: &[u8]) {
-        self.ring.write_aligned(addr, data)
-    }
-
-    #[inline]
-    fn control(&self) -> &[AtomicU32; vmbus_ring::CONTROL_WORD_COUNT] {
-        self.ring.control()
+    fn write_control(&self, offset: usize, value: u32) {
+        self.pages.store_u32(offset, value)
     }
 }
 

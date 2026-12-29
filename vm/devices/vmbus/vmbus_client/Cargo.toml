@@ -29,6 +29,7 @@ tracing.workspace = true
 zerocopy.workspace = true
 
 [dev-dependencies]
+user_driver_emulated_mock.workspace = true
 pal_async.workspace = true
 test_with_tracing.workspace = true
 

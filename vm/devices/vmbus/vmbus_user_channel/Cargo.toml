@@ -13,7 +13,6 @@ vmbus_ring.workspace = true
 
 guid.workspace = true
 pal_async.workspace = true
-safeatomic.workspace = true
 sparse_mmap.workspace = true
 
 filepath.workspace = true

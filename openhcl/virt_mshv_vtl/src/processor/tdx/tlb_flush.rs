@@ -11,7 +11,6 @@ use hcl::ioctl::ProcessorRunner;
 use hcl::ioctl::tdx::Tdx;
 use hvdef::hypercall::HvGvaRange;
 use inspect::Inspect;
-use safeatomic::AtomicSliceOps;
 use std::num::Wrapping;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
@@ -163,14 +162,7 @@ impl UhProcessor<'_, TdxBacked> {
         } else {
             gla_flags.set_list(true);
 
-            let page_mapping = flush_page.as_slice();
-
-            for (d, s) in page_mapping
-                .chunks(size_of::<HvGvaRange>())
-                .zip(flush_addrs)
-            {
-                d.atomic_write(s.as_bytes());
-            }
+            flush_page.write_at(0, flush_addrs.as_bytes());
 
             let gla_list = TdxGlaListInfo::new()
                 .with_list_gpa(flush_page.pfns()[0])

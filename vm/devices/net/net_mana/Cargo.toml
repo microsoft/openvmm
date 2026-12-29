@@ -19,7 +19,6 @@ vmcore.workspace = true
 inspect = { workspace = true, features = ["std"] }
 inspect_counters.workspace = true
 pal_async.workspace = true
-safeatomic.workspace = true
 
 anyhow.workspace = true
 async-trait.workspace = true

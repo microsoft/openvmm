@@ -37,7 +37,6 @@ use guid::Guid;
 use pal_async::driver::Driver;
 use pal_async::wait::PolledWait;
 use parking_lot::Mutex;
-use safeatomic::AtomicSliceOps;
 use sparse_mmap::SparseMapping;
 use std::fs::File;
 use std::io::Write;
@@ -70,53 +69,24 @@ const OUT_RING_SIZE: usize = 0x10000;
 const IN_RING_SIZE: usize = 0x10000;
 
 impl RingMem for MappedRingMem {
-    fn control(&self) -> &[std::sync::atomic::AtomicU32; vmbus_ring::CONTROL_WORD_COUNT] {
+    fn read_control(&self, offset: usize) -> u32 {
+        self.mapping.load_u32(self.offset + offset).unwrap()
+    }
+
+    fn write_control(&self, offset: usize, value: u32) {
+        self.mapping.store_u32(self.offset + offset, value).unwrap()
+    }
+
+    fn read_data(&self, addr: usize, data: &mut [u8]) {
         self.mapping
-            .atomic_slice(self.offset, CONTROL_SIZE)
-            .as_atomic_slice()
-            .unwrap()[..vmbus_ring::CONTROL_WORD_COUNT]
-            .as_array()
+            .read_at(self.offset + CONTROL_SIZE + addr, data)
             .unwrap()
     }
 
-    fn read_at(&self, mut addr: usize, data: &mut [u8]) {
-        debug_assert!(addr + data.len() <= 2 * self.len);
-        if addr > self.len() {
-            addr -= self.len();
-        }
-        if addr + data.len() <= self.len() {
-            self.mapping
-                .read_at(self.offset + CONTROL_SIZE + addr, data)
-                .unwrap();
-        } else {
-            let (first, last) = data.split_at_mut(self.len() - addr);
-            self.mapping
-                .read_at(self.offset + CONTROL_SIZE + addr, first)
-                .unwrap();
-            self.mapping
-                .read_at(self.offset + CONTROL_SIZE, last)
-                .unwrap();
-        }
-    }
-
-    fn write_at(&self, mut addr: usize, data: &[u8]) {
-        debug_assert!(addr + data.len() <= 2 * self.len);
-        if addr > self.len() {
-            addr -= self.len();
-        }
-        if addr + data.len() <= self.len() {
-            self.mapping
-                .write_at(self.offset + CONTROL_SIZE + addr, data)
-                .unwrap();
-        } else {
-            let (first, last) = data.split_at(self.len() - addr);
-            self.mapping
-                .write_at(self.offset + CONTROL_SIZE + addr, first)
-                .unwrap();
-            self.mapping
-                .write_at(self.offset + CONTROL_SIZE, last)
-                .unwrap();
-        }
+    fn write_data(&self, addr: usize, data: &[u8]) {
+        self.mapping
+            .write_at(self.offset + CONTROL_SIZE + addr, data)
+            .unwrap()
     }
 
     fn len(&self) -> usize {
@@ -186,8 +156,6 @@ pub fn channel(
 
     let mapping = Arc::new(SparseMapping::new(total_mapping_size).map_err(ErrorInner::Mmap)?);
 
-    // Double map the data portion of the ring buffers so that a packet spanning
-    // the end of the ring buffer can be read linearly in VA space.
     let mapping_offset = 0;
     let len = CONTROL_SIZE + OUT_RING_SIZE + CONTROL_SIZE + IN_RING_SIZE;
 

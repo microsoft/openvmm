@@ -189,6 +189,64 @@ pub unsafe fn try_write_bytes<T>(dest: *mut T, val: u8, count: usize) -> Result<
     }
 }
 
+// Mapped memory can have aliases at other access widths. Use the machine's
+// atomic instructions directly rather than forming overlapping Rust atomic
+// references. Unlike volatile I/O, these operations also order other accesses.
+fn check_atomic_alignment<T>(ptr: *const T, is_write: bool) -> Result<(), MemoryError> {
+    if !ptr.addr().is_multiple_of(size_of::<T>()) {
+        return Err(MemoryError {
+            offset: 0,
+            is_write,
+            source: AccessError::UnalignedAtomicAccess {
+                address: ptr.addr(),
+                len: size_of::<T>(),
+            },
+        });
+    }
+    Ok(())
+}
+
+/// Loads a naturally aligned shared control word with sequential consistency
+/// on normal, coherent memory.
+///
+/// # Safety
+/// `src` must point to four reserved bytes, which may or may not be backed.
+#[inline]
+pub unsafe fn try_atomic_load_u32(src: *const u32) -> Result<u32, MemoryError> {
+    check_atomic_alignment(src, false)?;
+    // SAFETY: The caller reserves the word and we checked its alignment.
+    unsafe { try_load32(src) }
+        .map_err(|Fault| MemoryError::from_last_failure(Some(src.cast()), std::ptr::null_mut(), 4))
+}
+
+/// Stores a naturally aligned shared control word with sequential consistency
+/// on normal, coherent memory.
+/// On x86-64 this uses an exchange, so it is not suitable for MMIO.
+///
+/// # Safety
+/// `dest` must point to four reserved bytes, which may or may not be backed.
+/// Access must not violate Rust's aliasing rules.
+#[inline]
+pub unsafe fn try_atomic_store_u32(dest: *mut u32, value: u32) -> Result<(), MemoryError> {
+    check_atomic_alignment(dest, true)?;
+    // SAFETY: The caller reserves the word for writing and we checked its alignment.
+    unsafe { try_store32(dest, value) }
+        .map_err(|Fault| MemoryError::from_last_failure(None, dest.cast(), 4))
+}
+
+/// Loads a naturally aligned shared 64-bit word with acquire ordering on
+/// normal, coherent memory.
+///
+/// # Safety
+/// `src` must point to eight reserved bytes, which may or may not be backed.
+#[inline]
+pub unsafe fn try_atomic_load_u64(src: *const u64) -> Result<u64, MemoryError> {
+    check_atomic_alignment(src, false)?;
+    // SAFETY: The caller reserves the word and we checked its alignment.
+    unsafe { try_load64(src) }
+        .map_err(|Fault| MemoryError::from_last_failure(Some(src.cast()), std::ptr::null_mut(), 8))
+}
+
 /// Atomically swaps the value at `dest` with `new` when `*dest` is `current`,
 /// using a sequentially-consistent memory ordering.
 ///
@@ -247,15 +305,8 @@ pub unsafe fn try_compare_exchange<T: Copy + IntoBytes + FromBytes>(
         target_arch = "x86_64" => size_of::<T>() <= 8,
         _ => false,
     };
-    if !supports_unaligned && !dest.addr().is_multiple_of(size_of::<T>()) {
-        return Err(MemoryError {
-            offset: 0,
-            is_write: true,
-            source: AccessError::UnalignedAtomicAccess {
-                address: dest.addr(),
-                len: size_of::<T>(),
-            },
-        });
+    if !supports_unaligned {
+        check_atomic_alignment(dest, true)?;
     }
 
     // std caches CPUID results after the first call, so this is just a relaxed
@@ -1176,6 +1227,9 @@ mod tests {
     use crate::AccessFailure;
     use crate::LAST_ACCESS_FAILURE;
     use crate::initialize_try_copy;
+    use crate::try_atomic_load_u32;
+    use crate::try_atomic_load_u64;
+    use crate::try_atomic_store_u32;
     use crate::try_cmpxchg8;
     use crate::try_cmpxchg16;
     use crate::try_cmpxchg32;
@@ -1606,12 +1660,44 @@ mod tests {
     }
 
     #[test]
+    fn atomic_words_reject_unaligned_access_before_mutation() {
+        let mut words = [0x1122_3344_5566_7788_u64, 0x99aa_bbcc_ddee_ff00];
+        let original = words;
+        let ptr = words.as_mut_ptr();
+        // SAFETY: All accesses fit within the exclusively owned two words.
+        unsafe {
+            let unaligned = ptr.byte_add(1);
+            for error in [
+                try_atomic_load_u32(unaligned.cast()).unwrap_err(),
+                try_atomic_store_u32(unaligned.cast(), 0).unwrap_err(),
+                try_atomic_load_u64(unaligned).unwrap_err(),
+            ] {
+                assert_eq!(error.kind(), super::MemoryErrorKind::UnalignedAtomicAccess);
+            }
+            assert_eq!(try_atomic_load_u64(ptr).unwrap(), original[0]);
+        }
+        assert_eq!(words, original);
+    }
+
+    #[test]
     fn test_public_volatile_and_atomic_faults() {
         let mapping = GuardedMapping::new();
         // SAFETY: the middle page is reserved and naturally aligned, with no
         // Rust references to its inaccessible bytes.
         unsafe {
             let guard = mapping.ptr.add(mapping.page_size);
+            for read in [
+                try_atomic_load_u32(guard.cast()).unwrap_err(),
+                try_atomic_load_u64(guard.cast()).unwrap_err(),
+            ] {
+                assert_eq!(read.kind(), super::MemoryErrorKind::AccessViolation);
+                assert_eq!(read.offset(), 0);
+                assert!(!read.is_write);
+            }
+            let write = try_atomic_store_u32(guard.cast(), 42).unwrap_err();
+            assert_eq!(write.kind(), super::MemoryErrorKind::AccessViolation);
+            assert_eq!(write.offset(), 0);
+            assert!(write.is_write);
             let read = try_read_volatile::<u64>(guard.cast()).unwrap_err();
             assert_eq!(read.offset(), 0);
             assert!(!read.is_write);

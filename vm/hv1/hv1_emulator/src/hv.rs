@@ -26,14 +26,15 @@ use hvdef::HvVtlEntryReason;
 use hvdef::Vtl;
 use inspect::Inspect;
 use parking_lot::Mutex;
-use safeatomic::AtomicSliceOps;
 use std::mem::offset_of;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::atomic::fence;
 use virt::x86::MsrError;
 use vm_topology::processor::VpIndex;
 use vmcore::reference_time::ReferenceTimeSource;
 use zerocopy::FromZeros;
+use zerocopy::IntoBytes;
 
 /// The partition-wide hypervisor state.
 #[derive(Inspect)]
@@ -285,7 +286,7 @@ impl ProcessorVtlHv {
             let new_page = reference_tsc_page
                 .remap(v.gpn(), prot_access, false)
                 .map_err(|_| MsrError::InvalidAccess)?;
-            new_page[..4].atomic_write_obj(&HV_REFERENCE_TSC_SEQUENCE_INVALID);
+            new_page.store_u32(0, HV_REFERENCE_TSC_SEQUENCE_INVALID);
 
             if self.partition_state.is_ref_time_backed_by_tsc {
                 // TDX TODO: offset might need to be included
@@ -296,11 +297,14 @@ impl ProcessorVtlHv {
                     *tsc_sequence = tsc_sequence.wrapping_add(1);
                 }
                 let reference_page = hvdef::HvReferenceTscPage {
-                    tsc_sequence: *tsc_sequence,
                     tsc_scale,
                     ..FromZeros::new_zeroed()
                 };
-                new_page.atomic_write_obj(&reference_page);
+                // Keep the sequence invalid until the entire page is ready.
+                let offset = size_of::<u32>();
+                fence(Ordering::Release);
+                new_page.write_at(offset, &reference_page.as_bytes()[offset..]);
+                new_page.store_u32(0, *tsc_sequence);
             }
         } else if !v.enable() {
             mutable.reference_tsc_page.unmap(prot_access);
@@ -334,10 +338,6 @@ impl ProcessorVtlHv {
     }
 
     fn write_hypercall_page(&self, page: &LockedPage) {
-        // Fill the page with int3 to catch invalid jumps into the page.
-        let int3 = 0xcc;
-        page.atomic_fill(int3);
-
         let page_contents: &[u8] = if self.partition_state.vendor.is_amd_compatible() {
             &AMD_HYPERCALL_PAGE.page
         } else if self.partition_state.vendor.is_intel_compatible() {
@@ -346,7 +346,9 @@ impl ProcessorVtlHv {
             unreachable!()
         };
 
-        page[..page_contents.len()].atomic_write(page_contents);
+        // Pad with int3 to catch invalid jumps into the page.
+        page.write_at(0, page_contents);
+        page.write_at(page_contents.len(), &[0xcc; 4096][page_contents.len()..]);
     }
 
     /// Gets the VSM code page offset register that corresponds to the hypercall
@@ -403,8 +405,7 @@ impl ProcessorVtlHv {
         }
 
         let offset = offset_of!(hvdef::HvVpAssistPage, apic_assist);
-        let v = 1u32;
-        self.vp_assist_page[offset..offset + 4].atomic_write_obj(&v);
+        self.vp_assist_page.store_u32(offset, 1);
         true
     }
 
@@ -417,7 +418,7 @@ impl ProcessorVtlHv {
     #[must_use]
     pub fn clear_lazy_eoi(&mut self) -> bool {
         let offset = offset_of!(hvdef::HvVpAssistPage, apic_assist);
-        let v: u32 = self.vp_assist_page[offset..offset + 4].atomic_read_obj();
+        let v = self.vp_assist_page.load_u32(offset);
 
         if v & 1 == 0 {
             // The guest cleared the bit. The caller will perform the EOI to the
@@ -427,7 +428,7 @@ impl ProcessorVtlHv {
             // Clear the bit in case the EOI state changes before the guest runs
             // again.
             let v = v & !1;
-            self.vp_assist_page[offset..offset + 4].atomic_write_obj(&v);
+            self.vp_assist_page.store_u32(offset, v);
             false
         }
     }
@@ -435,25 +436,28 @@ impl ProcessorVtlHv {
     /// Get the register values to restore on vtl return
     pub fn return_registers(&self) -> [u64; 2] {
         let offset = offset_of!(hvdef::HvVpAssistPage, vtl_control.registers);
-        self.vp_assist_page[offset..offset + 16].atomic_read_obj()
+        let mut registers = [0u64; 2];
+        self.vp_assist_page
+            .read_at(offset, registers.as_mut_bytes());
+        registers
     }
 
     /// Set the reason for the vtl return into the vp assist page
     pub fn set_return_reason(&mut self, reason: HvVtlEntryReason) {
         let offset = offset_of!(hvdef::HvVpAssistPage, vtl_control.entry_reason);
-        self.vp_assist_page[offset..offset + 4].atomic_write_obj(&reason);
+        self.vp_assist_page.store_u32(offset, reason.0);
     }
 
     /// Gets whether VINA is currently asserted.
     pub fn vina_asserted(&self) -> bool {
         let offset = offset_of!(hvdef::HvVpAssistPage, vtl_control.vina_status);
-        self.vp_assist_page[offset].load(Ordering::Relaxed) != 0
+        self.vp_assist_page.pages()[0][offset].load(Ordering::Relaxed) != 0
     }
 
     /// Sets whether VINA is currently asserted.
     pub fn set_vina_asserted(&mut self, value: bool) {
         let offset = offset_of!(hvdef::HvVpAssistPage, vtl_control.vina_status);
-        self.vp_assist_page[offset].store(value as u8, Ordering::Relaxed);
+        self.vp_assist_page.pages()[0][offset].store(u8::from(value), Ordering::Relaxed);
     }
 }
 

@@ -32,5 +32,13 @@ thiserror.workspace = true
 tracelimit.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+criterion = { workspace = true, features = ["rayon", "cargo_bench_support"] }
+test_with_tracing.workspace = true
+
+[[bench]]
+name = "ring"
+harness = false
+
 [lints]
 workspace = true

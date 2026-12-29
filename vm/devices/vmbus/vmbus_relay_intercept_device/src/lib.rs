@@ -10,7 +10,10 @@
 #![expect(missing_docs)]
 #![forbid(unsafe_code)]
 
-pub mod ring_buffer;
+/// DMA-backed channel rings.
+pub mod ring_buffer {
+    pub use vmbus_client::driver::MemoryBlockRingMem as MemoryBlockRingBuffer;
+}
 
 use crate::ring_buffer::MemoryBlockRingBuffer;
 use anyhow::Context;

@@ -16,7 +16,6 @@ use pal_async::driver::SpawnDriver;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering::Relaxed;
 use std::task::Poll;
 use user_driver::DmaClient;
@@ -30,7 +29,8 @@ use vmbus_core::protocol::GpadlId;
 use vmbus_core::protocol::UserDefinedData;
 use vmbus_ring::IncomingRing;
 use vmbus_ring::OutgoingRing;
-use vmbus_ring::SingleMappedRingMem;
+use vmbus_ring::PAGE_SIZE;
+use vmbus_ring::RingMem;
 use vmcore::interrupt::Interrupt;
 use vmcore::notify::Notify;
 use vmcore::notify::PolledNotify;
@@ -44,7 +44,43 @@ pub struct OpenParams {
 }
 
 /// The memory type used for the vmbus channel ring buffer.
-pub type MemoryBlockRingMem = SingleMappedRingMem<MemoryBlockView>;
+pub struct MemoryBlockRingMem(MemoryBlock);
+
+impl MemoryBlockRingMem {
+    /// Wraps a DMA allocation containing the control page and ring data.
+    pub fn new(mem: MemoryBlock) -> Self {
+        assert!(mem.len() >= 2 * PAGE_SIZE);
+        Self(mem)
+    }
+}
+
+impl From<MemoryBlock> for MemoryBlockRingMem {
+    fn from(mem: MemoryBlock) -> Self {
+        Self::new(mem)
+    }
+}
+
+impl RingMem for MemoryBlockRingMem {
+    fn len(&self) -> usize {
+        self.0.len() - PAGE_SIZE
+    }
+
+    fn read_control(&self, offset: usize) -> u32 {
+        self.0.load_u32(offset)
+    }
+
+    fn write_control(&self, offset: usize, value: u32) {
+        self.0.store_u32(offset, value)
+    }
+
+    fn read_data(&self, offset: usize, data: &mut [u8]) {
+        self.0.read_at(PAGE_SIZE + offset, data)
+    }
+
+    fn write_data(&self, offset: usize, data: &[u8]) {
+        self.0.write_at(PAGE_SIZE + offset, data)
+    }
+}
 
 /// Opens a vmbus channel, returning the ring buffer parameters.
 pub async fn open_channel(
@@ -53,8 +89,10 @@ pub async fn open_channel(
     params: OpenParams,
     dma_client: &dyn DmaClient,
 ) -> anyhow::Result<RawAsyncChannel<MemoryBlockRingMem>> {
-    let gpadl =
-        dma_client.allocate_dma_buffer(vmbus_ring::PAGE_SIZE * params.ring_pages as usize)?;
+    let split = params.ring_offset_in_pages as usize;
+    let pages = params.ring_pages as usize;
+    anyhow::ensure!(split >= 2 && split + 2 <= pages, "invalid ring sizes");
+    let gpadl = dma_client.allocate_dma_buffer(PAGE_SIZE * pages)?;
 
     let (resp_send, resp_recv) = mesh::oneshot();
     // Detach the task so that it doesn't get dropped (and thereby leak the allocation).
@@ -76,7 +114,7 @@ struct ChannelWorker<D> {
     #[inspect(skip)]
     request_send: mesh::Sender<ChannelRequest>,
     #[inspect(skip)]
-    gpadl: ManuallyDrop<Arc<MemoryBlock>>,
+    gpadl: ManuallyDrop<MemoryBlock>,
     #[inspect(debug)]
     ring_gpadl_id: GpadlId,
     is_gpadl_created: bool,
@@ -130,17 +168,11 @@ impl<D: SpawnDriver> ChannelWorker<D> {
 
         self.is_open = true;
 
-        let in_ring = MemoryBlockView {
-            mem: Arc::clone(&self.gpadl),
-            offset: input.ring_offset_in_pages as usize * vmbus_ring::PAGE_SIZE,
-            len: (input.ring_pages - input.ring_offset_in_pages) as usize * vmbus_ring::PAGE_SIZE,
-        };
-
-        let out_ring = MemoryBlockView {
-            mem: Arc::clone(&self.gpadl),
-            offset: 0,
-            len: input.ring_offset_in_pages as usize * vmbus_ring::PAGE_SIZE,
-        };
+        let split = input.ring_offset_in_pages as usize * PAGE_SIZE;
+        let in_ring = self
+            .gpadl
+            .subblock(split, input.ring_pages as usize * PAGE_SIZE - split);
+        let out_ring = self.gpadl.subblock(0, split);
 
         let signal = ClientSignaller {
             guest_to_host,
@@ -150,8 +182,8 @@ impl<D: SpawnDriver> ChannelWorker<D> {
         };
 
         Ok(RawAsyncChannel {
-            in_ring: IncomingRing::new(SingleMappedRingMem(in_ring))?,
-            out_ring: OutgoingRing::new(SingleMappedRingMem(out_ring))?,
+            in_ring: IncomingRing::new(in_ring.into())?,
+            out_ring: OutgoingRing::new(out_ring.into())?,
             signal: Box::new(signal),
         })
     }
@@ -186,7 +218,7 @@ impl<D: SpawnDriver> ChannelWorker<D> {
             driver,
             offer: offer_info.offer,
             request_send: offer_info.request_send,
-            gpadl: ManuallyDrop::new(Arc::new(gpadl_mem)),
+            gpadl: ManuallyDrop::new(gpadl_mem),
             ring_gpadl_id,
             is_gpadl_created: false,
             is_open: false,
@@ -239,19 +271,6 @@ impl<D: SpawnDriver> ChannelWorker<D> {
     }
 }
 
-/// A view into a [`MemoryBlock`].
-pub struct MemoryBlockView {
-    mem: Arc<MemoryBlock>,
-    offset: usize,
-    len: usize,
-}
-
-impl AsRef<[AtomicU8]> for MemoryBlockView {
-    fn as_ref(&self) -> &[AtomicU8] {
-        &self.mem.as_slice()[self.offset..][..self.len]
-    }
-}
-
 struct ClientSignaller {
     guest_to_host: Interrupt,
     host_to_guest: PolledNotify,
@@ -270,5 +289,34 @@ impl SignalVmbusChannel for ClientSignaller {
             return Poll::Ready(Err(ChannelClosed));
         }
         self.host_to_guest.poll_wait(cx).map(Ok)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+    use user_driver_emulated_mock::DeviceTestMemory;
+
+    #[test]
+    fn dma_ring_wrap_stays_inside_its_subblock() {
+        let memory = DeviceTestMemory::new(8, false, "channel");
+        let block = memory
+            .dma_client()
+            .allocate_dma_buffer(4 * PAGE_SIZE)
+            .unwrap();
+        let ring = MemoryBlockRingMem::new(block.subblock(2 * PAGE_SIZE, 2 * PAGE_SIZE));
+        ring.write_control(4, 16);
+        ring.write_at(PAGE_SIZE - 2, &[1, 2, 3, 4]);
+        assert_eq!(block.read_obj::<u32>(2 * PAGE_SIZE + 4), 16);
+        assert_eq!(block.read_obj::<[u8; 2]>(4 * PAGE_SIZE - 2), [1, 2]);
+        assert_eq!(block.read_obj::<[u8; 2]>(3 * PAGE_SIZE), [3, 4]);
+        assert_eq!(block.read_obj::<u32>(4), 0);
+        assert_eq!(block.read_obj::<u32>(PAGE_SIZE), 0);
+        block.write_obj(2 * PAGE_SIZE, &24u32);
+        assert_eq!(ring.read_control(0), 24);
+        let mut data = [0; 4];
+        ring.read_at(PAGE_SIZE - 2, &mut data);
+        assert_eq!(data, [1, 2, 3, 4]);
     }
 }

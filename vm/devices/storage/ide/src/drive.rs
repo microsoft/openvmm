@@ -13,12 +13,74 @@ use crate::DriveType;
 use crate::NewDeviceError;
 use atapi_drive::AtapiDrive;
 use guestmem::GuestMemory;
+use guestmem::GuestMemoryError;
+use guestmem::ranges::PagedRange;
 use hard_drive::HardDrive;
 use ide_resources::IdePath;
 use inspect::Inspect;
 use inspect::InspectMut;
+use scsi_buffers::RequestBuffers;
 use std::fmt::Debug;
+use std::ops::Range;
+use std::sync::atomic::Ordering;
 use std::task::Context;
+use vmcore::save_restore::RestoreError;
+
+/// PIO, DMA and the asynchronous disk request all use the same allocation.
+#[derive(Clone)]
+struct CommandBuffer {
+    memory: GuestMemory,
+}
+
+impl CommandBuffer {
+    fn new(len: usize) -> Self {
+        Self {
+            memory: GuestMemory::allocate(len),
+        }
+    }
+
+    fn buffers(&self, len: usize, is_write: bool) -> RequestBuffers<'_> {
+        // ATAPI uses up to 128 KiB; ATA uses only the first 64 KiB.
+        const GPNS: &[u64] = &[
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31,
+        ];
+        assert!(len <= self.memory.inner_buf().unwrap().len());
+        RequestBuffers::new(
+            &self.memory,
+            PagedRange::new(0, len, GPNS).unwrap(),
+            is_write,
+        )
+    }
+
+    fn dma_transfer(
+        &self,
+        guest: &GuestMemory,
+        gpa: u64,
+        range: Range<usize>,
+        len: usize,
+        direction: DmaType,
+    ) -> Result<(), GuestMemoryError> {
+        let bytes = &self.memory.inner_buf().unwrap()[range][..len];
+        match direction {
+            DmaType::Write => guest.write_from_atomic(gpa, bytes),
+            DmaType::Read => guest.read_to_atomic(gpa, bytes),
+        }
+    }
+
+    fn save(&self, range: Range<usize>) -> Vec<u8> {
+        self.memory.inner_buf().unwrap()[range]
+            .iter()
+            .map(|byte| byte.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    fn restore(&self, bytes: &[u8]) -> Result<(), RestoreError> {
+        self.memory
+            .write_at(0, bytes)
+            .map_err(|e| RestoreError::InvalidSavedState(e.into()))
+    }
+}
 
 #[derive(Debug, Copy, Clone, Inspect)]
 pub enum DriveRegister {
@@ -122,7 +184,7 @@ impl DiskDrive {
         guest_memory: &GuestMemory,
         gpa: u64,
         len: usize,
-    ) -> Result<(), guestmem::GuestMemoryError> {
+    ) -> Result<(), GuestMemoryError> {
         match self {
             DiskDrive::HardDevice(device) => device.dma_transfer(guest_memory, gpa, len),
             DiskDrive::OpticalDevice(device) => device.dma_transfer(guest_memory, gpa, len),

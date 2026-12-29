@@ -25,7 +25,6 @@ use mesh::rpc::RpcError;
 use mesh::rpc::RpcSend;
 use nvme_spec::AsynchronousEventRequestDw0;
 use pal_async::driver::SpawnDriver;
-use safeatomic::AtomicSliceOps;
 use slab::Slab;
 use std::future::poll_fn;
 use std::num::Wrapping;
@@ -49,6 +48,7 @@ use zerocopy::FromZeros;
 
 /// Value for unused PRP entries, to catch/mitigate buffer size mismatches.
 const INVALID_PAGE_ADDR: u64 = !(PAGE_SIZE as u64 - 1);
+pub(super) const PRP_LIST_ENTRIES: usize = PAGE_SIZE / size_of::<u64>();
 
 const SQ_ENTRY_SIZE: usize = size_of::<spec::Command>();
 const CQ_ENTRY_SIZE: usize = size_of::<spec::Completion>();
@@ -817,7 +817,7 @@ impl Issuer {
                     .iter()
                     .map(|&gpn| guest_memory.iova(gpn * PAGE_SIZE64).unwrap()),
             )
-            .await
+            .await?
         } else {
             tracing::debug!(opcode = opcode.0, size = mem.len(), "double buffering");
 
@@ -841,7 +841,7 @@ impl Issuer {
                 (0..double_buffer_pages.page_count())
                     .map(|i| double_buffer_pages.physical_address(i)),
             )
-            .await
+            .await?
         };
 
         command.dptr = prp.dptr;
@@ -860,7 +860,7 @@ impl Issuer {
         &self,
         offset: u64,
         mut iovas: impl ExactSizeIterator<Item = u64>,
-    ) -> Prp<'_> {
+    ) -> Result<Prp<'_>, RequestError> {
         let mut prp_pages = None;
         let dptr = match iovas.len() {
             0 => [INVALID_PAGE_ADDR; 2],
@@ -868,7 +868,9 @@ impl Issuer {
             2 => [iovas.next().unwrap() + offset, iovas.next().unwrap()],
             _ => {
                 let a = iovas.next().unwrap();
-                assert!(iovas.len() <= 4096);
+                if iovas.len() > PRP_LIST_ENTRIES {
+                    return Err(RequestError::TooLarge);
+                }
                 let prp = self
                     .alloc
                     .alloc_pages(1)
@@ -876,18 +878,15 @@ impl Issuer {
                     .expect("pool capacity is >= 1 page");
 
                 let prp_addr = prp.physical_address(0);
-                let page = prp.page_as_slice(0);
-                for (iova, dest) in iovas.zip(page.chunks_exact(8)) {
-                    dest.atomic_write_obj(&iova.to_le_bytes());
-                }
+                prp.write_page_addresses(0, iovas);
                 prp_pages = Some(prp);
                 [a + offset, prp_addr]
             }
         };
-        Prp {
+        Ok(Prp {
             dptr,
             _pages: prp_pages,
-        }
+        })
     }
 
     pub async fn issue_neither(
@@ -942,7 +941,7 @@ impl Issuer {
 
         let prp = self
             .make_prp(0, (0..mem.page_count()).map(|i| mem.physical_address(i)))
-            .await;
+            .await?;
 
         command.dptr = prp.dptr;
         let completion = self.issue_raw(command).await;
