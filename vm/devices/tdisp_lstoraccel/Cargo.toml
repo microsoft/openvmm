@@ -8,11 +8,14 @@ rust-version.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
+crypto.workspace = true
+getrandom.workspace = true
 mesh_protobuf.workspace = true
 nvme_spec.workspace = true
 thiserror.workspace = true
 vmcore.workspace = true
 zerocopy.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 disklayer_ram.workspace = true

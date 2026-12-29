@@ -3,9 +3,6 @@
 
 //! Windows DNS resolver backend implementation using DnsQueryRaw API.
 //!
-// UNSAFETY: FFI calls to Windows DNS API functions.
-#![expect(unsafe_code)]
-
 mod api;
 
 use super::DnsRequestInternal;
@@ -189,7 +186,9 @@ impl DnsBackend for WindowsDnsResolverBackend {
                 result,
                 "dns_windows: DnsQueryRaw failed",
             );
-            // SAFETY: We're reclaiming ownership of the context we just created
+            // SAFETY: The query is not pending, so the callback will never run
+            // and `context_ptr` (from `Box::into_raw` above) is still owned
+            // here.
             unsafe {
                 let _ = Box::from_raw(context_ptr);
             }
@@ -211,8 +210,10 @@ impl WindowsDnsResolverBackend {
             .collect();
 
         for cancel_handle in pending {
-            // SAFETY: We're calling DnsCancelQueryRaw with a valid cancel handle.
-            // The cancel handle remains allocated while this call is in progress.
+            // SAFETY: Slab entries only exist for queries that DnsQueryRaw
+            // accepted as pending (failed submissions are removed before
+            // `query` returns), so the handle was initialized by DnsQueryRaw.
+            // The cloned `Arc` keeps it allocated during this call.
             let result = unsafe { api::DnsCancelQueryRaw(cancel_handle.get()) };
             if result != NO_ERROR as i32 {
                 tracelimit::warn_ratelimited!(
@@ -242,16 +243,19 @@ enum DnsResultError {
 ///
 /// # Safety
 ///
-/// `query_results` must be a valid pointer to a `DNS_QUERY_RAW_RESULT` allocated by Windows.
+/// `query_results` must be null or point to a valid `DNS_QUERY_RAW_RESULT`
+/// whose `queryRawResponse` (if non-null) points to `queryRawResponseSize`
+/// readable bytes, all remaining valid for the duration of the call.
 unsafe fn process_dns_results(
     query_results: *const DNS_QUERY_RAW_RESULT,
 ) -> Result<Vec<u8>, DnsResultError> {
     // Query results could be null if the query was cancelled
-    // SAFETY: if query_results is not null, then it is a valid pointer provided by Windows
+    // SAFETY: The caller guarantees `query_results` is null or valid.
     let results = unsafe { query_results.as_ref().ok_or(DnsResultError::NullResults)? };
 
     if results.queryRawResponseSize > 0 && !results.queryRawResponse.is_null() {
-        // SAFETY: queryRawResponse points to a buffer of queryRawResponseSize bytes allocated by Windows
+        // SAFETY: The caller guarantees the non-null response buffer holds
+        // `queryRawResponseSize` readable bytes.
         let response_data = unsafe {
             std::slice::from_raw_parts(
                 results.queryRawResponse,
@@ -270,13 +274,16 @@ unsafe fn process_dns_results(
 ///
 /// # Safety
 ///
-/// The Windows DNS API calls this function when a DNS query completes.
-/// The `query_context` must be a valid pointer to a `RawCallbackContext`.
+/// Must only be called by the Windows DNS API, exactly once per query that
+/// [`WindowsDnsResolverBackend::query`] submitted as pending, with that query's
+/// `query_context` (an owned `Box<RawCallbackContext>` pointer) and a results
+/// pointer that is null or valid until freed here.
 unsafe extern "system" fn dns_query_raw_callback(
     query_context: *const core::ffi::c_void,
     query_results: *const DNS_QUERY_RAW_RESULT,
 ) {
-    // SAFETY: The context pointer was created by us in query() and is valid.
+    // SAFETY: Per this function's contract, `query_context` came from
+    // `Box::into_raw` in `query` and ownership is reclaimed exactly once.
     let context = unsafe { Box::from_raw(query_context.cast::<RawCallbackContext>().cast_mut()) };
 
     let _cancel_handle = context.pending_requests.lock().remove(context.slab_key);

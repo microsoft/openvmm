@@ -941,14 +941,13 @@ impl MapperTask {
             ),
             _ => match mode {
                 #[cfg(target_os = "linux")]
-                FileMappingMode::Shared if hugetlb =>
-                    self.inner.mapping.map_file_no_reserve(
-                        range.start() as usize,
-                        range.len() as usize,
-                        mappable,
-                        file_offset,
-                        writable,
-                    ),
+                FileMappingMode::Shared if hugetlb => self.inner.mapping.map_file_no_reserve(
+                    range.start() as usize,
+                    range.len() as usize,
+                    mappable,
+                    file_offset,
+                    writable,
+                ),
                 FileMappingMode::Shared => self.inner.mapping.map_file(
                     range.start() as usize,
                     range.len() as usize,

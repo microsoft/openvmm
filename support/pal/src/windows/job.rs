@@ -56,6 +56,41 @@ impl Job {
         }
         Ok(())
     }
+
+    /// Terminates every process in the job with `exit_code`.
+    ///
+    /// Returns a waitable token that remains valid while this job is borrowed.
+    /// Waiting on the token completes after the processes terminated by this
+    /// request have exited. The job is not signaled merely because all
+    /// processes exit normally. Its event is sticky, so an earlier termination
+    /// request may leave it signaled.
+    pub fn terminate(&self, exit_code: u32) -> io::Result<JobTermination<'_>> {
+        // SAFETY: `TerminateJobObject` is safe to call with a valid handle.
+        let r = unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(
+                self.0.as_raw_handle(),
+                exit_code,
+            )
+        };
+        if r == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(JobTermination(self))
+    }
+}
+
+/// A waitable job event returned after requesting termination.
+///
+/// This can only be obtained from [`Job::terminate`], making the condition
+/// required for the job's termination event explicit. The event may already
+/// be signaled if an earlier termination request completed.
+#[must_use = "wait on this token to observe job termination completion"]
+pub struct JobTermination<'a>(&'a Job);
+
+impl AsHandle for JobTermination<'_> {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
+    }
 }
 
 impl AsHandle for Job {
@@ -73,5 +108,55 @@ impl From<OwnedHandle> for Job {
 impl From<Job> for OwnedHandle {
     fn from(job: Job) -> Self {
         job.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Job;
+    use crate::windows::process::empty_process;
+    use std::os::windows::io::AsHandle;
+    use std::os::windows::io::AsRawHandle;
+    use test_with_tracing::test;
+
+    #[test]
+    fn terminate_signals_job_after_process_exit() {
+        let child = empty_process().unwrap();
+        let termination = child.job.terminate(42).unwrap();
+        let job_handle = termination.as_handle().as_raw_handle();
+        // SAFETY: `job_handle` is valid and remains owned by `child.job`.
+        let wait_result = unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(job_handle, 5_000)
+        };
+        child.process.wait();
+        assert_eq!(child.process.exit_code(), 42);
+        assert_eq!(
+            wait_result,
+            windows_sys::Win32::Foundation::WAIT_OBJECT_0,
+            "job did not become signaled after termination"
+        );
+    }
+
+    #[test]
+    fn terminate_signals_empty_job() {
+        let job = Job::new().unwrap();
+        let job_handle = job.as_handle().as_raw_handle();
+        // SAFETY: `job_handle` is valid and remains owned by `job`.
+        assert_eq!(
+            unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(job_handle, 0) },
+            windows_sys::Win32::Foundation::WAIT_TIMEOUT
+        );
+
+        let termination = job.terminate(42).unwrap();
+        let job_handle = termination.as_handle().as_raw_handle();
+        // SAFETY: `job_handle` is valid and remains owned by `job`.
+        let wait_result = unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(job_handle, 5_000)
+        };
+        assert_eq!(
+            wait_result,
+            windows_sys::Win32::Foundation::WAIT_OBJECT_0,
+            "empty job did not become signaled after termination"
+        );
     }
 }

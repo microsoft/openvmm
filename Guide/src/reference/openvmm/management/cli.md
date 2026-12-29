@@ -19,6 +19,20 @@ describes the source definitions.
   `MAJOR.MINOR.PATCH`. On Windows, the executable's `VERSIONINFO` uses the
   product version as `MAJOR.MINOR.PATCH.0`.
 * `--processors <COUNT>`: The number of processors. Defaults to 1.
+* `--single-process`: Run workers in the control process. This is the default
+  for RPC servers (`--rpc`, `--ttrpc`, and `--grpc`).
+* `--multi-process`: Run workers in separate child processes. This is the
+  default for normal CLI execution and an explicit opt-in for RPC servers.
+  Conflicts with `--single-process`.
+* `--sandbox`: Opt in to Linux confinement of VM and TPM worker processes.
+  Disabled by default. RPC servers also require `--multi-process`.
+  Conflicts with `--single-process` and `--trace-dir`. See
+  [Worker sandboxing](../../architecture/sandbox.md) for requirements and limits.
+* `--trace-dir <DIR>`: In Linux debug builds, write structured syscall traces for
+  separate Mesh worker processes to this directory. Incompatible with
+  single-process mode and sandboxing; RPC servers require `--multi-process`.
+  See `support/sandbox_profiler/README.md` for trace
+  collection and candidate sandbox profile generation.
 * `--memory <SPEC>`: Configure guest RAM. Defaults to `size=1G`.
   `SPEC` can be a size-only shorthand, such as `--memory 4G`, or a
   comma-separated key/value list:
@@ -72,9 +86,11 @@ describes the source definitions.
   exports, using copying paths where supported. Intended for testing; defaults
   to off. MSHV SNP applies this restriction automatically. This option does not
   provide kernel memory isolation.
-* `--restore-snapshot <DIR>`: Restore RAM and device state from a snapshot.
-  Pass the same boot and device flags used at save time. Uses
-  `<DIR>/memory.bin` and conflicts with explicit memory backing files.
+* `--restore path=<DIR>,kind=<same-vm|clone>`: Restore RAM and device state
+  from a snapshot. Both options are required. `kind` says whether the restored
+  VM is the saved VM (`same-vm`) or a new copy of it (`clone`). Pass the same
+  boot and device flags used at save time. Uses `<DIR>/memory.bin` and
+  conflicts with explicit memory backing files.
 * `--hv`: Exposes Hyper-V enlightenments. VMBus is enabled by default
   when `--hv` is active; pass `--no-vmbus` to suppress VMBus while keeping
   enlightenments.
@@ -472,7 +488,7 @@ available during a conventional boot. The flag defaults to off and requires
 name:
 
 ```sh
---pcie-root-port rc0:rp0,hotplug,acs=0x005f,cxl
+--pcie-root-port rc0:rp0,hotplug=native,acs=0x005f,cxl
 ```
 
 - `addr=<dev>[.<fn>]`: places the root port at a fixed device/function on
@@ -480,7 +496,12 @@ name:
   `0x`-prefixed hex). When omitted, the port is assigned the lowest
   available devfn. Ports are assigned in order, so an explicit `addr` that
   collides with an already-assigned port is an error.
-- `hotplug`: enables hotplug support for that root port.
+- `hotplug=native`: enables native hotplug for that root port.
+- `hotplug=acpi`: configures ACPI hotplug for a root port that is empty at
+  boot. Use UEFI or ACPI Linux direct boot (with an IOAPIC on x86). The
+  host bridge cannot use CXL, contain switches, or have native hotplug
+  ports. This option configures the port only; the standalone CLI does
+  not provide commands to attach or eject devices at runtime.
 - `acs=<mask>`: sets the Access Control Services capability mask for the
   root port. The value can be decimal or hexadecimal. Default is `0x005f`.
   Use `acs=0` to disable ACS for a root port.
@@ -495,7 +516,8 @@ name:
 ```
 
 - `num_downstream_ports=<N>`: number of downstream ports for the switch.
-- `hotplug`: enables hotplug support on all downstream switch ports.
+- `hotplug=native`: enables native hotplug on all downstream
+  switch ports. ACPI hotplug is supported only on root ports.
 - `acs=<mask>`: ACS capability mask requested for downstream switch ports.
   The upstream switch port does not expose ACS. Default is `0x005f`.
   Use `acs=0` to disable ACS for switch downstream ports.

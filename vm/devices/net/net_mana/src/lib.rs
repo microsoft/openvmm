@@ -91,6 +91,9 @@ const SPLIT_HEADER_BOUNCE_PAGE_LIMIT: u32 = 4;
 const RX_BOUNCE_BUFFER_PAGE_LIMIT: u32 = 64;
 const TX_BOUNCE_BUFFER_PAGE_LIMIT: u32 = 64;
 
+/// Maximum LSO MSS representable in GDMA's 14-bit client unit data field.
+const MAX_GDMA_LSO_MSS: u16 = (1 << 14) - 1;
+
 #[cfg(test)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ManaTestConfiguration {
@@ -904,6 +907,11 @@ impl<T: DeviceBacking + Send> Queue for ManaQueue<T> {
     }
 
     fn poll_ready(&mut self, cx: &mut Context<'_>, _pool: &mut dyn BufferAccess) -> Poll<()> {
+        // Software dropped packets will not generate a completion event.
+        // Report readiness if there are dropped TX packets.
+        if !self.dropped_tx.is_empty() {
+            return Poll::Ready(());
+        }
         if !self.tx_cq_armed || !self.rx_cq_armed {
             return Poll::Ready(());
         }
@@ -1251,7 +1259,14 @@ impl<T: DeviceBacking> ManaQueue<T> {
 
         let mut bounce_buffer = self.tx_bounce_buffer.start_allocation();
         if self.rx_bounce_buffer.is_some() {
-            assert!(!meta.flags.offload_tcp_segmentation());
+            if meta.flags.offload_tcp_segmentation() {
+                tracelimit::error_ratelimited!(
+                    mss = meta.max_segment_size,
+                    "LSO is unsupported with bounce-buffer DMA"
+                );
+                // Drop the packet
+                return Ok(None);
+            }
             let mut buf = match bounce_buffer.allocate(meta.len) {
                 Ok(buf) => buf,
                 Err(err) => {
@@ -1291,6 +1306,14 @@ impl<T: DeviceBacking> ManaQueue<T> {
                     return Ok(None);
                 };
                 builder.set_client_oob_in_sgl(header_len_u8);
+                if meta.max_segment_size > MAX_GDMA_LSO_MSS {
+                    tracelimit::error_ratelimited!(
+                        mss = meta.max_segment_size,
+                        "LSO MSS exceeds the GDMA client unit data field"
+                    );
+                    // Drop the packet
+                    return Ok(None);
+                }
                 builder.set_gd_client_unit_data(meta.max_segment_size);
 
                 let (head_iova, used_segments, used_segments_len) =
@@ -1366,7 +1389,7 @@ impl<T: DeviceBacking> ManaQueue<T> {
             // Hardware limit for short oob is 31. Max WQE size is 512 bytes.
             // Hardware limit for long oob is 30.
             let hardware_segment_limit = if short_format { 31 } else { 30 };
-            let segment_count = builder.sge_count() + segments.len() as u8;
+            let segment_count = usize::from(builder.sge_count()) + segments.len();
             if segment_count <= hardware_segment_limit {
                 let mut segment_offset = segment_offset;
                 for tail in segments {
@@ -1430,9 +1453,10 @@ impl<T: DeviceBacking> ManaQueue<T> {
                     }
 
                     builder.push_sge(sge);
-                    if builder.sge_count() == hardware_segment_limit {
+                    let sge_count = usize::from(builder.sge_count());
+                    if sge_count == hardware_segment_limit {
                         tracelimit::error_ratelimited!(
-                            segments_remaining = segment_count - builder.sge_count(),
+                            segments_remaining = segment_count - sge_count,
                             hardware_segment_limit,
                             "Failed to bounce buffer the packet too many segments"
                         );
@@ -1451,7 +1475,7 @@ impl<T: DeviceBacking> ManaQueue<T> {
                 self.stats.tx_packets_coalesced.increment();
             };
 
-            assert!(builder.sge_count() <= hardware_segment_limit);
+            assert!(usize::from(builder.sge_count()) <= hardware_segment_limit);
         }
 
         let wqe_len = builder

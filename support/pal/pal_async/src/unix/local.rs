@@ -126,7 +126,9 @@ fn poll(pollfds: &mut [libc::pollfd], timeout: Option<&Duration>) -> i32 {
         tv_nsec: timeout.subsec_nanos().into(),
     });
 
-    // SAFETY: calling as documented.
+    // SAFETY: `pollfds` is valid for reads and writes of its length,
+    // `timeout` is null or points to a valid timespec, and the signal mask is
+    // null (meaning unchanged), all for the duration of the call.
     unsafe {
         libc::ppoll(
             pollfds.as_mut_ptr(),
@@ -139,7 +141,8 @@ fn poll(pollfds: &mut [libc::pollfd], timeout: Option<&Duration>) -> i32 {
 
 #[cfg(not(target_os = "linux"))]
 fn poll(pollfds: &mut [libc::pollfd], timeout: Option<&Duration>) -> i32 {
-    // SAFETY: calling as documented.
+    // SAFETY: `pollfds` is valid for reads and writes of its length for the
+    // duration of the call.
     unsafe {
         libc::poll(
             pollfds.as_mut_ptr(),

@@ -9,6 +9,7 @@ use crate::create_function_with_restore;
 use crate::tmk_assert;
 use opentmk_core::context::InterruptPlatformTrait;
 use opentmk_core::context::SecureInterceptPlatformTrait;
+use opentmk_core::context::StartVpFlags;
 use opentmk_core::context::VirtualProcessorPlatformTrait;
 use opentmk_core::context::VtlPlatformTrait;
 
@@ -65,10 +66,10 @@ where
     tmk_assert!(r.is_ok(), "setup_interrupt_handler should succeed");
     log::info!("set intercept handler successfully!");
 
-    let r = ctx.setup_partition_vtl(Vtl::Vtl1);
+    let r = ctx.setup_partition_vtl(Vtl::Vtl1, None);
     tmk_assert!(r.is_ok(), "setup_partition_vtl should succeed");
 
-    let r = ctx.start_on_vp(VpExecToken::new(0, Vtl::Vtl1).command(move |ctx: &mut T| {
+    let r = ctx.start_on_vp(StartVpFlags::new(), VpExecToken::new(0, Vtl::Vtl1).command(move |ctx: &mut T| {
         log::info!("successfully started running VTL1 on vp0.");
         let r = ctx.setup_secure_intercept(0x30);
         tmk_assert!(r.is_ok(), "setup_secure_intercept should succeed");

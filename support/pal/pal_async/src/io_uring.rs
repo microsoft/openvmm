@@ -3,9 +3,6 @@
 
 //! io-uring submission trait.
 
-// UNSAFETY: The `IoUringSubmit` trait has an unsafe method for submitting SQEs.
-#![expect(unsafe_code)]
-
 pub use squeue::Entry;
 
 use io_uring::squeue;
@@ -55,8 +52,14 @@ pub trait IoUringSubmit: Send + Sync {
     ///
     /// # Safety
     ///
-    /// All memory referenced by the SQE must remain valid for the lifetime of
-    /// the returned future.
+    /// The SQE must be valid for the kernel to execute, and all memory
+    /// referenced by the SQE must remain valid for the lifetime of the returned
+    /// future.
+    ///
+    /// The SQE must produce exactly one completion: multishot operations and
+    /// flags that suppress or add completions (such as
+    /// `IOSQE_CQE_SKIP_SUCCESS`) are not allowed. The SQE's `user_data` is
+    /// overwritten by the implementation.
     ///
     /// This can be hard to do safely; in particular, if this future can be
     /// leaked (via [`std::mem::forget`] or otherwise) then the caller must

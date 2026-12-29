@@ -53,6 +53,7 @@ members = [
   "petri/incubator",
   "petri/make_imc_hive",
   "petri/petri-tool",
+  "support/sandbox_profiler",
   "vm/devices/get/test_igvm_agent_rpc_server",
   "vm/devices/storage/openvmm-img",
   "vm/devices/tpm/tpm_guest_tests",
@@ -122,6 +123,7 @@ vmm_test_igvm_agent = { path = "vmm_tests/vmm_test_igvm_agent" }
 vmm_test_macros = { path = "vmm_tests/vmm_test_macros" }
 
 petri = { path = "petri" }
+fsbench = { path = "petri/fsbench" }
 initrd_cpio = { path = "petri/initrd_cpio" }
 mshv_host_boot = { path = "petri/mshv_host_boot" }
 petri_artifacts_common = { path = "petri/petri_artifacts_common" }
@@ -170,6 +172,7 @@ mesh_remote = { path = "support/mesh/mesh_remote" }
 mesh_rpc = { path = "support/mesh/mesh_rpc" }
 mesh_tracing = { path = "support/mesh_tracing" }
 mesh_worker = { path = "support/mesh/mesh_worker" }
+pal_tracer = { path = "support/pal/pal_tracer" }
 minircu = { path = "support/minircu" }
 nostd_spin_channel = { path = "support/nostd_spin_channel"}
 otel_tracing = { path = "support/otel_tracing" }
@@ -591,6 +594,7 @@ sha2 = { version = "0.11.0", default-features = false }
 signature = { version = "3.0.0", default-features = false }
 symcrypt = { version = "0.6.0", git = "https://github.com/microsoft/rust-symcrypt.git", rev = "2d83888206139cb8cc522ea3617a1870674ac8a0" }
 x509-cert = { version = "0.3.0-rc.4", default-features = false }
+zeroize = { version = "1.8.1", default-features = false, features = ["alloc"] }
 
 # --- TPMs ---
 # TPM 1.38

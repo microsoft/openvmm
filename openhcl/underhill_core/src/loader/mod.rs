@@ -4,6 +4,7 @@
 //! Functionality to prepare VTL0 to run.
 
 use self::vtl2_config::RuntimeParameters;
+use self::vtl2_config::SlitParameter;
 use crate::loader::vtl0_config::LinuxInfo;
 use crate::worker::ChipsetMmioRanges;
 use crate::worker::FirmwareType;
@@ -19,12 +20,15 @@ use loader::uefi::config;
 use loader_defs::paravisor::PageRegionDescriptor;
 use memory_range::MemoryRange;
 use std::ffi::CString;
+use std::mem::replace;
 use thiserror::Error;
 use tpm_resources::TpmVersion;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::memory::MemoryRangeWithNode;
 use vm_topology::processor::ProcessorTopology;
 use vmm_core::acpi_builder::AcpiTablesBuilder;
+use vmm_core::acpi_builder::GenericInitiator;
+use vmm_core::acpi_builder::SlitInfo;
 use vmotherboard::options::VmChipsetCapabilities;
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
@@ -76,6 +80,12 @@ pub enum Error {
     Finalize(#[source] vtl0_config::Error),
     #[error("invalid acpi table: too short")]
     InvalidAcpiTableLength,
+    #[error("duplicate ACPI override {0:?}")]
+    DuplicateAcpiTable([u8; 4]),
+    #[error("parsing IGVM SLIT")]
+    Slit(#[from] acpi::slit::ParseSlitError),
+    #[error("SRAT domain {domain} is outside {num_nodes} SLIT localities")]
+    SratDomain { domain: u32, num_nodes: usize },
     #[cfg(guest_arch = "aarch64")]
     #[error("expected GICv3 topology")]
     ExpectedGicV3,
@@ -168,6 +178,10 @@ pub fn load(
                 let command_line =
                     CString::new(command_line).expect("constructed from valid CStrings");
 
+                let slit_info = runtime_params
+                    .slit()
+                    .map(SlitParameter::to_slit_info)
+                    .transpose()?;
                 load_linux(LoadLinuxParams {
                     gm,
                     mem_layout,
@@ -179,6 +193,7 @@ pub fn load(
                     kernel_entrypoint: *kernel_entrypoint,
                     initrd: *initrd,
                     command_line,
+                    slit_info: slit_info.as_ref(),
                 })?
             }}
             _ => {{
@@ -245,6 +260,44 @@ struct LoadLinuxParams<'a> {
     initrd: Option<(u64, u64)>,
     /// The command line to pass to the kernel.
     command_line: CString,
+    slit_info: Option<&'a SlitInfo>,
+}
+
+impl SlitParameter {
+    fn to_slit_info(&self) -> Result<SlitInfo, acpi::slit::ParseSlitError> {
+        match self {
+            Self::Parsed(slit) => Ok(SlitInfo::from(slit)),
+            // Linux-direct builds its own ACPI tables even on non-isolated VMs.
+            Self::Passthrough(bytes) => Ok(SlitInfo::from(&acpi::slit::Slit::parse(
+                bytes,
+                bytes.len(),
+            )?)),
+        }
+    }
+}
+
+/// Checks that processor, memory, and generic-initiator domain IDs fit within
+/// the SLIT locality count.
+fn validate_slit_srat_domains(
+    info: &SlitInfo,
+    processor_topology: &ProcessorTopology,
+    mem_layout: &MemoryLayout,
+    generic_initiators: &[GenericInitiator],
+) -> Result<(), Error> {
+    let domains = processor_topology
+        .vps()
+        .map(|vp| vp.vnode)
+        .chain(mem_layout.ram().iter().map(|range| range.vnode))
+        .chain(generic_initiators.iter().map(|gi| gi.vnode));
+    for domain in domains {
+        if domain as usize >= info.num_nodes {
+            return Err(Error::SratDomain {
+                domain,
+                num_nodes: info.num_nodes,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Load Linux into VTL0.
@@ -261,14 +314,19 @@ fn load_linux(params: LoadLinuxParams<'_>) -> Result<VpContext, Error> {
         kernel_entrypoint,
         initrd,
         command_line,
+        slit_info,
     } = params;
+
+    if let Some(info) = slit_info {
+        validate_slit_srat_domains(info, processor_topology, mem_layout, &[])?;
+    }
 
     let acpi_builder = AcpiTablesBuilder {
         processor_topology,
         mem_layout,
         cache_topology: None,
         pcie_host_bridges: &vec![],
-        slit_info: None,
+        slit_info,
         generic_initiators: &[],
         arch: vmm_core::acpi_builder::AcpiArchConfig::X86 {
             with_ioapic: true, // openhcl always runs with ioapic
@@ -462,9 +520,10 @@ pub fn write_uefi_config(
         entropy
     }));
 
-    // We will generate these tables unless trusted tables are passed via DevicePlatformSettings
-    let mut build_madt = true;
-    let mut build_srat = true;
+    let mut get_provided_madt = false;
+    let mut get_provided_srat = false;
+    let mut get_provided_slit = false;
+    let mut get_provided_pptt = false;
 
     let _ = chipset_capabilities;
 
@@ -472,27 +531,40 @@ pub fn write_uefi_config(
     // We can only trust these tables from the host if this is not an isolated VM
     if !isolated {
         for table in &platform_config.acpi_tables {
-            let header = acpi_spec::Header::ref_from_prefix(table)
-                .map_err(|_| Error::InvalidAcpiTableLength)? // TODO: zerocopy: map_err (https://github.com/microsoft/openvmm/issues/759)
-                .0;
-            match &header.signature {
-                b"APIC" => build_madt = false,
-                b"SRAT" => build_srat = false,
-                _ => {}
+            let (header, _) = acpi_spec::Header::read_from_prefix(table)
+                .map_err(|_| Error::InvalidAcpiTableLength)?;
+            let duplicate = match &header.signature {
+                b"APIC" => replace(&mut get_provided_madt, true),
+                b"SRAT" => replace(&mut get_provided_srat, true),
+                b"SLIT" => replace(&mut get_provided_slit, true),
+                b"PPTT" => replace(&mut get_provided_pptt, true),
+                _ => false,
             };
+            if duplicate {
+                return Err(Error::DuplicateAcpiTable(header.signature));
+            }
             cfg.add_raw(config::BlobStructureType::AcpiTable, table);
         }
     }
 
     // - Data that comes from the IGVM parameters
 
-    if build_madt || build_srat {
+    {
+        let slit_info = if isolated {
+            igvm_parameters
+                .slit()
+                .map(SlitParameter::to_slit_info)
+                .transpose()?
+        } else {
+            None
+        };
+
         let acpi_builder = AcpiTablesBuilder {
             processor_topology,
             mem_layout,
             cache_topology: None,
             pcie_host_bridges: &vec![],
-            slit_info: None,
+            slit_info: slit_info.as_ref(),
             generic_initiators: &[],
             arch: cfg_select! {
                 guest_arch = "x86_64" => vmm_core::acpi_builder::AcpiArchConfig::X86 {
@@ -514,18 +586,32 @@ pub fn write_uefi_config(
         };
 
         // Build the ACPI tables as specified.
-        if build_madt {
+        if !get_provided_madt {
             cfg.add_raw(
                 config::BlobStructureType::AcpiTable,
                 &acpi_builder.build_madt(),
             );
         }
 
-        if build_srat {
+        if !get_provided_srat {
             cfg.add_raw(
                 config::BlobStructureType::AcpiTable,
                 &acpi_builder.build_srat(),
             );
+        }
+
+        if isolated {
+            if let Some(info) = &slit_info {
+                validate_slit_srat_domains(info, processor_topology, mem_layout, &[])?;
+            }
+            if let Some(slit) = acpi_builder.build_slit() {
+                cfg.add_raw(config::BlobStructureType::AcpiTable, &slit);
+            }
+        } else if !get_provided_slit {
+            // Older hosts supply the original SLIT through IGVM rather than GET.
+            if let Some(SlitParameter::Passthrough(bytes)) = igvm_parameters.slit() {
+                cfg.add_raw(config::BlobStructureType::AcpiTable, bytes);
+            }
         }
     }
 
@@ -565,13 +651,11 @@ pub fn write_uefi_config(
             },
         });
 
-        if let Some(slit) = igvm_parameters.slit() {
-            cfg.add_raw(config::BlobStructureType::AcpiTable, slit);
-        }
-
-        // TODO: reconstruct this instead of getting it from the host.
-        if let Some(pptt) = igvm_parameters.pptt() {
-            cfg.add_raw(config::BlobStructureType::AcpiTable, pptt);
+        // TODO: Validate and reconstruct PPTT before enabling it for CCA guests.
+        if !isolated && !get_provided_pptt {
+            if let Some(pptt) = igvm_parameters.pptt() {
+                cfg.add_raw(config::BlobStructureType::AcpiTable, pptt);
+            }
         }
     }
 
@@ -794,6 +878,403 @@ fn determine_memory_protection_mode(general: &General, isolated: bool) -> config
             | MemoryProtectionMode::Relaxed => {
                 // TODO: For now, Linux only ever boots with relaxed.
                 config::MemoryProtection::Relaxed
+            }
+        }
+    }
+}
+
+#[cfg(all(test, guest_arch = "x86_64"))]
+mod tests {
+    use super::vtl2_config::tests::EMPTY_HEADER;
+    use super::vtl2_config::tests::checksum;
+    use super::vtl2_config::tests::runtime;
+    use super::vtl2_config::tests::slit_bytes;
+    use super::vtl2_config::tests::table;
+    use super::*;
+    use guest_emulation_transport::api::platform_settings::MemoryProtectionMode;
+    use guest_emulation_transport::api::platform_settings::PcatBootDevice;
+    use guest_emulation_transport::api::platform_settings::SecureBootTemplateType;
+    use guest_emulation_transport::api::platform_settings::Smbios;
+    use guest_emulation_transport::api::platform_settings::UefiConsoleMode;
+    use test_with_tracing::test;
+    use vm_topology::processor::TopologyBuilder;
+
+    /// Supplies host ACPI overrides with other platform settings disabled.
+    fn platform(acpi_tables: Vec<Vec<u8>>) -> DevicePlatformSettings {
+        DevicePlatformSettings {
+            acpi_tables,
+            smbios: Smbios {
+                serial_number: String::new(),
+                base_board_serial_number: String::new(),
+                chassis_serial_number: String::new(),
+                chassis_asset_tag: String::new(),
+                system_manufacturer: String::new(),
+                system_product_name: String::new(),
+                system_version: String::new(),
+                system_sku_number: String::new(),
+                system_family: String::new(),
+                bios_lock_string: String::new(),
+                memory_device_serial_number: String::new(),
+                processor_manufacturer: vec![],
+                processor_version: vec![],
+                processor_id: 0,
+                external_clock: 0,
+                max_speed: 0,
+                current_speed: 0,
+                processor_characteristics: 0,
+                processor_family2: 0,
+                processor_type: 0,
+                voltage: 0,
+                status: 0,
+                processor_upgrade: 0,
+            },
+            general: General {
+                secure_boot_enabled: false,
+                secure_boot_template: SecureBootTemplateType::None,
+                bios_guid: Default::default(),
+                console_mode: UefiConsoleMode::None,
+                battery_enabled: false,
+                processor_idle_enabled: false,
+                tpm_enabled: false,
+                ipmi_enabled: false,
+                com1_enabled: false,
+                com1_debugger_mode: false,
+                com1_vmbus_redirector: false,
+                com2_enabled: false,
+                com2_debugger_mode: false,
+                com2_vmbus_redirector: false,
+                firmware_debugging_enabled: false,
+                hibernation_enabled: false,
+                suppress_attestation: None,
+                generation_id: None,
+                legacy_memory_map: false,
+                pause_after_boot_failure: false,
+                pxe_ip_v6: false,
+                measure_additional_pcrs: false,
+                disable_frontpage: false,
+                disable_sha384_pcr: false,
+                media_present_enabled_by_default: false,
+                vpci_boot_enabled: false,
+                memory_protection_mode: MemoryProtectionMode::Default,
+                default_boot_always_attempt: false,
+                num_lock_enabled: false,
+                pcat_boot_device_order: [PcatBootDevice::HardDrive; 4],
+                vpci_instance_filter: None,
+                nvdimm_count: 0,
+                psp_enabled: false,
+                vmbus_redirection_enabled: false,
+                always_relay_host_mmio: false,
+                vtl2_settings: None,
+                is_servicing_scenario: false,
+                watchdog_enabled: false,
+                firmware_mode_is_pcat: false,
+                imc_enabled: false,
+                cxl_memory_enabled: false,
+                efi_diagnostics_log_level: Default::default(),
+                guest_state_lifetime: Default::default(),
+                guest_state_encryption_policy: Default::default(),
+                management_vtl_features: Default::default(),
+                force_dma_bounce_enabled: false,
+                hardware_sealing_policy: Default::default(),
+            },
+        }
+    }
+
+    /// Marks host override bytes so tests can distinguish their source.
+    fn get_table(signature: &[u8; 4]) -> Vec<u8> {
+        let mut bytes = if signature == b"SLIT" {
+            slit_bytes()
+        } else {
+            table(signature, &[])
+        };
+        let (header, _) = acpi_spec::Header::mut_from_prefix(&mut bytes).unwrap();
+        header.oem_id = *b"GETOEM";
+        header.oem_tableid = *b"GETTABLE";
+        checksum(&mut bytes);
+        bytes
+    }
+
+    /// Calls the UEFI config writer and extracts ACPI tables from its guest RAM
+    /// output. Checks the blob's structure count without booting a VM.
+    fn emit(
+        get: Vec<Vec<u8>>,
+        params: &RuntimeParameters,
+        isolated: bool,
+        memory_domain: u32,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        let gm = GuestMemory::allocate(16 * 1024 * 1024);
+        let topology = TopologyBuilder::new_x86().build(1)?;
+        let memory = MemoryLayout::new_from_ranges(
+            &[MemoryRangeWithNode {
+                range: MemoryRange::new(0..16 * 1024 * 1024),
+                vnode: memory_domain,
+            }],
+            &[],
+        )?;
+        let caps = virt::PartitionCapabilities::from_cpuid(&topology, &mut |leaf, _| match leaf {
+            0 => [1, 0, 0, 0],
+            1 => [0, 0, 1 << 21, 0],
+            _ => [0; 4],
+        })?;
+        write_uefi_config(
+            &gm,
+            &memory,
+            &topology,
+            &[],
+            params,
+            VmChipsetCapabilities {
+                with_ioapic: true,
+                with_pic: false,
+                with_pit: false,
+                with_generic_isa_dma: false,
+                with_psp: false,
+                with_guest_watchdog: false,
+                acpi_power_button_gsi: None,
+                with_i440bx_host_pci_bridge: false,
+                dt_com_ports: [false; 4],
+                dt_pl011_uarts: false,
+            },
+            &platform(get),
+            &caps,
+            TpmVersion::V138,
+            isolated,
+            &ChipsetMmioRanges {
+                low: MemoryRange::EMPTY,
+                high: MemoryRange::EMPTY,
+            },
+        )?;
+
+        let base = loader::uefi::CONFIG_BLOB_GPA_BASE;
+        let count: config::StructureCount =
+            gm.read_plain(base + size_of::<config::Header>() as u64)?;
+        let mut blob = vec![0; count.total_config_blob_size as usize];
+        gm.read_at(base, &mut blob)?;
+        let mut tables = vec![];
+        let mut remaining = blob.as_slice();
+        let mut structures = 0;
+        while !remaining.is_empty() {
+            let (header, body) = config::Header::read_from_prefix(remaining).unwrap();
+            let length = header.length as usize;
+            if header.structure_type == config::BlobStructureType::AcpiTable as u32 {
+                let (acpi_header, _) = acpi_spec::Header::read_from_prefix(body).unwrap();
+                let table_length = acpi_header.length.get() as usize;
+                assert!(table_length <= length - size_of::<config::Header>());
+                tables.push(body[..table_length].to_vec());
+            }
+            remaining = &remaining[length..];
+            structures += 1;
+        }
+        assert_eq!(structures, count.total_structure_count);
+        Ok(tables)
+    }
+
+    /// Identifies emitted tables in their config-blob order.
+    fn signatures(tables: &[Vec<u8>]) -> Vec<[u8; 4]> {
+        tables
+            .iter()
+            .map(|table| {
+                let (header, _) = acpi_spec::Header::read_from_prefix(table).unwrap();
+                header.signature
+            })
+            .collect()
+    }
+
+    /// Keeps host override order and passes through original IGVM table bytes.
+    #[test]
+    fn emitted_raw_slit_preserves_host_bytes_and_get_order() {
+        let bytes = slit_bytes();
+        let pptt = table(b"PPTT", &[]);
+        let params = runtime(&bytes, &pptt, false).unwrap();
+        let get = vec![
+            get_table(b"APIC"),
+            get_table(b"SRAT"),
+            get_table(b"FACP"),
+            get_table(b"SSDT"),
+            get_table(b"SSDT"),
+        ];
+        let output = emit(get.clone(), &params, false, 0).unwrap();
+        assert_eq!(&output[..get.len()], get);
+        assert_eq!(
+            signatures(&output),
+            [
+                *b"APIC", *b"SRAT", *b"FACP", *b"SSDT", *b"SSDT", *b"SLIT", *b"PPTT"
+            ]
+        );
+        assert_eq!(output[get.len()], bytes);
+        assert_eq!(output[get.len() + 1], pptt);
+        let (header, _) = acpi_spec::Header::read_from_prefix(&output[get.len()]).unwrap();
+        assert_eq!(header.oem_id, *b"HOST  ");
+        assert_eq!(header.oem_tableid, *b"HOSTIGVM");
+    }
+
+    /// Prefers host overrides and rejects duplicate singleton ACPI tables.
+    #[test]
+    fn emitted_get_precedence_and_duplicate_errors() {
+        let params = runtime(&slit_bytes(), &table(b"PPTT", &[]), false).unwrap();
+        for signatures_in in [
+            vec![*b"SLIT", *b"PPTT"],
+            vec![*b"APIC", *b"SRAT", *b"SLIT", *b"PPTT"],
+            vec![*b"APIC", *b"SRAT", *b"SLIT"],
+            vec![*b"APIC", *b"SRAT", *b"PPTT"],
+            vec![*b"APIC", *b"SLIT"],
+            vec![*b"SRAT", *b"SLIT"],
+            vec![*b"PPTT"],
+        ] {
+            let get: Vec<_> = signatures_in.iter().map(get_table).collect();
+            let output = emit(get.clone(), &params, false, 0).unwrap();
+            assert_eq!(&output[..get.len()], get);
+            let emitted = signatures(&output);
+            for sig in [*b"SLIT", *b"PPTT", *b"APIC", *b"SRAT"] {
+                assert_eq!(emitted.iter().filter(|&&s| s == sig).count(), 1);
+            }
+            for sig in [*b"SLIT", *b"PPTT"] {
+                if let Some(index) = signatures_in.iter().position(|&s| s == sig) {
+                    assert_eq!(output[index], get[index]);
+                }
+            }
+        }
+        for sig in [b"APIC", b"SRAT", b"SLIT", b"PPTT"] {
+            let error = emit(vec![get_table(sig), get_table(sig)], &params, false, 0).unwrap_err();
+            assert!(
+                matches!(error.downcast_ref::<Error>(), Some(Error::DuplicateAcpiTable(s)) if s == sig)
+            );
+        }
+        let error = emit(vec![vec![0]], &params, false, 0).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::InvalidAcpiTableLength)
+        ));
+    }
+
+    /// Isolated guests ignore GET and validate their locally generated topology.
+    #[test]
+    fn isolated_slit_must_cover_local_srat() {
+        let params = runtime(&slit_bytes(), &[], true).unwrap();
+        let error = emit(vec![get_table(b"SLIT")], &params, true, 2).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::SratDomain {
+                domain: 2,
+                num_nodes: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn nonisolated_uefi_preserves_slit_with_local_topology_tables() {
+        let bytes = slit_bytes();
+        let params = runtime(&bytes, &EMPTY_HEADER, false).unwrap();
+        for get in [vec![], vec![get_table(b"APIC")], vec![get_table(b"SRAT")]] {
+            let output = emit(get, &params, false, 2).unwrap();
+            assert_eq!(output.len(), 3);
+            assert_eq!(output[2], bytes);
+        }
+        let info = params.slit().unwrap().to_slit_info().unwrap();
+        assert_eq!(info.num_nodes, 2);
+        assert_eq!(info.distances, [(0, 1, 17), (1, 0, 29)]);
+    }
+
+    #[test]
+    fn unsupported_slit_revision_only_passes_through_nonisolated_uefi() {
+        let mut bytes = slit_bytes();
+        bytes[8] = 2;
+        checksum(&mut bytes);
+        let params = runtime(&bytes, &EMPTY_HEADER, false).unwrap();
+        assert_eq!(emit(vec![], &params, false, 0).unwrap()[2], bytes);
+        let get = get_table(b"SLIT");
+        let output = emit(vec![get.clone()], &params, false, 0).unwrap();
+        assert_eq!(signatures(&output), [*b"SLIT", *b"APIC", *b"SRAT"]);
+        assert_eq!(output[0], get);
+        assert!(params.slit().unwrap().to_slit_info().is_err());
+        assert!(runtime(&bytes, &[], true).is_err());
+    }
+
+    /// Ignores all host overrides for isolated VMs and emits no raw PPTT.
+    #[test]
+    fn isolated_output_ignores_get_and_never_emits_raw_pptt() {
+        // Even non-isolated parameters must not pass through the isolated output guard.
+        let params = runtime(&slit_bytes(), &table(b"PPTT", &[]), false).unwrap();
+        let get = vec![
+            vec![0],
+            get_table(b"APIC"),
+            get_table(b"APIC"),
+            get_table(b"SRAT"),
+            get_table(b"SRAT"),
+            get_table(b"SLIT"),
+            get_table(b"SLIT"),
+            get_table(b"PPTT"),
+        ];
+        let output = emit(get, &params, true, 0).unwrap();
+        assert_eq!(signatures(&output), [*b"APIC", *b"SRAT", *b"SLIT"]);
+        let host = slit_bytes();
+        let (_, host_body) = acpi_spec::Header::read_from_prefix(&host).unwrap();
+        let (header, body) = acpi_spec::Header::read_from_prefix(&output[2]).unwrap();
+        assert_eq!(header.oem_id, *b"HVLITE");
+        assert_eq!(header.oem_tableid, *b"HVLITETB");
+        assert_ne!(output[2], host);
+        assert_eq!(body, host_body);
+        let isolated = runtime(&slit_bytes(), &[], true).unwrap();
+        assert_eq!(emit(vec![], &isolated, true, 0).unwrap(), output);
+    }
+
+    /// Omits SLIT and PPTT when IGVM supplies neither table.
+    #[test]
+    fn absent_igvm_tables_emit_only_required_local_tables() {
+        let params = runtime(&EMPTY_HEADER, &EMPTY_HEADER, false).unwrap();
+        let output = emit(vec![], &params, false, 0).unwrap();
+        assert_eq!(signatures(&output), [*b"APIC", *b"SRAT"]);
+        let get = vec![get_table(b"APIC"), get_table(b"SRAT")];
+        assert_eq!(emit(get.clone(), &params, false, 0).unwrap(), get);
+    }
+
+    /// Checks all three sources of domains used to build a local SRAT.
+    #[test]
+    fn validates_all_local_srat_domains() {
+        let info = SlitInfo {
+            num_nodes: 2,
+            distances: vec![],
+        };
+        for (vp_domain, memory_domain, initiator_domain) in [
+            (2, 0, 0),
+            (0, 2, 0),
+            (0, 0, 2),
+            (u32::MAX, 0, 0),
+            (0, u32::MAX, 0),
+            (0, 0, u32::MAX),
+            (1, 1, 1),
+        ] {
+            let mut topology = TopologyBuilder::new_x86().build(1).unwrap();
+            topology.set_vnodes(&[vp_domain]);
+            let memory = MemoryLayout::new_from_ranges(
+                &[MemoryRangeWithNode {
+                    range: MemoryRange::new(0..4096),
+                    vnode: memory_domain,
+                }],
+                &[],
+            )
+            .unwrap();
+            let initiators = [GenericInitiator {
+                segment: 0,
+                bus: 0,
+                device: 0,
+                function: 0,
+                vnode: initiator_domain,
+            }];
+            let result = validate_slit_srat_domains(&info, &topology, &memory, &initiators);
+            if vp_domain < 2 && memory_domain < 2 && initiator_domain < 2 {
+                result.unwrap();
+            } else {
+                let expected_domain = [vp_domain, memory_domain, initiator_domain]
+                    .into_iter()
+                    .find(|&domain| domain >= 2)
+                    .unwrap();
+                assert!(matches!(
+                    result,
+                    Err(Error::SratDomain {
+                        domain,
+                        num_nodes: 2,
+                    }) if domain == expected_domain
+                ));
             }
         }
     }

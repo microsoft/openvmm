@@ -20,7 +20,6 @@ use ::windows::core::PCWSTR;
 use headervec::HeaderVec;
 use pal::windows;
 use std::ffi;
-use std::mem::offset_of;
 use std::os::windows::prelude::*;
 use std::path::Path;
 use std::ptr;
@@ -55,22 +54,23 @@ const LX_UTIL_NT_SYMLINK_ESCAPE_TARGET: u32 = 0x1;
 
 /// A trait that maps a file information struct for calling into `NtSetInformationFile`, `NtQueryInformationFile` and
 /// other methods that accept a `FileInformationClass`.
-pub trait FileInformationClass: Default {
+///
+/// # Safety
+///
+/// `as_ptr_len` and `as_ptr_len_mut` must return a pointer to, and the size of, a buffer owned by `self` that holds
+/// the structure for `file_information_class`. The buffer must be valid for reads (and, for `as_ptr_len_mut`,
+/// writes) of that size for as long as `self` is borrowed, and any contents the kernel writes for that information
+/// class must be a valid `Self`.
+pub unsafe trait FileInformationClass: Default {
     /// The [`FileSystem::FILE_INFORMATION_CLASS`] passed to `FileInformationClass` in different NT methods.
     fn file_information_class(&self) -> FileSystem::FILE_INFORMATION_CLASS;
 
     /// A ptr and len describing this struct to be used for `FileInformation` in different NT methods.
     ///
-    /// # Safety
-    /// The intention for these methods are to be used directly with the C API. The ptr, len combo returned may access
-    /// padding bytes which would be UB in Rust.
+    /// The bytes may include padding, so they must only be passed to the C API, not read in Rust.
     fn as_ptr_len(&self) -> (*const u8, usize);
 
     /// A ptr and len describing this struct to be used for `FileInformation` in different NT methods.
-    ///
-    /// # Safety
-    /// The intention for these methods are to be used directly with the C API. The ptr, len combo returned may access
-    /// padding bytes which would be UB in Rust.
     fn as_ptr_len_mut(&mut self) -> (*mut u8, usize);
 }
 
@@ -126,6 +126,10 @@ pub fn open_relative_file(
     } else {
         (None, 0)
     };
+    // SAFETY: `handle` and `iosb` are valid out pointers, `oa` (and the path and
+    // root handle it references) outlives the call, and `ea_ptr`, if present,
+    // points to `ea_len` bytes of the borrowed EA buffer. On success, `handle`
+    // is a new handle owned by us.
     unsafe {
         let status = FileSystem::NtCreateFile(
             &mut handle,
@@ -169,7 +173,8 @@ pub fn reopen_file(
 fn get_token_for_access_check() -> lx::Result<OwnedHandle> {
     let mut client_token_raw = Foundation::HANDLE::default();
     let mut duplicate_token_raw = Foundation::HANDLE::default();
-    // SAFETY: Calling Win32 API as documented.
+    // SAFETY: The current-thread pseudo handle is always valid, and
+    // `client_token_raw` is a valid out pointer.
     //
     // N.B. The raw NTSTATUS is inspected directly (rather than going through
     //      `check_status`) so that `STATUS_NO_TOKEN` can be distinguished from
@@ -186,7 +191,8 @@ fn get_token_for_access_check() -> lx::Result<OwnedHandle> {
 
     if status == Foundation::STATUS_NO_TOKEN {
         // The thread is not impersonating, so use the process token instead.
-        // SAFETY: Calling Win32 API as documented.
+        // SAFETY: The current-process pseudo handle is always valid, and
+        // `client_token_raw` is a valid out pointer.
         unsafe {
             let _ = check_status(FileSystem::NtOpenProcessToken(
                 Threading::GetCurrentProcess(),
@@ -208,7 +214,9 @@ fn get_token_for_access_check() -> lx::Result<OwnedHandle> {
     let mut token_statistics = Security::TOKEN_STATISTICS::default();
     let mut bytes_written: u32 = 0;
     // Make sure that it's an impersonation token (NtAccessCheck requires one).
-    // SAFETY: Calling Win32 API as documented.
+    // SAFETY: The token handle is owned by `client_token`, the output buffer is
+    // a writable TOKEN_STATISTICS (the type for the queried class) whose size
+    // is passed, and `bytes_written` is a valid out pointer.
     unsafe {
         let _ = check_status(FileSystem::NtQueryInformationToken(
             client_token_raw,
@@ -238,7 +246,10 @@ fn get_token_for_access_check() -> lx::Result<OwnedHandle> {
         object_attributes.SecurityQualityOfService =
             ptr::from_ref::<W32Sec::SECURITY_QUALITY_OF_SERVICE>(&security_qos).cast();
 
-        // SAFETY: Calling Win32 API as documented.
+        // SAFETY: The token handle is owned by `client_token`, the object
+        // attributes and the quality of service they reference outlive the
+        // call, and `duplicate_token_raw` is a valid out pointer. On success,
+        // it is a new handle owned by us.
         unsafe {
             let _ = check_status(FileSystem::NtDuplicateToken(
                 client_token_raw,
@@ -273,36 +284,47 @@ pub fn check_security(
     let mut length_needed: u32 = 0;
 
     // Call NtQuerySecurityObject until we pass a big enough buffer.
-    while let Err(e) =
-        // unsafe: calling Win32 API as documented.
-        unsafe {
-            // If the buffer was too small, try again and remember the size
-            // for future calls. This is the same strategy used by
-            // ObGetObjectSecurity.
-            check_status(FileSystem::NtQuerySecurityObject(
+    // N.B. The tail is only written by the kernel and read by AccessCheck, never
+    //      from Rust, so its length is not updated.
+    loop {
+        let sd_capacity = sd.total_byte_capacity();
+        let sd_ptr = sd.as_mut_ptr();
+        // SAFETY: The file handle is owned by `file`, `sd_ptr` points to the
+        // start of `sd`'s allocation, which is writable for `sd_capacity` bytes
+        // (passed as the length), and `length_needed` is a valid out pointer.
+        let status = unsafe {
+            FileSystem::NtQuerySecurityObject(
                 Foundation::HANDLE(file.as_raw_handle()),
                 (Security::OWNER_SECURITY_INFORMATION
                     | Security::GROUP_SECURITY_INFORMATION
                     | Security::DACL_SECURITY_INFORMATION)
                     .0,
-                Some(Security::PSECURITY_DESCRIPTOR(sd.as_mut_ptr().cast())),
-                initial_size as u32,
+                Some(Security::PSECURITY_DESCRIPTOR(sd_ptr.cast())),
+                sd_capacity.try_into().map_err(|_| lx::Error::ENOMEM)?,
                 &mut length_needed,
-            ))
+            )
+        };
+        // N.B. The raw NTSTATUS is compared, since `check_status` maps it to
+        //      an errno.
+        if status == Foundation::STATUS_BUFFER_TOO_SMALL {
+            // If the buffer was too small, try again and remember the size
+            // for future calls. This is the same strategy used by
+            // ObGetObjectSecurity.
+            let length_needed = length_needed as usize;
+            if length_needed <= sd_capacity {
+                // Retrying would not make progress.
+                return Err(lx::Error::EIO);
+            }
+            LX_UTIL_FS_SECURITY_DESCRIPTOR_SIZE.store(length_needed, Ordering::Relaxed);
+            // The tail is empty, so this reserves capacity for the whole
+            // descriptor after the header.
+            sd.reserve_tail(length_needed - size_of::<Security::SECURITY_DESCRIPTOR>());
+            continue;
         }
-    {
-        if e.value() == Foundation::STATUS_BUFFER_TOO_SMALL.0 {
-            LX_UTIL_FS_SECURITY_DESCRIPTOR_SIZE.store(length_needed as usize, Ordering::Relaxed);
-            sd.reserve_tail(length_needed as usize);
-        } else {
-            return Err(e);
-        }
+        let _ = check_status(status)?;
+        break;
     }
 
-    // SAFETY: The tail elements are guaranteed to be initialized.
-    unsafe {
-        sd.set_tail_len(length_needed as usize - size_of::<Security::SECURITY_DESCRIPTOR>());
-    }
     let client_token = get_token_for_access_check()?;
     let generic_mapping = W32Sec::GENERIC_MAPPING {
         GenericRead: W32Fs::FILE_GENERIC_READ.0,
@@ -315,7 +337,10 @@ pub fn check_security(
     let mut granted_access = 0;
     let mut access_status = ::windows::core::BOOL::default();
 
-    // SAFETY: calling Win32 API as documented.
+    // SAFETY: `sd` holds the self-relative security descriptor written by
+    // NtQuerySecurityObject, the token handle is owned by `client_token`, and
+    // the mapping, privilege set (whose size is in `privilege_set_length`), and
+    // output pointers are valid for the call.
     unsafe {
         W32Sec::AccessCheck(
             Security::PSECURITY_DESCRIPTOR(sd.as_mut_ptr().cast()),
@@ -443,6 +468,7 @@ pub fn get_attributes(
 // Determine if a name is a reserved legacy DOS device name
 pub fn is_dos_device_name(name: &ffi::OsStr) -> lx::Result<bool> {
     let nameu = U16CString::from_os_str(name).map_err(|_| lx::Error::EINVAL)?;
+    // SAFETY: `nameu` is a NUL-terminated UTF-16 string that outlives the call.
     if unsafe { FileSystem::RtlIsDosDeviceName_U(PCWSTR(nameu.as_ptr())) } == 0 {
         Ok(false)
     } else {
@@ -608,6 +634,25 @@ pub fn file_info_to_stat(
     Ok(stat)
 }
 
+/// Reads a native-endian integer of `N` bytes at `offset`, failing with `EIO`
+/// if `buffer` is too short.
+fn read_bytes<const N: usize>(buffer: &[u8], offset: usize) -> lx::Result<[u8; N]> {
+    offset
+        .checked_add(N)
+        .and_then(|end| buffer.get(offset..end))
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(lx::Error::EIO)
+}
+
+#[cfg(test)]
+pub fn read_u16(buffer: &[u8], offset: usize) -> lx::Result<u16> {
+    read_bytes(buffer, offset).map(u16::from_ne_bytes)
+}
+
+pub fn read_u32(buffer: &[u8], offset: usize) -> lx::Result<u32> {
+    read_bytes(buffer, offset).map(u32::from_ne_bytes)
+}
+
 // Create the reparse buffer for an NT symlink.
 pub fn create_nt_link_reparse_buffer(target: &ffi::OsStr, flags: u32) -> lx::Result<Vec<u8>> {
     let mut link_target: windows::UnicodeString =
@@ -615,52 +660,35 @@ pub fn create_nt_link_reparse_buffer(target: &ffi::OsStr, flags: u32) -> lx::Res
 
     // The buffer contains the target name twice, once for the actual target name
     // and once for the display name.
-    let local_size = offset_of!(
-        FileSystem::REPARSE_DATA_BUFFER,
-        Anonymous.SymbolicLinkReparseBuffer.PathBuffer
-    ) + (link_target.length() * 2);
+    let local_size = size_of::<fs::SymbolicLinkReparseHeader>() + (link_target.length() * 2);
 
     if local_size > u16::MAX as usize {
         return Err(lx::Error::ENAMETOOLONG);
     }
 
-    let mut reparse = vec![0; local_size];
-
-    // SAFETY: The buffer is large enough to hold the reparse data.
-    // This is necessary because unfortunately the Windows types don't
-    // implement the necessary traits to use zerocopy.
-    unsafe {
-        *(reparse.as_mut_ptr().cast()) = FileSystem::REPARSE_DATA_BUFFER {
-            ReparseTag: W32Ss::IO_REPARSE_TAG_SYMLINK,
-            ReparseDataLength: ((local_size
-                - offset_of!(FileSystem::REPARSE_DATA_BUFFER, Anonymous))
-                as u16),
-            Reserved: 0,
-            Anonymous: FileSystem::REPARSE_DATA_BUFFER_0 {
-                SymbolicLinkReparseBuffer: FileSystem::REPARSE_DATA_BUFFER_0_0 {
-                    SubstituteNameOffset: link_target.length() as u16,
-                    SubstituteNameLength: link_target.length() as u16,
-                    PrintNameOffset: 0,
-                    PrintNameLength: link_target.length() as u16,
-                    Flags: FileSystem::SYMLINK_FLAG_RELATIVE,
-                    PathBuffer: [0; 1], // Actual data follows
-                },
-            },
-        };
-    }
+    let header = fs::SymbolicLinkReparseHeader {
+        header: fs::ReparseDataHeader {
+            reparse_tag: W32Ss::IO_REPARSE_TAG_SYMLINK,
+            reparse_data_length: (local_size - size_of::<fs::ReparseDataHeader>()) as u16,
+            reserved: 0,
+        },
+        substitute_name_offset: link_target.length() as u16,
+        substitute_name_length: link_target.length() as u16,
+        print_name_offset: 0,
+        print_name_length: link_target.length() as u16,
+        flags: FileSystem::SYMLINK_FLAG_RELATIVE,
+    };
 
     if flags & LX_UTIL_NT_SYMLINK_ESCAPE_TARGET != 0 {
         path::unescape_path_in_place(link_target.as_mut_slice());
     }
 
-    let path_buffer = &mut reparse[offset_of!(
-        FileSystem::REPARSE_DATA_BUFFER,
-        Anonymous.SymbolicLinkReparseBuffer.PathBuffer
-    )..];
-
     let link_bytes = link_target.as_slice().as_bytes();
-    path_buffer[..link_bytes.len()].copy_from_slice(link_bytes);
-    path_buffer[link_bytes.len()..(link_bytes.len() * 2)].copy_from_slice(link_bytes);
+    let mut reparse = Vec::with_capacity(local_size);
+    reparse.extend_from_slice(header.as_bytes());
+    reparse.extend_from_slice(link_bytes);
+    reparse.extend_from_slice(link_bytes);
+    assert_eq!(reparse.len(), local_size);
 
     Ok(reparse)
 }
@@ -668,6 +696,9 @@ pub fn create_nt_link_reparse_buffer(target: &ffi::OsStr, flags: u32) -> lx::Res
 // Applies a reparse point to a file.
 pub fn set_reparse_point(handle: &OwnedHandle, reparse_buffer: &[u8]) -> lx::Result<()> {
     let mut iosb = Default::default();
+    // SAFETY: The handle is owned by `handle` (and opened synchronously),
+    // `iosb` is a valid out pointer, and the input buffer is readable for its
+    // length. There is no output buffer.
     unsafe {
         let _ = check_status(FileSystem::NtFsControlFile(
             Foundation::HANDLE(handle.as_raw_handle()),
@@ -695,7 +726,9 @@ pub fn query_information_file<T: FileInformationClass>(handle: &OwnedHandle) -> 
     let mut info: T = Default::default();
     let (buf, len) = info.as_ptr_len_mut();
 
-    // SAFETY: Calling NtQueryInformationFile as documented.
+    // SAFETY: The handle is owned by `handle`, `iosb` is a valid out pointer,
+    // and, per the `FileInformationClass` contract, `buf` is writable for `len`
+    // bytes for the information class, and the kernel's output is a valid `T`.
     unsafe {
         let _ = check_status(FileSystem::NtQueryInformationFile(
             Foundation::HANDLE(handle.as_raw_handle()),
@@ -739,7 +772,10 @@ pub fn query_information_file_by_name<T: FileInformationClass>(
     };
     let (buf, len) = info.as_ptr_len_mut();
 
-    // SAFETY: Calling NtQueryInformationFile as documented.
+    // SAFETY: `obj_attr` (and the path and root handle it references) outlives
+    // the call, `iosb` is a valid out pointer, and, per the
+    // `FileInformationClass` contract, `buf` is writable for `len` bytes for
+    // the information class, and the kernel's output is a valid `T`.
     unsafe {
         let _ = check_status(FileSystem::NtQueryInformationByName(
             &obj_attr,
@@ -761,7 +797,9 @@ pub fn set_information_file<T: FileInformationClass>(
     let mut iosb = Default::default();
     let (buf, len) = info.as_ptr_len();
 
-    // SAFETY: Calling NtSetInformationFile as documented.
+    // SAFETY: The handle is owned by `handle`, `iosb` is a valid out pointer,
+    // and, per the `FileInformationClass` contract, `buf` is readable for `len`
+    // bytes and holds the structure for the information class.
     unsafe {
         let _ = check_status(FileSystem::NtSetInformationFile(
             Foundation::HANDLE(handle.as_raw_handle()),
@@ -1080,7 +1118,9 @@ pub fn permissions_for_set_attr(attr: &SetAttributes, metadata: bool) -> W32Fs::
 pub fn set_extended_attr(handle: &OwnedHandle, ea_buffer: &[u8]) -> lx::Result<()> {
     let mut iosb = Default::default();
 
-    // SAFETY: Calling NtSetEaFile as documented.
+    // SAFETY: The handle is owned by `handle`, `iosb` is a valid out pointer,
+    // and the EA buffer is readable for the passed length (the API does not
+    // write to it, despite the mutable pointer type).
     unsafe {
         let _ = check_status(FileSystem::NtSetEaFile(
             Foundation::HANDLE(handle.as_raw_handle()),
@@ -1143,7 +1183,11 @@ pub fn create_link(
         ..Default::default()
     };
 
-    impl FileInformationClass for HeaderVec<FILE_LINK_INFORMATION, u16, 1> {
+    // SAFETY: HeaderVec stores the tail immediately after the header, so the
+    // pointer and `total_byte_len` cover the header and the initialized file
+    // name, which is the FILE_LINK_INFORMATION layout (checked above). This
+    // class can only be set, so the kernel never writes it.
+    unsafe impl FileInformationClass for HeaderVec<FILE_LINK_INFORMATION, u16, 1> {
         fn file_information_class(&self) -> FileSystem::FILE_INFORMATION_CLASS {
             FileSystem::FileLinkInformation
         }
@@ -1236,7 +1280,11 @@ pub fn rename(
     #[repr(transparent)]
     struct FILE_RENAME_INFORMATION_EX(FILE_RENAME_INFORMATION);
 
-    impl FileInformationClass for HeaderVec<FILE_RENAME_INFORMATION, u16, 1> {
+    // SAFETY: HeaderVec stores the tail immediately after the header, so the
+    // pointer and `total_byte_len` cover the header and the initialized file
+    // name, which is the FILE_RENAME_INFORMATION layout (checked below). This
+    // class can only be set, so the kernel never writes it.
+    unsafe impl FileInformationClass for HeaderVec<FILE_RENAME_INFORMATION, u16, 1> {
         fn file_information_class(&self) -> FileSystem::FILE_INFORMATION_CLASS {
             FileSystem::FileRenameInformation
         }
@@ -1252,7 +1300,11 @@ pub fn rename(
         }
     }
 
-    impl FileInformationClass for HeaderVec<FILE_RENAME_INFORMATION_EX, u16, 1> {
+    // SAFETY: HeaderVec stores the tail immediately after the header, so the
+    // pointer and `total_byte_len` cover the header and the initialized file
+    // name, which is the FILE_RENAME_INFORMATION layout (checked below). This
+    // class can only be set, so the kernel never writes it.
+    unsafe impl FileInformationClass for HeaderVec<FILE_RENAME_INFORMATION_EX, u16, 1> {
         fn file_information_class(&self) -> FileSystem::FILE_INFORMATION_CLASS {
             FileSystem::FileRenameInformationEx
         }
@@ -1351,6 +1403,17 @@ pub fn timespec_to_nt_time(timespec: &lx::Timespec, absolute_time: bool) -> i64 
     }
 }
 
+/// Converts a `SystemTime` to an absolute NT time (100ns units since 1601).
+pub fn system_time_to_nt_time(time: std::time::SystemTime) -> i64 {
+    let nt_units = |duration: std::time::Duration| {
+        (duration.as_nanos() / LX_UTIL_NANO_SEC_PER_NT_UNIT as u128) as i64
+    };
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => LX_POSIX_EPOCH_OFFSET + nt_units(after),
+        Err(before) => LX_POSIX_EPOCH_OFFSET - nt_units(before.duration()),
+    }
+}
+
 /// Convert a timespec that can optionally use the `UTIME_OMIT` or `UTIME_NOW` values.
 pub fn timespec_utime_to_nt_time(timespec: &lx::Timespec, current_time: i64) -> Option<i64> {
     if timespec.nanoseconds == lx::UTIME_NOW {
@@ -1438,4 +1501,59 @@ pub fn reparse_tag_to_file_type(reparse_tag: u32) -> u8 {
 pub fn is_self_relative_unicode_path(path: &windows::UnicodeString) -> bool {
     const DOT: u16 = '.' as u16;
     matches!(path.as_slice(), [DOT] | [DOT, DOT])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::offset_of;
+    use std::time::Duration;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn system_time_to_nt_time_matches_filetime_epoch() {
+        assert_eq!(system_time_to_nt_time(UNIX_EPOCH), LX_POSIX_EPOCH_OFFSET);
+        assert_eq!(
+            system_time_to_nt_time(UNIX_EPOCH + Duration::new(1, 250)),
+            LX_POSIX_EPOCH_OFFSET + LX_UTIL_NT_UNIT_PER_SEC + 2
+        );
+        assert_eq!(
+            system_time_to_nt_time(UNIX_EPOCH - Duration::from_secs(1)),
+            LX_POSIX_EPOCH_OFFSET - LX_UTIL_NT_UNIT_PER_SEC
+        );
+        // `SystemTime` on Windows is a FILETIME, so the conversion is exact.
+        let now = std::time::SystemTime::now();
+        let nt_time = system_time_to_nt_time(now);
+        let round_trip =
+            UNIX_EPOCH + Duration::from_nanos(((nt_time - LX_POSIX_EPOCH_OFFSET) * 100) as u64);
+        assert_eq!(round_trip, now);
+    }
+
+    #[test]
+    fn nt_link_reparse_buffer_layout() {
+        type ReparseData = FileSystem::REPARSE_DATA_BUFFER;
+        let path_buffer = offset_of!(ReparseData, Anonymous.SymbolicLinkReparseBuffer.PathBuffer);
+        // Targets shorter than two characters produce buffers smaller than
+        // REPARSE_DATA_BUFFER itself.
+        for target in ["", "a", "ab", "dir\\file"] {
+            let buf = create_nt_link_reparse_buffer(target.as_ref(), 0).unwrap();
+            let name = target
+                .encode_utf16()
+                .flat_map(u16::to_ne_bytes)
+                .collect::<Vec<_>>();
+            assert_eq!(buf.len(), path_buffer + name.len() * 2);
+            let u16_at = |offset: usize| u16::from_ne_bytes([buf[offset], buf[offset + 1]]);
+            assert_eq!(
+                u32::from_ne_bytes(buf[..4].try_into().unwrap()),
+                W32Ss::IO_REPARSE_TAG_SYMLINK
+            );
+            assert_eq!(u16_at(4) as usize, buf.len() - 8);
+            assert_eq!(u16_at(path_buffer - 12) as usize, name.len());
+            assert_eq!(u16_at(path_buffer - 10) as usize, name.len());
+            assert_eq!(u16_at(path_buffer - 8), 0);
+            assert_eq!(u16_at(path_buffer - 6) as usize, name.len());
+            assert_eq!(&buf[path_buffer..path_buffer + name.len()], name);
+            assert_eq!(&buf[path_buffer + name.len()..], name);
+        }
+    }
 }

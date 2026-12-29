@@ -1,14 +1,16 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// UNSAFETY: Transmuting to implement from_bytes.
-#![expect(unsafe_code)]
-
 use std::borrow;
 use std::fmt::Write;
 use std::fmt::{self};
 use std::ops;
 use std::str;
+use zerocopy::FromBytes;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
+use zerocopy::KnownLayout;
+use zerocopy::Unaligned;
 
 /// An owned string that may or may not be valid utf-8.
 ///
@@ -153,8 +155,8 @@ impl FromIterator<char> for LxString {
 /// A borrowed reference to a string that may or may not be valid utf-8.
 ///
 /// This is analogous to `OsStr` on Linux, but behaves the same on all platforms.
-#[derive(PartialEq, Eq, Hash)]
-#[repr(transparent)]
+#[derive(PartialEq, Eq, Hash, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
 pub struct LxStr {
     bytes: [u8],
 }
@@ -167,9 +169,7 @@ impl LxStr {
 
     /// Creates an `LxStr` from a byte slice.
     pub fn from_bytes(slice: &[u8]) -> &LxStr {
-        // SAFETY: &LxStr has the same repr as &[u8], and doesn't add any
-        // additional invariants
-        unsafe { std::mem::transmute(slice) }
+        zerocopy::transmute_ref!(slice)
     }
 
     /// Gets the underlying byte view of the `LxStr` slice.
@@ -370,6 +370,14 @@ mod tests {
         assert_eq!(s, "foo");
         assert_ne!(s, "something");
         assert_ne!(s, "");
+
+        // The conversion must borrow the original bytes, including empty and non-UTF-8 input.
+        for bytes in [&b""[..], b"\0", b"a\xfe\xffb"] {
+            let s = LxStr::from_bytes(bytes);
+            assert_eq!(s.len(), bytes.len());
+            assert_eq!(s.as_bytes().as_ptr(), bytes.as_ptr());
+            assert_eq!(s.as_bytes(), bytes);
+        }
     }
 
     #[test]

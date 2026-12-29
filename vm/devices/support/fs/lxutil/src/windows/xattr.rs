@@ -54,13 +54,18 @@ struct FileGetEaInformation {
 /// This matches the Windows API structure layout but allows safe zerocopy operations.
 #[repr(C, packed)]
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Clone, Copy)]
-struct FileFullEaInformation {
-    next_entry_offset: Unalign<u32>,
-    flags: u8,
-    ea_name_length: u8,
-    ea_value_length: Unalign<u16>,
+pub(crate) struct FileFullEaInformation {
+    pub next_entry_offset: Unalign<u32>,
+    pub flags: u8,
+    pub ea_name_length: u8,
+    pub ea_value_length: Unalign<u16>,
     // EaName[1]
 }
+
+static_assertions::const_assert_eq!(
+    size_of::<FileFullEaInformation>(),
+    std::mem::offset_of!(FileSystem::FILE_FULL_EA_INFORMATION, EaName)
+);
 
 /// Get the value of the case sensitivity attribute.
 fn get_case_sensitive(handle: &OwnedHandle) -> lx::Result<bool> {
@@ -182,6 +187,10 @@ fn query_ea(
     let mut out_buf = vec![0u8; PAGE_SIZE as usize];
     loop {
         let mut io_status = Default::default();
+        // SAFETY: The handle is owned by `handle` (and opened synchronously),
+        // `io_status` is a valid out pointer, `out_buf` is writable for its
+        // length, the optional EA name list is readable for its length, and the
+        // optional EA index is omitted.
         let status = unsafe {
             FileSystem::NtQueryEaFile(
                 Foundation::HANDLE(handle.as_raw_handle()),
@@ -301,6 +310,8 @@ fn check_exists(handle: &OwnedHandle, name: &str) -> lx::Result<bool> {
 /// Set an extended attribute on a file
 fn set_ea(handle: &OwnedHandle, buffer: &[u8]) -> lx::Result<()> {
     let mut io_status = Default::default();
+    // SAFETY: The handle is owned by `handle`, `io_status` is a valid out
+    // pointer, and `buffer` is readable for its length.
     let status = unsafe {
         FileSystem::NtSetEaFile(
             Foundation::HANDLE(handle.as_raw_handle()),

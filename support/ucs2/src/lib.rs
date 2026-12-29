@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// UNSAFETY: Defining and implementing from_slice_unchecked.
+// UNSAFETY: Casting `&[u8]` to the `repr(transparent)` `Ucs2LeSlice` wrapper.
 #![expect(unsafe_code)]
 
 //! Wrappers around possibly misaligned `[u8]` buffers containing UCS-2 LE data.
@@ -40,8 +40,8 @@ impl Ucs2LeVec {
     /// string, truncating the slice to the position of the first null u16.
     pub fn from_vec_with_nul(mut buf: Vec<u8>) -> Result<Ucs2LeVec, Ucs2ParseError> {
         let slice = Ucs2LeSlice::from_slice_with_nul(&buf)?;
-        // SAFETY: `from_slice_with_nul` performs the truncation on a slice-view
-        // of the buf, so using that slice to truncate the buffer is ok.
+        // `from_slice_with_nul` performs the truncation on a slice-view of the
+        // buf, so using that slice to truncate the buffer is ok.
         buf.truncate(slice.0.len());
         Ok(Ucs2LeVec(buf))
     }
@@ -73,8 +73,8 @@ impl fmt::Display for Ucs2LeVec {
 
 impl AsRef<Ucs2LeSlice> for Ucs2LeVec {
     fn as_ref(&self) -> &Ucs2LeSlice {
-        // SAFETY: Ucs2LeVec can only contain valid UCS-2 data
-        unsafe { Ucs2LeSlice::from_slice_unchecked(&self.0) }
+        // Ucs2LeVec can only contain valid UCS-2 data.
+        Ucs2LeSlice::from_slice_unchecked(&self.0)
     }
 }
 
@@ -111,7 +111,7 @@ impl<'a> From<&'a str> for Ucs2LeVec {
             .chain([0])
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<u8>>();
-        // SAFETY: UTF-8 str has been converted into a valid null-terminated UCS-2 Le string
+        // UTF-8 str has been converted into a valid null-terminated UCS-2 Le string
         Ucs2LeVec(s)
     }
 }
@@ -139,12 +139,13 @@ impl From<String> for Ucs2LeVec {
 /// assert_eq!(s.to_string(), "OK");
 /// ```
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
 pub struct Ucs2LeSlice([u8]);
 
 impl<'a> Default for &'a Ucs2LeSlice {
     fn default() -> &'a Ucs2LeSlice {
-        // SAFETY: &[0, 0] is a valid null-terminated UCS-2 LE string.
-        unsafe { Ucs2LeSlice::from_slice_unchecked(&[0, 0]) }
+        // &[0, 0] is a valid null-terminated UCS-2 LE string.
+        Ucs2LeSlice::from_slice_unchecked(&[0, 0])
     }
 }
 
@@ -161,22 +162,23 @@ impl Ucs2LeSlice {
 
         match buf.as_chunks().0.iter().position(|c| *c == [0, 0]) {
             None => Err(Ucs2ParseError::MissingNullTerm),
-            // SAFETY: buf has been validated to contain valid data
-            Some(idx) => Ok(unsafe { Ucs2LeSlice::from_slice_unchecked(&buf[..(idx + 1) * 2]) }),
+            // buf has been validated to contain valid data.
+            Some(idx) => Ok(Ucs2LeSlice::from_slice_unchecked(&buf[..(idx + 1) * 2])),
         }
     }
 
     /// Create a `Ucs2LeSlice` from a raw `&[u8]` without performing any
     /// validation.
     ///
-    /// # Safety
-    ///
     /// Callers must ensure that the buf has a length that is a multiple of 2,
     /// contains valid UCS-2 codepoints, and terminates with a single null u16.
-    unsafe fn from_slice_unchecked(buf: &[u8]) -> &Ucs2LeSlice {
-        // SAFETY: caller has maintained invariants, and `Ucs2LeSlice` has the
-        // same representation as [u8]
-        unsafe { std::mem::transmute(buf) }
+    /// This is a correctness invariant (violating it causes panics or garbled
+    /// strings), not a memory safety one.
+    fn from_slice_unchecked(buf: &[u8]) -> &Ucs2LeSlice {
+        // SAFETY: `Ucs2LeSlice` is `repr(transparent)` over `[u8]`, so the
+        // pointer cast preserves the length metadata, layout, and validity,
+        // and the result borrows `buf` for the same lifetime.
+        unsafe { (std::ptr::from_ref(buf) as *const Ucs2LeSlice).as_ref_unchecked() }
     }
 
     /// View the underlying data as raw bytes.

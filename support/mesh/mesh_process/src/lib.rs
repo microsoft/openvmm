@@ -61,6 +61,8 @@ use mesh::rpc::FailableRpc;
 use mesh::rpc::RpcSend;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
+#[cfg(feature = "trace")]
+use pal_tracer::TraceConfig;
 use plat::IpcNode;
 use plat::IpcNodeDriver;
 use slab::Slab;
@@ -292,6 +294,8 @@ pub struct ProcessConfig {
     skip_worker_arg: bool,
     sandbox_profile: Option<Box<sandbox::Profile>>,
     env_vars: Vec<(OsString, OsString)>,
+    #[cfg(feature = "trace")]
+    trace_config: Option<Box<TraceConfig>>,
 }
 
 impl ProcessConfig {
@@ -306,6 +310,8 @@ impl ProcessConfig {
             skip_worker_arg: false,
             sandbox_profile: None,
             env_vars: Vec::new(),
+            #[cfg(feature = "trace")]
+            trace_config: None,
         }
     }
 
@@ -330,6 +336,8 @@ impl ProcessConfig {
             skip_worker_arg: false,
             sandbox_profile: Some(Box::new(sandbox_profile)),
             env_vars: Vec::new(),
+            #[cfg(feature = "trace")]
+            trace_config: None,
         }
     }
 
@@ -375,6 +383,20 @@ impl ProcessConfig {
         self.stderr = file;
         self
     }
+
+    /// Enables structured syscall tracing for this process on Linux.
+    #[cfg(feature = "trace")]
+    pub fn trace(mut self, trace_config: TraceConfig) -> Self {
+        self.trace_config = Some(Box::new(trace_config));
+        self
+    }
+}
+
+#[cfg(unix)]
+enum UnixMeshChild {
+    Normal(pal_async::process::PolledChild<pal::unix::process::Child>),
+    #[cfg(all(target_os = "linux", feature = "trace"))]
+    Traced(pal_tracer::TracedChild),
 }
 
 struct MeshInner {
@@ -933,6 +955,14 @@ impl MeshInner {
                     command.stderr(process::Stdio::Fd(log_file.as_fd()));
                 }
 
+                #[cfg(all(target_os = "linux", feature = "trace"))]
+                if let Some(trace_config) = config.trace_config.as_ref() {
+                    command.set_trace_seccomp_filter(
+                        pal_tracer::build_seccomp_filter(trace_config)
+                            .context("failed to build worker trace filter")?,
+                    );
+                }
+
                 if let Some(profile) = &config.sandbox_profile {
                     let preparation = sandbox::prepare(
                         profile,
@@ -952,8 +982,32 @@ impl MeshInner {
                 pid = child.id();
                 tracing::Span::current().record("pid", pid);
 
-                pal_async::process::PolledChild::<process::Child>::new(&self.node_driver, child)
-                    .expect("failed to create process wait")
+                #[cfg(all(target_os = "linux", feature = "trace"))]
+                if let Some(trace_config) = config.trace_config {
+                    UnixMeshChild::Traced(
+                        pal_tracer::TracedChild::start(child, &name, *trace_config)
+                            .context("failed to start worker tracer")?,
+                    )
+                } else {
+                    UnixMeshChild::Normal(
+                        pal_async::process::PolledChild::<process::Child>::new(
+                            &self.node_driver,
+                            child,
+                        )
+                        .expect("failed to create process wait"),
+                    )
+                }
+
+                #[cfg(not(all(target_os = "linux", feature = "trace")))]
+                {
+                    UnixMeshChild::Normal(
+                        pal_async::process::PolledChild::<process::Child>::new(
+                            &self.node_driver,
+                            child,
+                        )
+                        .expect("failed to create process wait"),
+                    )
+                }
             }}
         };
 
@@ -978,7 +1032,8 @@ impl MeshInner {
 
 #[cfg(windows)]
 async fn wait_mesh_child(mut child: pal_async::windows::PolledProcess, name: &str, pid: i32) {
-    match child.wait().await {
+    let result = child.wait().await;
+    match result {
         Ok(0) => {
             tracing::info!(pid, name, "mesh child exited successfully");
         }
@@ -997,12 +1052,13 @@ async fn wait_mesh_child(mut child: pal_async::windows::PolledProcess, name: &st
 }
 
 #[cfg(unix)]
-async fn wait_mesh_child(
-    mut child: pal_async::process::PolledChild<pal::unix::process::Child>,
-    name: &str,
-    pid: i32,
-) {
-    match child.wait().await {
+async fn wait_mesh_child(mut child: UnixMeshChild, name: &str, pid: i32) {
+    let result = match &mut child {
+        UnixMeshChild::Normal(child) => child.wait().await,
+        #[cfg(all(target_os = "linux", feature = "trace"))]
+        UnixMeshChild::Traced(child) => child.wait().await,
+    };
+    match result {
         Ok(status) if status.code() == Some(0) => {
             tracing::info!(pid, name, "mesh child exited successfully");
         }

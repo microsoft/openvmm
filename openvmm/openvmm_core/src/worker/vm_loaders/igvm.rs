@@ -249,7 +249,7 @@ pub fn snp_isolation_config(igvm_file: &IgvmFile) -> Result<virt::SnpConfig, Err
                 vp_contexts.push(virt::SnpVpContext {
                     gpa: *gpa,
                     vp_index: virt::VpIndex::new(u32::from(*vp_index)),
-                    page: Box::new(*page),
+                    page: Box::new(virt::SnpVmsaPage { data: *page }),
                 });
             }
             IgvmDirectiveHeader::SnpIdBlock {

@@ -336,8 +336,10 @@ impl pal_async::io_uring::IoUringSubmit for IoInitiator {
     }
 
     async unsafe fn submit(&self, sqe: squeue::Entry) -> io::Result<i32> {
-        // SAFETY: the caller guarantees the SQE only references memory that is
-        // valid for the lifetime of the returned future.
+        // SAFETY: the caller guarantees the SQE is valid, produces a single
+        // completion, and only references memory that is valid for the
+        // lifetime of the returned future, which awaits `issue_io` to
+        // completion (and `issue_io` aborts if dropped while in flight).
         unsafe { self.issue_io((), |_| sqe).await.0 }
     }
 }

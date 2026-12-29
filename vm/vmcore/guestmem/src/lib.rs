@@ -117,7 +117,7 @@ impl AlignedHeapMemory {
         let mut pages = Vec::new();
         pages.resize_with(size.div_ceil(PAGE_SIZE), || ZERO_PAGE);
         Self {
-            pages: pages.into(),
+            pages: pages.into_boxed_slice(),
             cache_invalidation: Arc::new(cached::CacheInvalidation::default()),
         }
     }
@@ -241,7 +241,7 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for NonLockable<T> {
         dest: *mut u8,
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
-        // SAFETY: forwarded from the caller.
+        // SAFETY: the caller guarantees `dest[..len]` is valid for writes.
         unsafe { self.0.read_fallback(addr, dest, len) }
     }
 
@@ -251,7 +251,7 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for NonLockable<T> {
         src: *const u8,
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
-        // SAFETY: forwarded from the caller.
+        // SAFETY: the caller guarantees `src[..len]` is valid for reads.
         unsafe { self.0.write_fallback(addr, src, len) }
     }
 
@@ -399,7 +399,7 @@ impl<T: ProvideShareableRegions> DynProvideShareableRegions for T {
 ///
 /// # Safety
 ///
-/// The implementor must follow the contract for each method.
+/// The implementor must follow the contract documented on each method.
 pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     /// Returns a stable VA mapping for guest memory.
     ///
@@ -780,7 +780,7 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for T {
         dest: *mut u8,
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
-        // SAFETY: guaranteed by caller.
+        // SAFETY: the caller guarantees `dest[..len]` is valid for writes.
         unsafe { self.read_fallback(addr, dest, len) }
     }
 
@@ -790,7 +790,7 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for T {
         src: *const u8,
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
-        // SAFETY: guaranteed by caller.
+        // SAFETY: the caller guarantees `src[..len]` is valid for reads.
         unsafe { self.write_fallback(addr, src, len) }
     }
 
@@ -853,7 +853,8 @@ pub struct BitmapInfo {
     pub bit_offset: u8,
 }
 
-// SAFETY: passing through guarantees from `T`.
+// SAFETY: every method is forwarded to the inner `T`, which upholds the
+// contract, and the `Arc` keeps `T` (and so its mapping) alive.
 unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
     fn mapping(&self) -> Option<NonNull<u8>> {
         self.as_ref().mapping()
@@ -907,7 +908,7 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
         dest: *mut u8,
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
-        // SAFETY: passing through guarantees from caller.
+        // SAFETY: the caller guarantees `dest[..len]` is valid for writes.
         unsafe { self.as_ref().read_fallback(addr, dest, len) }
     }
 
@@ -917,7 +918,7 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
         src: *const u8,
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
-        // SAFETY: passing through guarantees from caller.
+        // SAFETY: the caller guarantees `src[..len]` is valid for reads.
         unsafe { self.as_ref().write_fallback(addr, src, len) }
     }
 
@@ -967,9 +968,14 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
     }
 }
 
-// SAFETY: the allocation will stay valid for the lifetime of the object.
+// SAFETY: a local `SparseMapping` reserves its full VA range for the lifetime
+// of the object. A remote mapping's address is not valid in this process, so
+// no mapping is reported for it.
 unsafe impl GuestMemoryAccess for sparse_mmap::SparseMapping {
     fn mapping(&self) -> Option<NonNull<u8>> {
+        if !self.is_local() {
+            return None;
+        }
         NonNull::new(self.as_ptr().cast())
     }
 
@@ -1017,7 +1023,10 @@ impl GuestMemoryAccessRange {
     }
 }
 
-// SAFETY: `mapping()` is guaranteed to be valid for the lifetime of the object.
+// SAFETY: the subrange lies entirely within one region of `base` (validated at
+// construction), so its mapping and bitmaps are subranges of the base
+// backing's, which `base` keeps alive. All other methods translate the address
+// and forward to the base backing.
 unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
     // A mapped subrange must not regain locking denied by its parent.
     fn supports_kernel_lock(&self) -> bool {
@@ -1034,9 +1043,7 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
             let offset = self.offset & self.base.region_def.region_mask;
             // This is guaranteed by construction.
             assert!(region.len >= offset + self.len);
-            // SAFETY: this mapping is guaranteed to be within range by
-            // construction (and validated again via the assertion above).
-            NonNull::new(unsafe { mapping.0.as_ptr().add(offset as usize) })
+            NonNull::new(mapping.0.as_ptr().wrapping_add(offset as usize))
         })
     }
 
@@ -1048,12 +1055,12 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
     fn access_bitmap(&self) -> Option<BitmapInfo> {
         let region = &self.base.regions[self.region];
         region.bitmaps.map(|bitmaps| {
-            let offset = self.offset & self.base.region_def.region_mask;
+            let offset =
+                (self.offset & self.base.region_def.region_mask) + region.bitmap_page_offset as u64;
             let bit_offset = region.bitmap_start as u64 + offset / PAGE_SIZE64;
             let [read_bitmap, write_bitmap] = bitmaps.map(|SendPtrU8(ptr)| {
-                // SAFETY: the bitmap is guaranteed to be big enough for the region
-                // by construction.
-                NonNull::new(unsafe { ptr.as_ptr().add((bit_offset / 8) as usize) }).unwrap()
+                // The bitmap is big enough for the region by construction.
+                NonNull::new(ptr.as_ptr().wrapping_add((bit_offset / 8) as usize)).unwrap()
             });
             let bitmap_start = (bit_offset % 8) as u8;
             BitmapInfo {
@@ -1071,7 +1078,7 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
         _allow_preemptive_locking: bool,
     ) -> Result<Option<GuestMemory>, GuestMemoryBackingError> {
         let address = self.adjust_range(offset, len)?;
-        Ok(Some(GuestMemory::new(
+        Ok(Some(GuestMemory::new_subrange(
             self.base.debug_name.clone(),
             GuestMemoryAccessRange {
                 base: self.base.clone(),
@@ -1106,7 +1113,7 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
         let address = self.adjust_range(address, len as u64)?;
-        // SAFETY: guaranteed by caller.
+        // SAFETY: the caller guarantees `src[..len]` is valid for reads.
         unsafe { self.base.imp.write_fallback(address, src, len) }
     }
 
@@ -1139,7 +1146,7 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
         let address = self.adjust_range(address, len as u64)?;
-        // SAFETY: guaranteed by caller.
+        // SAFETY: the caller guarantees `dest[..len]` is valid for writes.
         unsafe { self.base.imp.read_fallback(address, dest, len) }
     }
 
@@ -1179,7 +1186,7 @@ fn create_memory_subrange(
     _allow_preemptive_locking: bool,
 ) -> Result<GuestMemory, GuestMemoryBackingError> {
     let (_, _, region) = base.region(offset, len)?;
-    Ok(GuestMemory::new(
+    Ok(GuestMemory::new_subrange(
         base.debug_name.clone(),
         GuestMemoryAccessRange {
             base,
@@ -1237,7 +1244,6 @@ impl<T: GuestMemoryAccess> MultiRegionGuestMemoryAccess<T> {
     }
 }
 
-// SAFETY: `mapping()` is unreachable and panics if called.
 impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess<T> {
     fn refresh_cache(
         &self,
@@ -1269,7 +1275,7 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
         let (region, offset_in_region) = self.region(addr, len as u64)?;
-        // SAFETY: guaranteed by caller.
+        // SAFETY: the caller guarantees `dest[..len]` is valid for writes.
         unsafe { region.read_fallback(offset_in_region, dest, len) }
     }
 
@@ -1280,7 +1286,7 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
         len: usize,
     ) -> Result<(), GuestMemoryBackingError> {
         let (region, offset_in_region) = self.region(addr, len as u64)?;
-        // SAFETY: guaranteed by caller.
+        // SAFETY: the caller guarantees `src[..len]` is valid for reads.
         unsafe { region.write_fallback(offset_in_region, src, len) }
     }
 
@@ -1386,6 +1392,8 @@ struct MemoryRegion {
     bitmaps: Option<[SendPtrU8; 2]>,
     #[cfg(feature = "bitmap")]
     bitmap_start: u8,
+    #[cfg(feature = "bitmap")]
+    bitmap_page_offset: u16,
     len: u64,
     base_iova: Option<u64>,
 }
@@ -1439,6 +1447,8 @@ impl MemoryRegion {
             bitmaps,
             #[cfg(feature = "bitmap")]
             bitmap_start,
+            #[cfg(feature = "bitmap")]
+            bitmap_page_offset: 0,
             len: imp.max_address(),
             base_iova: imp.base_iova(),
         }
@@ -1446,9 +1456,10 @@ impl MemoryRegion {
 
     /// # Safety
     ///
-    /// The caller must ensure that `offset + len` fits in this region, and that
-    /// the object bitmap is currently valid for atomic read access from this
-    /// thread.
+    /// The caller must ensure that `offset + len` fits in this region (`len`
+    /// as returned by the backing's `max_address`), and that the backing that
+    /// supplied this region's bitmaps is still alive, so that the bitmaps are
+    /// valid for atomic reads.
     unsafe fn check_access(
         &self,
         access_type: AccessType,
@@ -1464,14 +1475,18 @@ impl MemoryRegion {
             return Ok(());
         } else if let Some(bitmaps) = &self.bitmaps {
             let SendPtrU8(bitmap) = bitmaps[access_type as usize];
+            let offset = offset + self.bitmap_page_offset as u64;
             let start = offset / PAGE_SIZE64;
             let end = (offset + len - 1) / PAGE_SIZE64;
             // FUTURE: consider optimizing this separately for multi-page and
             // single-page accesses.
             for gpn in start..=end {
                 let bit_offset = self.bitmap_start as u64 + gpn;
-                // SAFETY: the caller ensures that the bitmap is big enough and
-                // valid for atomic read access from this thread.
+                // SAFETY: the backing guarantees the bitmap has at least
+                // `bitmap_start + (bitmap_page_offset + self.len).div_ceil(PAGE_SIZE)`
+                // bits and is valid for atomic reads while it is alive, which
+                // the caller ensures. `gpn` is within the region since
+                // `offset + len` is.
                 let bit = unsafe {
                     (*bitmap
                         .as_ptr()
@@ -1588,6 +1603,22 @@ impl GuestMemory {
         }
     }
 
+    fn new_subrange(debug_name: Arc<str>, imp: GuestMemoryAccessRange) -> Self {
+        #[cfg(feature = "bitmap")]
+        let bitmap_page_offset = {
+            let region = &imp.base.regions[imp.region];
+            (((imp.offset & imp.base.region_def.region_mask) + region.bitmap_page_offset as u64)
+                % PAGE_SIZE64) as u16
+        };
+        #[cfg_attr(not(feature = "bitmap"), expect(unused_mut))]
+        let mut gm = Self::new(debug_name, imp);
+        #[cfg(feature = "bitmap")]
+        {
+            Arc::get_mut(&mut gm.inner).unwrap().regions[0].bitmap_page_offset = bitmap_page_offset;
+        }
+        gm
+    }
+
     /// Creates a new multi-region guest memory, made up of multiple mappings.
     /// This allows you to create a very large sparse layout (up to the limits
     /// of the VM's physical address space) without having to allocate an
@@ -1697,17 +1728,19 @@ impl GuestMemory {
     ///
     /// Returns `Err(self)` if there are other references to this memory (via
     /// `clone()`).
-    pub fn into_inner_buf(self) -> Result<AlignedHeapMemory, Self> {
+    pub fn into_inner_buf(mut self) -> Result<AlignedHeapMemory, Self> {
         if !self.inner.allocated {
             return Err(self);
         }
-        // FUTURE: consider using `Any` and `Arc::downcast` once trait upcasting is stable.
-        // SAFETY: the inner implementation is guaranteed to be a `AlignedHeapMemory`.
-        let inner = unsafe {
-            Arc::<GuestMemoryInner<AlignedHeapMemory>>::from_raw(Arc::into_raw(self.inner).cast())
+        let Some(inner) = Arc::get_mut(&mut self.inner) else {
+            return Err(self);
         };
-        let inner = Arc::try_unwrap(inner).map_err(|inner| Self { inner })?;
-        Ok(inner.imp)
+        let imp: &mut dyn Any = &mut inner.imp;
+        let Some(buf) = imp.downcast_mut::<AlignedHeapMemory>() else {
+            return Err(self);
+        };
+        // Leave an empty buffer behind; `self` is dropped immediately after.
+        Ok(std::mem::replace(buf, AlignedHeapMemory::new(0)))
     }
 
     /// If this memory was created via [`GuestMemory::allocate`], returns a slice to
@@ -1716,10 +1749,8 @@ impl GuestMemory {
         if !self.inner.allocated {
             return None;
         }
-        // FUTURE: consider using `<dyn Any>::downcast` once trait upcasting is stable.
-        // SAFETY: the inner implementation is guaranteed to be a `AlignedHeapMemory`.
-        let inner = unsafe { &*core::ptr::from_ref(&self.inner.imp).cast::<AlignedHeapMemory>() };
-        Some(inner)
+        let imp: &dyn Any = &self.inner.imp;
+        Some(imp.downcast_ref::<AlignedHeapMemory>()?)
     }
 
     /// If this memory was created via [`GuestMemory::allocate`] and there are
@@ -1730,10 +1761,8 @@ impl GuestMemory {
             return None;
         }
         let inner = Arc::get_mut(&mut self.inner)?;
-        // FUTURE: consider using `<dyn Any>::downcast` once trait upcasting is stable.
-        // SAFETY: the inner implementation is guaranteed to be a `AlignedHeapMemory`.
-        let imp = unsafe { &mut *core::ptr::from_mut(&mut inner.imp).cast::<AlignedHeapMemory>() };
-        Some(imp.as_mut())
+        let imp: &mut dyn Any = &mut inner.imp;
+        Some(imp.downcast_mut::<AlignedHeapMemory>()?.as_mut())
     }
 
     /// Returns an empty guest memory, which fails every operation.
@@ -1858,7 +1887,8 @@ impl GuestMemory {
         let (region, offset, _) = self.inner.region(gpa, len as u64)?;
         if let Some(SendPtrU8(ptr)) = region.mapping {
             loop {
-                // SAFETY: offset + len is checked by `region()` to be inside the VA range.
+                // SAFETY: `region()` checked that `offset + len` is inside the
+                // region, and `self` keeps the backing (and its bitmaps) alive.
                 let fault_offset = unsafe {
                     match region.check_access(access_type, offset, len as u64) {
                         Ok(()) => return Ok(Some(ptr.as_ptr().add(offset as usize))),
@@ -2156,8 +2186,9 @@ impl GuestMemory {
                     len,
                     (),
                     |(), dest| {
-                        // SAFETY: dest..dest+len is guaranteed by the caller to be a valid
-                        // buffer for writes.
+                        // SAFETY: `mapping_range` returned `dest` such that
+                        // `dest..dest+len` is within the backing's reserved VA
+                        // range, which is never referenced by Rust references.
                         unsafe { trycopy::try_compare_exchange(dest.cast(), current, new) }
                     },
                     |()| {
@@ -2213,16 +2244,16 @@ impl GuestMemory {
                 unsafe { trycopy::try_read_volatile(src.cast::<T>()) }
             },
             |()| {
-                let mut obj = std::mem::MaybeUninit::<T>::zeroed();
-                // SAFETY: dest..dest+len is guaranteed by the caller to point to a
-                // valid buffer for writes.
+                let mut obj = T::new_zeroed();
+                // SAFETY: `obj` is a local of `len` bytes, so it is valid for
+                // writes and unaliased. `T: FromBytes`, so any bytes written
+                // leave it a valid `T`.
                 unsafe {
                     self.inner
                         .imp
-                        .read_fallback(gpa, obj.as_mut_ptr().cast(), len)?;
+                        .read_fallback(gpa, (&raw mut obj).cast(), len)?;
                 }
-                // SAFETY: `obj` was fully initialized by `read_fallback`.
-                Ok(unsafe { obj.assume_init() })
+                Ok(obj)
             },
         )
     }
@@ -2258,9 +2289,8 @@ impl GuestMemory {
                 self.probe_mapped_page_writable(gpa)?;
             }
         }
-        // SAFETY: the read_at call includes a check that ensures that
-        // `gpa` is in the VA range.
-        let page = unsafe { ptr.as_ptr().add(offset as usize) };
+        // `region()` checked that `offset` is in the mapping.
+        let page = ptr.as_ptr().wrapping_add(offset as usize);
         Ok(page.cast())
     }
 
@@ -2385,8 +2415,8 @@ impl GuestMemory {
         Ok(())
     }
 
-    /// Gets a slice of guest memory assuming the memory was already locked via
-    /// [`GuestMemory::lock_kernel_gpns`].
+    /// Gets a slice of guest memory assuming the memory was already locked and
+    /// probed for `access`, as in [`GuestMemory::lock_range`].
     ///
     /// This is dangerous--if the pages have not been locked, then it could
     /// cause an access violation or guest memory corruption.
@@ -2395,16 +2425,21 @@ impl GuestMemory {
     /// in this process. Even if there is an access violation, the underlying VA
     /// space is known to be reserved.
     ///
-    /// Panics if the requested buffer is out of range.
-    fn dangerous_access_pre_locked_memory(&self, gpa: u64, len: usize) -> &[AtomicU8] {
-        let addr = self
-            .mapping_range(AccessType::Write, gpa, len)
-            .unwrap()
-            .unwrap();
-        // SAFETY: addr..addr+len is checked above to be a valid VA range. It's
-        // possible some of the pages aren't mapped and will cause AVs at
-        // runtime when accessed, but, as discussed above, at a language level
-        // this cannot cause any safety issues.
+    /// Panics if the requested buffer is out of range or not accessible for
+    /// `access`.
+    fn dangerous_access_pre_locked_memory(
+        &self,
+        access: AccessType,
+        gpa: u64,
+        len: usize,
+    ) -> &[AtomicU8] {
+        let addr = self.mapping_range(access, gpa, len).unwrap().unwrap();
+        // SAFETY: `mapping_range` checked that `addr..addr+len` is within the
+        // backing's reserved VA range, which lives as long as `self`, and is
+        // never referenced by non-atomic Rust references. The caller has
+        // locked and probed every page in the range, so it is mapped and
+        // will stay mapped while the lock (which borrows `self`) is held.
+        // `AtomicU8` tolerates concurrent modification by the guest.
         unsafe { std::slice::from_raw_parts(addr.cast(), len) }
     }
 
@@ -2539,9 +2574,11 @@ impl GuestMemory {
             }
             for range in paged_range.ranges() {
                 let range = range.map_err(GuestMemoryBackingError::gpn)?;
-                locked_range.push_sub_range(
-                    self.dangerous_access_pre_locked_memory(range.start, range.len() as usize),
-                );
+                locked_range.push_sub_range(self.dangerous_access_pre_locked_memory(
+                    access,
+                    range.start,
+                    range.len() as usize,
+                ));
             }
             Ok(LockedRangeImpl {
                 mem: &self.inner,
@@ -2660,9 +2697,13 @@ impl Debug for LockedPages {
     }
 }
 
+/// A pointer to the start of a locked page.
+///
+/// This must be `repr(transparent)` so that `[PagePtr]` can be reinterpreted
+/// as `[&Page]`.
 #[derive(Copy, Clone, Debug)]
-// Field is read via slice transmute and pointer casts, not actually dead.
-struct PagePtr(#[expect(dead_code)] *const AtomicU8);
+#[repr(transparent)]
+struct PagePtr(*const AtomicU8);
 
 // SAFETY: PagePtr is just a pointer with no methods and has no inherent safety
 // constraints.
@@ -2673,9 +2714,14 @@ unsafe impl Sync for PagePtr {}
 impl LockedPages {
     #[inline]
     pub fn pages(&self) -> &[&Page] {
-        // SAFETY: PagePtr is just a pointer to a Page. The pages are kept alive by
-        // the reference in _mem, and the lifetimes here ensure the LockedPages outlives
-        // the slice.
+        // SAFETY: `PagePtr` is `repr(transparent)` over a raw pointer, which
+        // has the same layout as `&Page`. Each pointer is non-null and points
+        // to the start of a full page in the backing's mapping (checked by
+        // `region()` and `probe_page_for_lock`), and the page stays locked and
+        // mapped until `self` is dropped; `self.mem` keeps the mapping alive.
+        // `Page` is an array of `AtomicU8` (alignment 1), so concurrent
+        // modification by the guest is permitted through `&Page`. The
+        // returned lifetime is bounded by `&self`.
         unsafe { std::slice::from_raw_parts(self.pages.as_ptr().cast::<&Page>(), self.pages.len()) }
     }
 }
@@ -2810,7 +2856,6 @@ pub trait UnmapRom: Send + Sync {
 }
 
 #[cfg(test)]
-#[expect(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use crate::AccessType;
     use crate::AlignedHeapMemory;
@@ -3178,7 +3223,7 @@ mod tests {
             len: usize,
         ) -> Result<(), GuestMemoryBackingError> {
             self.events.lock().push(AccessEvent::Fallback);
-            // SAFETY: forwarded from the caller.
+            // SAFETY: the caller guarantees `dest[..len]` is valid for writes.
             unsafe { self.fallback.as_ref().unwrap().read_ptr(address, dest, len) }
         }
     }
@@ -3188,7 +3233,7 @@ mod tests {
         fallback: Mutex<Vec<u8>>,
         mapped: bool,
         #[cfg(feature = "bitmap")]
-        bitmap: u8,
+        bitmap: std::sync::atomic::AtomicU8,
     }
 
     impl ProvideShareableRegions for () {
@@ -3210,7 +3255,7 @@ mod tests {
 
         #[cfg(feature = "bitmap")]
         fn access_bitmap(&self) -> Option<crate::BitmapInfo> {
-            let bitmap = NonNull::from(&self.bitmap);
+            let bitmap = NonNull::new(self.bitmap.as_ptr()).unwrap();
             Some(crate::BitmapInfo {
                 read_bitmap: bitmap,
                 write_bitmap: bitmap,
@@ -3237,10 +3282,10 @@ mod tests {
             dest: *mut u8,
             len: usize,
         ) -> Result<(), GuestMemoryBackingError> {
-            let bytes = self.fallback.lock();
-            // SAFETY: the caller supplies valid output; the private fallback
-            // storage cannot alias it. GuestMemory checked the range.
-            unsafe { std::ptr::copy_nonoverlapping(bytes[addr as usize..].as_ptr(), dest, len) };
+            let bytes = &self.fallback.lock()[addr as usize..][..len];
+            // SAFETY: the caller guarantees `dest[..len]` is valid for writes,
+            // and the private fallback storage cannot overlap it.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, len) };
             Ok(())
         }
 
@@ -3251,9 +3296,10 @@ mod tests {
             len: usize,
         ) -> Result<(), GuestMemoryBackingError> {
             let mut bytes = self.fallback.lock();
-            // SAFETY: the caller supplies valid input; the private fallback
-            // storage cannot alias it. GuestMemory checked the range.
-            unsafe { std::ptr::copy_nonoverlapping(src, bytes[addr as usize..].as_mut_ptr(), len) };
+            let bytes = &mut bytes[addr as usize..][..len];
+            // SAFETY: the caller guarantees `src[..len]` is valid for reads,
+            // and the private fallback storage cannot overlap it.
+            unsafe { std::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), len) };
             Ok(())
         }
 
@@ -3335,7 +3381,7 @@ mod tests {
                 fallback: Mutex::new(vec![0; PAGE_SIZE * 4]),
                 mapped,
                 #[cfg(feature = "bitmap")]
-                bitmap: 0,
+                bitmap: 0.into(),
             });
             let memory = GuestMemory::new("adapter", NonLockable(backing.clone()));
             check_non_lockable_copies(&memory);
@@ -3470,6 +3516,9 @@ mod tests {
         bitmap: Option<Vec<u8>>,
     }
 
+    // SAFETY: the SparseMapping reserves the full reported range for the
+    // object's lifetime, and the optional bitmap is owned heap storage that
+    // covers every page and is never mutated.
     unsafe impl GuestMemoryAccess for GuestMemoryMapping {
         fn mapping(&self) -> Option<NonNull<u8>> {
             NonNull::new(self.mapping.as_ptr().cast())
@@ -3686,6 +3735,8 @@ mod tests {
     #[error("fault")]
     struct Fault;
 
+    // SAFETY: the SparseMapping reserves the full reported range for the
+    // object's lifetime; pages are only committed by `page_fault`.
     unsafe impl GuestMemoryAccess for FaultingMapping {
         fn mapping(&self) -> Option<NonNull<u8>> {
             NonNull::new(self.mapping.as_ptr().cast())
@@ -3819,6 +3870,489 @@ mod tests {
         drop(gm2);
         assert_eq!(gm.inner_buf_mut().unwrap(), &pattern);
         gm.into_inner_buf().unwrap();
+
+        // Heap memory that was not created via `allocate` is not exposed.
+        let mut gm = GuestMemory::new("heap", AlignedHeapMemory::new(PAGE_SIZE));
+        assert!(gm.inner_buf().is_none());
+        assert!(gm.inner_buf_mut().is_none());
+        gm.into_inner_buf().unwrap_err();
+    }
+
+    /// A backing that only supports fallback access, so that the raw pointer
+    /// fallback paths can be checked under miri.
+    struct FallbackOnly(Mutex<Vec<u8>>);
+
+    // SAFETY: there is no mapping, bitmap, or cache. The fallbacks only access
+    // the owned buffer and initialize all of `dest` on success.
+    unsafe impl GuestMemoryAccess for FallbackOnly {
+        fn mapping(&self) -> Option<NonNull<u8>> {
+            None
+        }
+
+        fn max_address(&self) -> u64 {
+            self.0.lock().len() as u64
+        }
+
+        unsafe fn read_fallback(
+            &self,
+            addr: u64,
+            dest: *mut u8,
+            len: usize,
+        ) -> Result<(), GuestMemoryBackingError> {
+            let data = self.0.lock();
+            let src = &data[addr as usize..][..len];
+            // SAFETY: the caller guarantees `dest[..len]` is valid for writes,
+            // and the private buffer cannot overlap it.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dest, len) };
+            Ok(())
+        }
+
+        unsafe fn write_fallback(
+            &self,
+            addr: u64,
+            src: *const u8,
+            len: usize,
+        ) -> Result<(), GuestMemoryBackingError> {
+            let mut data = self.0.lock();
+            let dest = &mut data[addr as usize..][..len];
+            // SAFETY: the caller guarantees `src[..len]` is valid for reads,
+            // and the private buffer cannot overlap it.
+            unsafe { std::ptr::copy_nonoverlapping(src, dest.as_mut_ptr(), len) };
+            Ok(())
+        }
+
+        fn fill_fallback(
+            &self,
+            addr: u64,
+            val: u8,
+            len: usize,
+        ) -> Result<(), GuestMemoryBackingError> {
+            self.0.lock()[addr as usize..][..len].fill(val);
+            Ok(())
+        }
+
+        fn compare_exchange_fallback(
+            &self,
+            addr: u64,
+            current: &mut [u8],
+            new: &[u8],
+        ) -> Result<bool, GuestMemoryBackingError> {
+            let mut data = self.0.lock();
+            let bytes = &mut data[addr as usize..][..new.len()];
+            if bytes == current {
+                bytes.copy_from_slice(new);
+                Ok(true)
+            } else {
+                current.copy_from_slice(bytes);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Exercises the typed, atomic, and ranged accessors through the fallback
+    /// paths, including subrange translation and bounds checks.
+    #[test]
+    fn fallback_only_backing_round_trips() {
+        use std::sync::atomic::AtomicU8;
+
+        let gm = GuestMemory::new("fallback", FallbackOnly(Mutex::new(vec![0; 2 * PAGE_SIZE])));
+        gm.write_at(PAGE_SIZE64 - 2, &[1, 2, 3, 4]).unwrap();
+        let mut buf = [0; 4];
+        gm.read_at(PAGE_SIZE64 - 2, &mut buf).unwrap();
+        assert_eq!(buf, [1, 2, 3, 4]);
+        // An odd-sized plain read is read directly into the returned value.
+        assert_eq!(
+            gm.read_plain::<[u8; 3]>(PAGE_SIZE64 - 1).unwrap(),
+            [2, 3, 4]
+        );
+
+        gm.write_plain(8, &0x1122_3344_5566_7788u64).unwrap();
+        assert_eq!(gm.read_plain::<u64>(8).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(
+            gm.compare_exchange(8, 0x1122_3344_5566_7788u64, 5).unwrap(),
+            Ok(5)
+        );
+        assert_eq!(gm.compare_exchange(8, 0u64, 6).unwrap(), Err(5));
+
+        let src = (10..14).map(AtomicU8::new).collect::<Vec<_>>();
+        gm.write_from_atomic(16, &src).unwrap();
+        let dest = (0..4).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
+        gm.read_to_atomic(16, &dest).unwrap();
+        assert_eq!(
+            dest.iter()
+                .map(|b| b.load(Ordering::Relaxed))
+                .collect::<Vec<_>>(),
+            [10, 11, 12, 13]
+        );
+
+        gm.fill_at(32, 0xaa, 3).unwrap();
+        assert_eq!(gm.read_plain::<[u8; 4]>(32).unwrap(), [0xaa, 0xaa, 0xaa, 0]);
+
+        // A range spanning two pages, mapped in reverse order.
+        let gpns = [1, 0];
+        let range = crate::ranges::PagedRange::new(PAGE_SIZE - 1, 2, &gpns).unwrap();
+        gm.write_range_from_atomic(&range, &src[..2]).unwrap();
+        gm.read_range_to_atomic(&range, &dest[..2]).unwrap();
+        assert_eq!(dest[0].load(Ordering::Relaxed), 10);
+        assert_eq!(dest[1].load(Ordering::Relaxed), 11);
+        assert_eq!(gm.read_plain::<u8>(2 * PAGE_SIZE64 - 1).unwrap(), 10);
+        assert_eq!(gm.read_plain::<u8>(0).unwrap(), 11);
+
+        // Subranges translate addresses before forwarding to the fallbacks.
+        let sub = gm.subrange(PAGE_SIZE64, PAGE_SIZE64, false).unwrap();
+        assert_eq!(
+            sub.read_plain::<u16>(0).unwrap(),
+            u16::from_ne_bytes([3, 4])
+        );
+        sub.write_at(4, &[9]).unwrap();
+        assert_eq!(gm.read_plain::<u8>(PAGE_SIZE64 + 4).unwrap(), 9);
+
+        // Out-of-range accesses fail without reaching the backing.
+        assert!(gm.read_plain::<u32>(2 * PAGE_SIZE64 - 2).is_err());
+        assert!(sub.write_at(PAGE_SIZE64 - 1, &[0, 0]).is_err());
+        assert!(gm.read_at(u64::MAX, &mut buf).is_err());
+
+        // Locking requires a mapping.
+        assert!(gm.lock_kernel_gpns(AccessType::Read, &[0]).is_err());
+    }
+
+    /// A read lock only requires read access in the bitmap, even when the
+    /// page is not writable.
+    #[cfg(feature = "bitmap")]
+    #[test]
+    fn read_lock_of_write_protected_page() {
+        struct SplitBitmapMapping {
+            mapping: SparseMapping,
+            bitmaps: Box<[std::sync::atomic::AtomicU8; 2]>,
+        }
+
+        // SAFETY: the SparseMapping reserves the full reported range, and the
+        // bitmaps are separately boxed atomics covering its single page.
+        unsafe impl GuestMemoryAccess for SplitBitmapMapping {
+            fn mapping(&self) -> Option<NonNull<u8>> {
+                NonNull::new(self.mapping.as_ptr().cast())
+            }
+
+            fn max_address(&self) -> u64 {
+                self.mapping.len() as u64
+            }
+
+            fn access_bitmap(&self) -> Option<crate::BitmapInfo> {
+                let [read, write] = &*self.bitmaps;
+                Some(crate::BitmapInfo {
+                    read_bitmap: NonNull::new(read.as_ptr()).unwrap(),
+                    write_bitmap: NonNull::new(write.as_ptr()).unwrap(),
+                    bit_offset: 0,
+                })
+            }
+        }
+
+        struct CountingRange(usize);
+
+        // SAFETY: the supplied references are not retained.
+        unsafe impl<'a> crate::LockedRange<'a> for CountingRange {
+            fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
+                self.0 += sub_range.len();
+            }
+        }
+
+        let mapping = SparseMapping::new(PAGE_SIZE).unwrap();
+        mapping.alloc(0, PAGE_SIZE).unwrap();
+        let gm = GuestMemory::new(
+            "split-bitmap",
+            SplitBitmapMapping {
+                mapping,
+                bitmaps: Box::new([1.into(), 0.into()]),
+            },
+        );
+        let gpns = [0];
+        let range = crate::ranges::PagedRange::new(0, PAGE_SIZE, &gpns).unwrap();
+        let locked = gm
+            .lock_range(AccessType::Read, range, CountingRange(0))
+            .unwrap();
+        assert_eq!(locked.get().0, PAGE_SIZE);
+        drop(locked);
+        assert!(
+            gm.lock_range(AccessType::Write, range, CountingRange(0))
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "bitmap")]
+    struct RecordingBitmapMapping {
+        mapping: SparseMapping,
+        bitmap: std::sync::atomic::AtomicU8,
+        faults: Mutex<Vec<(u64, usize, bool, bool)>>,
+    }
+
+    // SAFETY: the mapping and bitmap remain valid for the lifetime of this backing.
+    #[cfg(feature = "bitmap")]
+    unsafe impl GuestMemoryAccess for RecordingBitmapMapping {
+        fn mapping(&self) -> Option<NonNull<u8>> {
+            NonNull::new(self.mapping.as_ptr().cast())
+        }
+
+        fn max_address(&self) -> u64 {
+            self.mapping.len() as u64
+        }
+
+        fn access_bitmap(&self) -> Option<crate::BitmapInfo> {
+            let bitmap = NonNull::from(&self.bitmap).cast();
+            Some(crate::BitmapInfo {
+                read_bitmap: bitmap,
+                write_bitmap: bitmap,
+                bit_offset: 0,
+            })
+        }
+
+        fn page_fault(
+            &self,
+            address: u64,
+            len: usize,
+            write: bool,
+            bitmap_failure: bool,
+        ) -> PageFaultAction {
+            self.faults
+                .lock()
+                .push((address, len, write, bitmap_failure));
+            PageFaultAction::Fail(PageFaultError::other(crate::BitmapFailure))
+        }
+    }
+
+    #[cfg(feature = "bitmap")]
+    #[test]
+    fn unaligned_subrange_reports_first_bitmap_denied_byte() {
+        let mapping = SparseMapping::new(2 * crate::PAGE_SIZE).unwrap();
+        mapping.alloc(0, mapping.len()).unwrap();
+        let backing = Arc::new(RecordingBitmapMapping {
+            mapping,
+            bitmap: std::sync::atomic::AtomicU8::new(0b01),
+            faults: Mutex::new(Vec::new()),
+        });
+        let memory = GuestMemory::new("bitmap-fault-offset", backing.clone());
+        let view = memory.subrange(PAGE_SIZE64 - 2, 4, false).unwrap();
+
+        view.write_plain(0, &0x1234u16).unwrap();
+        backing.faults.lock().clear();
+        assert!(view.read_plain::<u16>(1).is_err());
+        assert_eq!(*backing.faults.lock(), vec![(PAGE_SIZE64, 1, false, true)]);
+
+        backing.faults.lock().clear();
+        assert!(view.write_plain(1, &0x5678u16).is_err());
+        assert_eq!(*backing.faults.lock(), vec![(PAGE_SIZE64, 1, true, true)]);
+    }
+
+    /// An unaligned `subrange` over a bitmap-protected `GuestMemory` must
+    /// enforce the bitmap bit of the actual underlying page, not the
+    /// shifted subrange-relative page index.
+    #[cfg(feature = "bitmap")]
+    #[test]
+    fn unaligned_subrange_enforces_bitmap_across_page_boundary() {
+        struct TwoPageBitmapMapping {
+            storage: AlignedHeapMemory,
+            bitmaps: Box<[std::sync::atomic::AtomicU8; 2]>,
+        }
+
+        // SAFETY: `storage` delegates to `AlignedHeapMemory` which provides valid
+        // interior-mutable backing storage for the lifetime of `self`, and
+        // `bitmaps` covers both pages (2 bits in 1 byte).
+        unsafe impl GuestMemoryAccess for TwoPageBitmapMapping {
+            fn mapping(&self) -> Option<NonNull<u8>> {
+                self.storage.mapping()
+            }
+
+            fn max_address(&self) -> u64 {
+                self.storage.max_address()
+            }
+
+            fn access_bitmap(&self) -> Option<crate::BitmapInfo> {
+                let [read, write] = &*self.bitmaps;
+                Some(crate::BitmapInfo {
+                    read_bitmap: NonNull::new(read.as_ptr()).unwrap(),
+                    write_bitmap: NonNull::new(write.as_ptr()).unwrap(),
+                    bit_offset: 0,
+                })
+            }
+        }
+
+        let mut storage = AlignedHeapMemory::new(2 * PAGE_SIZE);
+        // Mark page 0 with 0xAA and protected page 1 with sentinel 0x55.
+        let bytes: &mut [u8] = storage.as_mut();
+        bytes[..PAGE_SIZE].fill(0xAA);
+        bytes[PAGE_SIZE..].fill(0x55);
+
+        // Bitmap bit 0 = 1 (page 0 R/W allowed), bit 1 = 0 (page 1 disallowed).
+        let gm = GuestMemory::new(
+            "two-page-bitmap",
+            TwoPageBitmapMapping {
+                storage,
+                bitmaps: Box::new([0b01.into(), 0b01.into()]),
+            },
+        );
+
+        // Sanity check: direct access to page 1 is denied.
+        assert!(gm.read_plain::<u64>(PAGE_SIZE64 + 0x100).is_err());
+
+        // Create an unaligned subrange starting at 0x800 of length 0x1000
+        // (covering base GPAs 0x800..0x1800, spanning page 0 and page 1).
+        let sub = gm.subrange(0x800, PAGE_SIZE64, false).unwrap();
+
+        // Subrange offset 0x000 maps to base GPA 0x800 (page 0 -> allowed).
+        assert_eq!(sub.read_plain::<u8>(0x000).unwrap(), 0xAA);
+
+        // Subrange offset 0x900 maps to base GPA 0x1100 (page 1 -> MUST BE DENIED!).
+        assert!(
+            sub.read_plain::<u64>(0x900).is_err(),
+            "unaligned subrange bypassed bitmap protection on page 1!"
+        );
+        assert!(
+            sub.write_plain(0x900, &0xdead_beefu32).is_err(),
+            "unaligned subrange bypassed write bitmap protection on page 1!"
+        );
+
+        // Access spanning across the base page boundary (subrange 0x7fc..0x804 =
+        // base 0xffc..0x1004) must also be denied.
+        assert!(
+            sub.read_plain::<u64>(0x7fc).is_err(),
+            "cross-page access via unaligned subrange bypassed bitmap protection!"
+        );
+
+        // Nested unaligned subrange must also preserve the cumulative page offset.
+        let nested = sub.subrange(0x100, 0x900, false).unwrap();
+        assert_eq!(nested.read_plain::<u8>(0x000).unwrap(), 0xAA);
+        assert!(
+            nested.read_plain::<u8>(0x700).is_err(),
+            "nested unaligned subrange bypassed bitmap protection on page 1!"
+        );
+    }
+
+    /// Exhaustive unaligned subrange bitmap stress test across offsets
+    /// `0, 1, 4095, 4096, 4097, 8191`, asymmetric read/write bitmaps,
+    /// multi-level nested subranges crossing page boundaries, `probe_gpns`,
+    /// `CachedRange`, zero-length access, and `u64::MAX` overflow.
+    #[cfg(feature = "bitmap")]
+    #[test]
+    fn unaligned_subrange_bitmap_exhaustive_edge_vectors() {
+        struct FourPageBitmapMapping {
+            storage: AlignedHeapMemory,
+            // read_bitmap, write_bitmap
+            bitmaps: Box<[std::sync::atomic::AtomicU8; 2]>,
+        }
+
+        // SAFETY: `storage` delegates to `AlignedHeapMemory` (4 pages alive for
+        // `self`), and `bitmaps` has 8 bits >= 4 pages.
+        unsafe impl GuestMemoryAccess for FourPageBitmapMapping {
+            fn mapping(&self) -> Option<NonNull<u8>> {
+                self.storage.mapping()
+            }
+            fn max_address(&self) -> u64 {
+                self.storage.max_address()
+            }
+            fn access_bitmap(&self) -> Option<crate::BitmapInfo> {
+                let [read, write] = &*self.bitmaps;
+                Some(crate::BitmapInfo {
+                    read_bitmap: NonNull::new(read.as_ptr()).unwrap(),
+                    write_bitmap: NonNull::new(write.as_ptr()).unwrap(),
+                    bit_offset: 0,
+                })
+            }
+        }
+
+        let mut storage = AlignedHeapMemory::new(4 * PAGE_SIZE);
+        let bytes: &mut [u8] = storage.as_mut();
+        for p in 0..4 {
+            bytes[p * PAGE_SIZE..(p + 1) * PAGE_SIZE].fill(0x10 * (p as u8 + 1));
+        }
+        // Page 0: RW (bit 0 = R+W)
+        // Page 1: None (bit 1 = 0)
+        // Page 2: Read-Only (bit 2 = R only)
+        // Page 3: Write-Only (bit 3 = W only)
+        let gm = GuestMemory::new(
+            "four-page-bitmap",
+            FourPageBitmapMapping {
+                storage,
+                bitmaps: Box::new([0b0101.into(), 0b1001.into()]),
+            },
+        );
+
+        let total = 4 * PAGE_SIZE64;
+        for base_off in [0u64, 1, 4095, 4096, 4097, 8191] {
+            let sub = gm.subrange(base_off, total - base_off, false).unwrap();
+            // Zero-length read/write at offset 0 succeeds without faulting.
+            sub.read_at(0, &mut []).unwrap();
+            sub.write_at(0, &[]).unwrap();
+
+            // Check every underlying page boundary inside this subrange.
+            for target_base_gpa in [0u64, 1, 4095, 4096, 4097, 8191, 8192, 12287, 12288, 16383] {
+                if target_base_gpa < base_off {
+                    continue;
+                }
+                let rel = target_base_gpa - base_off;
+                let page = target_base_gpa / PAGE_SIZE64;
+                let expect_r = matches!(page, 0 | 2);
+                let expect_w = matches!(page, 0 | 3);
+
+                let r = sub.read_plain::<u8>(rel);
+                assert_eq!(
+                    r.is_ok(),
+                    expect_r,
+                    "read mismatch at base_off={base_off}, rel={rel}, page={page}"
+                );
+                if expect_r {
+                    assert_eq!(r.unwrap(), 0x10 * (page as u8 + 1));
+                }
+
+                let w = sub.write_plain(rel, &0x77u8);
+                assert_eq!(
+                    w.is_ok(),
+                    expect_w,
+                    "write mismatch at base_off={base_off}, rel={rel}, page={page}"
+                );
+                if expect_w {
+                    // Restore marker byte for subsequent iterations.
+                    sub.write_plain(rel, &(0x10 * (page as u8 + 1))).unwrap();
+                }
+
+                assert_eq!(sub.probe_gpa_readable(rel).is_ok(), expect_r);
+                assert_eq!(sub.probe_gpa_writable(rel).is_ok(), expect_w);
+            }
+        }
+
+        // Cross-page straddle across page 0 -> page 1 (base 4095..4097) via unaligned subrange.
+        let s1 = gm.subrange(1, 3 * PAGE_SIZE64, false).unwrap();
+        assert!(s1.read_plain::<u16>(4094).is_err());
+        assert!(s1.write_plain(4094, &0u16).is_err());
+
+        // Subrange-of-subrange crossing page 0 -> page 1 -> page 2:
+        // s1 starts at 1 (len 12288), s2 at 1 + 4095 = 4096 (page 1, len 8193),
+        // s3 at 4096 + 4095 = 8191 (page 1 -> next byte page 2, len 4096).
+        let s2 = s1.subrange(4095, 3 * PAGE_SIZE64 - 4095, false).unwrap();
+        assert!(s2.read_plain::<u8>(0).is_err()); // base 4096 = page 1 (denied)
+        assert_eq!(s2.read_plain::<u8>(4096).unwrap(), 0x30); // base 8192 = page 2 (RO)
+        assert!(s2.write_plain(4096, &0u8).is_err()); // page 2 is RO
+
+        let s3 = s2.subrange(4095, PAGE_SIZE64, false).unwrap(); // base 8191..12287
+        assert!(s3.read_plain::<u8>(0).is_err()); // base 8191 = page 1 (denied)
+        assert_eq!(s3.read_plain::<u8>(1).unwrap(), 0x30); // base 8192 = page 2 (RO)
+        assert!(s3.read_plain::<u16>(0).is_err()); // straddles page 1 -> page 2
+        assert!(s3.write_plain(1, &0u8).is_err()); // page 2 RO
+
+        // probe_gpns on unaligned subrange (s1 starts at base 1):
+        // gpn 0 -> base 1 (page 0, allowed); gpn 1 -> base 4097 (page 1, denied).
+        assert!(s1.probe_gpns(&[0]).is_ok());
+        assert!(s1.probe_gpns(&[1]).is_err());
+
+        // CachedRange on unaligned subrange respects bitmap.
+        let mut cached = s1.cache_range(4095, 4); // base 4096..4100 = page 1 (denied)
+        crate::cached::with_access(|scope| {
+            assert!(cached.access(scope).read_plain::<u32>(0).is_err());
+        });
+
+        // u64::MAX offset/length overflow rejected cleanly.
+        assert!(gm.subrange(u64::MAX, 1, false).is_err());
+        assert!(gm.subrange(1, u64::MAX, false).is_err());
+        assert!(s1.subrange(u64::MAX, 1, false).is_err());
+        assert!(s1.subrange(1, u64::MAX, false).is_err());
     }
 
     /// A backing whose locking support can be toggled, used to exercise

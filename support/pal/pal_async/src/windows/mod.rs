@@ -3,10 +3,6 @@
 
 //! Windows-specific async infrastructure.
 
-// UNSAFETY: Calls to various Win32 functions to interact with os-level primitives
-// and handling their return values.
-#![expect(unsafe_code)]
-
 pub mod iocp;
 pub mod local;
 pub mod overlapped;

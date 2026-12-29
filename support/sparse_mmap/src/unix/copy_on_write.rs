@@ -37,7 +37,7 @@ impl SparseMapping {
             libc::PROT_READ
         };
 
-        // SAFETY: The flags passed in are guaranteed to be valid.
+        // SAFETY: `MAP_PRIVATE` does not make the range non-unmappable.
         unsafe {
             self.mmap(
                 offset,

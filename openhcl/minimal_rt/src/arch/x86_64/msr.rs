@@ -15,8 +15,9 @@ pub unsafe fn write_msr(msr: u32, val: u64) {
     let low = val as u32;
     let high = (val >> 32) as u32;
 
-    // SAFETY: Using the `wrmsr` instruction as described in the processor
-    // vendors Software Development Manuals.
+    // SAFETY: `wrmsr` takes the MSR index in ECX and the value in EDX:EAX
+    // and has no other register or memory operands. The caller guarantees
+    // that writing this value to this MSR is safe.
     unsafe {
         asm!(r#"
         wrmsr
@@ -37,8 +38,9 @@ pub unsafe fn read_msr(msr: u32) -> u64 {
     let mut low: u32;
     let mut high: u32;
 
-    // SAFETY: Using the `rdmsr` instruction as described in the processor
-    // vendors Software Development Manuals.
+    // SAFETY: `rdmsr` takes the MSR index in ECX and returns the value in
+    // EDX:EAX, with no memory operands. The caller guarantees that reading
+    // this MSR is safe.
     unsafe {
         asm!(r#"
         rdmsr

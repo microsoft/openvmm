@@ -23,6 +23,7 @@ pub(crate) fn page_size() -> usize {
     if s != 0 {
         s
     } else {
+        // SAFETY: `sysconf` has no memory-safety preconditions.
         let s = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
         PAGE_SIZE.store(s, Ordering::Relaxed);
         s
@@ -69,6 +70,13 @@ unsafe impl Send for SparseMapping {}
 // SAFETY: See above comment
 unsafe impl Sync for SparseMapping {}
 
+/// Calls `mmap`, converting failures to errors.
+///
+/// # Safety
+///
+/// If `flags` contains `MAP_FIXED`, `addr..addr + len` must be a range owned by
+/// the caller that may be replaced, with no live references to it other than
+/// atomic slices of a `SparseMapping` reservation.
 unsafe fn mmap(
     addr: *mut c_void,
     len: usize,
@@ -77,6 +85,8 @@ unsafe fn mmap(
     fd: i32,
     offset: i64,
 ) -> Result<*mut c_void, Error> {
+    // SAFETY: the caller guarantees that any existing memory replaced by this
+    // call may be replaced.
     let address = unsafe { libc::mmap(addr, len, prot, flags, fd, offset) };
     if address == libc::MAP_FAILED {
         return Err(Error::last_os_error());
@@ -84,7 +94,14 @@ unsafe fn mmap(
     Ok(address)
 }
 
+/// Calls `munmap`, converting failures to errors.
+///
+/// # Safety
+///
+/// `addr..addr + len` must be a range owned by the caller that is no longer in
+/// use, with no live references to it.
 unsafe fn munmap(addr: *mut c_void, len: usize) -> Result<(), Error> {
+    // SAFETY: the caller guarantees the range is owned and unused.
     if unsafe { libc::munmap(addr, len) } < 0 {
         return Err(Error::last_os_error());
     }
@@ -191,7 +208,7 @@ impl SparseMapping {
 
     /// Allocates private, writable memory at the given offset within the mapping.
     pub fn alloc(&self, offset: usize, len: usize) -> Result<(), Error> {
-        // SAFETY: The flags passed in are guaranteed to be valid
+        // SAFETY: `MAP_PRIVATE` does not make the range non-unmappable.
         unsafe {
             self.mmap_anonymous(
                 offset,
@@ -204,7 +221,7 @@ impl SparseMapping {
 
     /// Maps read-only zero pages at the given offset within the mapping.
     pub fn map_zero(&self, offset: usize, len: usize) -> Result<(), Error> {
-        // SAFETY: The flags passed in are guaranteed to be valid
+        // SAFETY: `MAP_PRIVATE` does not make the range non-unmappable.
         unsafe { self.mmap_anonymous(offset, len, libc::PROT_READ, libc::MAP_PRIVATE) }
     }
 
@@ -229,7 +246,9 @@ impl SparseMapping {
                 "unsupported protection flags",
             ));
         }
-        // SAFETY: The flags and address passed in are guaranteed to be valid.
+        // SAFETY: `validate_offset_len` confirmed the range is within this
+        // object's reservation, which is only accessed via trycopy or atomic
+        // slices, and `prot` only grants read and/or write access.
         unsafe {
             if libc::mprotect(self.address.add(offset), len, prot) < 0 {
                 return Err(Error::last_os_error());
@@ -292,7 +311,7 @@ impl SparseMapping {
             libc::PROT_READ
         };
 
-        // SAFETY: The flags passed in are guaranteed to be valid. MAP_SHARED is required.
+        // SAFETY: `MAP_SHARED` does not make the range non-unmappable.
         unsafe {
             self.mmap(
                 offset,
@@ -313,9 +332,8 @@ impl SparseMapping {
     #[cfg(target_os = "linux")]
     pub fn mbind_at(&self, offset: usize, len: usize, numa_node: u32) -> Result<(), Error> {
         let _ = self.validate_offset_len(offset, len)?;
-        // SAFETY: validate_offset_len confirmed offset+len is within the
-        // mapping, so `self.address + offset` is valid for `len` bytes.
-        unsafe { mbind_range(self.address.add(offset), len, numa_node) }
+        // `validate_offset_len` confirmed offset+len is within the mapping.
+        mbind_range(self.address.wrapping_add(offset), len, numa_node)
     }
 
     /// Maps memory into the mapping, passing parameters through to the mmap
@@ -338,7 +356,10 @@ impl SparseMapping {
     ) -> Result<(), Error> {
         let _ = self.validate_offset_len(offset, len)?;
 
-        // SAFETY: guaranteed by caller and offset + len checks above
+        // SAFETY: `validate_offset_len` confirmed `address..address + len` is
+        // within this object's reservation, which may be replaced since it is
+        // only accessed via trycopy or atomic slices. The caller guarantees
+        // `map_flags` is appropriate.
         unsafe {
             let address = self.address.add(offset);
             let mapped_address = mmap(
@@ -371,7 +392,10 @@ impl SparseMapping {
     ) -> io::Result<()> {
         let _ = self.validate_offset_len(offset, len)?;
 
-        // SAFETY: guaranteed by caller and offset + len checks above
+        // SAFETY: `validate_offset_len` confirmed `address..address + len` is
+        // within this object's reservation, which may be replaced since it is
+        // only accessed via trycopy or atomic slices. The caller guarantees
+        // `map_flags` is appropriate.
         unsafe {
             let address = self.address.add(offset);
             let mapped_address = mmap(
@@ -396,7 +420,9 @@ impl SparseMapping {
         if len == 0 {
             return Ok(());
         }
-        // SAFETY: the address and length have been validated above.
+        // SAFETY: the range is within this object's reservation, as validated
+        // above. Discarding its contents is permitted since it is only
+        // accessed via trycopy or atomic slices.
         unsafe {
             let addr = self.address.add(offset);
             if libc::madvise(addr, len, libc::MADV_DONTNEED) < 0 {
@@ -481,7 +507,9 @@ impl SparseMapping {
         }
 
         // Remap to PROT_NONE to preserve the reservation.
-        // SAFETY: guaranteed by caller and offset + len checks above
+        // SAFETY: `validate_offset_len` confirmed `address..address + len` is
+        // within this object's reservation, which may be replaced since it is
+        // only accessed via trycopy or atomic slices.
         unsafe {
             let address = self.address.add(offset);
             let mapped_address = mmap(
@@ -501,6 +529,8 @@ impl SparseMapping {
 
 impl Drop for SparseMapping {
     fn drop(&mut self) {
+        // SAFETY: the reservation is owned by `self`, and no borrows of it
+        // (such as atomic slices) can outlive `self`.
         unsafe {
             libc::munmap(self.address, self.len)
                 .syscall_result()
@@ -512,8 +542,8 @@ impl Drop for SparseMapping {
 fn new_memfd(name: &str, flags: libc::c_uint) -> io::Result<File> {
     let name =
         std::ffi::CString::new(name).map_err(|e| Error::new(io::ErrorKind::InvalidInput, e))?;
-    // SAFETY: creating and truncating a new file descriptor according to
-    // the documented contract.
+    // SAFETY: `name` is a valid NUL-terminated string that outlives the call,
+    // and `fd` is a newly created file descriptor that nothing else owns.
     unsafe {
         let fd = libc::memfd_create(name.as_ptr(), flags).syscall_result()?;
         Ok(File::from_raw_fd(fd))
@@ -531,6 +561,8 @@ fn new_memfd(_name: &str) -> io::Result<File> {
     // macOS limits the name length to 31 bytes, which is sufficient to ensure uniqueness.
     name.truncate(31);
     let name = std::ffi::CString::new(name).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated string that outlives the calls,
+    // and `fd` is a newly created file descriptor that nothing else owns.
     unsafe {
         // Create a new shared memory object.
         let fd = libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_EXCL | libc::O_CREAT)
@@ -716,13 +748,14 @@ pub fn alloc_shared_memory_large_pages(
 /// Calls `mbind(MPOL_BIND)` on an already-mapped virtual address range,
 /// binding it to a specific host NUMA node.
 ///
-/// # Safety
-///
-/// `addr` must point to a valid mapped region of at least `len` bytes.
+/// `addr..addr + len` should be a mapped range owned by the caller. This only
+/// changes the NUMA policy for future page faults (no pages are moved), so it
+/// cannot affect memory safety; an unmapped range fails with `EFAULT`.
 #[cfg(target_os = "linux")]
-unsafe fn mbind_range(addr: *mut c_void, len: usize, numa_node: u32) -> io::Result<()> {
+fn mbind_range(addr: *mut c_void, len: usize, numa_node: u32) -> io::Result<()> {
     let (nodemask, maxnode) = numa_node_mask(numa_node)?;
-    // SAFETY: the caller supplies a mapped range; the nodemask covers maxnode.
+    // SAFETY: the live nodemask covers maxnode bits. With no flags, mbind
+    // only changes policy for future page faults and does not move pages.
     let result = unsafe {
         libc::syscall(
             libc::SYS_mbind,

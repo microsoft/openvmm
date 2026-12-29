@@ -3,7 +3,7 @@
 
 //! Infrastructure for implementing PCI drivers in user mode.
 
-// UNSAFETY: Manual memory management around buffers and mmap.
+// UNSAFETY: Manual memory management around buffers, mmap, and device BARs.
 #![expect(unsafe_code)]
 #![expect(missing_docs)]
 

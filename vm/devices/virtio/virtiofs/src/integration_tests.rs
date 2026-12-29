@@ -1154,10 +1154,6 @@ fn stale_directory_paths_do_not_follow_native_links() {
 /// Tests for serving a file system under a user token on Windows.
 #[cfg(windows)]
 pub(crate) mod user_token {
-    // UNSAFETY: Calling Win32 APIs and constructing owned handles from their
-    // outputs.
-    #![expect(unsafe_code)]
-
     use super::OUT_HEADER_SIZE;
     use super::TestHarness;
     use crate::resolver::ImpersonatingDriverSource;
@@ -1196,7 +1192,8 @@ pub(crate) mod user_token {
 
     pub(crate) fn thread_token() -> io::Result<OwnedHandle> {
         let mut token = ptr::null_mut();
-        // SAFETY: Calling Win32 API as documented.
+        // SAFETY: The current-thread pseudo handle is always valid, and `token` is a valid
+        // out pointer. On success, `token` is a new handle owned by us.
         unsafe {
             if OpenThreadToken(GetCurrentThread(), Security::TOKEN_QUERY, 1, &mut token) == 0 {
                 return Err(io::Error::last_os_error());

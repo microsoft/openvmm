@@ -112,7 +112,8 @@ unsafe extern "C" {
 
 #[link(name = "System")]
 unsafe extern "C" {
-    pub fn mach_absolute_time() -> u64;
+    /// Reads the host's monotonic clock; it has no preconditions.
+    pub safe fn mach_absolute_time() -> u64;
 }
 
 open_enum! {

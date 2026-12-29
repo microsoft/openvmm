@@ -3,8 +3,6 @@
 
 //! An executor backed by the Windows thread pool.
 
-#![expect(clippy::undocumented_unsafe_blocks, clippy::missing_safety_doc)]
-
 use super::overlapped::IoOverlapped;
 use super::overlapped::OverlappedIoDriver;
 use super::overlapped::overlapped_io_done;
@@ -118,6 +116,9 @@ impl Schedule for TpScheduler {
 impl Spawn for TpPool {
     fn scheduler(&self, _metadata: &TaskMetadata) -> Arc<dyn Schedule> {
         let next = Arc::new(NextRunnable(Default::default()));
+        // SAFETY: the callback is only invoked once per `submit`, and
+        // `TpScheduler::schedule` leaks a reference to `next` (whose address is
+        // the context) before each `submit`, which the callback consumes.
         let work = unsafe {
             TpWork::new(Some(tp_work_callback), Arc::as_ptr(&next) as *mut _)
                 .expect("oom allocating work")
@@ -130,6 +131,10 @@ impl Spawn for TpPool {
     }
 }
 
+/// # Safety
+///
+/// `context` must be a pointer to a `NextRunnable` that owns a reference count
+/// (leaked with `Arc::into_raw`), which this function consumes.
 unsafe extern "system" fn tp_work_callback(
     _: PTP_CALLBACK_INSTANCE,
     context: *mut c_void,
@@ -183,6 +188,10 @@ impl WaitDriver for TpPool {
         let inner = Arc::new(WaitInner {
             state: Mutex::new(WaitState::NotWaiting),
         });
+        // SAFETY: the callback is only invoked when the wait is set and
+        // satisfied, and `poll_wait` leaks a reference to `inner` (whose
+        // address is the context) before each `set`, which the callback
+        // consumes.
         let tp_wait =
             unsafe { TpWait::new(Some(tp_wait_complete), Arc::as_ptr(&inner) as *mut _)? };
         Ok(Wait {
@@ -193,6 +202,10 @@ impl WaitDriver for TpPool {
     }
 }
 
+/// # Safety
+///
+/// `context` must be a pointer to a `WaitInner` that owns a reference count
+/// (leaked with `Arc::into_raw`), which this function consumes.
 unsafe extern "system" fn tp_wait_complete(
     _: PTP_CALLBACK_INSTANCE,
     context: *mut c_void,
@@ -224,7 +237,9 @@ impl PollWait for Wait {
                 let _ = Arc::into_raw(self.inner.clone());
                 *state = WaitState::Waiting(cx.waker().clone());
                 drop(state);
-                // SAFETY: handle is valid
+                // SAFETY: the waited handle is not dereferenced by this
+                // process; the creator of the `Wait` is responsible for it
+                // referring to the intended object.
                 unsafe {
                     self.tp_wait.set(self.handle.0);
                 }
@@ -286,6 +301,10 @@ impl TpAfdHandle {
     fn init(&self) -> io::Result<()> {
         self.0.get_or_try_init(|| -> io::Result<_> {
             let file = afd::open_afd()?;
+            // SAFETY: the handle is owned by `file`, which is stored alongside
+            // `tp_io` in a static, and only AFD IOs issued by `AfdSocketReady`
+            // (which calls `start_io` via `ref_io` first) are issued on it, so
+            // the callback is only invoked for those IOs' completions.
             let tp_io =
                 unsafe { TpIo::new(file.as_raw_handle(), Some(tp_afd_io_complete), null_mut())? };
             // SAFETY: file is owned, and we are prepared to get only pending IO
@@ -319,13 +338,18 @@ impl AfdHandle for TpAfdHandle {
     }
 
     unsafe fn deref_io(&self) {
-        // SAFETY: Caller ensured this is safe.
+        // SAFETY: the caller guarantees that the IO started by `ref_io` (which
+        // called `start_io`) will not complete through the thread pool.
         unsafe {
             self.get().0.cancel_io();
         }
     }
 }
 
+/// # Safety
+///
+/// Must only be called by the thread pool for the completion of a pending AFD
+/// IO issued on the `TpAfdHandle::system()` AFD handle.
 unsafe extern "system" fn tp_afd_io_complete(
     _: PTP_CALLBACK_INSTANCE,
     _: *mut c_void,
@@ -392,6 +416,10 @@ impl TimerDriver for TpPool {
 
     fn new_timer(&self) -> Self::Timer {
         let inner = Arc::new(Mutex::new(TimerInner { waker: None }));
+        // SAFETY: the callback is only invoked when the timer expires, and
+        // `set_tp_timer` leaks a reference to `inner` (whose address is the
+        // context) whenever it sets a timer that was not already set, which
+        // the callback consumes.
         let tp_timer = unsafe {
             TpTimer::new(Some(tp_timer_callback), Arc::as_ptr(&inner) as *mut _).unwrap()
         };
@@ -414,11 +442,17 @@ impl Drop for Timer {
     }
 }
 
+/// # Safety
+///
+/// `context` must be a pointer to a `Mutex<TimerInner>` that owns a reference
+/// count (leaked with `Arc::into_raw`), which this function consumes.
 unsafe extern "system" fn tp_timer_callback(
     _: PTP_CALLBACK_INSTANCE,
     context: *mut c_void,
     _: PTP_TIMER,
 ) {
+    // SAFETY: the caller guarantees `context` owns a leaked reference, as
+    // leaked by `set_tp_timer` when setting the timer.
     let inner = unsafe { Arc::from_raw(context as *const Mutex<TimerInner>) };
     wake_locally(|| {
         let waker = inner.lock().waker.take();
@@ -507,6 +541,10 @@ impl OverlappedIoDriver for TpPool {
     }
 }
 
+/// # Safety
+///
+/// Must only be called by the thread pool for the completion of a pending IO
+/// issued via `Io::issue` on a file registered with `new_overlapped_file`.
 unsafe extern "system" fn tp_io_callback(
     _: PTP_CALLBACK_INSTANCE,
     _: *mut c_void,

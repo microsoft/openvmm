@@ -3,10 +3,6 @@
 
 //! Unix-specific async infrastructure.
 
-// UNSAFETY: Calls to various libc functions to interact with os-level primitives
-// and handling their return values.
-#![expect(unsafe_code)]
-
 pub mod local;
 pub mod pipe;
 pub mod process;
@@ -37,7 +33,7 @@ pub(crate) fn monotonic_nanos_now() -> u64 {
         tv_nsec: 0,
     };
 
-    // SAFETY: calling C APIs as documented, with no special requirements, and validating its return value.
+    // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
     unsafe {
         assert_eq!(libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts), 0);
     }

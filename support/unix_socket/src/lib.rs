@@ -13,6 +13,8 @@
     doc = "On UNIX, it also provides low-level `SCM_RIGHTS` fd-passing helpers",
     doc = "(see [`send_with_fds`] and [`ScmReceiver`])."
 )]
+// UNSAFETY: Calling platform socket APIs and preparing ancillary data buffers.
+#![expect(unsafe_code)]
 
 cfg_select! {
     windows => {

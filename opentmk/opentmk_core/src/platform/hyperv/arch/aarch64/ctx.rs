@@ -6,6 +6,7 @@
 
 use core::ops::Range;
 
+use crate::context::StartVpFlags;
 use crate::context::VirtualProcessorPlatformTrait;
 use crate::context::VpExecToken;
 use crate::context::VtlPlatformTrait;
@@ -16,6 +17,7 @@ use crate::tmkdefs::TmkResult;
 use hvdef::AlignedU128;
 use hvdef::HvRegisterValue;
 use hvdef::Vtl;
+use hvdef::hypercall::EnablePartitionVtlFlags;
 use hvdef::hypercall::HvInputVtl;
 use hvdef::hypercall::InitialVpContextArm64;
 use memory_range::MemoryRange;
@@ -45,7 +47,7 @@ impl VirtualProcessorPlatformTrait<HvTestCtx> for HvTestCtx {
         unimplemented!();
     }
 
-    fn start_on_vp(&mut self, _cmd: VpExecToken<HvTestCtx>) -> TmkResult<()> {
+    fn start_on_vp(&mut self, _flags: StartVpFlags, _cmd: VpExecToken<HvTestCtx>) -> TmkResult<()> {
         unimplemented!();
     }
 
@@ -108,9 +110,19 @@ impl VtlPlatformTrait for HvTestCtx {
     }
 
     /// Enable VTL support for the entire partition.
-    fn setup_partition_vtl(&mut self, vtl: Vtl) -> TmkResult<()> {
+    fn setup_partition_vtl(
+        &mut self,
+        vtl: Vtl,
+        flags: Option<EnablePartitionVtlFlags>,
+    ) -> TmkResult<()> {
+        let flags = flags.unwrap_or_else(|| {
+            EnablePartitionVtlFlags::new()
+                .with_enable_mbec(false)
+                .with_enable_supervisor_shadow_stack(false)
+        });
+
         self.hvcall
-            .enable_partition_vtl(hvdef::HV_PARTITION_ID_SELF, vtl)?;
+            .enable_partition_vtl(hvdef::HV_PARTITION_ID_SELF, vtl, flags)?;
         log::info!("enabled {:?} for the partition.", vtl);
         Ok(())
     }

@@ -153,11 +153,8 @@ impl HvCall {
         &mut self,
         partition_id: u64,
         target_vtl: Vtl,
+        flags: EnablePartitionVtlFlags,
     ) -> Result<(), hvdef::HvError> {
-        let flags: EnablePartitionVtlFlags = EnablePartitionVtlFlags::new()
-            .with_enable_mbec(false)
-            .with_enable_supervisor_shadow_stack(false);
-
         let header = hvdef::hypercall::EnablePartitionVtl {
             partition_id,
             target_vtl: target_vtl.into(),

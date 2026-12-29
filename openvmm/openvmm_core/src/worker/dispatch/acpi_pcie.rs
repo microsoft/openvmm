@@ -11,26 +11,18 @@ use inspect::InspectMut;
 use mesh::error::RemoteError;
 use mesh::rpc::FailableRpc;
 use nvme_resources::NvmeFaultControllerHandle;
-use pal_async::task::Spawn;
-use pal_async::task::Task;
-use pal_async::timer::Instant;
-use pal_async::timer::PolledTimer;
-use parking_lot::Mutex;
 use pcie::root::GenericPcieRootComplex;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use std::time::Duration;
 use vm_resource::ResourceId;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::line_interrupt::LineInterrupt;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SaveRestore;
-use vmcore::vm_task::VmTaskDriver;
 use vmotherboard::MmioRevoker;
 
-pub(super) type EjectResponse = FailableRpc<(), ()>;
-pub(super) type EjectCompletion = (u32, Option<EjectResponse>);
+pub(super) type EjectCompletion = (u32, FailableRpc<(), ()>);
 
 #[cfg(guest_arch = "x86_64")]
 pub(super) fn ioapic_gsis(power_button_gsi: Option<u32>) -> impl Iterator<Item = u32> {
@@ -45,42 +37,6 @@ pub(super) fn validate_endpoint(resource_id: &str) -> anyhow::Result<()> {
         "Fault injection NVMe is not supported on ACPI PCIe slots because eject cannot wait for its teardown"
     );
     Ok(())
-}
-
-struct PendingEject {
-    response: Arc<Mutex<Option<EjectResponse>>>,
-    _timeout: Task<()>,
-}
-
-impl PendingEject {
-    fn new(
-        driver: &(impl pal_async::driver::Driver + Spawn),
-        deadline: Instant,
-        response: EjectResponse,
-    ) -> Self {
-        let response = Arc::new(Mutex::new(Some(response)));
-        let task = driver.spawn("acpi-pcie-eject-timeout", {
-            let response = response.clone();
-            let mut timer = PolledTimer::new(driver);
-            async move {
-                timer.sleep_until(deadline).await;
-                let response = response.lock().take();
-                if let Some(response) = response {
-                    response.complete(Err(RemoteError::new(anyhow::anyhow!(
-                        "timed out waiting for guest ACPI PCIe eject"
-                    ))));
-                }
-            }
-        });
-        Self {
-            response,
-            _timeout: task,
-        }
-    }
-
-    fn claim_response(self) -> Option<EjectResponse> {
-        self.response.lock().take()
-    }
 }
 
 pub(super) struct AcpiPcieHotplug {
@@ -99,10 +55,9 @@ pub(super) struct AcpiPcieEventDevice {
     registers: [(&'static str, RangeInclusive<u64>); 1],
     interrupt: LineInterrupt,
     events: u32,
-    eject_requested: bool,
     supports_forced_removal: bool,
     #[inspect(skip)]
-    pending_eject: Option<PendingEject>,
+    pending_eject: Option<FailableRpc<(), ()>>,
     #[inspect(skip)]
     endpoint: Option<MmioRevoker>,
     #[inspect(skip)]
@@ -127,7 +82,6 @@ impl AcpiPcieEventDevice {
             )],
             interrupt,
             events: 0,
-            eject_requested: false,
             supports_forced_removal: false,
             pending_eject: None,
             endpoint: None,
@@ -152,24 +106,11 @@ impl AcpiPcieEventDevice {
         Ok(())
     }
 
-    pub fn request_eject(
-        &mut self,
-        driver: VmTaskDriver,
-        timeout: Duration,
-        response: EjectResponse,
-    ) {
-        let deadline = Instant::now().saturating_add(timeout);
+    pub fn request_eject(&mut self, response: FailableRpc<(), ()>) {
         let result = (|| {
             anyhow::ensure!(self.endpoint.is_some(), "ACPI PCIe slot is empty");
             anyhow::ensure!(
-                !timeout.is_zero(),
-                "ACPI PCIe eject timeout must be positive"
-            );
-            anyhow::ensure!(
-                !self
-                    .pending_eject
-                    .as_ref()
-                    .is_some_and(|pending| pending.response.lock().is_some()),
+                self.pending_eject.is_none(),
                 "ACPI PCIe eject is already pending"
             );
             anyhow::Ok(())
@@ -179,48 +120,40 @@ impl AcpiPcieEventDevice {
             return;
         }
 
-        self.pending_eject = Some(PendingEject::new(&driver, deadline, response));
-        if !self.eject_requested {
-            self.eject_requested = true;
-            self.set_events(self.events | PcieHotplugSlot::EJECT_REQUEST);
-        }
+        self.pending_eject = Some(response);
+        self.set_events(self.events | PcieHotplugSlot::EJECT_REQUEST);
     }
 
-    pub fn force_remove(&mut self, response: EjectResponse) {
+    pub fn force_remove(&mut self, response: FailableRpc<(), ()>) {
         let result = (|| {
             anyhow::ensure!(self.endpoint.is_some(), "ACPI PCIe slot is empty");
             anyhow::ensure!(
                 self.supports_forced_removal,
                 "forced removal is not supported for this ACPI PCIe endpoint"
             );
-            anyhow::ensure!(
-                self.pending_eject
-                    .as_ref()
-                    .is_some_and(|pending| pending.response.lock().is_none()),
-                "forced removal requires a timed out orderly ACPI PCIe eject"
-            );
-            self.disconnect()?;
-            self.pending_eject = None;
-            Ok(())
+            self.disconnect()
         })();
         match result {
-            Ok(()) => self.ejected.send((self.slot_index, Some(response))),
+            Ok(()) => {
+                if let Some(pending) = self.pending_eject.take() {
+                    pending.complete(Err(RemoteError::new(anyhow::anyhow!(
+                        "orderly ACPI PCIe eject was superseded by surprise removal"
+                    ))));
+                }
+                self.ejected.send((self.slot_index, response));
+            }
             Err(error) => response.complete(Err(RemoteError::new(error))),
         }
     }
 
     fn eject(&mut self) -> IoResult {
         // _EJ0 identifies the slot, not the attachment that prompted it.
-        if !self.eject_requested {
+        let Some(response) = self.pending_eject.take() else {
             return IoResult::Ok;
-        }
-        let response = self.take_eject_response();
+        };
         if let Err(error) = self.disconnect() {
-            self.eject_requested = false;
             tracelimit::warn_ratelimited!(%error, "ACPI PCIe eject command failed");
-            if let Some(response) = response {
-                response.complete(Err(RemoteError::new(error)));
-            }
+            response.complete(Err(RemoteError::new(error)));
             return IoResult::Err(IoError::NoResponse);
         }
         self.ejected.send((self.slot_index, response));
@@ -237,15 +170,8 @@ impl AcpiPcieEventDevice {
             return Err(error);
         }
         endpoint.revoke();
-        self.eject_requested = false;
         self.set_events(0);
         Ok(())
-    }
-
-    fn take_eject_response(&mut self) -> Option<EjectResponse> {
-        self.pending_eject
-            .take()
-            .and_then(PendingEject::claim_response)
     }
 
     fn set_events(&mut self, events: u32) {
@@ -347,7 +273,7 @@ mod tests {
     }
 
     #[pal_async::async_test]
-    async fn eject_retry_disconnects_before_host_cleanup(driver: DefaultDriver) {
+    async fn eject_disconnects_before_host_cleanup(driver: DefaultDriver) {
         check_disconnect_before_host_cleanup(driver, Removal::GuestEject).await;
     }
 
@@ -357,7 +283,7 @@ mod tests {
     }
 
     #[pal_async::async_test]
-    async fn force_remove_rejects_unsupported_endpoint_after_timeout(driver: DefaultDriver) {
+    async fn force_remove_rejects_unsupported_endpoint(driver: DefaultDriver) {
         check_disconnect_before_host_cleanup(driver, Removal::RejectForce).await;
     }
 
@@ -479,25 +405,12 @@ mod tests {
         assert_eq!(data, [0; 4]);
 
         let (send, mut recv) = mesh::channel();
-        if matches!(removal, Removal::Force) {
-            let caller = send.call_failable(std::convert::identity, ());
-            ged.force_remove(recv.recv().await.unwrap());
-            let error = caller.await.unwrap_err();
-            assert!(format!("{error:#}").contains("requires a timed out orderly ACPI PCIe eject"));
-        }
-        let first = send.call_failable(std::convert::identity, ());
-        ged.request_eject(
-            source.simple(),
-            Duration::from_millis(10),
-            recv.recv().await.unwrap(),
-        );
+        let mut orderly = send.call_failable(std::convert::identity, ());
+        ged.request_eject(recv.recv().await.unwrap());
         ged.mmio_read(BASE.into(), &mut data).unwrap();
         assert_ne!(u32::from_le_bytes(data) & PcieHotplugSlot::EJECT_REQUEST, 0);
         ged.mmio_write(BASE.into(), &data).unwrap();
-        let error = first.await.unwrap_err();
-        assert!(format!("{error:#}").contains("timed out waiting for guest ACPI PCIe eject"));
-        chipset.mmio_read(0, endpoint_ecam, &mut data).await;
-        assert_eq!(u32::from_le_bytes(data), 0x5678_1234);
+        assert!((&mut orderly).now_or_never().is_none());
         assert!(cleanup.recv().now_or_never().is_none());
 
         if matches!(removal, Removal::RejectForce) {
@@ -515,19 +428,21 @@ mod tests {
             assert_eq!(data, [0; 4]);
         }
 
-        let mut caller = std::pin::pin!(send.call_failable(std::convert::identity, ()));
-        let response = recv.recv().await.unwrap();
-        match removal {
+        let caller = match removal {
             Removal::GuestEject | Removal::RejectForce => {
-                ged.request_eject(source.simple(), Duration::from_secs(30), response);
-                ged.mmio_read(BASE.into(), &mut data).unwrap();
-                assert_eq!(data, [0; 4]);
-                assert!(caller.as_mut().now_or_never().is_none());
                 ged.mmio_write(u64::from(BASE) + 8, &1u32.to_le_bytes())
                     .unwrap();
+                orderly
             }
-            Removal::Force => ged.force_remove(response),
-        }
+            Removal::Force => {
+                let caller = send.call_failable(std::convert::identity, ());
+                ged.force_remove(recv.recv().await.unwrap());
+                let error = orderly.now_or_never().unwrap().unwrap_err();
+                assert!(format!("{error:#}").contains("superseded by surprise removal"));
+                caller
+            }
+        };
+        let mut caller = std::pin::pin!(caller);
         ged.mmio_read(BASE.into(), &mut data).unwrap();
         assert_eq!(data, [0; 4]);
 
@@ -540,7 +455,6 @@ mod tests {
 
         let (index, response) = cleanup.recv().await.unwrap();
         assert_eq!(index, slot.index);
-        let response = response.unwrap();
         unit.remove().await;
         drop(endpoint);
         drop(region);
@@ -559,11 +473,7 @@ mod tests {
             assert_eq!(data, [0; 4]);
 
             let caller = send.call_failable(std::convert::identity, ());
-            ged.request_eject(
-                source.simple(),
-                Duration::from_secs(30),
-                recv.recv().await.unwrap(),
-            );
+            ged.request_eject(recv.recv().await.unwrap());
             ged.mmio_write(u64::from(BASE) + 8, &1u32.to_le_bytes())
                 .unwrap();
             let (index, response) = cleanup.recv().await.unwrap();
@@ -573,7 +483,7 @@ mod tests {
             unit.remove().await;
             drop(endpoint);
             drop(region);
-            response.unwrap().complete(Ok(()));
+            response.complete(Ok(()));
             caller.await.unwrap();
         }
         let saved = ged.save().unwrap();
@@ -585,32 +495,6 @@ mod tests {
         ged.mmio_read(u64::from(BASE) + 4, &mut data).unwrap();
         assert_eq!(data, [0; 4]);
         assert!(!irq.is_high(IRQ));
-    }
-
-    #[pal_async::async_test]
-    async fn eject_deadline_completes_without_dispatch(driver: DefaultDriver) {
-        let (send, mut recv) = mesh::channel();
-        let caller = send.call_failable(std::convert::identity, ());
-        let pending = PendingEject::new(&driver, Instant::now(), recv.recv().await.unwrap());
-
-        let error = caller.await.unwrap_err();
-        assert!(format!("{error:#}").contains("timed out waiting for guest ACPI PCIe eject"));
-        assert!(pending.claim_response().is_none());
-    }
-
-    #[pal_async::async_test]
-    async fn guest_acknowledgment_owns_response_through_cleanup(driver: DefaultDriver) {
-        let (send, mut recv) = mesh::channel();
-        let caller = send.call_failable(std::convert::identity, ());
-        let response = recv.recv().await.unwrap();
-        let now = Instant::now();
-        let delay = Duration::from_millis(10);
-        let pending = PendingEject::new(&driver, now + delay, response);
-        let response = pending.claim_response().unwrap();
-
-        PolledTimer::new(&driver).sleep(delay * 2).await;
-        response.complete(Ok(()));
-        caller.await.unwrap();
     }
 }
 
@@ -659,12 +543,11 @@ impl ChangeDeviceState for AcpiPcieEventDevice {
     async fn stop(&mut self) {}
 
     async fn reset(&mut self) {
-        if let Some(response) = self.take_eject_response() {
+        if let Some(response) = self.pending_eject.take() {
             response.complete(Err(RemoteError::new(anyhow::anyhow!(
                 "VM reset while waiting for guest ACPI PCIe eject"
             ))));
         }
-        self.eject_requested = false;
         self.set_events(0);
     }
 }
@@ -686,7 +569,6 @@ impl SaveRestore for AcpiPcieEventDevice {
     }
 
     fn restore(&mut self, _state: Self::SavedState) -> Result<(), RestoreError> {
-        self.eject_requested = false;
         self.set_events(0);
         Ok(())
     }

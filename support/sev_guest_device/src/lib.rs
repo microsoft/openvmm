@@ -212,13 +212,13 @@ impl SevGuestDevice {
             rsvd: [0u8; 28],
         };
 
-        let resp = SnpReportIoctlResp::new_zeroed();
+        let mut resp = SnpReportIoctlResp::new_zeroed();
 
         #[cfg(not(feature = "dev_snp_tio_guest_ioctl_abi"))]
         let mut snp_guest_request = SnpGuestRequestIoctl {
             msg_version: SNP_GUEST_REQ_MSG_VERSION,
             req_data: req.as_bytes().as_ptr() as u64,
-            resp_data: resp.as_bytes().as_ptr() as u64,
+            resp_data: resp.as_mut_bytes().as_mut_ptr() as u64,
             exitinfo: VmmErrorCode::new_zeroed(),
         };
 
@@ -226,7 +226,7 @@ impl SevGuestDevice {
         let mut snp_guest_request = TioGuestRequestIoctl {
             msg_version: SNP_GUEST_REQ_MSG_VERSION,
             req_data: req.as_bytes().as_ptr() as u64,
-            resp_data: resp.as_bytes().as_ptr() as u64,
+            resp_data: resp.as_mut_bytes().as_mut_ptr() as u64,
             exitinfo1: VmmErrorCode::new_zeroed(),
             exitinfo2: 0,
             msg_type: 0,
@@ -236,7 +236,11 @@ impl SevGuestDevice {
             additional_arg: 0,
         };
 
-        // SAFETY: Make SNP_GET_REPORT ioctl call to the device with correct types.
+        // SAFETY: `self.file` is an open /dev/sev-guest, and the argument
+        // matches the driver's request struct for this ioctl number. Its
+        // `req_data` and `resp_data` point to `req` and `resp`, which outlive
+        // the call and have the sizes the driver expects for SNP_GET_REPORT;
+        // the driver only reads `req` and writes `resp` and the struct.
         unsafe {
             snp_get_report(self.file.as_raw_fd(), &mut snp_guest_request)
                 .map_err(Error::SnpGetReportIoctl)?;
@@ -263,13 +267,13 @@ impl SevGuestDevice {
             tcb_version,
         };
 
-        let resp = SnpDerivedKeyResp::new_zeroed();
+        let mut resp = SnpDerivedKeyResp::new_zeroed();
 
         #[cfg(not(feature = "dev_snp_tio_guest_ioctl_abi"))]
         let mut snp_guest_request = SnpGuestRequestIoctl {
             msg_version: SNP_GUEST_REQ_MSG_VERSION,
             req_data: req.as_bytes().as_ptr() as u64,
-            resp_data: resp.as_bytes().as_ptr() as u64,
+            resp_data: resp.as_mut_bytes().as_mut_ptr() as u64,
             exitinfo: VmmErrorCode::new_zeroed(),
         };
 
@@ -277,7 +281,7 @@ impl SevGuestDevice {
         let mut snp_guest_request = TioGuestRequestIoctl {
             msg_version: SNP_GUEST_REQ_MSG_VERSION,
             req_data: req.as_bytes().as_ptr() as u64,
-            resp_data: resp.as_bytes().as_ptr() as u64,
+            resp_data: resp.as_mut_bytes().as_mut_ptr() as u64,
             exitinfo1: VmmErrorCode::new_zeroed(),
             exitinfo2: 0,
             msg_type: 0,
@@ -287,7 +291,12 @@ impl SevGuestDevice {
             additional_arg: 0,
         };
 
-        // SAFETY: Make SNP_GET_DERIVED_KEY ioctl call to the device with correct types
+        // SAFETY: `self.file` is an open /dev/sev-guest, and the argument
+        // matches the driver's request struct for this ioctl number. Its
+        // `req_data` and `resp_data` point to `req` and `resp`, which outlive
+        // the call and have the sizes the driver expects for
+        // SNP_GET_DERIVED_KEY; the driver only reads `req` and writes `resp`
+        // and the struct.
         unsafe {
             snp_get_derived_key(self.file.as_raw_fd(), &mut snp_guest_request)
                 .map_err(Error::SnpGetReportIoctl)?;
@@ -305,9 +314,9 @@ impl SevGuestDevice {
     ) -> Result<ResponseType, Error>
     where
         RequestType: IntoBytes + Immutable + std::fmt::Debug,
-        ResponseType: FromZeros + IntoBytes + Immutable + std::fmt::Debug,
+        ResponseType: FromBytes + IntoBytes + Immutable + std::fmt::Debug,
     {
-        let resp = ResponseType::new_zeroed();
+        let mut resp = ResponseType::new_zeroed();
         let msg_type = msg_type as u64;
 
         tracing::info!(
@@ -319,7 +328,7 @@ impl SevGuestDevice {
         let mut snp_guest_request = TioGuestRequestIoctl {
             msg_version: SNP_GUEST_REQ_MSG_VERSION,
             req_data: req.as_bytes().as_ptr() as u64,
-            resp_data: resp.as_bytes().as_ptr() as u64,
+            resp_data: resp.as_mut_bytes().as_mut_ptr() as u64,
             exitinfo1: VmmErrorCode::new_zeroed(),
             exitinfo2: 0,
             msg_type,
@@ -329,7 +338,11 @@ impl SevGuestDevice {
             additional_arg: 0,
         };
 
-        // SAFETY: Make TIO_GUEST_REQUEST ioctl call to the device with correct types
+        // SAFETY: `self.file` is an open /dev/sev-guest, and the argument
+        // matches the driver's request struct for this ioctl number. Its
+        // `req_data`/`req_size` and `resp_data`/`resp_size` describe `req` and
+        // `resp`, which outlive the call; the driver only reads `req` and
+        // writes at most `resp_size` bytes of `resp` and the struct.
         unsafe {
             tio_guest_request(self.file.as_raw_fd(), &mut snp_guest_request)
                 .map_err(Error::TioGuestRequestIoctl)?;

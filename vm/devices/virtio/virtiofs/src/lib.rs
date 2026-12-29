@@ -3,6 +3,8 @@
 
 #![expect(missing_docs)]
 #![cfg(any(windows, target_os = "linux"))]
+// UNSAFETY: Calling Win32 section APIs and constructing owned handles.
+#![cfg_attr(windows, expect(unsafe_code))]
 
 mod aggregate;
 mod file;

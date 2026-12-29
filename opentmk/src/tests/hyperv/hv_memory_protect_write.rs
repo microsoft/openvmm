@@ -15,6 +15,7 @@ use crate::create_function_with_restore;
 use crate::tmk_assert;
 use opentmk_core::context::InterruptPlatformTrait;
 use opentmk_core::context::SecureInterceptPlatformTrait;
+use opentmk_core::context::StartVpFlags;
 use opentmk_core::context::VirtualProcessorPlatformTrait;
 use opentmk_core::context::VpExecToken;
 use opentmk_core::context::VtlPlatformTrait;
@@ -53,57 +54,61 @@ where
     tmk_assert!(r.is_ok(), "setup_interrupt_handler should succeed");
     log::info!("set intercept handler successfully!");
 
-    let r = ctx.setup_partition_vtl(Vtl::Vtl1);
+    let r = ctx.setup_partition_vtl(Vtl::Vtl1, None);
     tmk_assert!(r.is_ok(), "setup_partition_vtl should succeed");
 
-    let r = ctx.start_on_vp(VpExecToken::new(0, Vtl::Vtl1).command(move |ctx: &mut T| {
-        log::info!("successfully started running VTL1 on vp0.");
-        let r = ctx.setup_secure_intercept(0x30);
-        tmk_assert!(r.is_ok(), "setup_secure_intercept should succeed");
+    let r = ctx.start_on_vp(
+        StartVpFlags::new(),
+        VpExecToken::new(0, Vtl::Vtl1).command(move |ctx: &mut T| {
+            log::info!("successfully started running VTL1 on vp0.");
+            let r = ctx.setup_secure_intercept(0x30);
+            tmk_assert!(r.is_ok(), "setup_secure_intercept should succeed");
 
-        let r = ctx.set_interrupt_idx(0x30, move |mut ctx| {
-            log::info!("interrupt handled for 0x30!");
-            let mut status = FAULT_CALLED.lock();
-            *status = true;
-            let r = ctx.signal_intercept_handled();
-            tmk_assert!(r.is_ok(), "signal_intercept_handled should succeed");
-        });
-        tmk_assert!(r.is_ok(), "set_interrupt_idx should succeed");
+            let r = ctx.set_interrupt_idx(0x30, move |mut ctx| {
+                log::info!("interrupt handled for 0x30!");
+                let mut status = FAULT_CALLED.lock();
+                *status = true;
+                let r = ctx.signal_intercept_handled();
+                tmk_assert!(r.is_ok(), "signal_intercept_handled should succeed");
+            });
+            tmk_assert!(r.is_ok(), "set_interrupt_idx should succeed");
 
-        let layout =
-            Layout::from_size_align(1024 * 1024, 4096).expect("msg: failed to create layout");
-        // SAFETY: Layout has a non zero size
-        let ptr = unsafe { alloc(layout) };
-        tmk_assert!(!ptr.is_null(), "heap allocation should succeed");
-        log::info!("allocated some memory in the heap from vtl1");
+            let layout =
+                Layout::from_size_align(1024 * 1024, 4096).expect("msg: failed to create layout");
+            // SAFETY: Layout has a non zero size
+            let ptr = unsafe { alloc(layout) };
+            tmk_assert!(!ptr.is_null(), "heap allocation should succeed");
+            log::info!("allocated some memory in the heap from vtl1");
 
-        // SAFETY: `ptr` is a non-null, unshared 1 MiB allocation, so offset 10
-        // is in bounds.
-        unsafe { ptr.add(10).write(0xA2) };
-        HEAP_ALLOC_PTR.store(ptr, Ordering::Release);
+            // SAFETY: `ptr` is a non-null, unshared 1 MiB allocation, so offset 10
+            // is in bounds.
+            unsafe { ptr.add(10).write(0xA2) };
+            HEAP_ALLOC_PTR.store(ptr, Ordering::Release);
 
-        let size = layout.size();
-        let r = ctx.setup_vtl_protection();
-        tmk_assert!(r.is_ok(), "setup_vtl_protection should succeed");
-        log::info!("enabled vtl protections for the partition.");
+            let size = layout.size();
+            let r = ctx.setup_vtl_protection();
+            tmk_assert!(r.is_ok(), "setup_vtl_protection should succeed");
+            log::info!("enabled vtl protections for the partition.");
 
-        let range = Range {
-            start: ptr as u64,
-            end: ptr as u64 + size as u64,
-        };
+            let range = Range {
+                start: ptr as u64,
+                end: ptr as u64 + size as u64,
+            };
 
-        let r = ctx.apply_vtl_protection_for_memory(range, Vtl::Vtl1);
-        tmk_assert!(r.is_ok(), "apply_vtl_protection_for_memory should succeed");
+            let r = ctx.apply_vtl_protection_for_memory(range, Vtl::Vtl1);
+            tmk_assert!(r.is_ok(), "apply_vtl_protection_for_memory should succeed");
 
-        log::info!("moving to vtl0 to attempt to read the heap memory");
+            log::info!("moving to vtl0 to attempt to read the heap memory");
 
-        ctx.switch_to_low_vtl();
-    }));
+            ctx.switch_to_low_vtl();
+        }),
+    );
     tmk_assert!(r.is_ok(), "start_on_vp should succeed");
 
     let (tx, rx) = Channel::new().split();
 
     let r = ctx.start_on_vp(
+        StartVpFlags::new(),
         VpExecToken::new(0x2, Vtl::Vtl1).command(move |ctx: &mut T| {
             let r = ctx.setup_interrupt_handler();
             tmk_assert!(r.is_ok(), "setup_interrupt_handler should succeed");
@@ -117,6 +122,7 @@ where
     tmk_assert!(r.is_ok(), "start_on_vp should succeed");
 
     let r = ctx.start_on_vp(
+        StartVpFlags::new(),
         VpExecToken::new(0x2, Vtl::Vtl0).command(move |ctx: &mut T| {
             log::info!("successfully started running VTL0 on vp2.");
 

@@ -106,7 +106,7 @@ pub(super) fn snp_sev_features(
         return Err(ErrorInner::InvalidSnpVmsaGpa(vmsa.gpa).into());
     }
 
-    let (parsed_vmsa, _) = x86defs::snp::SevVmsa::read_from_prefix(vmsa.page.as_ref())
+    let (parsed_vmsa, _) = x86defs::snp::SevVmsa::read_from_prefix(&vmsa.page.data)
         .map_err(|_| ErrorInner::InvalidSnpIgvmVmsa)?;
     // This mask permits either injection mode; it does not select one.
     let allowed_features = x86defs::snp::SevFeatures::new()
@@ -145,7 +145,7 @@ pub(super) fn prepare_snp_config(
     let Some(vmsa_bytes) = vmsa_memory.inner_buf_mut() else {
         return Err(ErrorInner::InvalidSnpVmsaBacking.into());
     };
-    vmsa_bytes.copy_from_slice(vmsa.page.as_ref());
+    vmsa_bytes.copy_from_slice(&vmsa.page.data);
     let vmsa_gpa = vmsa.gpa;
 
     Ok(MshvSnpConfig {
@@ -665,7 +665,7 @@ fn modify_snp_host_access(
         // SAFETY: the custom header matches `mshv_modify_gpa_host_access`,
         // followed by `page_count` contiguous GPA values.
         let args = unsafe {
-            &*std::ptr::from_ref(&buf.head).cast::<mshv_bindings::mshv_modify_gpa_host_access>()
+            &*std::ptr::from_ref(buf).cast::<mshv_bindings::mshv_modify_gpa_host_access>()
         };
         vmfd.modify_gpa_host_access(args).map_err(KernelError::from)
     })
@@ -2424,8 +2424,8 @@ mod tests {
     }
 
     fn snp_config(features: x86defs::snp::SevFeatures) -> virt::SnpConfig {
-        let mut page = Box::new([0; 4096]);
-        let (vmsa, _) = x86defs::snp::SevVmsa::mut_from_prefix(page.as_mut()).unwrap();
+        let mut page = Box::new(virt::SnpVmsaPage::new_zeroed());
+        let (vmsa, _) = x86defs::snp::SevVmsa::mut_from_prefix(&mut page.data).unwrap();
         vmsa.sev_features = features;
         vmsa.rip = 0x1234;
         virt::SnpConfig {
@@ -2483,10 +2483,10 @@ mod tests {
             assert_eq!(prepared.sev_features, features.into_bits());
             assert_eq!(prepared.snp_policy, config.policy);
             assert_eq!(prepared.vmsa_gpa, config.vp_contexts[0].gpa);
-            assert_eq!(
-                prepared.vmsa_memory.inner_buf_mut().unwrap(),
-                config.vp_contexts[0].page.as_ref(),
-            );
+            let prepared_page = prepared.vmsa_memory.inner_buf_mut().unwrap();
+            assert_eq!(prepared_page, &config.vp_contexts[0].page.data);
+            let (vmsa, _) = x86defs::snp::SevVmsa::read_from_prefix(prepared_page).unwrap();
+            assert_eq!(vmsa.rip, 0x1234);
         }
     }
 
