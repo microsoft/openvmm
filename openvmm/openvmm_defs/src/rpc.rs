@@ -28,6 +28,10 @@ pub enum VmRpc {
     ResizeRam(FailableRpc<(u32, u64), ()>),
     /// Queries per-node configured, requested and actually plugged RAM.
     QueryMemory(FailableRpc<(), Vec<NodeMemoryState>>),
+    /// Accepts a balloon occupancy target in bytes.
+    SetBalloon(FailableRpc<u64, ()>),
+    /// Samples balloon state, optionally requesting guest statistics refresh.
+    QueryBalloon(FailableRpc<bool, vmcore::balloon_control::BalloonState>),
     Nmi(Rpc<u32, ()>),
     AddVmbusDevice(FailableRpc<(DeviceVtl, Resource<VmbusDeviceHandleKind>), ()>),
     ConnectHvsock(FailableRpc<(CancelContext, Guid, DeviceVtl), unix_socket::UnixStream>),

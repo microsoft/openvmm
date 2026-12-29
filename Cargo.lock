@@ -6237,6 +6237,7 @@ dependencies = [
  "virt",
  "virt_whp",
  "virtio",
+ "virtio_resources",
  "vm_loader",
  "vm_resource",
  "vm_topology",
@@ -6284,6 +6285,7 @@ dependencies = [
  "virt_whp",
  "vm_resource",
  "vmbus_proxy",
+ "vmcore",
  "vmgs_resources",
  "vmm_core_defs",
  "vmotherboard",
@@ -6550,6 +6552,7 @@ dependencies = [
  "virt_mshv",
  "virt_whp",
  "virtio",
+ "virtio_balloon",
  "virtio_blk",
  "virtio_console",
  "virtio_mem",
@@ -10608,6 +10611,31 @@ dependencies = [
  "vm_resource",
  "vmcore",
  "zerocopy",
+]
+
+[[package]]
+name = "virtio_balloon"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "guestmem",
+ "inspect",
+ "membacking",
+ "memory_range",
+ "mesh",
+ "pal_async",
+ "pal_event",
+ "parking_lot",
+ "task_control",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "tracelimit",
+ "virtio",
+ "virtio_resources",
+ "vm_resource",
+ "vmcore",
 ]
 
 [[package]]
