@@ -5,6 +5,7 @@
 
 use crate::queue::QueueError;
 use crate::queue::QueueParams;
+use crate::queue::QueueRegionSizes;
 use crate::spec::VirtioDeviceFeatures;
 use crate::spec::queue as spec;
 use crate::spec::u16_le;
@@ -36,24 +37,13 @@ impl SplitQueueGetWork {
         params: QueueParams,
         initial_avail_index: u16,
     ) -> Result<Self, QueueError> {
+        let sizes = QueueRegionSizes::split(params.size);
         let queue_avail = mem
-            .subrange(
-                params.avail_addr,
-                spec::AVAIL_OFFSET_RING
-                    + spec::AVAIL_ELEMENT_SIZE * params.size as u64
-                    + size_of::<u16>() as u64,
-                true,
-            )
+            .subrange(params.avail_addr, sizes.avail, true)
             .map_err(QueueError::Memory)?;
 
         let queue_used = mem
-            .subrange(
-                params.used_addr,
-                spec::USED_OFFSET_RING
-                    + spec::USED_ELEMENT_SIZE * params.size as u64
-                    + size_of::<u16>() as u64,
-                true,
-            )
+            .subrange(params.used_addr, sizes.used, true)
             .map_err(QueueError::Memory)?;
         Ok(Self {
             queue_avail,
@@ -67,6 +57,11 @@ impl SplitQueueGetWork {
 
     pub fn last_avail_index(&self) -> u16 {
         self.last_avail_index
+    }
+
+    pub fn rewind(&mut self, index: u16) {
+        self.last_avail_index = index;
+        self.cached_avail_index = index;
     }
 
     fn set_used_flags(&self, flags: spec::UsedFlags) -> Result<(), QueueError> {
@@ -200,23 +195,12 @@ impl SplitQueueCompleteWork {
         params: QueueParams,
         initial_used_index: u16,
     ) -> Result<Self, QueueError> {
+        let sizes = QueueRegionSizes::split(params.size);
         let queue_avail = mem
-            .subrange(
-                params.avail_addr,
-                spec::AVAIL_OFFSET_RING
-                    + spec::AVAIL_ELEMENT_SIZE * params.size as u64
-                    + size_of::<u16>() as u64,
-                true,
-            )
+            .subrange(params.avail_addr, sizes.avail, true)
             .map_err(QueueError::Memory)?;
         let queue_used = mem
-            .subrange(
-                params.used_addr,
-                spec::USED_OFFSET_RING
-                    + spec::USED_ELEMENT_SIZE * params.size as u64
-                    + size_of::<u16>() as u64,
-                true,
-            )
+            .subrange(params.used_addr, sizes.used, true)
             .map_err(QueueError::Memory)?;
         Ok(Self {
             queue_avail,

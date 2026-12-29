@@ -31,6 +31,7 @@ use chipset_device::mmio::MmioIntercept;
 use chipset_device::mmio::RegisterMmioIntercept;
 use chipset_device::pci::ByteEnabledDwordRead;
 use chipset_device::pci::ByteEnabledDwordWrite;
+use chipset_device::pci::PciConfigByteEnable;
 use chipset_device::pci::PciConfigSpace;
 use chipset_device::poll_device::PollDevice;
 use device_emulators::ReadWriteRequestType;
@@ -253,7 +254,7 @@ impl TransportOps for PciTransport {
 /// Run a virtio device over PCI
 #[derive(InspectMut)]
 pub struct VirtioPciDevice {
-    #[inspect(flatten)]
+    #[inspect(flatten, mut)]
     core: VirtioTransportCore,
     #[inspect(flatten)]
     pci: PciTransport,
@@ -758,6 +759,9 @@ impl VirtioPciDevice {
     /// reads the dword containing the access, so the completed size always
     /// matches the 4-byte buffer the PCI config bus polls deferred reads with.
     fn read_pci_cfg_data(&mut self, value: &mut u32) -> IoResult {
+        if self.core.restore_incomplete() {
+            return IoResult::Err(IoError::NoResponse);
+        }
         let (bar, offset, length) = {
             let state = self.pci.pci_cfg_access.lock();
             (state.bar, state.offset, state.length)
@@ -810,6 +814,9 @@ impl VirtioPciDevice {
 
     /// Service a write of the `VIRTIO_PCI_CAP_PCI_CFG` `pci_cfg_data` window.
     fn write_pci_cfg_data(&mut self, value: u32) -> IoResult {
+        if self.core.restore_incomplete() {
+            return IoResult::Err(IoError::NoResponse);
+        }
         let (bar, offset, length) = {
             let state = self.pci.pci_cfg_access.lock();
             (state.bar, state.offset, state.length)
@@ -1079,6 +1086,7 @@ mod saved_state {
         }
 
         async fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
+            self.core.begin_restore()?;
             let saved_queue_count = state.queues.len();
 
             // Restore the PCI config space (BARs, command register, etc.) so
@@ -1094,7 +1102,7 @@ mod saved_state {
             // life of the VM and every queue kick takes an MMIO exit instead of
             // the registered doorbell. Nothing in `restore_common` reads the
             // interrupt state restored below.
-            // Queue the restored shared-memory address before restoring the
+            // Apply the restored shared-memory address before restoring the
             // accepted features and rebasing the device config revision.
             self.update_config_space(|config| SaveRestore::restore(config, state.cfg_space))?;
 
@@ -1123,6 +1131,7 @@ mod saved_state {
                 }
             }
 
+            self.core.complete_restore();
             Ok(())
         }
     }
@@ -1156,6 +1165,9 @@ mod saved_state {
 
 impl MmioIntercept for VirtioPciDevice {
     fn mmio_read(&mut self, address: u64, data: &mut [u8]) -> IoResult {
+        if self.core.restore_incomplete() {
+            return IoResult::Err(IoError::NoResponse);
+        }
         let Some((bar, offset)) = self.pci.config_space.find_bar(address) else {
             return IoResult::Err(IoError::InvalidRegister);
         };
@@ -1182,6 +1194,9 @@ impl MmioIntercept for VirtioPciDevice {
     }
 
     fn mmio_write(&mut self, address: u64, data: &[u8]) -> IoResult {
+        if self.core.restore_incomplete() {
+            return IoResult::Err(IoError::NoResponse);
+        }
         let Some((bar, offset)) = self.pci.config_space.find_bar(address) else {
             return IoResult::Err(IoError::InvalidRegister);
         };
@@ -1223,6 +1238,15 @@ impl PciConfigSpace for VirtioPciDevice {
     fn pci_cfg_write(&mut self, offset: u16, value: ByteEnabledDwordWrite) -> IoResult {
         if offset == self.pci.pci_cfg_data_offset {
             return self.write_pci_cfg_data(value.merge(0));
+        }
+        // MSI-X is the first capability when present. Its control word can
+        // replay a pending interrupt restored before queue reconstruction failed.
+        if offset == COMMON_HEADER_END
+            && value.valid_mask() & PciConfigByteEnable::HIGH_WORD.mask() != 0
+            && matches!(self.pci.interrupt_kind, InterruptKind::Msix(_))
+            && self.core.restore_incomplete()
+        {
+            return IoResult::Err(IoError::NoResponse);
         }
         self.update_config_space(|config| config.write_byte_enabled(offset, value))
     }

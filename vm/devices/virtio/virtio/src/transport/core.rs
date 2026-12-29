@@ -4,12 +4,14 @@
 //! Shared virtio transport core — state and logic common to PCI and MMIO.
 
 use super::StalledIo;
+use super::saved_state::VirtioRestoreError;
 use super::task::DeviceCommand;
+use super::task::DeviceRunner;
+use super::task::DeviceTask;
 use super::task::EnableParams;
 use super::task::StartParams;
 use super::task::TransportState;
 use super::task::TransportStateResult;
-use super::task::run_device_task;
 use crate::ConfigRevision;
 use crate::DynVirtioDevice;
 use crate::QueueResources;
@@ -23,13 +25,16 @@ use chipset_device::io::deferred::DeferredWrite;
 use guestmem::DoorbellRegistration;
 use guestmem::GuestMemory;
 use inspect::Inspect;
+use inspect::InspectMut;
 use mesh::rpc::Rpc;
 use mesh::rpc::RpcSend;
 use pal_async::task::Spawn;
-use pal_async::task::Task;
 use pci_core::capabilities::msix::MsixInterrupt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
+use task_control::TaskControl;
 use vmcore::interrupt::Interrupt;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
@@ -48,6 +53,7 @@ pub(crate) struct QueueData {
     pub event: pal_event::Event,
     #[inspect(skip)]
     pub saved_state: Option<QueueState>,
+    pub pending_interrupt: bool,
 }
 
 pub(crate) struct QueueDoorbell {
@@ -75,12 +81,12 @@ pub(crate) trait TransportOps: Send {
 }
 
 /// State shared by both the PCI and MMIO virtio transports.
-#[derive(Inspect)]
+#[derive(InspectMut)]
 pub(crate) struct VirtioTransportCore {
-    #[inspect(rename = "device", send = "DeviceCommand::Inspect")]
-    pub device_sender: mesh::Sender<DeviceCommand>,
     #[inspect(skip)]
-    pub device_task: Task<()>,
+    pub device_sender: mesh::Sender<DeviceCommand>,
+    #[inspect(rename = "device", mut)]
+    pub device_task: TaskControl<DeviceRunner, DeviceTask>,
     pub state: TransportState,
     pub device_feature: VirtioDeviceFeatures,
     #[inspect(hex)]
@@ -128,9 +134,16 @@ impl ConfigCursor {
 }
 
 impl VirtioTransportCore {
-    pub fn set_shared_memory_address(&self, address: Option<u64>) {
-        self.device_sender
-            .send(DeviceCommand::SetSharedMemoryAddress(address));
+    pub fn set_shared_memory_address(&mut self, address: Option<u64>) {
+        if self.device_task.is_running() {
+            self.device_sender
+                .send(DeviceCommand::SetSharedMemoryAddress(address));
+        } else {
+            self.device_task
+                .state_mut()
+                .expect("device state exists")
+                .set_shared_memory_address(address);
+        }
     }
 
     /// Create a new transport core, spawning the device task.
@@ -156,6 +169,7 @@ impl VirtioTransportCore {
                     msix_vector: VIRTIO_MSI_NO_VECTOR,
                     event: pal_event::Event::new(),
                     saved_state: None,
+                    pending_interrupt: false,
                 })
             })
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -175,11 +189,12 @@ impl VirtioTransportCore {
         }));
 
         let (sender, receiver) = mesh::channel();
-        let cursor = config_cursor.clone();
-        let task_control = control.clone();
-        let device_task = driver.spawn("virtio-device-task", async move {
-            run_device_task(device, receiver, cursor, task_control, interrupts).await;
-        });
+        let mut device_task = TaskControl::new(DeviceRunner::new(receiver));
+        device_task.insert(
+            driver,
+            "virtio-device-task",
+            DeviceTask::new(device, control.clone(), config_cursor.clone(), interrupts),
+        );
 
         Ok(Self {
             device_sender: sender,
@@ -209,6 +224,18 @@ impl VirtioTransportCore {
 
     pub fn status(&self) -> VirtioDeviceStatus {
         self.control.snapshot(self.device_status).0
+    }
+
+    /// An incomplete restore leaves the command processor parked. Guest I/O
+    /// must not observe partial device state or enqueue work that cannot run.
+    pub(super) fn restore_incomplete(&self) -> bool {
+        !self.device_task.is_running()
+            && self
+                .device_task
+                .state()
+                .expect("device state exists")
+                .activation_ready()
+                .is_err()
     }
 
     fn process_config_change(&mut self, ops: &mut dyn TransportOps) {
@@ -284,8 +311,10 @@ impl VirtioTransportCore {
                 // signal during stop_queue before reset_status runs.
                 event: _,
                 saved_state,
+                pending_interrupt,
             } = qd;
             *saved_state = None;
+            *pending_interrupt = false;
             *params = QueueParams {
                 size: *initial_size,
                 ..Default::default()
@@ -430,7 +459,25 @@ impl VirtioTransportCore {
     }
 
     /// `ChangeDeviceState::start()` implementation.
+    ///
+    /// Panics if the device is already running.
     pub fn start(&mut self, ops: &mut dyn TransportOps) {
+        assert!(
+            !self.device_task.is_running(),
+            "virtio device already running"
+        );
+        if let Err(err) = self
+            .device_task
+            .state()
+            .expect("device state exists")
+            .activation_ready()
+        {
+            tracelimit::error_ratelimited!(
+                error = &err as &dyn std::error::Error,
+                "virtio start rejected after incomplete restore"
+            );
+            return;
+        }
         if self.device_status.driver_ok() {
             let features = self.driver_feature;
             let mut queues = Vec::new();
@@ -445,23 +492,29 @@ impl VirtioTransportCore {
                     qd.msix_vector,
                     qd.event.clone(),
                     initial_state,
+                    std::mem::take(&mut qd.pending_interrupt),
                 ));
             }
             let queues: Vec<_> = queues
                 .into_iter()
-                .map(|(i, params, msix_vector, event, initial_state)| {
-                    let notify = ops.create_queue_interrupt(i, msix_vector);
-                    (
-                        i as u16,
-                        QueueResources {
-                            params,
-                            notify,
-                            event,
-                            guest_memory: self.guest_memory.clone(),
-                        },
-                        initial_state,
-                    )
-                })
+                .map(
+                    |(i, params, msix_vector, event, initial_state, pending_interrupt)| {
+                        let notify = ops.create_queue_interrupt(i, msix_vector);
+                        if pending_interrupt {
+                            notify.deliver();
+                        }
+                        (
+                            i as u16,
+                            QueueResources {
+                                params,
+                                notify,
+                                event,
+                                guest_memory: self.guest_memory.clone(),
+                            },
+                            initial_state,
+                        )
+                    },
+                )
                 .collect();
 
             let params = StartParams { queues, features };
@@ -470,10 +523,14 @@ impl VirtioTransportCore {
             self.device_sender
                 .send(DeviceCommand::Start(Rpc::detached(params)));
         }
+        self.device_task.start();
     }
 
     /// `ChangeDeviceState::stop()` implementation.
     pub async fn stop(&mut self, ops: &mut dyn TransportOps) {
+        if !self.device_task.is_running() {
+            return;
+        }
         if let Some(result) = self.state.drain().await {
             self.apply_transport_result(ops, result);
         }
@@ -485,6 +542,10 @@ impl VirtioTransportCore {
             .call(DeviceCommand::Stop, ())
             .await
             .expect("device task is gone");
+        // The RPC is a barrier for queued Start/config commands. Only park
+        // after it completes, so an immediate start/stop cannot leave a stale
+        // Start command waiting for the next resume.
+        self.device_task.stop().await;
         for (i, state) in states.into_iter().enumerate() {
             self.queues[i].saved_state = state;
         }
@@ -492,33 +553,25 @@ impl VirtioTransportCore {
 
     /// `ChangeDeviceState::reset()` implementation.
     pub async fn reset(&mut self, ops: &mut dyn TransportOps) {
-        let _ = self.state.drain().await;
-        // A queued mapping may be waiting for this STATUS write.
-        drop(self.pending_status_deferred.take());
-        if self
-            .device_sender
-            .call(DeviceCommand::Reset, ())
-            .await
-            .is_err()
-        {
-            self.control.reset();
-            self.control.request_reset();
-        }
+        self.stop(ops).await;
+        self.device_task
+            .state_mut()
+            .expect("device state exists")
+            .reset()
+            .await;
         self.reset_status(ops);
     }
 
-    pub async fn teardown(self) {
+    pub async fn teardown(mut self) {
         assert!(
             !self.state.is_busy(),
             "device must be stopped before teardown"
         );
-        // Dropping the task handle only schedules cancellation; await backend
-        // destruction and task exit before acknowledging device removal.
-        self.device_sender
-            .call(DeviceCommand::Teardown, ())
-            .await
-            .expect("device task is gone");
-        self.device_task.await;
+        self.device_task.stop().await;
+        // Take ownership from the parked task so backend destruction finishes
+        // before device removal is acknowledged.
+        let (_, device) = self.device_task.into_inner();
+        device.expect("device state exists").teardown().await;
     }
 
     /// Signal a queue notification by index.
@@ -533,7 +586,24 @@ impl VirtioTransportCore {
         if !self.supports_save_restore {
             return Err(SaveError::NotSupported);
         }
+        if self.device_task.is_running() {
+            return Err(SaveError::Other(VirtioRestoreError::DeviceRunning.into()));
+        }
+        self.device_task
+            .state()
+            .expect("device state exists")
+            .activation_ready()
+            .map_err(|err| SaveError::Other(err.into()))?;
         let (status, config_notify_pending) = self.control.snapshot(self.device_status);
+        for (i, queue) in self.queues.iter().enumerate() {
+            super::saved_state::validate_queue_progress(
+                status,
+                i,
+                queue.params.enable,
+                queue.saved_state,
+            )
+            .map_err(|err| SaveError::Other(err.into()))?;
+        }
         let cursor = self.config_cursor.lock();
         Ok(super::saved_state::state::CommonSavedState {
             device_status: status.into(),
@@ -556,7 +626,32 @@ impl VirtioTransportCore {
             avail_addr: qd.params.avail_addr,
             used_addr: qd.params.used_addr,
             queue_state: qd.saved_state,
+            pending_interrupt: qd.pending_interrupt,
         }
+    }
+
+    /// Check eligibility and mark restore incomplete before either transport mutates state.
+    pub fn begin_restore(&mut self) -> Result<(), RestoreError> {
+        if !self.supports_save_restore {
+            return Err(RestoreError::SavedStateNotSupported);
+        }
+        if self.device_task.is_running() {
+            return Err(RestoreError::Other(
+                VirtioRestoreError::DeviceRunning.into(),
+            ));
+        }
+        self.device_task
+            .state_mut()
+            .expect("device state exists")
+            .prepare_restore();
+        Ok(())
+    }
+
+    pub fn complete_restore(&mut self) {
+        self.device_task
+            .state_mut()
+            .expect("device state exists")
+            .complete_restore();
     }
 
     /// Restore the transport-agnostic portion of the common configuration.
@@ -572,19 +667,14 @@ impl VirtioTransportCore {
         queue_states: impl Iterator<Item = (super::saved_state::state::CommonQueueState, u16)>,
         saved_queue_count: usize,
     ) -> Result<(), RestoreError> {
-        if !self.supports_save_restore {
-            return Err(RestoreError::SavedStateNotSupported);
-        }
+        let task = self.device_task.state_mut().expect("device state exists");
 
         let queue_items: Vec<_> = queue_states.collect();
 
         super::saved_state::validate_restore(
             common,
             &self.device_feature,
-            queue_items
-                .iter()
-                .enumerate()
-                .map(|(i, (q, _))| (i, q.size)),
+            queue_items.iter().enumerate().map(|(i, (q, _))| (i, q)),
             self.queues.len(),
             saved_queue_count,
             crate::MAX_QUEUE_SIZE,
@@ -599,6 +689,17 @@ impl VirtioTransportCore {
         self.driver_feature_select = common.driver_feature_select;
         self.queue_select = common.queue_select;
 
+        let status = VirtioDeviceStatus::from(common.device_status);
+        let device = task
+            .restore_features(
+                self.device_status.features_ok() || self.device_status.driver_ok(),
+                (status.features_ok() || status.driver_ok()).then_some(self.driver_feature),
+            )
+            .await
+            .map_err(RestoreError::Other)?;
+        self.device_status = status;
+        let revision = device.config_revision();
+
         // Restore per-queue parameters.
         for (i, (q, msix_vector)) in queue_items.into_iter().enumerate() {
             let qd = &mut self.queues[i];
@@ -611,18 +712,28 @@ impl VirtioTransportCore {
             };
             qd.msix_vector = msix_vector;
             qd.saved_state = q.queue_state;
+            qd.pending_interrupt = q.pending_interrupt;
+            if VirtioDeviceStatus::from(common.device_status).driver_ok() && q.enable {
+                let pending = Arc::new(AtomicBool::new(false));
+                let notify = Interrupt::from_fn({
+                    let pending = pending.clone();
+                    move || pending.store(true, Ordering::Relaxed)
+                });
+                qd.saved_state = Some(device.restore_queue(
+                    i as u16,
+                    QueueResources {
+                        params: qd.params,
+                        guest_memory: self.guest_memory.clone(),
+                        event: qd.event.clone(),
+                        notify,
+                    },
+                    &self.driver_feature,
+                    q.queue_state.expect("active queue state validated"),
+                )?);
+                qd.pending_interrupt |= pending.load(Ordering::Relaxed);
+            }
         }
 
-        self.device_status = VirtioDeviceStatus::from(common.device_status);
-        let revision = self
-            .device_sender
-            .call_failable(
-                DeviceCommand::RestoreConfig,
-                (self.device_status.features_ok() || self.device_status.driver_ok())
-                    .then_some(self.driver_feature),
-            )
-            .await
-            .map_err(|err| RestoreError::Other(err.into()))?;
         self.control
             .restore(self.device_status, common.config_notify_pending);
         {
