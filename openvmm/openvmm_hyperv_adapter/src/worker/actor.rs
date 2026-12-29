@@ -77,7 +77,8 @@ struct WorkerActorStatus {
     /// finishes a teardown even when the operation fails or is cancelled, so
     /// a VM that later turns out to be gone counts as stopped. A stop that
     /// fails or is cancelled before sending it, such as a graceful shutdown
-    /// the guest refused, leaves this clear.
+    /// the guest refused, leaves this clear. `teardown_vm` clears it again
+    /// when the VM is found still present after `TeardownVM` failed.
     teardown_issued: Arc<AtomicBool>,
     /// How many times `WaitVM` was restarted after a transient failure.
     wait_vm_rearms: u32,
@@ -756,10 +757,11 @@ impl WorkerActor {
         if !self.status.vm_created || self.status.process_exited {
             return;
         }
-        let stop_in_flight = self.in_flight.as_ref().is_some_and(|f| f.op.stops_vm());
+        // A stop that has not sent `TeardownVM` yet, such as a graceful
+        // shutdown still waiting on the guest, cannot have removed the VM.
         let teardown_issued = self.status.teardown_issued.load(Ordering::Acquire);
         match res {
-            Ok(VmState::Uninitialized) if stop_in_flight || teardown_issued => {
+            Ok(VmState::Uninitialized) if teardown_issued => {
                 // A stop that failed or was cancelled still tore down the VM.
                 // If a stop is in flight, it completes as usual.
                 self.trace.info("VM was torn down by a host-requested stop");

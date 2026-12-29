@@ -37,6 +37,9 @@ struct MockServerOptions {
     /// Hold `TeardownVm` without acting on it until
     /// [`MockSignal::FinishTeardown`].
     hold_teardown: bool,
+    /// Never answer an ACPI `ShutdownVm`, like a guest that has not acted on
+    /// it yet.
+    hold_acpi_shutdown: bool,
 }
 
 impl MockServerOptions {
@@ -236,6 +239,8 @@ impl MockHandlerState {
             self.reject_shutdown(resp, "shutdown requires a running VM");
         } else if self.is_unsupported_acpi(req.mechanism) {
             self.reject_shutdown(resp, "acpi shutdown unsupported");
+        } else if self.is_acpi(req.mechanism) && self.options.hold_acpi_shutdown {
+            self.hung.push(resp);
         } else {
             resp.send(Ok(()));
             if self.is_acpi(req.mechanism) {
@@ -500,6 +505,21 @@ impl MockServerHarness {
             process_id,
             MockServerOptions {
                 hold_teardown: true,
+                ..MockServerOptions::cooperative()
+            },
+            on_event,
+        )
+    }
+
+    /// Starts a server that never answers an ACPI `ShutdownVm`.
+    pub fn start_held_acpi_shutdown(
+        process_id: u32,
+        on_event: Option<WorkerEventCallback>,
+    ) -> Self {
+        Self::start_inner(
+            process_id,
+            MockServerOptions {
+                hold_acpi_shutdown: true,
                 ..MockServerOptions::cooperative()
             },
             on_event,

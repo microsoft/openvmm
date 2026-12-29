@@ -206,7 +206,11 @@ async fn wait_for_guest_halt(
 /// as torn down, which lets a retried stop succeed.
 ///
 /// Sets `issued` before sending `TeardownVM`, so the actor knows that a VM
-/// found gone later was torn down on request.
+/// found gone later was torn down on request. Clears it if the VM is still
+/// present after `TeardownVM` failed: `openvmm.exe` handles a connection's
+/// requests in order and finishes `TeardownVM` before reading the next one,
+/// so that request can no longer take effect. If the state is unknown,
+/// `issued` stays set.
 pub(super) async fn teardown_vm(
     client: &Client,
     trace: &VmTrace,
@@ -242,6 +246,7 @@ pub(super) async fn teardown_vm(
             ));
             return Ok(());
         }
+        issued.store(false, Ordering::Release);
     }
     Err(RpcError::new("TeardownVM", status).into())
 }

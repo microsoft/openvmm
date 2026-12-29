@@ -810,6 +810,64 @@ fn vm_worker_stop_after_rejected_shutdown_is_reported_as_worker_exit() {
     harness.shutdown_server();
 }
 
+// Test: The VM worker stops while a graceful shutdown still waits for the
+// reply to its ACPI request, before any TeardownVM.
+// Expected: The in-flight stop does not make this look like the host's
+// teardown; the worker reports WorkerExited and the shutdown fails.
+#[test]
+fn vm_worker_stop_during_pending_acpi_shutdown_is_reported_as_worker_exit() {
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerEvent>();
+    let callback: WorkerEventCallback = Arc::new(move |event| {
+        let _ = tx.send(event);
+    });
+    let harness = test_support::MockServerHarness::start_held_acpi_shutdown(9595, Some(callback));
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::Start)).expect("start");
+
+    let (_, shutdown) = worker.submit(WorkerOp::Shutdown { force: false });
+    wait_until("ACPI ShutdownVM sent", || {
+        harness.shutdown_calls.load(Ordering::SeqCst) == 1
+    });
+    harness.stop_vm_worker();
+    let event = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker exit event");
+    assert_eq!(
+        event.kind,
+        WorkerEventKind::WorkerExited { exit_code: None }
+    );
+    block_on(shutdown).expect_err("shutdown after worker exit");
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 0);
+    harness.shutdown_server();
+}
+
+// Test: TeardownVM fails and leaves the VM running, then the VM worker inside
+// openvmm.exe stops.
+// Expected: The failed teardown is not mistaken for the cause of the stop;
+// the worker reports WorkerExited.
+#[test]
+fn vm_worker_stop_after_failed_teardown_is_reported_as_worker_exit() {
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerEvent>();
+    let callback: WorkerEventCallback = Arc::new(move |event| {
+        let _ = tx.send(event);
+    });
+    let harness = test_support::MockServerHarness::start_failing_teardown(9696, Some(callback));
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::Start)).expect("start");
+    block_on(worker.run(WorkerOp::PowerOff)).expect_err("power_off with failed teardown");
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
+
+    harness.stop_vm_worker();
+    let event = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker exit event");
+    assert_eq!(
+        event.kind,
+        WorkerEventKind::WorkerExited { exit_code: None }
+    );
+    harness.shutdown_server();
+}
+
 // Test: WaitVM fails while the VM still exists, as on a broken connection.
 // Expected: WaitVM is restarted, a later guest halt is still reported, and
 // after repeated failures the worker is reported as exited.
