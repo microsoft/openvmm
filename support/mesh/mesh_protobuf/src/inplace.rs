@@ -28,7 +28,9 @@ impl<'a, T> InplaceOption<'a, T> {
     /// # Safety
     ///
     /// The caller must guarantee that the value referenced by `val` is
-    /// initialized.
+    /// initialized. The returned option takes ownership of the value: it will
+    /// be dropped when the option is cleared or dropped (unless it is taken or
+    /// forgotten first), so the caller must not otherwise use or drop it.
     pub unsafe fn new_init_unchecked(val: &'a mut MaybeUninit<T>) -> Self {
         Self { val, init: true }
     }
@@ -37,8 +39,8 @@ impl<'a, T> InplaceOption<'a, T> {
     ///
     /// # Safety
     ///
-    /// The caller must guarantee that the underlying data has been fully
-    /// initialized.
+    /// The underlying data must contain a fully initialized `T` owned by
+    /// this option. No other owner may use or drop the value.
     pub unsafe fn set_init_unchecked(&mut self) -> &mut T {
         self.init = true;
         // SAFETY: the caller guarantees val is initialized.
@@ -50,7 +52,8 @@ impl<'a, T> InplaceOption<'a, T> {
     pub fn take(&mut self) -> Option<T> {
         if self.init {
             self.init = false;
-            // SAFETY: val is initialized
+            // SAFETY: the value was initialized, and clearing the flag first
+            // prevents the option from dropping the moved value.
             Some(unsafe { self.val.assume_init_read() })
         } else {
             None
@@ -61,7 +64,7 @@ impl<'a, T> InplaceOption<'a, T> {
     pub fn as_ref(&self) -> Option<&T> {
         if self.init {
             // SAFETY: We have just checked that val is initialized
-            unsafe { self.val.as_ptr().as_ref() }
+            Some(unsafe { self.val.assume_init_ref() })
         } else {
             None
         }
@@ -81,7 +84,8 @@ impl<'a, T> InplaceOption<'a, T> {
     pub fn clear(&mut self) {
         if self.init {
             self.init = false;
-            // SAFETY: val is initialized
+            // SAFETY: the value was initialized. The flag is cleared first
+            // so even a panicking destructor cannot cause a second drop.
             unsafe { self.val.assume_init_drop() };
         }
     }
@@ -109,11 +113,9 @@ impl<'a, T> InplaceOption<'a, T> {
     /// not initialized.
     pub fn get_or_insert_with(&mut self, f: impl FnOnce() -> T) -> &mut T {
         if self.init {
-            // SAFETY: val is initialized
-            unsafe { self.val.assume_init_mut() }
+            self.as_mut().unwrap()
         } else {
-            self.init = true;
-            self.val.write(f())
+            self.set(f())
         }
     }
 
@@ -220,18 +222,11 @@ impl<T> Drop for InplaceOption<'_, T> {
 macro_rules! inplace {
     ($v:ident) => {
         let opt = $v;
-        let mut $v;
-        let mut $v = match opt {
-            Some(v) => {
-                $v = core::mem::MaybeUninit::new(v);
-                // SAFETY: We just initialized the value.
-                unsafe { $crate::inplace::InplaceOption::new_init_unchecked(&mut $v) }
-            }
-            None => {
-                $v = core::mem::MaybeUninit::uninit();
-                $crate::inplace::InplaceOption::uninit(&mut $v)
-            }
-        };
+        let mut $v = core::mem::MaybeUninit::uninit();
+        let mut $v = $crate::inplace::InplaceOption::uninit(&mut $v);
+        if let Some(v) = opt {
+            $v.set(v);
+        }
     };
 }
 
@@ -239,9 +234,10 @@ macro_rules! inplace {
 #[macro_export]
 macro_rules! inplace_some {
     ($v:ident) => {
-        let mut $v = core::mem::MaybeUninit::new($v);
-        // SAFETY: We just initialized the value.
-        let mut $v = unsafe { $crate::inplace::InplaceOption::new_init_unchecked(&mut $v) };
+        let v = $v;
+        let mut $v = core::mem::MaybeUninit::uninit();
+        let mut $v = $crate::inplace::InplaceOption::uninit(&mut $v);
+        $v.set(v);
     };
 }
 
@@ -295,6 +291,21 @@ mod tests {
         inplace_some!(v);
         v.set("new".to_string());
         assert_eq!(&v.take().unwrap(), "new");
+    }
+
+    #[test]
+    fn panicking_initializer_leaves_slot_empty() {
+        extern crate std;
+        use core::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
+
+        inplace_none!(v: u32);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            v.get_or_insert_with(|| panic!("initialization failed"));
+        }));
+        assert!(result.is_err());
+        assert!(v.is_none());
+        assert_eq!(*v.get_or_insert(12), 12);
     }
 
     #[test]

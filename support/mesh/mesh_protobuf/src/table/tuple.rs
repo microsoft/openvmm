@@ -30,13 +30,15 @@ macro_rules! tuplegen {
         ),* $(,)?
     } => {
         $(
-        // SAFETY: macro caller ensures all fields are described.
+        // SAFETY: every tuple element is described, in order, with its offset
+        // computed by `offset_of!`. Tuples are never packed.
         unsafe impl<'a, $($t,)*> StructMetadata for ($($t,)*) {
             const NUMBERS: &'static [u32] = &[$($n + 1,)*];
             const OFFSETS: &'static [usize] = &[$(core::mem::offset_of!(Self, $n),)*];
         }
 
-        // SAFETY: macro caller ensures all fields are described.
+        // SAFETY: each element's encoder is its default encoding for its exact
+        // type and `R`, in element order.
         unsafe impl<R, $($t,)*> StructEncodeMetadata<R> for ($($t,)*)
         where
             $($t: DefaultEncoding,)*
@@ -45,7 +47,9 @@ macro_rules! tuplegen {
             const ENCODERS: &'static [ErasedEncoderEntry] = &[$(<$t::Encoding>::ENTRY.erase(),)*];
         }
 
-        // SAFETY: macro caller ensures all fields are described.
+        // SAFETY: each element's decoder is its default encoding for its exact
+        // type and `R`, in element order, and a tuple is valid when all of its
+        // elements are.
         unsafe impl<'de, R, $($t,)*> StructDecodeMetadata<'de, R> for ($($t,)*)
         where
             $($t: DefaultEncoding,)*
