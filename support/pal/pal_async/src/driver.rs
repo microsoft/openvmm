@@ -85,6 +85,12 @@ pub trait Driver: 'static + Send + Sync {
     #[cfg(target_os = "linux")]
     fn io_uring_probe(&self, opcode: u8) -> bool;
 
+    /// Sets ring capacity before creation; unsupported drivers keep their default.
+    #[cfg(target_os = "linux")]
+    fn io_uring_set_entries(&self, _entries: u32) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Submits an io-uring SQE for asynchronous execution.
     ///
     /// Returns a future that completes with the IO result. The future **aborts
@@ -210,6 +216,10 @@ where
             .is_some_and(|submitter| submitter.probe(opcode))
     }
 
+    fn io_uring_set_entries(&self, entries: u32) -> io::Result<()> {
+        IoUringDriver::set_entries(self, entries)
+    }
+
     unsafe fn io_uring_submit(
         &self,
         sqe: crate::io_uring::Entry,
@@ -288,6 +298,11 @@ impl Driver for Box<dyn Driver> {
     }
 
     #[cfg(target_os = "linux")]
+    fn io_uring_set_entries(&self, entries: u32) -> io::Result<()> {
+        self.as_ref().io_uring_set_entries(entries)
+    }
+
+    #[cfg(target_os = "linux")]
     unsafe fn io_uring_submit(
         &self,
         sqe: crate::io_uring::Entry,
@@ -348,6 +363,11 @@ impl Driver for Arc<dyn Driver> {
     #[cfg(target_os = "linux")]
     fn io_uring_probe(&self, opcode: u8) -> bool {
         self.as_ref().io_uring_probe(opcode)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn io_uring_set_entries(&self, entries: u32) -> io::Result<()> {
+        self.as_ref().io_uring_set_entries(entries)
     }
 
     #[cfg(target_os = "linux")]

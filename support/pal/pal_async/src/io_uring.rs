@@ -24,6 +24,11 @@ pub trait IoUringDriver {
 
     /// Returns an io-uring submitter.
     fn io_uring_submitter(&self) -> Option<&Self::Submitter>;
+
+    /// Sets submission queue capacity before ring creation.
+    fn set_entries(&self, _entries: u32) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A type that represents the absence of io-uring support.

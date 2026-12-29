@@ -21,6 +21,12 @@ thiserror.workspace = true
 vhdx.workspace = true
 vm_resource.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+disk_file_io.workspace = true
+io-uring.workspace = true
+pal_async.workspace = true
+tracelimit.workspace = true
+
 [dev-dependencies]
 pal_async.workspace = true
 storage_tests.workspace = true

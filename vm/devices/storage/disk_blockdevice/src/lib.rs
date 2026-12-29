@@ -23,12 +23,12 @@ use disk_backend::pr::PersistentReservation;
 use disk_backend::pr::ReservationCapabilities;
 use disk_backend::pr::ReservationReport;
 use disk_backend::pr::ReservationType;
+use disk_file_io::WriteSync;
 use fs_err::PathExt;
 use guestmem::MemoryRead;
 use guestmem::MemoryWrite;
 use inspect::Inspect;
 use io_uring::opcode;
-use io_uring::types;
 use nvme::check_nvme_status;
 use nvme_spec::nvm;
 use pal::unix::affinity;
@@ -105,6 +105,8 @@ pub struct BlockDevice {
     read_only: bool,
     #[inspect(skip)]
     driver: Box<dyn Driver>,
+    #[inspect(skip)]
+    ring_policy: disk_file_io::RingPolicy,
     #[inspect(flatten)]
     device_type: DeviceType,
     supports_pr: bool,
@@ -191,6 +193,8 @@ pub enum NewDeviceError {
     InvalidDiskSize(u64),
     #[error("driver does not support io-uring")]
     NoIoUring,
+    #[error("failed to configure io-uring")]
+    IoUringConfiguration(#[source] std::io::Error),
 }
 
 impl BlockDevice {
@@ -209,6 +213,10 @@ impl BlockDevice {
         bounce_buffer_tracker: Option<Arc<BounceBufferTracker>>,
         always_bounce: bool,
     ) -> Result<BlockDevice, NewDeviceError> {
+        let ring_policy = disk_file_io::RingPolicy::new();
+        ring_policy
+            .configure(&driver)
+            .map_err(NewDeviceError::IoUringConfiguration)?;
         if !driver.io_uring_probe(opcode::Read::CODE) {
             return Err(NewDeviceError::NoIoUring);
         }
@@ -270,6 +278,7 @@ impl BlockDevice {
             optimal_unmap_sectors: unmap_granularity,
             read_only,
             driver: Box::new(driver),
+            ring_policy,
             device_type: devmeta.device_type,
             supports_pr: devmeta.supports_pr,
             supports_fua: devmeta.fua,
@@ -583,6 +592,9 @@ impl DiskIo for BlockDevice {
         buffers: &RequestBuffers<'_>,
         sector: u64,
     ) -> Result<(), DiskError> {
+        self.ring_policy
+            .configure(self.driver.as_ref())
+            .map_err(DiskError::Io)?;
         let io_size = buffers.len();
         tracing::trace!(sector, io_size, "read_vectored");
 
@@ -604,19 +616,14 @@ impl DiskIo for BlockDevice {
                 .io_vecs()
         };
 
-        // SAFETY: `io_vecs` and the underlying locked pages are locals
-        // in this `async fn`--they are part of the same state machine as
-        // the returned future and will not be freed before it completes
-        // or is dropped (which aborts).
+        // SAFETY: The iovecs and locked or bounce-buffered pages are owned
+        // by this future across the await.
         let bytes_read = unsafe {
-            self.driver.io_uring_submit(
-                opcode::Readv::new(
-                    types::Fd(self.file.as_raw_fd()),
-                    io_vecs.as_ptr().cast(),
-                    io_vecs.len() as u32,
-                )
-                .offset((sector * self.sector_size() as u64) as _)
-                .build(),
+            disk_file_io::read_vectored(
+                self.driver.as_ref(),
+                self.file.clone(),
+                io_vecs,
+                sector * self.sector_size() as u64,
             )
         }
         .await
@@ -638,6 +645,9 @@ impl DiskIo for BlockDevice {
         sector: u64,
         fua: bool,
     ) -> Result<(), DiskError> {
+        self.ring_policy
+            .configure(self.driver.as_ref())
+            .map_err(DiskError::Io)?;
         let io_size = buffers.len();
         tracing::trace!(sector, io_size, "write_vectored");
 
@@ -665,20 +675,19 @@ impl DiskIo for BlockDevice {
             bounce_buffer.io_vecs()
         };
 
-        // SAFETY: `io_vecs` and the underlying locked pages are locals
-        // in this `async fn`--they are part of the same state machine as
-        // the returned future and will not be freed before it completes
-        // or is dropped (which aborts).
+        // SAFETY: The iovecs and locked or bounce-buffered pages are owned
+        // by this future across the await.
         let bytes_written = unsafe {
-            self.driver.io_uring_submit(
-                opcode::Writev::new(
-                    types::Fd(self.file.as_raw_fd()),
-                    io_vecs.as_ptr().cast::<libc::iovec>(),
-                    io_vecs.len() as _,
-                )
-                .offset((sector * self.sector_size() as u64) as _)
-                .rw_flags(if fua { libc::RWF_DSYNC } else { 0 })
-                .build(),
+            disk_file_io::write_vectored(
+                self.driver.as_ref(),
+                self.file.clone(),
+                io_vecs,
+                sector * self.sector_size() as u64,
+                if fua {
+                    WriteSync::Data
+                } else {
+                    WriteSync::None
+                },
             )
         }
         .await
@@ -692,13 +701,12 @@ impl DiskIo for BlockDevice {
     }
 
     async fn sync_cache(&self) -> Result<(), DiskError> {
-        // SAFETY: No data buffers.
-        unsafe {
-            self.driver
-                .io_uring_submit(opcode::Fsync::new(types::Fd(self.file.as_raw_fd())).build())
-        }
-        .await
-        .map_err(|err| self.map_io_error(err))?;
+        self.ring_policy
+            .configure(self.driver.as_ref())
+            .map_err(DiskError::Io)?;
+        disk_file_io::sync_all(self.driver.as_ref(), self.file.clone())
+            .await
+            .map_err(|err| self.map_io_error(err))?;
         Ok(())
     }
 
@@ -747,15 +755,15 @@ impl DiskIo for BlockDevice {
             // itself. Swallowing a failure would leave stale, non-zero data
             // while telling the guest it reads as zero.
             DeviceType::File { .. } => {
-                // SAFETY: fallocate references no data buffers.
-                unsafe {
-                    self.driver.io_uring_submit(
-                        opcode::Fallocate::new(types::Fd(self.file.as_raw_fd()), length)
-                            .offset(file_offset)
-                            .mode(libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE)
-                            .build(),
-                    )
-                }
+                self.ring_policy
+                    .configure(self.driver.as_ref())
+                    .map_err(DiskError::Io)?;
+                disk_file_io::punch_hole(
+                    self.driver.as_ref(),
+                    self.file.clone(),
+                    file_offset,
+                    length,
+                )
                 .await
                 .map_err(|err| self.map_io_error(err))?;
                 Ok(())
@@ -916,6 +924,47 @@ mod tests {
     use pal_uring::PoolClient;
     use scsi_buffers::OwnedRequestBuffers;
     use test_with_tracing::test;
+
+    #[async_test]
+    async fn raw_file_configures_the_shared_ring(driver: pal_async::DefaultDriver) {
+        if io_uring::IoUring::new(1).is_err() {
+            return;
+        }
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(64 * 1024).unwrap();
+        let _disk = BlockDevice::new(file, false, driver.clone(), None, None, false)
+            .await
+            .unwrap();
+        driver
+            .io_uring_set_entries(disk_file_io::DEFAULT_RING_ENTRIES)
+            .unwrap();
+        assert_eq!(
+            driver.io_uring_set_entries(64).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[async_test]
+    async fn raw_file_accepts_an_existing_default_ring() {
+        let pool = pal_async::DefaultPool::new();
+        let driver = pool.driver();
+        driver.io_uring_set_entries(64).unwrap();
+        if !driver.io_uring_probe(opcode::Read::CODE) {
+            return;
+        }
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(64 * 1024).unwrap();
+        BlockDevice::new(file, false, driver.clone(), None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            driver
+                .io_uring_set_entries(disk_file_io::DEFAULT_RING_ENTRIES)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+    }
 
     #[test]
     fn whole_device_queue_path_is_unchanged() {
