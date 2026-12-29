@@ -4,101 +4,20 @@
 // See also the LICENSE file in the root of the crate for additional copyright
 // information.
 
-use crate::cvt_p;
-use crate::sys::OSSL_PARAM;
-use crate::sys::OSSL_PARAM_END;
-use crate::sys::OSSL_PARAM_construct_int;
-use crate::sys::OSSL_PARAM_construct_octet_string;
-use crate::sys::OSSL_PARAM_construct_utf8_string;
-use libc::c_char;
-use libc::c_int;
-use libc::c_void;
-use openssl::error::ErrorStack;
-use openssl_sys as ffi;
+use openssl_sys::OSSL_PARAM;
+use std::collections::TryReserveError;
 use std::ffi::CStr;
+use std::ffi::c_int;
 use std::ptr;
 
-/// Parameter data allocated with `CRYPTO_malloc`.
-///
-/// Invariant: each pointer is owned by this value and is either a non-null
-/// `CRYPTO_malloc` allocation initialized with the stated number of bytes (or
-/// one `c_int`), or null with a length of zero.
+// Parameter type tags from OpenSSL's core.h.
+const OSSL_PARAM_INTEGER: u8 = 1;
+const OSSL_PARAM_UTF8_STRING: u8 = 4;
+const OSSL_PARAM_OCTET_STRING: u8 = 5;
+
 enum Param {
-    I32(*mut c_int),
-    String(*mut c_char, usize),
-    Vec(*mut c_void, usize),
-}
-
-impl Param {
-    fn alloc_i32(val: i32) -> Result<Param, ErrorStack> {
-        // SAFETY: Passing a non-zero size and immediately validating the return value.
-        let p = (unsafe {
-            cvt_p(ffi::CRYPTO_malloc(
-                size_of::<c_int>(),
-                concat!(file!(), "\0").as_ptr().cast(),
-                line!() as c_int,
-            ))
-        }?)
-        .cast::<c_int>();
-        // SAFETY: We have validated that p is non-null.
-        unsafe { *p = val };
-
-        Ok(Param::I32(p))
-    }
-
-    fn alloc_string(val: &CStr) -> Result<Param, ErrorStack> {
-        Ok(Param::String(
-            (alloc_slice_inner(val.to_bytes_with_nul())?).cast(),
-            val.to_bytes_with_nul().len(),
-        ))
-    }
-
-    fn alloc_vec(val: &[u8]) -> Result<Param, ErrorStack> {
-        Ok(Param::Vec(alloc_slice_inner(val)?, val.len()))
-    }
-}
-
-fn alloc_slice_inner(val: &[u8]) -> Result<*mut c_void, ErrorStack> {
-    Ok(if val.is_empty() {
-        ptr::null_mut()
-    } else {
-        // SAFETY: Passing a non-zero size and immediately validating the return value.
-        let p = unsafe {
-            cvt_p(ffi::CRYPTO_malloc(
-                val.len(),
-                concat!(file!(), "\0").as_ptr().cast(),
-                line!() as c_int,
-            ))
-        }?;
-        // SAFETY: We have validated that p is non-null, and it will be the same length as val.
-        unsafe { ptr::copy_nonoverlapping(val.as_ptr(), p.cast::<u8>(), val.len()) };
-        p
-    })
-}
-
-macro_rules! drop_param {
-    ($p:ident) => {{
-        ffi::CRYPTO_free(
-            $p.cast::<c_void>(),
-            concat!(file!(), "\0").as_ptr().cast(),
-            line!() as c_int,
-        );
-    }};
-}
-
-impl Drop for Param {
-    fn drop(&mut self) {
-        // SAFETY: per the type invariant, each pointer is null or an owned
-        // CRYPTO_malloc allocation, freed exactly once, here. CRYPTO_free
-        // accepts null.
-        unsafe {
-            match *self {
-                Param::I32(p) => drop_param!(p),
-                Param::String(p, _) => drop_param!(p),
-                Param::Vec(p, _) => drop_param!(p),
-            }
-        }
-    }
+    I32(c_int),
+    Bytes(u8, Vec<u8>),
 }
 
 pub struct ParamsBuilder(Vec<(&'static CStr, Param)>);
@@ -109,6 +28,29 @@ impl ParamsBuilder {
         Self(params)
     }
 
+    pub fn add_i32(&mut self, key: &'static CStr, val: i32) -> Result<(), TryReserveError> {
+        self.0.try_reserve(1)?;
+        self.0.push((key, Param::I32(val)));
+        Ok(())
+    }
+
+    pub fn add_string(&mut self, key: &'static CStr, val: &CStr) -> Result<(), TryReserveError> {
+        self.add_bytes(key, OSSL_PARAM_UTF8_STRING, val.to_bytes_with_nul())
+    }
+
+    pub fn add_slice(&mut self, key: &'static CStr, val: &[u8]) -> Result<(), TryReserveError> {
+        self.add_bytes(key, OSSL_PARAM_OCTET_STRING, val)
+    }
+
+    fn add_bytes(&mut self, key: &'static CStr, ty: u8, val: &[u8]) -> Result<(), TryReserveError> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(val.len())?;
+        bytes.extend_from_slice(val);
+        self.0.try_reserve(1)?;
+        self.0.push((key, Param::Bytes(ty, bytes)));
+        Ok(())
+    }
+
     pub fn build(self) -> Params {
         let len = self.0.len();
 
@@ -117,45 +59,36 @@ impl ParamsBuilder {
             output: Vec::with_capacity(len + 1),
         };
 
-        // Mapping each argument held in the builder, and mapping them to a new output Vec.
-        // This new output vec is to be consumed by a EVP_KDF_CTX_set_params or similar function
-        // the output vec references data held in the first vec.
-        // Data is allocated by the openssl allocator, so assumed in a memory stable realm.
-        // It's important the data does not move from the time we create the "output" slice and the
-        // moment it's read by the EVP_KDF_CTX_set_params functions.
+        // Only take pointers after the last push to `fixed`. Moving `Params`
+        // does not move either the vector's elements or their byte buffers.
         for (name, p) in &mut params.fixed {
-            use Param::*;
-            // SAFETY: Name is guaranteed to be a valid C string, and the bufs are only constructed by alloc_slice_inner,
-            // which makes sure they are valid and have correct lengths.
-            let v = unsafe {
-                match p {
-                    I32(v) => OSSL_PARAM_construct_int(name.as_ptr(), *v),
-                    Vec(buf, len) => OSSL_PARAM_construct_octet_string(name.as_ptr(), *buf, *len),
-                    String(buf, len) => OSSL_PARAM_construct_utf8_string(name.as_ptr(), *buf, *len),
-                }
+            let (ty, data, data_size) = match p {
+                Param::I32(v) => (
+                    OSSL_PARAM_INTEGER,
+                    ptr::from_mut(v).cast(),
+                    size_of::<c_int>(),
+                ),
+                Param::Bytes(ty, buf) if buf.is_empty() => (*ty, ptr::null_mut(), 0),
+                Param::Bytes(ty, buf) => (*ty, buf.as_mut_ptr().cast(), buf.len()),
             };
-            params.output.push(v);
+            params.output.push(OSSL_PARAM {
+                key: name.as_ptr(),
+                data_type: ty.into(),
+                data,
+                data_size,
+                return_size: usize::MAX, // OSSL_PARAM_UNMODIFIED
+            });
         }
-        params.output.push(OSSL_PARAM_END);
+        params.output.push(OSSL_PARAM {
+            key: ptr::null(),
+            data_type: 0,
+            data: ptr::null_mut(),
+            data_size: 0,
+            return_size: 0,
+        });
         params
     }
 }
-
-macro_rules! add_construct {
-    ($func:ident, $name:ident, $ty:ty) => {
-        impl ParamsBuilder {
-            pub fn $func(&mut self, key: &'static CStr, val: $ty) -> Result<(), ErrorStack> {
-                self.0.push((key, Param::$name(val)?));
-                Ok(())
-            }
-        }
-    };
-}
-
-add_construct!(add_i32, alloc_i32, i32);
-add_construct!(add_string, alloc_string, &CStr);
-add_construct!(add_slice, alloc_vec, &[u8]);
-// TODO(baloo): add u32, etc
 
 pub struct Params {
     fixed: Vec<(&'static CStr, Param)>,
@@ -163,15 +96,7 @@ pub struct Params {
 }
 
 impl Params {
-    pub fn len(&self) -> usize {
-        self.output.len()
-    }
-
-    pub fn as_mut_ptr(&mut self) -> *mut OSSL_PARAM {
-        self.output.as_mut_ptr()
-    }
-
-    pub fn as_ptr(&mut self) -> *const OSSL_PARAM {
+    pub fn as_ptr(&self) -> *const OSSL_PARAM {
         self.output.as_ptr()
     }
 }
@@ -179,9 +104,6 @@ impl Params {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::OSSL_PARAM_INTEGER;
-    use crate::sys::OSSL_PARAM_OCTET_STRING;
-    use crate::sys::OSSL_PARAM_UTF8_STRING;
 
     /// Returns the bytes a built parameter points to.
     fn data(param: &OSSL_PARAM) -> &[u8] {
@@ -197,14 +119,13 @@ mod tests {
     #[test]
     fn build_copies_values_and_terminates() {
         let bytes = [1, 2, 3];
-        let mut builder = ParamsBuilder::with_capacity(4);
+        let mut builder = ParamsBuilder::with_capacity(1);
         builder.add_i32(c"int", -7).unwrap();
         builder.add_string(c"string", c"value").unwrap();
         builder.add_slice(c"bytes", &bytes).unwrap();
         builder.add_slice(c"empty", &[]).unwrap();
         let params = builder.build();
 
-        assert_eq!(params.len(), 5);
         let [int, string, slice, empty, end] = params.output.as_slice() else {
             panic!("unexpected parameter count");
         };
