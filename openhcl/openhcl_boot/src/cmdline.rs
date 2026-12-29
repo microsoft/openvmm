@@ -14,12 +14,12 @@ use underhill_confidentiality::OPENHCL_CONFIDENTIAL_DEBUG_ENV_VAR_NAME;
 /// * `<num_pages>`: Explicitly specify the size of the VTL2 GPA pool.
 ///
 /// See `Vtl2GpaPoolConfig` for more details.
-const IGVM_VTL2_GPA_POOL_CONFIG: &str = "OPENHCL_IGVM_VTL2_GPA_POOL_CONFIG=";
+const IGVM_VTL2_GPA_POOL_CONFIG: &str = "OPENHCL_IGVM_VTL2_GPA_POOL_CONFIG";
 
 /// Test-legacy/test-compat override for `OPENHCL_IGVM_VTL2_GPA_POOL_CONFIG`.
 /// (otherwise, tests cannot modify the VTL2 GPA pool config different from what
 /// may be in the manifest).
-const ENABLE_VTL2_GPA_POOL: &str = "OPENHCL_ENABLE_VTL2_GPA_POOL=";
+const ENABLE_VTL2_GPA_POOL: &str = "OPENHCL_ENABLE_VTL2_GPA_POOL";
 
 /// Options controlling sidecar.
 ///
@@ -28,17 +28,17 @@ const ENABLE_VTL2_GPA_POOL: &str = "OPENHCL_ENABLE_VTL2_GPA_POOL=";
 ///   sidecar is present in the binary and supported on the platform. This
 ///   is the default.
 /// * `log`: Enable sidecar logging.
-const SIDECAR: &str = "OPENHCL_SIDECAR=";
+const SIDECAR: &str = "OPENHCL_SIDECAR";
 
 /// Disable NVME keep alive regardless if the host supports it.
-const DISABLE_NVME_KEEP_ALIVE: &str = "OPENHCL_DISABLE_NVME_KEEP_ALIVE=";
+const DISABLE_NVME_KEEP_ALIVE: &str = "OPENHCL_DISABLE_NVME_KEEP_ALIVE";
 
 /// Control NUMA allocation behavior for the VTL2 GPA pool.
 ///
 /// * `split`: Force the pool to be split evenly across NUMA nodes, skipping
 ///   the default "try node 0 first" fast path. Useful for testing multi-range
 ///   pool allocation.
-const VTL2_GPA_POOL_NUMA: &str = "OPENHCL_VTL2_GPA_POOL_NUMA=";
+const VTL2_GPA_POOL_NUMA: &str = "OPENHCL_VTL2_GPA_POOL_NUMA";
 
 /// Lookup table to use for VTL2 GPA pool size heuristics.
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -142,26 +142,23 @@ impl BootCommandLineOptions {
     pub fn parse(&mut self, cmdline: &str) {
         let mut override_vtl2_gpa_pool: Option<Vtl2GpaPoolConfig> = None;
         for arg in cmdline.split_whitespace() {
-            if arg.starts_with(OPENHCL_CONFIDENTIAL_DEBUG_ENV_VAR_NAME) {
-                let arg = arg.split_once('=').map(|(_, arg)| arg);
-                if arg.is_some_and(|a| a != "0") {
-                    self.confidential_debug = true;
+            let Some((key, value)) = arg.split_once('=') else {
+                continue;
+            };
+            match key {
+                OPENHCL_CONFIDENTIAL_DEBUG_ENV_VAR_NAME => {
+                    if value != "0" {
+                        self.confidential_debug = true;
+                    }
                 }
-            } else if arg.starts_with(IGVM_VTL2_GPA_POOL_CONFIG) {
-                if let Some((_, arg)) = arg.split_once('=') {
-                    self.enable_vtl2_gpa_pool = Vtl2GpaPoolConfig::from(arg);
-                } else {
-                    log::warn!("Missing value for IGVM_VTL2_GPA_POOL_CONFIG argument");
+                IGVM_VTL2_GPA_POOL_CONFIG => {
+                    self.enable_vtl2_gpa_pool = Vtl2GpaPoolConfig::from(value);
                 }
-            } else if arg.starts_with(ENABLE_VTL2_GPA_POOL) {
-                if let Some((_, arg)) = arg.split_once('=') {
-                    override_vtl2_gpa_pool = Some(Vtl2GpaPoolConfig::from(arg));
-                } else {
-                    log::warn!("Missing value for ENABLE_VTL2_GPA_POOL argument");
+                ENABLE_VTL2_GPA_POOL => {
+                    override_vtl2_gpa_pool = Some(Vtl2GpaPoolConfig::from(value));
                 }
-            } else if arg.starts_with(SIDECAR) {
-                if let Some((_, arg)) = arg.split_once('=') {
-                    for arg in arg.split(',') {
+                SIDECAR => {
+                    for arg in value.split(',') {
                         match arg {
                             "off" => self.sidecar = SidecarOptions::DisabledCommandLine,
                             "on" => {
@@ -180,18 +177,16 @@ impl BootCommandLineOptions {
                         }
                     }
                 }
-            } else if arg.starts_with(DISABLE_NVME_KEEP_ALIVE) {
-                let arg = arg.split_once('=').map(|(_, arg)| arg);
-                if arg.is_some_and(|a| a != "0") {
-                    self.disable_nvme_keep_alive = true;
-                }
-            } else if arg.starts_with(VTL2_GPA_POOL_NUMA) {
-                if let Some((_, arg)) = arg.split_once('=') {
-                    match arg {
-                        "split" => self.vtl2_gpa_pool_numa_split = true,
-                        _ => log::warn!("Unknown value for OPENHCL_VTL2_GPA_POOL_NUMA: {arg}"),
+                DISABLE_NVME_KEEP_ALIVE => {
+                    if value != "0" {
+                        self.disable_nvme_keep_alive = true;
                     }
                 }
+                VTL2_GPA_POOL_NUMA => match value {
+                    "split" => self.vtl2_gpa_pool_numa_split = true,
+                    _ => log::warn!("Unknown value for OPENHCL_VTL2_GPA_POOL_NUMA: {value}"),
+                },
+                _ => {}
             }
         }
 
@@ -311,6 +306,25 @@ mod tests {
                 },
                 ..BootCommandLineOptions::new()
             }
+        );
+    }
+
+    #[test]
+    fn test_exact_key_matching() {
+        let opts = parse_boot_command_line(
+            "OPENHCL_CONFIDENTIAL_DEBUG_FOO=1 OPENHCL_DISABLE_NVME_KEEP_ALIVE_FOO=1 OPENHCL_IGVM_VTL2_GPA_POOL_CONFIG_FOO=off",
+        );
+        assert!(!opts.confidential_debug);
+        assert!(!opts.disable_nvme_keep_alive);
+        assert_eq!(
+            opts.enable_vtl2_gpa_pool,
+            Vtl2GpaPoolConfig::Heuristics(Vtl2GpaPoolLookupTable::Release)
+        );
+
+        assert!(!parse_boot_command_line("OPENHCL_CONFIDENTIAL_DEBUG=0").confidential_debug);
+        assert!(parse_boot_command_line("OPENHCL_CONFIDENTIAL_DEBUG=1").confidential_debug);
+        assert!(
+            parse_boot_command_line("OPENHCL_DISABLE_NVME_KEEP_ALIVE=1").disable_nvme_keep_alive
         );
     }
 }
