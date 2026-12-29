@@ -22,15 +22,18 @@ fn enable_x2apic(t: TestContext<'_>) {
             .with_base_page(x86defs::apic::APIC_BASE_PAGE)
     );
 
-    // Should fail since reserved bits are set.
-    t.scope
-        .write_msr(x86defs::X86X_MSR_APIC_BASE, !0)
-        .unwrap_err();
+    // SAFETY: Setting reserved bits in APIC_BASE raises #GP without changing
+    // the register.
+    unsafe { t.scope.write_msr(x86defs::X86X_MSR_APIC_BASE, !0) }.unwrap_err();
 
     let new_msr = msr.with_x2apic(true);
-    t.scope
-        .write_msr(x86defs::X86X_MSR_APIC_BASE, new_msr.into())
-        .unwrap();
+    // SAFETY: This switches the APIC from MMIO to MSR access without adding
+    // any MMIO mappings.
+    unsafe {
+        t.scope
+            .write_msr(x86defs::X86X_MSR_APIC_BASE, new_msr.into())
+    }
+    .unwrap();
 
     assert_eq!(
         t.scope.read_msr(x86defs::X86X_MSR_APIC_BASE).unwrap(),
@@ -47,22 +50,29 @@ impl ApicMode {
     fn init(&self, s: &mut Scope<'_, '_>) {
         match self {
             &ApicMode::XApic(base) => {
+                assert!(base == APIC_BASE_ADDRESS || base == APIC_BASE_ADDRESS + 0x1000);
                 let mut msr = ApicBase::from(s.read_msr(x86defs::X86X_MSR_APIC_BASE).unwrap());
                 msr.set_x2apic(false);
                 msr.set_enable(false);
-                s.write_msr(x86defs::X86X_MSR_APIC_BASE, msr.into())
-                    .unwrap();
+                // SAFETY: Disabling the APIC removes its MMIO mapping, if
+                // any, without changing guest RAM.
+                unsafe { s.write_msr(x86defs::X86X_MSR_APIC_BASE, msr.into()) }.unwrap();
                 msr.set_enable(true);
                 msr.set_base_page(base >> 12);
-                s.write_msr(x86defs::X86X_MSR_APIC_BASE, msr.into())
-                    .unwrap();
+                // SAFETY: Both allowed APIC base pages are outside TMK guest
+                // RAM, so enabling xAPIC there cannot overlay live memory.
+                unsafe { s.write_msr(x86defs::X86X_MSR_APIC_BASE, msr.into()) }.unwrap();
             }
             ApicMode::X2Apic => {
                 let msr = ApicBase::from(s.read_msr(x86defs::X86X_MSR_APIC_BASE).unwrap());
-                s.write_msr(
-                    x86defs::X86X_MSR_APIC_BASE,
-                    msr.with_x2apic(true).with_enable(true).into(),
-                )
+                // SAFETY: Enabling x2APIC exposes its registers through MSRs,
+                // not an MMIO mapping that could overlay live memory.
+                unsafe {
+                    s.write_msr(
+                        x86defs::X86X_MSR_APIC_BASE,
+                        msr.with_x2apic(true).with_enable(true).into(),
+                    )
+                }
                 .unwrap();
             }
         }
@@ -99,7 +109,13 @@ impl ApicMode {
                 // APIC registers.
                 unsafe { p.write_volatile(value) }
             }
-            ApicMode::X2Apic => s.write_msr(reg.x2apic_msr(), value.into()).unwrap(),
+            ApicMode::X2Apic => {
+                let msr = reg.x2apic_msr();
+                assert!(msr <= x86defs::apic::X2APIC_MSR_END);
+                // SAFETY: The range check confines the write to local APIC
+                // registers, which cannot change memory mappings.
+                unsafe { s.write_msr(msr, value.into()) }.unwrap();
+            }
         }
     }
 }
@@ -132,10 +148,14 @@ fn self_ipi(t: TestContext<'_>, apic: ApicMode) {
 
         // Send self IPI.
         if let ApicMode::X2Apic = apic {
-            s.write_msr(
-                x86defs::apic::ApicRegister::SELF_IPI.x2apic_msr(),
-                vector.into(),
-            )
+            // SAFETY: This queues an interrupt on this CPU for the vector
+            // whose handler was installed above.
+            unsafe {
+                s.write_msr(
+                    x86defs::apic::ApicRegister::SELF_IPI.x2apic_msr(),
+                    vector.into(),
+                )
+            }
             .unwrap();
         } else {
             let icr = x86defs::apic::Icr::new()
