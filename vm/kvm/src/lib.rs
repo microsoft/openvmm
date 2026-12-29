@@ -27,16 +27,16 @@ mod ioctl {
     use super::KvmArmRmiPopulate;
     use kvm_bindings::*;
     #[cfg(target_arch = "x86_64")]
-    use nix::errno::Errno;
+    use nix_ioctl::Errno;
     #[cfg(target_arch = "x86_64")]
-    use nix::ioctl_none;
-    use nix::ioctl_read;
-    use nix::ioctl_readwrite;
-    use nix::ioctl_readwrite_bad;
-    use nix::ioctl_write_int_bad;
-    use nix::ioctl_write_ptr;
-    use nix::request_code_none;
-    use nix::request_code_readwrite;
+    use nix_ioctl::ioctl_none;
+    use nix_ioctl::ioctl_read;
+    use nix_ioctl::ioctl_readwrite;
+    use nix_ioctl::ioctl_readwrite_bad;
+    use nix_ioctl::ioctl_write_int_bad;
+    use nix_ioctl::ioctl_write_ptr;
+    use nix_ioctl::request_code_none;
+    use nix_ioctl::request_code_readwrite;
     use std::mem::size_of;
 
     const KVMIO: u8 = 0xae;
@@ -152,7 +152,7 @@ mod ioctl {
     /// # Safety
     ///
     /// `fd` must refer to a valid KVM VM file descriptor.
-    pub unsafe fn kvm_memory_encrypt_op_supported(fd: libc::c_int) -> nix::Result<()> {
+    pub unsafe fn kvm_memory_encrypt_op_supported(fd: libc::c_int) -> nix_ioctl::Result<()> {
         // SAFETY: Calling the KVM_MEMORY_ENCRYPT_OP ioctl with a null argument is
         // the documented availability probe for SEV support.
         match unsafe {
@@ -253,18 +253,18 @@ pub enum Error {
     #[error("failed to open /dev/kvm")]
     OpenKvm(#[source] io::Error),
     #[error("SignalMsi")]
-    SignalMsi(#[source] nix::Error),
+    SignalMsi(#[source] nix_ioctl::Errno),
     #[error("SetMemoryRegion")]
-    SetMemoryRegion(#[source] nix::Error),
+    SetMemoryRegion(#[source] nix_ioctl::Errno),
     #[error("SetMemoryAttributes")]
-    SetMemoryAttributes(#[source] nix::Error),
+    SetMemoryAttributes(#[source] nix_ioctl::Errno),
     #[error("CreateGuestMemfd")]
-    CreateGuestMemfd(#[source] nix::Error),
+    CreateGuestMemfd(#[source] nix_ioctl::Errno),
     #[error("CreateVm")]
-    CreateVm(#[source] nix::Error),
+    CreateVm(#[source] nix_ioctl::Errno),
     #[cfg(target_arch = "aarch64")]
     #[error("ArmRmiPopulate")]
-    ArmRmiPopulate(#[source] nix::Error),
+    ArmRmiPopulate(#[source] nix_ioctl::Errno),
     #[error("missing KVM capability: {0}")]
     MissingCapability(&'static str),
     #[error("unsupported KVM VM type: {0:?}")]
@@ -275,73 +275,73 @@ pub enum Error {
         command: &'static str,
         firmware_error: u32,
         #[source]
-        source: nix::Error,
+        source: nix_ioctl::Errno,
     },
     #[error("EnableCap({0})")]
-    EnableCap(&'static str, #[source] nix::Error),
+    EnableCap(&'static str, #[source] nix_ioctl::Errno),
     #[error("CreateVCpu")]
-    CreateVCpu(#[source] nix::Error),
+    CreateVCpu(#[source] nix_ioctl::Errno),
     #[error("GetRegs")]
-    GetRegs(#[source] nix::Error),
+    GetRegs(#[source] nix_ioctl::Errno),
     #[error("GetTscFrequency")]
-    GetTscFrequency(#[source] nix::Error),
+    GetTscFrequency(#[source] nix_ioctl::Errno),
     #[error("GetSRegs")]
-    GetSRegs(#[source] nix::Error),
+    GetSRegs(#[source] nix_ioctl::Errno),
     #[error("SetRegs")]
-    SetRegs(#[source] nix::Error),
+    SetRegs(#[source] nix_ioctl::Errno),
     #[error("SetSRegs")]
-    SetSRegs(#[source] nix::Error),
+    SetSRegs(#[source] nix_ioctl::Errno),
     #[error("Run")]
-    Run(#[source] nix::Error),
+    Run(#[source] nix_ioctl::Errno),
     #[error("RunMemoryFault(flags={flags:#x}, gpa={gpa:#x}, size={size:#x})")]
     RunMemoryFault {
         flags: u64,
         gpa: u64,
         size: u64,
         #[source]
-        source: nix::Error,
+        source: nix_ioctl::Errno,
     },
     #[error("GetVCpuMmapSize")]
-    GetVCpuMmapSize(#[source] nix::Error),
+    GetVCpuMmapSize(#[source] nix_ioctl::Errno),
     #[error("MmapVCpu")]
     MmapVCpu(#[source] io::Error),
     #[error("SetFpu")]
-    SetFpu(#[source] nix::Error),
+    SetFpu(#[source] nix_ioctl::Errno),
     #[error("GetSupportedCpuid")]
-    GetSupportedCpuid(#[source] nix::Error),
+    GetSupportedCpuid(#[source] nix_ioctl::Errno),
     #[error("SetCpuid")]
-    SetCpuid(#[source] nix::Error),
+    SetCpuid(#[source] nix_ioctl::Errno),
     #[error("Interrupt")]
-    Interrupt(#[source] nix::Error),
+    Interrupt(#[source] nix_ioctl::Errno),
     #[error("GetLApic")]
-    GetLApic(#[source] nix::Error),
+    GetLApic(#[source] nix_ioctl::Errno),
     #[error("SetLApic")]
-    SetLApic(#[source] nix::Error),
+    SetLApic(#[source] nix_ioctl::Errno),
     #[error("GetXsave")]
-    GetXsave(#[source] nix::Error),
+    GetXsave(#[source] nix_ioctl::Errno),
     #[error("SetXsave")]
-    SetXsave(#[source] nix::Error),
+    SetXsave(#[source] nix_ioctl::Errno),
     #[cfg(target_arch = "x86_64")]
     #[error("SetNestedState")]
-    SetNestedState(#[source] nix::Error),
+    SetNestedState(#[source] nix_ioctl::Errno),
     #[error("GetDebugRegs")]
-    GetDebugRegs(#[source] nix::Error),
+    GetDebugRegs(#[source] nix_ioctl::Errno),
     #[error("SetDebugRegs")]
-    SetDebugRegs(#[source] nix::Error),
+    SetDebugRegs(#[source] nix_ioctl::Errno),
     #[error("GetXcrs")]
-    GetXcrs(#[source] nix::Error),
+    GetXcrs(#[source] nix_ioctl::Errno),
     #[error("SetXcrs")]
-    SetXcrs(#[source] nix::Error),
+    SetXcrs(#[source] nix_ioctl::Errno),
     #[error("xsave is not enabled")]
     XsaveNotEnabled,
     #[error("SetGsiRouting")]
-    SetGsiRouting(#[source] nix::Error),
+    SetGsiRouting(#[source] nix_ioctl::Errno),
     #[error("IrqLine")]
-    IrqLine(#[source] nix::Error),
+    IrqLine(#[source] nix_ioctl::Errno),
     #[error("GetMsrs")]
-    GetMsrs(#[source] nix::Error),
+    GetMsrs(#[source] nix_ioctl::Errno),
     #[error("SetMsrs")]
-    SetMsrs(#[source] nix::Error),
+    SetMsrs(#[source] nix_ioctl::Errno),
     #[error(
         "MSR access only processed {completed} of {requested} entries (first failed MSR: {failed_msr:#x}, write={write})"
     )]
@@ -352,41 +352,41 @@ pub enum Error {
         failed_msr: u32,
     },
     #[error("SetupMce")]
-    SetupMce(#[source] nix::Error),
+    SetupMce(#[source] nix_ioctl::Errno),
     #[error("GetMceCapSupported")]
-    GetMceCapSupported(#[source] nix::Error),
+    GetMceCapSupported(#[source] nix_ioctl::Errno),
     #[error("GetMpState")]
-    GetMpState(#[source] nix::Error),
+    GetMpState(#[source] nix_ioctl::Errno),
     #[error("SetMpState")]
-    SetMpState(#[source] nix::Error),
+    SetMpState(#[source] nix_ioctl::Errno),
     #[error("GetVcpuEvents")]
-    GetVcpuEvents(#[source] nix::Error),
+    GetVcpuEvents(#[source] nix_ioctl::Errno),
     #[error("SetVcpuEvents")]
-    SetVcpuEvents(#[source] nix::Error),
+    SetVcpuEvents(#[source] nix_ioctl::Errno),
     #[error("TranslateGva")]
-    TranslateGva(#[source] nix::Error),
+    TranslateGva(#[source] nix_ioctl::Errno),
     #[error("unknown exit {0:#x}")]
     UnknownExit(u32),
     #[error("unknown Hyper-V exit {0:#x}")]
     UnknownHvExit(u32),
     #[error("ioeventfd")]
-    IoEventFd(#[source] nix::Error),
+    IoEventFd(#[source] nix_ioctl::Errno),
     #[error("irqfd")]
-    IrqFd(#[source] nix::Error),
+    IrqFd(#[source] nix_ioctl::Errno),
     #[error("failed to set BSP")]
-    SetBsp(#[source] nix::Error),
+    SetBsp(#[source] nix_ioctl::Errno),
     #[error("CreateDevice")]
-    CreateDevice(#[source] nix::Error),
+    CreateDevice(#[source] nix_ioctl::Errno),
     #[error("SetDeviceAttr")]
-    SetDeviceAttr(#[source] nix::Error),
+    SetDeviceAttr(#[source] nix_ioctl::Errno),
     #[error("GetDeviceAttr")]
-    GetDeviceAttr(#[source] nix::Error),
+    GetDeviceAttr(#[source] nix_ioctl::Errno),
     #[error("CheckExtension")]
-    CheckExtension(#[source] nix::Error),
+    CheckExtension(#[source] nix_ioctl::Errno),
     #[error("GetClock")]
-    GetClock(#[source] nix::Error),
+    GetClock(#[source] nix_ioctl::Errno),
     #[error("SetClock")]
-    SetClock(#[source] nix::Error),
+    SetClock(#[source] nix_ioctl::Errno),
 }
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -506,7 +506,7 @@ impl Kvm {
         Ok(supported_cpuid.entries[..supported_cpuid.cpuid.nent as usize].to_vec())
     }
 
-    pub fn check_extension(&self, extension: u32) -> nix::Result<libc::c_int> {
+    pub fn check_extension(&self, extension: u32) -> nix_ioctl::Result<libc::c_int> {
         // SAFETY: Calling IOCTL as documented, with no special requirements.
         unsafe { ioctl::kvm_check_extension(self.as_fd().as_raw_fd(), extension as i32) }
     }
@@ -654,7 +654,7 @@ impl Partition {
         Ok(())
     }
 
-    pub fn check_extension(&self, extension: u32) -> nix::Result<libc::c_int> {
+    pub fn check_extension(&self, extension: u32) -> nix_ioctl::Result<libc::c_int> {
         // SAFETY: Calling IOCTL as documented, with no special requirements.
         unsafe { ioctl::kvm_check_extension(self.vm.as_raw_fd(), extension as i32) }
     }
@@ -715,7 +715,7 @@ impl Partition {
             // structs that remain valid for the duration of the ioctl.
             match unsafe { ioctl::kvm_memory_encrypt_op(self.vm.as_raw_fd(), &mut command) } {
                 Ok(_) => break,
-                Err(nix::errno::Errno::EAGAIN) => {}
+                Err(nix_ioctl::Errno::EAGAIN) => {}
                 Err(err) => {
                     return Err(Error::MemoryEncryptOp {
                         command: command_name,
@@ -1173,7 +1173,7 @@ impl Partition {
         Ok(())
     }
 
-    pub fn create_device(&self, ty: u32, flags: u32) -> nix::Result<Device> {
+    pub fn create_device(&self, ty: u32, flags: u32) -> nix_ioctl::Result<Device> {
         // SAFETY: Calling IOCTL as documented, with no special requirements.
         // The reference: https://www.kernel.org/doc/html/latest/virt/kvm/api.html#kvm-create-device.
         // The kernel checks on the input parameters and returns the appropriate
@@ -1193,7 +1193,7 @@ impl Partition {
     ///
     /// Uses `KVM_CREATE_DEVICE_TEST` to probe support. Unlike
     /// [`create_device`](Self::create_device), this does not wrap any fd.
-    pub fn test_create_device(&self, ty: u32) -> nix::Result<()> {
+    pub fn test_create_device(&self, ty: u32) -> nix_ioctl::Result<()> {
         // SAFETY: With KVM_CREATE_DEVICE_TEST the kernel only checks
         // whether the device type is supported and does not populate
         // `device.fd`.
@@ -1246,7 +1246,7 @@ impl Device {
         attr: u32,
         addr: &T,
         flags: u32,
-    ) -> nix::Result<()> {
+    ) -> nix_ioctl::Result<()> {
         // SAFETY: caller guaranteed.
         unsafe {
             ioctl::kvm_set_device_attr(
@@ -1541,7 +1541,7 @@ impl<'a> Processor<'a> {
         // SAFETY: KVM_GET_TSC_KHZ takes no argument and returns the frequency.
         match unsafe { ioctl::kvm_get_tsc_khz(self.get().vcpu.as_raw_fd()) } {
             Ok(khz) => Ok(Some(khz as u64 * 1000)),
-            Err(nix::errno::Errno::EIO) => Ok(None),
+            Err(nix_ioctl::Errno::EIO) => Ok(None),
             Err(err) => Err(Error::GetTscFrequency(err)),
         }
     }
@@ -1792,7 +1792,7 @@ impl<'a> Processor<'a> {
         attr: u32,
         addr: &T,
         flags: u32,
-    ) -> nix::Result<libc::c_int> {
+    ) -> nix_ioctl::Result<libc::c_int> {
         // SAFETY: caller guaranteed.
         unsafe {
             ioctl::kvm_set_device_attr(
@@ -1901,7 +1901,7 @@ impl<'a> VpRunner<'a> {
             match result {
                 Ok(_) => Ok(true),
                 Err(err) => match err {
-                    nix::errno::Errno::EINTR | nix::errno::Errno::EAGAIN => Ok(false),
+                    nix_ioctl::Errno::EINTR | nix_ioctl::Errno::EAGAIN => Ok(false),
                     _ if self.run_data().exit_reason == KVM_EXIT_MEMORY_FAULT => {
                         // SAFETY: KVM reported KVM_EXIT_MEMORY_FAULT, so this is the active union field.
                         let memory_fault = unsafe { self.run_data().__bindgen_anon_1.memory_fault };

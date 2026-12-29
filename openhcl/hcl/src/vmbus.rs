@@ -9,7 +9,7 @@ use std::fs::File;
 use std::os::unix::prelude::*;
 
 mod ioctl {
-    use nix::ioctl_write_ptr;
+    use nix_ioctl::ioctl_write_ptr;
     use std::os::unix::prelude::*;
 
     const MSHV_IOCTL: u8 = 0xb8;

@@ -19,26 +19,26 @@ use std::fs;
 use std::os::unix::prelude::*;
 
 mod ioctl {
-    use nix::request_code_none;
+    use nix_ioctl::request_code_none;
     use vfio_bindings::bindings::vfio::VFIO_BASE;
     use vfio_bindings::bindings::vfio::VFIO_TYPE;
 
     // VFIO_DEVICE_BIND_IOMMUFD = _IO(VFIO_TYPE, VFIO_BASE + 18)
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         vfio_device_bind_iommufd,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 18),
         super::VfioDeviceBindIommufd
     );
 
     // VFIO_DEVICE_ATTACH_IOMMUFD_PT = _IO(VFIO_TYPE, VFIO_BASE + 19)
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         vfio_device_attach_iommufd_pt,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 19),
         super::VfioDeviceAttachIommufdPt
     );
 
     // VFIO_DEVICE_DETACH_IOMMUFD_PT = _IO(VFIO_TYPE, VFIO_BASE + 20)
-    nix::ioctl_readwrite_bad!(
+    nix_ioctl::ioctl_readwrite_bad!(
         vfio_device_detach_iommufd_pt,
         request_code_none!(VFIO_TYPE, VFIO_BASE + 20),
         super::VfioDeviceDetachIommufdPt

@@ -15,7 +15,7 @@ anyhow.workspace = true
 fs-err.workspace = true
 libc.workspace = true
 log = { workspace = true, features = ["std"] }
-nix = { workspace = true, features = ["ioctl"] }
+nix_ioctl.workspace = true
 walkdir.workspace = true
 
 [build-dependencies]

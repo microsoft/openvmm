@@ -31,7 +31,7 @@ bitfield-struct.workspace = true
 
 libc.workspace = true
 io-uring.workspace = true
-nix = { workspace = true, features = ["ioctl"] }
+nix_ioctl.workspace = true
 uevent.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

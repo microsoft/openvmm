@@ -54,10 +54,19 @@ use zerocopy::KnownLayout;
 
 mod ioctl {
     const BASE: u8 = 0xb8;
-    nix::ioctl_write_int_bad!(mshv_vtl_sidecar_start, nix::request_code_none!(BASE, 0xf0));
-    nix::ioctl_write_int_bad!(mshv_vtl_sidecar_stop, nix::request_code_none!(BASE, 0xf1));
-    nix::ioctl_write_int_bad!(mshv_vtl_sidecar_run, nix::request_code_none!(BASE, 0xf2));
-    nix::ioctl_read!(mshv_vtl_sidecar_info, BASE, 0xf3, SidecarInfo);
+    nix_ioctl::ioctl_write_int_bad!(
+        mshv_vtl_sidecar_start,
+        nix_ioctl::request_code_none!(BASE, 0xf0)
+    );
+    nix_ioctl::ioctl_write_int_bad!(
+        mshv_vtl_sidecar_stop,
+        nix_ioctl::request_code_none!(BASE, 0xf1)
+    );
+    nix_ioctl::ioctl_write_int_bad!(
+        mshv_vtl_sidecar_run,
+        nix_ioctl::request_code_none!(BASE, 0xf2)
+    );
+    nix_ioctl::ioctl_read!(mshv_vtl_sidecar_info, BASE, 0xf3, SidecarInfo);
 
     #[repr(C)]
     pub(crate) struct SidecarInfo {

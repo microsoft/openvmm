@@ -4,13 +4,13 @@
 //! Linux IOCTLs for block devices.
 
 use crate::ReservationType;
-use nix::ioctl_none_bad;
-use nix::ioctl_read;
-use nix::ioctl_read_bad;
-use nix::ioctl_write_int_bad;
-use nix::ioctl_write_ptr;
-use nix::ioctl_write_ptr_bad;
-use nix::request_code_none;
+use nix_ioctl::ioctl_none_bad;
+use nix_ioctl::ioctl_read;
+use nix_ioctl::ioctl_read_bad;
+use nix_ioctl::ioctl_write_int_bad;
+use nix_ioctl::ioctl_write_ptr;
+use nix_ioctl::ioctl_write_ptr_bad;
+use nix_ioctl::request_code_none;
 use open_enum::open_enum;
 use std::fs;
 use std::os::unix::prelude::*;
