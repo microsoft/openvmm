@@ -529,6 +529,28 @@ impl HardwareIsolatedMemoryProtector {
     }
 }
 
+fn unaccept_and_flush_snp(
+    isolation: IsolationType,
+    shared: bool,
+    ranges: &[MemoryRange],
+    tlb_access: &mut dyn TlbFlushLockAccess,
+    mut unaccept: impl FnMut(MemoryRange),
+) {
+    if shared {
+        // Unaccept the pages so that the hypervisor can reclaim them.
+        for &range in ranges {
+            unaccept(range);
+        }
+    }
+
+    if let IsolationType::Snp = isolation {
+        // We need to ensure that the guest TLB has been fully flushed since
+        // the unaccept operation is not guaranteed to do so in hardware,
+        // and the hypervisor is also not trusted with TLB hygiene.
+        tlb_access.flush_entire();
+    }
+}
+
 impl ProtectIsolatedMemory for HardwareIsolatedMemoryProtector {
     fn change_host_visibility(
         &self,
@@ -633,19 +655,13 @@ impl ProtectIsolatedMemory for HardwareIsolatedMemoryProtector {
         // also locked), since no bitmap currently allows access.
         guestmem::rcu().synchronize_blocking();
 
-        if let IsolationType::Snp = self.acceptor.isolation {
-            // We need to ensure that the guest TLB has been fully flushed since
-            // the unaccept operation is not guaranteed to do so in hardware,
-            // and the hypervisor is also not trusted with TLB hygiene.
-            tlb_access.flush_entire();
-        }
-
-        if shared {
-            // Unaccept the pages so that the hypervisor can reclaim them.
-            for &range in &ranges {
-                self.acceptor.unaccept_lower_vtl_pages(range);
-            }
-        }
+        unaccept_and_flush_snp(
+            self.acceptor.isolation,
+            shared,
+            &ranges,
+            tlb_access,
+            |range| self.acceptor.unaccept_lower_vtl_pages(range),
+        );
 
         // Ask the hypervisor to update visibility.
         let host_visibility = if shared {
@@ -1326,5 +1342,39 @@ mod tests {
         let error = parallelize_mem_op(&[MemoryRange::new(0..0x1000)], 2, |_| Err("failed"));
 
         assert_eq!(error, Err("failed"));
+    }
+
+    #[test]
+    fn snp_unaccepts_pages_before_flushing_tlb() {
+        struct RecordingTlb<'a> {
+            events: &'a std::cell::RefCell<Vec<&'static str>>,
+        }
+
+        impl TlbFlushLockAccess for RecordingTlb<'_> {
+            fn flush(&mut self, _vtl: GuestVtl) {
+                self.events.borrow_mut().push("flush");
+            }
+
+            fn flush_entire(&mut self) {
+                self.events.borrow_mut().push("flush_entire");
+            }
+
+            fn set_wait_for_tlb_locks(&mut self, _vtl: GuestVtl) {}
+        }
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut tlb = RecordingTlb { events: &events };
+        let ranges = [MemoryRange::new(0x1000..0x2000)];
+
+        unaccept_and_flush_snp(IsolationType::Snp, true, &ranges, &mut tlb, |_range| {
+            events.borrow_mut().push("unaccept")
+        });
+        assert_eq!(*events.borrow(), vec!["unaccept", "flush_entire"]);
+
+        events.borrow_mut().clear();
+        unaccept_and_flush_snp(IsolationType::Snp, false, &ranges, &mut tlb, |_range| {
+            events.borrow_mut().push("unaccept")
+        });
+        assert_eq!(*events.borrow(), vec!["flush_entire"]);
     }
 }
