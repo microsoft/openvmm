@@ -90,7 +90,10 @@ impl VcpuFdExt for VcpuFd {
         }
         // SAFETY: HvRegisterAssoc and hv_register_assoc have the same layout.
         self.get_reg(unsafe {
-            std::mem::transmute::<&mut [HvRegisterAssoc], &mut [hv_register_assoc]>(regs)
+            std::slice::from_raw_parts_mut(
+                regs.as_mut_ptr().cast::<hv_register_assoc>(),
+                regs.len(),
+            )
         })?;
         Ok(())
     }
@@ -103,7 +106,7 @@ impl VcpuFdExt for VcpuFd {
         }
         // SAFETY: HvRegisterAssoc and hv_register_assoc have the same layout.
         self.set_reg(unsafe {
-            std::mem::transmute::<&[HvRegisterAssoc], &[hv_register_assoc]>(regs)
+            std::slice::from_raw_parts(regs.as_ptr().cast::<hv_register_assoc>(), regs.len())
         })?;
         Ok(())
     }

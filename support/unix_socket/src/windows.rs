@@ -5,8 +5,6 @@
 //! `std::os::unix::net` are only available on Unix.
 
 #![cfg(windows)]
-// UNSAFETY: needed to call platform APIs.
-#![expect(unsafe_code)]
 
 use socket2::Socket;
 use std::io;
@@ -85,7 +83,10 @@ fn poll_out_ready(socket: &Socket) -> io::Result<bool> {
         events: WinSock::POLLOUT,
         revents: 0,
     };
-    // SAFETY: calling winsock APIs according to docs.
+    // SAFETY: `pollfd` is a valid, exclusively borrowed array of one
+    // `WSAPOLLFD` for a socket that `socket` keeps open; the zero timeout
+    // means WSAPoll returns immediately and does not retain the pointer.
+    // WSAGetLastError has no preconditions.
     unsafe {
         let r = WinSock::WSAPoll(&mut pollfd, 1, 0);
         if r < 0 {

@@ -11,6 +11,7 @@ use std::ops::Deref;
 use std::path::Path;
 use std::ptr::null;
 use std::ptr::null_mut;
+use std::rc::Rc;
 use widestring::U16CString;
 use widestring::U16String;
 use windows_sys::Wdk::System::OfflineRegistry::ORCloseHive;
@@ -24,26 +25,44 @@ use windows_sys::Win32::System::Registry::REG_DWORD;
 use windows_sys::Win32::System::Registry::REG_EXPAND_SZ;
 use windows_sys::Win32::System::Registry::REG_MULTI_SZ;
 use windows_sys::Win32::System::Registry::REG_SZ;
+use zerocopy::IntoBytes;
+
+/// The root key handle of an offline hive, which owns the hive's memory.
+struct HiveHandle(ORHKEY);
+
+impl Drop for HiveHandle {
+    fn drop(&mut self) {
+        // SAFETY: The handle is the root key returned by ORCreateHive, which is
+        // owned by this object. Every `Key` holds a reference to this object,
+        // so no key that depends on the hive's memory remains open.
+        unsafe {
+            let _ = ORCloseHive(self.0);
+        }
+    }
+}
 
 pub struct Hive(Key);
 
 impl Hive {
     pub fn create() -> std::io::Result<Self> {
         let mut key = null_mut();
-        // SAFETY: calling as documented
+        // SAFETY: `key` is a valid out pointer.
         unsafe {
             chk(ORCreateHive(&mut key))?;
         }
-        Ok(Self(Key(key)))
+        Ok(Self(Key {
+            handle: key,
+            hive: Rc::new(HiveHandle(key)),
+        }))
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let path16 = wide(path)?;
 
-        // SAFETY: calling as documented with owned key and null-terminated
-        // path.
+        // SAFETY: The root key handle is open while `self` is alive, and the
+        // path is a NUL-terminated string that outlives the call.
         unsafe {
-            chk(ORSaveHive((self.0).0, path16.as_ptr(), 6, 1))?;
+            chk(ORSaveHive(self.0.handle, path16.as_ptr(), 6, 1))?;
         }
         Ok(())
     }
@@ -60,15 +79,6 @@ impl Deref for Hive {
 
     fn deref(&self) -> &Self::Target {
         &self.0
-    }
-}
-
-impl Drop for Hive {
-    fn drop(&mut self) {
-        // SAFETY: calling as documented with owned hive key.
-        unsafe {
-            let _ = ORCloseHive((self.0).0);
-        }
     }
 }
 
@@ -90,24 +100,32 @@ impl Deref for OwnedKey {
 
 impl Drop for OwnedKey {
     fn drop(&mut self) {
-        // SAFETY: calling as documented with owned key.
+        // SAFETY: The key handle was returned by ORCreateKey and is owned by
+        // this object. The hive is still open, since `self.0.hive` is only
+        // released after this.
         unsafe {
-            let _ = ORCloseKey((self.0).0);
+            let _ = ORCloseKey(self.0.handle);
         }
     }
 }
 
-pub struct Key(ORHKEY);
+/// An open key in an offline hive.
+pub struct Key {
+    handle: ORHKEY,
+    // Keeps the hive open for as long as this key is open.
+    hive: Rc<HiveHandle>,
+}
 
 impl Key {
     pub fn create_key(&self, name: &str) -> anyhow::Result<OwnedKey> {
         let mut new_key = null_mut();
         let name16 = wide(name)?;
-        // SAFETY: calling as documented with owned key and null-terminated
-        // path.
+        // SAFETY: `self.handle` is an open key, the name is a NUL-terminated
+        // string that outlives the call, `new_key` is a valid out pointer, and
+        // the optional class, security descriptor, and disposition are null.
         unsafe {
             chk(ORCreateKey(
-                self.0,
+                self.handle,
                 name16.as_ptr(),
                 null(),
                 0,
@@ -116,57 +134,24 @@ impl Key {
                 null_mut(),
             ))?;
         }
-        Ok(OwnedKey(Key(new_key)))
+        Ok(OwnedKey(Key {
+            handle: new_key,
+            hive: self.hive.clone(),
+        }))
     }
 
     pub fn set_dword(&self, name: &str, dword: u32) -> std::io::Result<()> {
-        let name16 = wide(name)?;
-        // SAFETY: calling as documented with owned key and null-terminated
-        // name.
-        unsafe {
-            chk(ORSetValue(
-                self.0,
-                name16.as_ptr(),
-                REG_DWORD,
-                dword.to_ne_bytes().as_ptr(),
-                4,
-            ))?;
-        }
-        Ok(())
+        self.set_value(name, REG_DWORD, &dword.to_ne_bytes())
     }
 
     pub fn set_sz(&self, name: &str, value: &str) -> std::io::Result<()> {
-        let name16 = wide(name)?;
         let value16 = wide(value)?;
-        // SAFETY: calling as documented with owned key and null-terminated
-        // name and value.
-        unsafe {
-            chk(ORSetValue(
-                self.0,
-                name16.as_ptr(),
-                REG_SZ,
-                value16.as_ptr().cast(),
-                value16.as_slice_with_nul().len() as u32 * 2,
-            ))?;
-        }
-        Ok(())
+        self.set_value(name, REG_SZ, value16.as_slice_with_nul().as_bytes())
     }
 
     pub fn set_expand_sz(&self, name: &str, value: &str) -> std::io::Result<()> {
-        let name16 = wide(name)?;
         let value16 = wide(value)?;
-        // SAFETY: calling as documented with owned key and null-terminated
-        // name and value.
-        unsafe {
-            chk(ORSetValue(
-                self.0,
-                name16.as_ptr(),
-                REG_EXPAND_SZ,
-                value16.as_ptr().cast(),
-                value16.as_slice_with_nul().len() as u32 * 2,
-            ))?;
-        }
-        Ok(())
+        self.set_value(name, REG_EXPAND_SZ, value16.as_slice_with_nul().as_bytes())
     }
 
     pub fn set_multi_sz<'a>(
@@ -174,24 +159,21 @@ impl Key {
         name: &str,
         value: impl IntoIterator<Item = &'a str>,
     ) -> std::io::Result<()> {
-        let name16 = wide(name)?;
         let mut value16 = U16String::new();
         for s in value {
             value16.push_slice(wide(s)?.as_slice_with_nul());
         }
         value16.push_char('\0');
-        // SAFETY: calling as documented with owned key and null-terminated
-        // name and value.
-        unsafe {
-            chk(ORSetValue(
-                self.0,
-                name16.as_ptr(),
-                REG_MULTI_SZ,
-                value16.as_ptr().cast(),
-                value16.len() as u32 * 2,
-            ))?;
-        }
-        Ok(())
+        self.set_value(name, REG_MULTI_SZ, value16.as_slice().as_bytes())
+    }
+
+    fn set_value(&self, name: &str, ty: u32, data: &[u8]) -> std::io::Result<()> {
+        let name16 = wide(name)?;
+        let len = u32::try_from(data.len())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: `self.handle` is an open key, the name is a NUL-terminated
+        // string, and `data` is valid for `len` bytes; all outlive the call.
+        chk(unsafe { ORSetValue(self.handle, name16.as_ptr(), ty, data.as_ptr(), len) })
     }
 }
 

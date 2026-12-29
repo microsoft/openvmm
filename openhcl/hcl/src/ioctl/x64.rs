@@ -176,7 +176,12 @@ impl<'a> BackingPrivate<'a> for MshvX64<'a> {
         };
 
         // SAFETY: The run page and register page, whether provided locally
-        // or by sidecar, are guaranteed to be mapped and valid.
+        // or by sidecar, are mapped for 'a. The register page and CPU context
+        // have the same layout as the target types (the sidecar CPU context is
+        // also a 1024-byte `repr(C)` struct of the GPs, fxsave state, and
+        // reserved bytes, `UnsafeCell` is `repr(transparent)`, and the local
+        // context fits in and is aligned within the run page's context field),
+        // are properly aligned, and are valid for any bit pattern.
         unsafe {
             let this = if let Some(sidecar) = sidecar {
                 // Sidecar always provides a register page, but it may not actually

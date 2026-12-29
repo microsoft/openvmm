@@ -7,20 +7,19 @@
 /// `file_attributes` is returned, and `tag` is the field from which `reparse_tag` is returned.
 macro_rules! impl_directory_information {
     ($($type:ty, $attr:ident, $tag:ident;)*) => {$(
-        impl DirectoryInformation for $type {
+        // SAFETY: The directory information structures consist only of
+        // integers and arrays of them.
+        unsafe impl DirectoryInformation for $type {
             fn file_id(&self) -> i64 {
                 self.FileId
             }
 
-            fn file_name(&self) -> Result<UnicodeStringRef<'_>, lx::Error> {
-                // SAFETY: A properly constructed struct will contain the name in a buffer at the end.
-                let name_slice = unsafe {
-                    std::slice::from_raw_parts(
-                        self.FileName.as_ptr(),
-                        self.FileNameLength as usize / size_of::<u16>(),
-                    )
-                };
-                UnicodeStringRef::new(name_slice).ok_or(lx::Error::EINVAL)
+            fn file_name<'a>(&self, entry: &'a [u8]) -> Result<UnicodeStringRef<'a>, lx::Error> {
+                file_name_from_entry(
+                    entry,
+                    std::mem::offset_of!($type, FileName),
+                    self.FileNameLength,
+                )
             }
 
             fn file_attributes(&self) -> u32 {
@@ -39,7 +38,11 @@ pub(crate) use impl_directory_information;
 /// Takes any number of inputs of the format `FILE_X_INFORMATION = FileXInformation;`
 macro_rules! file_information_classes {
     ($($class:ty = $info:expr;)*) => {
-        $(impl FileInformationClass for $class {
+        // SAFETY: The pointer and size cover exactly `self`, which is the
+        // Windows definition of the structure for the information class. Its
+        // fields are integers, which are valid for any contents, or BOOLEANs
+        // (`bool`), which the kernel only sets to TRUE or FALSE.
+        $(unsafe impl FileInformationClass for $class {
             fn file_information_class(&self) -> FileSystem::FILE_INFORMATION_CLASS {
                 $info
             }

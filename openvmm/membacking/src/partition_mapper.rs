@@ -4,9 +4,6 @@
 //! Implements the partition mapper, which is responsible for mapping regions
 //! into VM partitions.
 
-// UNSAFETY: Calling unsafe partition memory mapping functions.
-#![expect(unsafe_code)]
-
 use crate::mapping_manager::VaMapper;
 use crate::region_manager::MapParams;
 use crate::region_manager::MappingType;

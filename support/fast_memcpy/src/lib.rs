@@ -356,15 +356,20 @@ unsafe fn arch_copy_forward_no_tail<T>(dest: *mut u8, src: *const u8, len: usize
 
 #[cfg(test)]
 mod tests {
+    // Miri cannot execute the inline assembly used for large copies on x86_64
+    // (lengths of at least `ARCH_LARGE_COPY_THRESHOLD`), and it is slow, so
+    // test smaller ranges under Miri.
+
     #[test]
     fn test_memcpy() {
-        let max = 8000;
+        let max = if cfg!(miri) { 300 } else { 8000 };
         let src = (0..max).map(|x| (x % 256) as u8).collect::<Vec<u8>>();
         let mut dest = vec![0u8; max];
         for i in 0..max {
             let dest = &mut dest[max - i..];
             let src = &src[max - i..];
             dest.fill(0);
+            // SAFETY: `src` and `dest` are distinct `i`-byte slices.
             unsafe {
                 super::memcpy(
                     core::hint::black_box(dest.as_mut_ptr().cast()),
@@ -377,21 +382,81 @@ mod tests {
     }
 
     #[test]
+    fn test_memcpy_relative_misalignment() {
+        const GUARD: u8 = 0xcc;
+        const PAD: usize = 32;
+        let (lens, offsets): (&[usize], &[usize]) = if cfg!(miri) {
+            (&[1, 3, 7, 16, 33, 65, 129, 200], &[0, 1, 8, 15])
+        } else {
+            (
+                &[1, 3, 7, 16, 33, 65, 129, 200, 1799, 1800, 1801, 4099],
+                &[0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 31, 63],
+            )
+        };
+        for &len in lens {
+            let src_buf = (0..len + 2 * PAD + 128)
+                .map(|x| (x * 13 + len) as u8 | 1)
+                .collect::<Vec<u8>>();
+            let mut dest_buf = vec![GUARD; len + 2 * PAD + 128];
+            let src_base = src_buf.as_ptr().align_offset(64) + PAD;
+            let dest_base = dest_buf.as_ptr().align_offset(64) + PAD;
+            for &src_offset in offsets {
+                for &dest_offset in offsets {
+                    dest_buf.fill(GUARD);
+                    let src = &src_buf[src_base + src_offset..][..len];
+                    let dest_start = dest_base + dest_offset;
+                    // SAFETY: `src` is `len` bytes, and `dest_buf` has at least
+                    // `len` bytes after `dest_start`. The buffers are distinct.
+                    unsafe {
+                        super::memcpy(
+                            core::hint::black_box(dest_buf[dest_start..].as_mut_ptr().cast()),
+                            core::hint::black_box(src.as_ptr().cast()),
+                            core::hint::black_box(len),
+                        )
+                    };
+                    assert_eq!(
+                        &dest_buf[dest_start..][..len],
+                        src,
+                        "len={len}, src_offset={src_offset}, dest_offset={dest_offset}"
+                    );
+                    assert!(
+                        dest_buf[..dest_start]
+                            .iter()
+                            .chain(&dest_buf[dest_start + len..])
+                            .all(|&b| b == GUARD),
+                        "wrote out of bounds: len={len}, src_offset={src_offset}, dest_offset={dest_offset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_memmove() {
-        let data = (0..16000).map(|x| (x * 7) as u8).collect::<Vec<u8>>();
+        let (data_len, start, offsets, max_len) = if cfg!(miri) {
+            (800, 400, -80..80, 300)
+        } else {
+            (16000, 8000, -1024..1024, usize::MAX)
+        };
+        let data = (0..data_len).map(|x| (x * 7) as u8).collect::<Vec<u8>>();
         for len in [
             0, 1, 2, 3, 4, 5, 8, 13, 21, 34, 55, 64, 89, 128, 144, 233, 256, 377, 512, 610, 987,
-            1597,
-        ] {
-            for offset in -1024..1024 {
+            1597, 1800, 4099,
+        ]
+        .into_iter()
+        .filter(|&len| len < max_len)
+        {
+            for offset in offsets.clone() {
                 let mut buf = data.clone();
-                let src_ptr = buf.as_ptr().wrapping_add(8000);
-                let dest_ptr = buf.as_mut_ptr().wrapping_offset(8000 + offset);
+                let src_ptr = buf.as_ptr().wrapping_add(start);
+                let dest_ptr = buf.as_mut_ptr().wrapping_offset(start as isize + offset);
                 let expected = {
                     let mut expected = data.clone();
-                    expected.copy_within(8000..8000 + len, (8000 + offset) as usize);
+                    expected.copy_within(start..start + len, (start as isize + offset) as usize);
                     expected
                 };
+                // SAFETY: both `len`-byte ranges are within `buf`, as checked
+                // by `copy_within` above. Overlap is permitted.
                 unsafe {
                     super::memmove(
                         core::hint::black_box(dest_ptr.cast()),

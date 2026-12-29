@@ -84,6 +84,8 @@ pub struct AfdSocketReady {
 }
 
 pub trait AfdHandle {
+    /// Returns the AFD file handle, which must stay open as long as `self`
+    /// is alive.
     fn handle(&self) -> RawHandle;
 
     fn ref_io(&self) -> RawHandle;
@@ -109,7 +111,10 @@ struct AfdSocketReadyOp {
 #[derive(Debug)]
 struct KernelBuffer<T>(UnsafeCell<T>);
 
-/// SAFETY: the buffer is `Sync` if the contents are `Sync`.
+// SAFETY: the contents are only accessed by `AfdSocketReadyOp::issue_io` and
+// `AfdSocketReadyOp::io_complete`, which require `&mut AfdSocketReadyInner`
+// (i.e., the op's lock is held) and are only called when no AFD IO is in
+// flight, so there are never concurrent accesses from multiple threads.
 unsafe impl<T: Sync> Sync for KernelBuffer<T> {}
 
 #[repr(C)]
@@ -265,7 +270,9 @@ impl AfdSocketReadyOp {
         let done = unsafe {
             afd::poll(
                 afd_handle.ref_io(),
-                &mut poll_info.header,
+                // The header is the first field of the `repr(C)` buffer; derive
+                // the pointer from the whole buffer so it covers `len` bytes.
+                std::ptr::from_mut(poll_info).cast::<afd::PollInfo>(),
                 len,
                 self.overlapped.as_ptr(),
             )
@@ -288,7 +295,9 @@ impl AfdSocketReadyOp {
     }
 
     fn cancel_io(&self, afd_handle: &impl AfdHandle) {
-        // SAFETY: no safety requirements.
+        // SAFETY: the AFD handle is valid for the lifetime of `afd_handle`,
+        // and the overlapped pointer is only used by the kernel to identify
+        // the IO to cancel.
         unsafe {
             CancelIoEx(afd_handle.handle(), self.overlapped.as_ptr());
         }

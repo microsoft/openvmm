@@ -21,8 +21,13 @@ pub trait PartitionMemoryMap: Send + Sync {
     /// This may fail if the range overlaps any other mapped range.
     ///
     /// # Safety
-    /// The caller must ensure that the VA region (data..data+size) is not
-    /// reused for the lifetime of this mapping.
+    /// The caller must ensure that the VA region (data..data+size) remains
+    /// reserved (though not necessarily backed) and is not reused for the
+    /// lifetime of this mapping (until it is unmapped with
+    /// [`unmap_range`](Self::unmap_range) or the partition is destroyed). The
+    /// partition may read and, if `writable`, write this memory at any time
+    /// while it is mapped, so the caller must not rely on Rust references to
+    /// it having exclusive or immutable access.
     unsafe fn map_range(
         &self,
         data: *mut u8,
@@ -49,7 +54,10 @@ pub trait PartitionMemoryMap: Send + Sync {
     ///
     /// # Safety
     /// The caller must ensure that the VA region (data..data+size) within
-    /// `process` is not reused for the lifetime of this mapping.
+    /// `process` remains reserved and is not reused for the lifetime of this
+    /// mapping (until it is unmapped with [`unmap_range`](Self::unmap_range)
+    /// or the partition is destroyed). The partition may read and, if
+    /// `writable`, write this memory at any time while it is mapped.
     #[cfg(windows)]
     unsafe fn map_remote_range(
         &self,

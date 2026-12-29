@@ -7,18 +7,20 @@ use crate::MshvProcessor;
 use crate::VcpuFdExt;
 use hvdef::HvX64RegisterName;
 use hvdef::hypercall::HvRegisterAssoc;
+use mshv_bindings::HV_PAGE_SIZE;
 use mshv_bindings::MSHV_VP_STATE_SIEFP;
 use mshv_bindings::MSHV_VP_STATE_SIMP;
 use mshv_bindings::MSHV_VP_STATE_SYNTHETIC_TIMERS;
 use mshv_bindings::mshv_get_set_vp_state;
-use std::ptr::NonNull;
-use std::sync::OnceLock;
 use virt::state::HvRegisterState;
 use virt::vp::ApicRegisters;
 use virt::x86::vp;
 use virt::x86::vp::AccessVpState;
+use zerocopy::FromBytes;
 use zerocopy::FromZeros;
+use zerocopy::Immutable;
 use zerocopy::IntoBytes;
+use zerocopy::KnownLayout;
 
 impl MshvProcessor<'_> {
     pub(crate) fn set_register_state<T, const N: usize>(&self, regs: &T) -> Result<(), Error>
@@ -84,7 +86,7 @@ impl MshvProcessor<'_> {
         Ok(())
     }
 
-    fn get_fixed_state<T: zerocopy::FromBytes>(&self, ty: u32) -> Result<T, Error> {
+    fn get_fixed_state<T: FromBytes>(&self, ty: u32) -> Result<T, Error> {
         let state = self.get_state(ty, size_of::<T>())?;
         Ok(T::read_from_prefix(state.as_bytes()).unwrap().0)
     }
@@ -121,61 +123,45 @@ impl MshvProcessor<'_> {
     }
 }
 
+#[repr(C, align(4096))]
+#[derive(Clone, IntoBytes, FromBytes, Immutable, KnownLayout)]
+struct AlignedPage([u8; HV_PAGE_SIZE]);
+
+const _: () = assert!(align_of::<AlignedPage>() == HV_PAGE_SIZE);
+
+/// A zero-initialized buffer of `len` bytes at the start of whole,
+/// page-aligned pages.
 struct PageAlignedBuffer {
-    ptr: NonNull<u8>,
+    pages: Vec<AlignedPage>,
     len: usize,
-    layout: std::alloc::Layout,
 }
 
 impl PageAlignedBuffer {
-    fn page_size() -> usize {
-        static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
-        // SAFETY: sysconf(_SC_PAGESIZE) is always safe to call.
-        *PAGE_SIZE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize)
-    }
-
     fn new(len: usize) -> Self {
-        let page_size = Self::page_size();
-        let layout = std::alloc::Layout::from_size_align(len, page_size)
-            .unwrap()
-            .pad_to_align();
-        // SAFETY: layout has non-zero size and page alignment.
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        let Some(ptr) = NonNull::new(ptr) else {
-            std::alloc::handle_alloc_error(layout);
-        };
-        Self { ptr, len, layout }
+        Self {
+            pages: vec![AlignedPage::new_zeroed(); len.div_ceil(HV_PAGE_SIZE)],
+            len,
+        }
     }
 
     fn aligned_len(&self) -> usize {
-        self.layout.size()
+        size_of_val(self.pages.as_slice())
     }
 
     fn as_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
+        self.pages.as_ptr().cast()
     }
 
     fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr.as_ptr()
+        self.pages.as_mut_ptr().cast()
     }
 
     fn as_bytes(&self) -> &[u8] {
-        // SAFETY: ptr is valid for layout.size() >= self.len bytes and is
-        // uniquely owned.
-        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len) }
+        &self.pages.as_bytes()[..self.len]
     }
 
     fn as_mut_bytes(&mut self) -> &mut [u8] {
-        // SAFETY: ptr is valid for layout.size() >= self.len bytes, and &mut
-        // self guarantees exclusive access.
-        unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
-    }
-}
-
-impl Drop for PageAlignedBuffer {
-    fn drop(&mut self) {
-        // SAFETY: ptr was allocated with this layout via alloc_zeroed.
-        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+        &mut self.pages.as_mut_bytes()[..self.len]
     }
 }
 
@@ -433,6 +419,7 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
 mod tests {
     use super::Error;
     use super::ErrorInner;
+    use super::HV_PAGE_SIZE;
     use super::PageAlignedBuffer;
     use crate::MshvIsolationState;
     use crate::x86_64::snp::SnpPartitionState;
@@ -449,8 +436,9 @@ mod tests {
 
     #[test]
     fn test_page_aligned_buffer() {
-        let page_size = PageAlignedBuffer::page_size();
+        let page_size = HV_PAGE_SIZE;
         for (len, aligned_len) in [
+            (0, 0),
             (1, page_size),
             (page_size - 1, page_size),
             (page_size, page_size),
@@ -460,8 +448,8 @@ mod tests {
         ] {
             let mut buffer = PageAlignedBuffer::new(len);
             assert_eq!(buffer.aligned_len(), aligned_len);
-            assert_eq!(buffer.layout.align(), page_size);
             assert!(buffer.as_ptr().addr().is_multiple_of(page_size));
+            assert_eq!(buffer.as_mut_ptr().cast_const(), buffer.as_ptr());
             assert_eq!(buffer.as_bytes().len(), len);
             assert!(buffer.as_bytes().iter().all(|&byte| byte == 0));
             buffer.as_mut_bytes().fill(0xa5);
@@ -470,13 +458,13 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "LayoutError")]
+    #[should_panic(expected = "capacity overflow")]
     fn test_page_aligned_buffer_size_overflow() {
         let _ = PageAlignedBuffer::new(usize::MAX);
     }
 
     #[test]
-    #[should_panic(expected = "LayoutError")]
+    #[should_panic(expected = "capacity overflow")]
     fn test_page_aligned_buffer_padding_overflow() {
         let _ = PageAlignedBuffer::new(isize::MAX as usize);
     }

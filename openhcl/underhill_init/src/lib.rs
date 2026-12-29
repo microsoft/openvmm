@@ -65,7 +65,9 @@ impl<'a> FilesystemMount<'a> {
     }
 
     pub fn mount(&self) -> io::Result<()> {
-        // SAFETY: calling the API according to the documentation
+        // SAFETY: `source`, `target`, `fstype`, and `options` are
+        // NUL-terminated strings that are valid for the duration of the call.
+        // Mounting does not affect memory owned by this process.
         let err = unsafe {
             libc::mount(
                 self.source.as_ptr(),
@@ -154,7 +156,9 @@ fn use_host_entropy() -> anyhow::Result<()> {
     } else {
         // Write to /dev/random and increase the entropy count
         // so that we can speed up boot when the host entropy can be trusted.
-        // SAFETY: API called according to the documentation.
+        // SAFETY: the ioctl only reads `entropy`, including `buf_size` bytes
+        // of `buf`, which is at most the size of `buf`. It is valid for the
+        // duration of the call.
         unsafe {
             dev_random_ioctls::rnd_add_entropy_ioctl(dev_random.as_raw_fd(), &entropy)
                 .context("rnd_add_entropy_ioctl")?;
@@ -250,7 +254,9 @@ fn run(options: &Options, env: impl IntoIterator<Item = (String, String)>) -> an
     // we may less effectively catch fd leaks (which have not historically been
     // a problem). So use a value that is plenty large enough for any VM.
     let limit = 0x100000;
-    // SAFETY: calling according to docs.
+    // SAFETY: `prlimit` only reads the new limit, which is valid for the
+    // duration of the call, and is passed a null old limit pointer, so it
+    // writes nothing.
     unsafe {
         if libc::prlimit(
             0,
@@ -284,7 +290,8 @@ fn run(options: &Options, env: impl IntoIterator<Item = (String, String)>) -> an
 fn reap_until(child: Child) -> io::Result<ExitStatus> {
     loop {
         let mut status = 0;
-        // SAFETY: calling according to docs.
+        // SAFETY: `wait` only writes the exit status to `status`, which is
+        // valid for the duration of the call.
         let pid = unsafe { libc::wait(&mut status) };
         if pid < 0 {
             return Err(io::Error::last_os_error());
@@ -301,7 +308,9 @@ fn move_stdio(src: impl Into<std::fs::File>, dst: RawFd) {
     assert!((0..=2).contains(&dst));
     let src = src.into();
     if src.as_raw_fd() != dst {
-        // SAFETY: calling as documented.
+        // SAFETY: `src` is open for the duration of the call, and `dst` is a
+        // standard stream, which is not owned by any object, so replacing it
+        // does not invalidate any owned file descriptor.
         let r = unsafe { libc::dup2(src.as_raw_fd(), dst) };
         assert_eq!(r, dst);
     } else {
@@ -398,8 +407,9 @@ fn load_modules(modules_path: &str) -> anyhow::Result<()> {
             b"\0"
         };
 
-        // SAFETY: calling the syscall as documented. Of course, the module
-        // being loaded has full kernel privileges, but the contents of the file
+        // SAFETY: `file` is open and `params` is NUL-terminated, and both are
+        // valid for the duration of the call. Of course, the module being
+        // loaded has full kernel privileges, but the contents of the file
         // system are trusted.
         let r =
             unsafe { libc::syscall(libc::SYS_finit_module, file.as_raw_fd(), params.as_ptr(), 0) };
@@ -419,10 +429,13 @@ fn load_modules(modules_path: &str) -> anyhow::Result<()> {
 }
 
 fn timestamp() -> u64 {
-    let mut tp;
-    // SAFETY: calling `clock_gettime` as documented.
+    let mut tp = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `clock_gettime` only writes to `tp`, which is valid for the
+    // duration of the call.
     unsafe {
-        tp = std::mem::zeroed();
         libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut tp);
     }
     Duration::new(tp.tv_sec as u64, tp.tv_nsec as u32).as_nanos() as u64

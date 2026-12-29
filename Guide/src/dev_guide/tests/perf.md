@@ -59,7 +59,7 @@ Build the host runner and a Linux payload matching the guest architecture:
 
 ```bash
 cargo build --release -p burette --bin burette
-cargo build --release -p burette --bin fsbench
+cargo build --release -p fsbench
 ```
 
 For a Windows host, cross-build `burette` using the usual Windows cross-build

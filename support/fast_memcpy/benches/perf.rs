@@ -16,6 +16,7 @@ criterion::criterion_main!(benches);
 criterion::criterion_group!(benches, bench_memcpy);
 
 fn bench_memcpy(c: &mut criterion::Criterion) {
+    // SAFETY: this declaration matches the C library's `memcpy`.
     unsafe extern "C" {
         fn memcpy(dest: *mut c_void, src: *const c_void, len: usize) -> *mut c_void;
     }

@@ -1286,6 +1286,68 @@ pub struct MovCrxDrxInfo {
     pub mov_crx: bool,
 }
 
+open_enum::open_enum! {
+    /// The payload type in [`SnpGuestMessageHeader`].
+    /// See `MSG_TYPE` in Table 108, "SEV Secure Nested Paging Firmware ABI specification", Revision 1.60.
+    #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+    pub enum SnpGuestMessageType: u8 {
+        INVALID = 0,
+        CPUID_REQ = 1,
+        CPUID_RSP = 2,
+        KEY_REQ = 3,
+        KEY_RSP = 4,
+        REPORT_REQ = 5,
+        REPORT_RSP = 6,
+        EXPORT_REQ = 7,
+        EXPORT_RSP = 8,
+        VMRK_REQ = 13,
+        VMRK_RSP = 14,
+        ABSORB_NOMA_REQ = 15,
+        ABSORB_NOMA_RSP = 16,
+        TSC_INFO_REQ = 17,
+        TSC_INFO_RSP = 18,
+        CONFIG_VIOMMU_REQ = 27,
+        CONFIG_VIOMMU_RSP = 28,
+        GET_CSR_REQ = 31,
+        GET_CSR_RSP = 32,
+        GET_TPM_INFO_REQ = 37,
+        GET_TPM_INFO_RSP = 38,
+    }
+}
+
+/// Message header for `SNP_GUEST_REQUEST`.
+/// See "Message Header Format" in Table 106, "SEV Secure Nested Paging Firmware ABI specification", Revision 1.60.
+#[repr(C)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct SnpGuestMessageHeader {
+    /// Message authentication tag, padded with zeros.
+    pub authtag: [u8; 32],
+    /// Message sequence number used to construct the IV.
+    pub msg_seqno: u64,
+    /// Reserved
+    pub _reserved0: [u8; 8],
+    /// AEAD algorithm used to encrypt the message.
+    pub algo: u8,
+    /// Version of the message header.
+    pub hdr_version: u8,
+    /// Size of the message header in bytes.
+    pub hdr_size: u16,
+    /// Type of the payload.
+    pub msg_type: SnpGuestMessageType,
+    /// Version of the payload.
+    pub msg_version: u8,
+    /// Size of the payload in bytes.
+    pub msg_size: u16,
+    /// Reserved
+    pub _reserved1: u32,
+    /// ID of the VMPCK used to protect the message.
+    pub msg_vmpck: u8,
+    /// Reserved
+    pub _reserved2: [u8; 35],
+}
+
+const_assert_eq!(size_of::<SnpGuestMessageHeader>(), 0x60);
+
 /// Request structure for the `SNP_GET_REPORT` request.
 /// See `MSG_REPORT_REQ` in Table 21, "SEV Secure Nested Paging Firmware ABI specification", Revision 1.55.
 #[repr(C)]

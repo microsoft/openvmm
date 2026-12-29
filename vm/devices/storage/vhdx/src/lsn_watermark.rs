@@ -17,7 +17,9 @@
 //! [`flush_through()`](crate::flush::FlushSequencer::flush_through)
 //! to make that progress durable on disk.
 
-use crate::{error::PipelineFailed, flush::Fsn, log_task::Lsn};
+use crate::error::PipelineFailed;
+use crate::flush::Fsn;
+use crate::log_task::Lsn;
 use event_listener::Event;
 use parking_lot::Mutex;
 

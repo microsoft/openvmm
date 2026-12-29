@@ -18,6 +18,7 @@ use mesh::CancelContext;
 use mesh::CancelReason;
 use net_backend::BufferAccess;
 use net_backend::Endpoint;
+use net_backend::Queue;
 use net_backend::QueueConfig;
 use net_backend::RxId;
 use net_backend::TxId;
@@ -280,11 +281,14 @@ async fn test_lso_split_header(driver: DefaultDriver) {
     let segment_len = 1;
     let num_segments = IPV4_HEADER_LENGTH - 10;
     let packet_len = num_segments * segment_len;
+    let mut tx_dropped = Counter::new();
+    tx_dropped.increment();
     let expected_stats = Some(QueueStats {
         tx_packets: Counter::new(),
         rx_packets: Counter::new(),
         tx_errors: Counter::new(),
         rx_errors: Counter::new(),
+        tx_dropped,
         ..Default::default()
     });
     send_test_packet(
@@ -305,11 +309,14 @@ async fn test_lso_split_header(driver: DefaultDriver) {
     let segment_len = 1;
     let num_segments = IPV4_HEADER_LENGTH;
     let packet_len = num_segments * segment_len;
+    let mut tx_dropped = Counter::new();
+    tx_dropped.increment();
     let expected_stats = Some(QueueStats {
         tx_packets: Counter::new(),
         rx_packets: Counter::new(),
         tx_errors: Counter::new(),
         rx_errors: Counter::new(),
+        tx_dropped,
         ..Default::default()
     });
     send_test_packet(
@@ -363,11 +370,14 @@ async fn test_lso_segment_coalescing_only_header(driver: DefaultDriver) {
     let num_segments = 1;
     let packet_len = num_segments * segment_len;
     // An LSO packet without any payload is considered bad packet and should be dropped.
+    let mut tx_dropped = Counter::new();
+    tx_dropped.increment();
     let expected_stats = Some(QueueStats {
         tx_packets: Counter::new(),
         rx_packets: Counter::new(),
         tx_errors: Counter::new(),
         rx_errors: Counter::new(),
+        tx_dropped,
         ..Default::default()
     });
     send_test_packet(
@@ -567,7 +577,7 @@ impl Endpoint for VlanRecordingEndpoint {
         &mut self,
         config: Vec<QueueConfig>,
         rss: Option<&net_backend::RssConfig<'_>>,
-        queues: &mut Vec<Box<dyn net_backend::Queue>>,
+        queues: &mut Vec<Box<dyn Queue>>,
     ) -> anyhow::Result<()> {
         self.vlan
             .store(config[0].enabled_rx_offloads.vlan_strip, Ordering::Relaxed);
@@ -893,11 +903,20 @@ async fn send_test_packet_multi(
         }
     });
 
+    // Software-dropped packets still return a TX completion.
+    let expected_tx_completions = usize::try_from(
+        expected_stats
+            .tx_packets
+            .get()
+            .checked_add(expected_stats.tx_dropped.get())
+            .unwrap(),
+    )
+    .unwrap();
     let (stats, _) = test_endpoint(
         driver,
         dma_mode,
         pkt_builder,
-        expected_stats.tx_packets.get() as usize,
+        expected_tx_completions,
         expected_stats.rx_packets.get() as usize,
         test_config,
     )
@@ -1203,8 +1222,23 @@ async fn new_test_queue(
     ResourceArena,
     ManaEndpoint<TestEmulatedDevice>,
 ) {
+    let (queue, _pool, arena, endpoint) =
+        new_test_queue_with_mode(driver, GuestDmaMode::DirectDma).await;
+    (queue, arena, endpoint)
+}
+
+async fn new_test_queue_with_mode(
+    driver: &DefaultDriver,
+    dma_mode: GuestDmaMode,
+) -> (
+    ManaQueue<TestEmulatedDevice>,
+    net_backend::tests::Bufs,
+    ResourceArena,
+    ManaEndpoint<TestEmulatedDevice>,
+) {
     let pages = 256;
-    let mem = DeviceTestMemory::new(pages * 2, true, "test queue");
+    let mem = DeviceTestMemory::new(pages * 2, dma_mode == GuestDmaMode::DirectDma, "test queue");
+    let pool = net_backend::tests::Bufs::new(mem.payload_mem());
     let msi_conn = MsiConnection::new();
     let device = gdma::GdmaDevice::new(
         &VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone())),
@@ -1231,13 +1265,168 @@ async fn new_test_queue(
     };
     let thing = ManaDevice::new(driver, device, 1, 1, None).await.unwrap();
     let vport = thing.new_vport(0, None, &dev_config).await.unwrap();
-    let mut endpoint = ManaEndpoint::new(driver.clone(), vport, GuestDmaMode::DirectDma).await;
+    let mut endpoint = ManaEndpoint::new(driver.clone(), vport, dma_mode).await;
     let tx_config = endpoint.vport.config_tx().await.unwrap();
 
     let mut arena = ResourceArena::new();
     let (queue, _resources) = endpoint.new_queue(&tx_config, &mut arena, 0).await.unwrap();
 
-    (queue, arena, endpoint)
+    (queue, pool, arena, endpoint)
+}
+
+fn set_packet_id_and_mss(pkt: &mut TxPacketBuilder, id: u32, mss: u16) {
+    let net_backend::TxSegmentType::Head(meta) = &mut pkt.segments[0].ty else {
+        unreachable!()
+    };
+    meta.id = TxId(id);
+    meta.max_segment_size = mss;
+}
+
+fn complete_posted_tx(queue: &mut ManaQueue<TestEmulatedDevice>, expected_id: u32) {
+    use gdma_defs::bnic::CQE_TX_OKAY;
+
+    let mut oob = ManaTxCompOob::new_zeroed();
+    oob.cqe_hdr.set_cqe_type(CQE_TX_OKAY);
+    assert_eq!(
+        queue.handle_tx_cqe(&oob, CqeParams::new(), 1).unwrap().0,
+        expected_id
+    );
+}
+
+fn submit_test_packet(
+    queue: &mut ManaQueue<TestEmulatedDevice>,
+    pool: &mut net_backend::tests::Bufs,
+    packet: &TxPacketBuilder,
+    expected_id: u32,
+) {
+    pool.guest_memory()
+        .write_at(0, &packet.packet_data())
+        .unwrap();
+    assert_eq!(
+        queue.tx_avail(pool, packet.segments()).unwrap().1,
+        packet.segments().len()
+    );
+    assert_eq!((queue.posted_tx.len(), queue.dropped_tx.len()), (1, 0));
+    complete_posted_tx(queue, expected_id);
+}
+
+fn assert_test_packet_dropped(
+    queue: &mut ManaQueue<TestEmulatedDevice>,
+    pool: &mut net_backend::tests::Bufs,
+    packet: &TxPacketBuilder,
+    expected_id: u32,
+) {
+    pool.guest_memory()
+        .write_at(0, &packet.packet_data())
+        .unwrap();
+    let wq_available = queue.tx_wq.available();
+    let bounce_state = (queue.tx_bounce_buffer.head, queue.tx_bounce_buffer.tail);
+    let dropped = queue.stats.tx_dropped.get();
+
+    assert_eq!(
+        queue.tx_avail(pool, packet.segments()).unwrap().1,
+        packet.segments().len()
+    );
+    assert_eq!(
+        (
+            queue.posted_tx.len(),
+            queue.dropped_tx.front().map(|id| id.0),
+            queue.tx_wq.available(),
+            (queue.tx_bounce_buffer.head, queue.tx_bounce_buffer.tail),
+        ),
+        (0, Some(expected_id), wq_available, bounce_state)
+    );
+
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(queue.poll_ready(&mut cx, pool).is_ready());
+    let mut done = [TxId(0)];
+    let count = queue.tx_poll(pool, &mut done).unwrap();
+    assert_eq!(
+        (count, done[0].0, queue.stats.tx_dropped.get()),
+        (1, expected_id, dropped + 1)
+    );
+}
+
+#[async_test]
+async fn tx_lso_mss_field_boundary(driver: DefaultDriver) {
+    let (mut queue, mut pool, arena, mut endpoint) =
+        new_test_queue_with_mode(&driver, GuestDmaMode::DirectDma).await;
+
+    let mut accepted = TxPacketBuilder::new();
+    build_tx_segments(110, 2, true, &mut accepted);
+    set_packet_id_and_mss(&mut accepted, 1, 16383);
+    submit_test_packet(&mut queue, &mut pool, &accepted, 1);
+
+    let mut rejected = TxPacketBuilder::new();
+    build_tx_segments(110, 2, true, &mut rejected);
+    set_packet_id_and_mss(&mut rejected, 2, 16384);
+    assert_test_packet_dropped(&mut queue, &mut pool, &rejected, 2);
+
+    let mut follow_up = TxPacketBuilder::new();
+    build_tx_segments(110, 2, false, &mut follow_up);
+    set_packet_id_and_mss(&mut follow_up, 3, 0);
+    submit_test_packet(&mut queue, &mut pool, &follow_up, 3);
+
+    drop(queue);
+    endpoint.vport.destroy(arena).await;
+    endpoint.stop().await;
+}
+
+#[async_test]
+async fn tx_lso_combined_sge_count_uses_usize(driver: DefaultDriver) {
+    let (mut queue, mut pool, arena, mut endpoint) =
+        new_test_queue_with_mode(&driver, GuestDmaMode::DirectDma).await;
+
+    let mut metadata = net_backend::TxMetadata {
+        id: TxId(4),
+        segment_count: u8::MAX,
+        len: 55 + 254,
+        l2_len: 14,
+        l3_len: 20,
+        l4_len: 20,
+        max_segment_size: 1460,
+        ..Default::default()
+    };
+    metadata.flags.set_offload_tcp_segmentation(true);
+    let mut packet = TxPacketBuilder::new();
+    packet.push(TxSegment {
+        ty: net_backend::TxSegmentType::Head(metadata),
+        gpa: 0,
+        len: 55,
+    });
+    for gpa in 55..(55 + 254) {
+        packet.push(TxSegment {
+            ty: net_backend::TxSegmentType::Tail,
+            gpa,
+            len: 1,
+        });
+    }
+    submit_test_packet(&mut queue, &mut pool, &packet, 4);
+    assert_eq!(queue.stats.tx_packets_coalesced.get(), 1);
+
+    drop(queue);
+    endpoint.vport.destroy(arena).await;
+    endpoint.stop().await;
+}
+
+#[async_test]
+async fn tx_bounce_lso_drops_and_remains_ready(driver: DefaultDriver) {
+    let (mut queue, mut pool, arena, mut endpoint) =
+        new_test_queue_with_mode(&driver, GuestDmaMode::BounceBuffer).await;
+
+    let mut rejected = TxPacketBuilder::new();
+    build_tx_segments(110, 2, true, &mut rejected);
+    set_packet_id_and_mss(&mut rejected, 5, 1460);
+    assert_test_packet_dropped(&mut queue, &mut pool, &rejected, 5);
+
+    let mut follow_up = TxPacketBuilder::new();
+    build_tx_segments(110, 2, false, &mut follow_up);
+    set_packet_id_and_mss(&mut follow_up, 6, 0);
+    submit_test_packet(&mut queue, &mut pool, &follow_up, 6);
+
+    drop(queue);
+    endpoint.vport.destroy(arena).await;
+    endpoint.stop().await;
 }
 
 #[async_test]

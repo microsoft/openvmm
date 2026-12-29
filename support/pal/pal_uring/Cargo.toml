@@ -19,7 +19,7 @@ pal_async.workspace = true
 
 libc.workspace = true
 futures.workspace = true
-io-uring.workspace = true
+io-uring = { workspace = true, features = ["io_safety"] }
 parking_lot.workspace = true
 slab.workspace = true
 smallbox.workspace = true

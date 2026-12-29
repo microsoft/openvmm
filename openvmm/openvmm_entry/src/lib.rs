@@ -36,6 +36,7 @@ use cli_args::EndpointConfigCli;
 use cli_args::IgvmPersonalityCli;
 use cli_args::NicConfigCli;
 use cli_args::ProvisionCondition;
+use cli_args::RestoreKindCli;
 use cli_args::SerialConfigCli;
 use cli_args::TpmVersionCli;
 use cli_args::UefiConsoleModeCli;
@@ -107,6 +108,7 @@ use pal_async::DefaultPool;
 use pal_async::socket::PolledSocket;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
+use sandbox::profiles::SandboxRole;
 use serial_16550_resources::ComPort;
 use serial_core::resources::DisconnectedSerialBackendHandle;
 use serial_core::resources::NullSerialBackendHandle;
@@ -167,7 +169,11 @@ pub fn openvmm_main() {
         Ok(code) => code,
         Err(err) => {
             eprintln!("fatal error: {:?}", err);
-            1
+            if err.downcast_ref::<sandbox::Error>().is_some() {
+                sandbox::EXIT_SANDBOX_FAILED
+            } else {
+                1
+            }
         }
     };
 
@@ -279,7 +285,6 @@ fn build_switch_list(all_switches: &[cli_args::GenericPcieSwitchCli]) -> Vec<Pci
                     name: format!("{}-downstream-{}", switch_cli.name, i),
                     devfn: None,
                     hotplug: switch_cli.hotplug,
-                    acpi_hotplug: false,
                     acs_capabilities_supported: switch_cli.acs_capabilities_supported,
                     cxl: false,
                     pasid: switch_cli.pasid,
@@ -1051,7 +1056,6 @@ async fn vm_config_from_command_line(
                 name: port_cli.name.clone(),
                 devfn: port_cli.devfn,
                 hotplug: port_cli.hotplug,
-                acpi_hotplug: false,
                 acs_capabilities_supported: port_cli.acs_capabilities_supported,
                 cxl: port_cli.cxl,
                 pasid: port_cli.pasid,
@@ -1776,7 +1780,7 @@ async fn vm_config_from_command_line(
                     bios_guid,
                 }
                 .into_resource(),
-                worker_host: mesh.make_host("tpm", None).await?,
+                worker_host: mesh.make_worker_host(SandboxRole::Tpm, None).await?,
             }
             .into_resource(),
         });
@@ -2843,6 +2847,8 @@ fn prepare_snapshot_restore(
 }
 
 fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> {
+    meshworker::apply_vmm_mesh_host_sandbox()?;
+
     #[cfg(windows)]
     pal::windows::disable_hard_error_dialog();
 
@@ -2909,6 +2915,11 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
                         listener,
                         transport,
                         exit_code: exit_code_send,
+                        worker_mode: opt.worker_mode()?,
+                        trace_dir: opt
+                            .trace_dir
+                            .as_ref()
+                            .map(|path| path.as_os_str().as_encoded_bytes().to_vec()),
                     })
                     .await?;
 
@@ -2939,7 +2950,11 @@ fn new_hvsock_service_id(port: u32) -> Guid {
 }
 
 async fn run_control(driver: &DefaultDriver, opt: Options) -> anyhow::Result<i32> {
-    let mut mesh = Some(VmmMesh::new(&driver, opt.single_process)?);
+    let mut mesh = Some(VmmMesh::new(
+        &driver,
+        opt.worker_mode()?,
+        opt.trace_dir.clone(),
+    )?);
     let result = run_control_inner(driver, &mut mesh, opt).await;
     // If setup failed before the mesh was handed to the controller, shut it
     // down so the child host process exits cleanly without noisy logs.
@@ -3082,11 +3097,20 @@ async fn run_control_inner(
     let (vm_rpc, rpc_recv) = mesh::channel();
     let (notify_send, notify_recv) = mesh::channel();
     let vm_worker = {
-        let vm_host = mesh.make_host("vm", opt.log_file.clone()).await?;
+        let vm_host = mesh
+            .make_worker_host(SandboxRole::Vm, opt.log_file.clone())
+            .await?;
 
-        let (shared_memory, saved_state) = if let Some(snapshot_dir) = &opt.restore_snapshot {
-            let (fd, state_msg) = prepare_snapshot_restore(snapshot_dir, &opt)?;
-            (Some(fd), Some(state_msg))
+        let (shared_memory, restore) = if let Some(restore) = &opt.restore {
+            let (fd, saved_state) = prepare_snapshot_restore(&restore.path, &opt)?;
+            let kind = match restore.kind {
+                RestoreKindCli::SameVm => openvmm_defs::worker::RestoreKind::SameVm,
+                RestoreKindCli::Clone => openvmm_defs::worker::RestoreKind::Clone,
+            };
+            (
+                Some(fd),
+                Some(openvmm_defs::worker::RestoreParameters { saved_state, kind }),
+            )
         } else {
             let shared_memory = opt
                 .memory_backing_file()
@@ -3103,7 +3127,7 @@ async fn run_control_inner(
         let params = VmWorkerParameters {
             hypervisor,
             cfg: vm_config,
-            saved_state,
+            restore,
             guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
@@ -3114,7 +3138,7 @@ async fn run_control_inner(
             .context("failed to launch vm worker")?
     };
 
-    if opt.restore_snapshot.is_some() {
+    if opt.restore.is_some() {
         tracing::info!("restoring VM from snapshot");
     }
 
@@ -3319,13 +3343,14 @@ impl InspectMut for DiagInspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meshworker::WorkerMode;
     use clap::Parser;
     use std::fs::File;
     use test_with_tracing::test;
     use vm_resource::ResourceId;
 
     /// The same boot flags give the same ACPI power button with and without
-    /// `--restore-snapshot`.
+    /// `--restore`.
     #[test]
     fn restore_builds_the_acpi_power_button_of_its_boot_command_line() {
         DefaultPool::run_with(async |driver| {
@@ -3339,7 +3364,10 @@ mod tests {
             let initrd = file("initrd");
             let uefi = format!("--uefi=firmware={}", file("firmware"));
             // The config build does not read the snapshot directory.
-            let snapshot = temp_dir.path().join("snapshot");
+            let restore_options = format!(
+                "path={},kind=same-vm",
+                temp_dir.path().join("snapshot").display()
+            );
             let linux = ["--kernel", kernel.as_str(), "--initrd", initrd.as_str()];
 
             for (boot, has_button) in [
@@ -3351,10 +3379,10 @@ mod tests {
                     let mut args = vec!["openvmm", "--single-process"];
                     args.extend(&boot);
                     if restore {
-                        args.extend(["--restore-snapshot", snapshot.to_str().unwrap()]);
+                        args.extend(["--restore", restore_options.as_str()]);
                     }
                     let opt = Options::try_parse_from(&args).unwrap();
-                    let mesh = VmmMesh::new(&driver, true).unwrap();
+                    let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
                     let (config, _) = vm_config_from_command_line(driver.clone(), &mesh, &opt)
                         .await
                         .unwrap();
@@ -3827,7 +3855,7 @@ mod tests {
             let igvm_path = temp_dir.path().join("guest.igvm");
             File::create(&igvm_path).unwrap();
             let igvm_options = format!("firmware={},personality=openhcl", igvm_path.display());
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             for (extra, expected_alias, expected_policy) in [
                 (vec![], true, Some(LateMapVtl0MemoryPolicy::Halt)),
@@ -3947,7 +3975,7 @@ mod tests {
             File::create(&kernel_path).unwrap();
             let initrd_path = temp_dir.path().join("initrd");
             File::create(&initrd_path).unwrap();
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
             for bus in [None, Some("pcie:mem0"), Some("mmio")] {
                 let mut args = vec![
                     "openvmm",
@@ -4016,7 +4044,7 @@ mod tests {
                 "--single-process",
             ])
             .unwrap();
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             let (config, _resources) = vm_config_from_command_line(driver, &mesh, &opt)
                 .await
@@ -4053,7 +4081,7 @@ mod tests {
                 "--single-process",
             ])
             .unwrap();
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             let (config, _resources) = vm_config_from_command_line(driver, &mesh, &opt)
                 .await
@@ -4092,7 +4120,7 @@ mod tests {
                 "--single-process",
             ])
             .unwrap();
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             let error = vm_config_from_command_line(driver, &mesh, &opt)
                 .await
@@ -4126,7 +4154,7 @@ mod tests {
                 "--single-process",
             ])
             .unwrap();
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
 
             let error = vm_config_from_command_line(driver, &mesh, &opt)
                 .await
@@ -4147,7 +4175,7 @@ mod tests {
             let igvm_path = temp_dir.path().join("guest.igvm");
             File::create(&igvm_path).unwrap();
             let igvm_options = format!("firmware={},personality=openhcl", igvm_path.display());
-            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let mesh = VmmMesh::new(&driver, WorkerMode::SingleProcess, None).unwrap();
             let opt = Options::try_parse_from([
                 "openvmm",
                 "--igvm",

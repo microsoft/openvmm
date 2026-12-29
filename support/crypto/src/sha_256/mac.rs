@@ -35,9 +35,14 @@ impl Sha256 {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        // SAFETY: ctx is initialized and owned; data is a valid slice.
-        unsafe {
-            CC_SHA256_Update(&mut self.0, data.as_ptr(), data.len() as u32);
+        // CC_LONG lengths are 32 bits, so feed larger inputs in pieces rather
+        // than silently truncating the length.
+        for chunk in data.chunks(u32::MAX as usize) {
+            // SAFETY: the context is initialized and exclusively borrowed, and
+            // `chunk` is valid for reads of its length, which fits in a u32.
+            unsafe {
+                CC_SHA256_Update(&mut self.0, chunk.as_ptr(), chunk.len() as u32);
+            }
         }
     }
 

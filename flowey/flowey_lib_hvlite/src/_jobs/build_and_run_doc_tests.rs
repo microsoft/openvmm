@@ -6,7 +6,8 @@
 //! `cargo-nextest` does not currently support running doctests, hence the need
 //! for this separate job.
 
-use crate::common::{CommonArch, CommonProfile};
+use crate::common::CommonArch;
+use crate::common::CommonProfile;
 use flowey::node::prelude::*;
 
 flowey_request! {

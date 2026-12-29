@@ -51,7 +51,10 @@ fn ecb_block(
 ) -> Result<[u8; kwp::AES_BLOCK_LEN], AesKeyWrapError> {
     let mut out = [0u8; kwp::AES_BLOCK_LEN];
     let mut out_len: usize = 0;
-    // SAFETY: pointers/lengths are valid for the duration of the call.
+    // SAFETY: `key` is valid for reads of its length (16, 24, or 32 bytes,
+    // checked in `AesKeyWrapInner::new`); ECB takes no IV, so null is
+    // allowed; `block` is readable and `out` writable for one AES block each;
+    // and `out_len` is a valid out pointer.
     let status = unsafe {
         CCCrypt(
             op,

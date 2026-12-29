@@ -3,9 +3,6 @@
 
 //! Global resolver backend implementation for MUSL libc.
 
-// UNSAFETY: FFI calls to libc resolver functions.
-#![expect(unsafe_code)]
-
 use super::DnsRequestInternal;
 use super::DnsResponse;
 use super::build_servfail_response;
@@ -68,7 +65,8 @@ mod tests {
 
         let mut answer = vec![0u8; 4096];
 
-        // SAFETY: res_send is called with valid query buffer and answer buffer.
+        // SAFETY: The query pointer and length come from the same `Vec`, and
+        // res_send writes at most `answer.len()` bytes into `answer`.
         let _answer_len = unsafe {
             res_send(
                 dns_query.as_ptr(),

@@ -71,7 +71,9 @@ impl<'a> Tpm<'a> {
         let control_port = TPM_DEVICE_IO_PORT_RANGE_BEGIN + TPM_DEVICE_IO_PORT_CONTROL_OFFSET;
         let data_port = TPM_DEVICE_IO_PORT_RANGE_BEGIN + TPM_DEVICE_IO_PORT_DATA_OFFSET;
         unsafe {
-            // SAFETY: TPM ports can not cause any UB
+            // SAFETY: These are the Hyper-V vTPM's control and data ports. The
+            // commands that this module sends only query the device, which does
+            // not affect memory.
             super::io::outl(control_port, command);
             super::io::inl(data_port)
         }
@@ -95,7 +97,7 @@ impl<'a> TpmDevice<'a> for Tpm<'a> {
         let data_port = TPM_DEVICE_IO_PORT_RANGE_BEGIN + TPM_DEVICE_IO_PORT_DATA_OFFSET;
         Tpm::get_control_port(0x2);
         unsafe {
-            // SAFETY: these ports are safe to interact with
+            // SAFETY: Reading the vTPM's data port does not affect memory.
             super::io::inl(data_port)
         }
     }
@@ -104,7 +106,11 @@ impl<'a> TpmDevice<'a> for Tpm<'a> {
         let control_port = TPM_DEVICE_IO_PORT_RANGE_BEGIN + TPM_DEVICE_IO_PORT_CONTROL_OFFSET;
         let data_port = TPM_DEVICE_IO_PORT_RANGE_BEGIN + TPM_DEVICE_IO_PORT_DATA_OFFSET;
         unsafe {
-            // SAFETY: these ports are safe to interact with
+            // SAFETY: These are the vTPM's control and data ports. Note that this
+            // tells the device to use `gpa` as its shared command and response
+            // buffer, which it then writes when a command runs, so `gpa` must be
+            // memory that nothing else uses. This safe trait method cannot
+            // enforce that; its callers must.
             super::io::outl(control_port, 0x1);
             super::io::outl(data_port, gpa);
             super::io::outl(control_port, 0x2);
@@ -123,21 +129,17 @@ impl<'a> TpmDevice<'a> for Tpm<'a> {
         response
     }
 
-    #[expect(
-        clippy::while_immutable_condition,
-        reason = "tpm device updates status of MMIO read"
-    )]
     fn execute_command_no_check() {
         let command_exec_mmio_addr = TPM_DEVICE_MMIO_REGION_BASE_ADDRESS + 0x4c;
         let command_exec_mmio_ptr = command_exec_mmio_addr as *mut u32;
 
-        // SAFETY: we are writing to a valid memory-mapped IO register.
-        unsafe {
-            *command_exec_mmio_ptr = 0x1;
-        }
+        // SAFETY: This is the vTPM's aligned, identity-mapped command-execute
+        // MMIO register, which no Rust object occupies. The access must be
+        // volatile, because the device changes the register.
+        unsafe { command_exec_mmio_ptr.write_volatile(0x1) };
 
-        // SAFETY: we are reading from a valid memory-mapped IO register.
-        while unsafe { *command_exec_mmio_ptr } == 0x1 {
+        // SAFETY: As above.
+        while unsafe { command_exec_mmio_ptr.read_volatile() } == 0x1 {
             core::hint::spin_loop();
         }
     }

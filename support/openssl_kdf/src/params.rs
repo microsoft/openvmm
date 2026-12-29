@@ -18,6 +18,11 @@ use openssl_sys as ffi;
 use std::ffi::CStr;
 use std::ptr;
 
+/// Parameter data allocated with `CRYPTO_malloc`.
+///
+/// Invariant: each pointer is owned by this value and is either a non-null
+/// `CRYPTO_malloc` allocation initialized with the stated number of bytes (or
+/// one `c_int`), or null with a length of zero.
 enum Param {
     I32(*mut c_int),
     String(*mut c_char, usize),
@@ -83,7 +88,9 @@ macro_rules! drop_param {
 
 impl Drop for Param {
     fn drop(&mut self) {
-        // SAFETY: Params are guaranteed to be allocated via CRYPTO_malloc and valid.
+        // SAFETY: per the type invariant, each pointer is null or an owned
+        // CRYPTO_malloc allocation, freed exactly once, here. CRYPTO_free
+        // accepts null.
         unsafe {
             match *self {
                 Param::I32(p) => drop_param!(p),
@@ -166,5 +173,60 @@ impl Params {
 
     pub fn as_ptr(&mut self) -> *const OSSL_PARAM {
         self.output.as_ptr()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::OSSL_PARAM_INTEGER;
+    use crate::sys::OSSL_PARAM_OCTET_STRING;
+    use crate::sys::OSSL_PARAM_UTF8_STRING;
+
+    /// Returns the bytes a built parameter points to.
+    fn data(param: &OSSL_PARAM) -> &[u8] {
+        if param.data_size == 0 {
+            return &[];
+        }
+        // SAFETY: the parameter was built by `ParamsBuilder`, so `data` points
+        // to a live allocation of `data_size` bytes owned by the `Params`
+        // that `param` borrows from.
+        unsafe { std::slice::from_raw_parts(param.data.cast::<u8>(), param.data_size) }
+    }
+
+    #[test]
+    fn build_copies_values_and_terminates() {
+        let bytes = [1, 2, 3];
+        let mut builder = ParamsBuilder::with_capacity(4);
+        builder.add_i32(c"int", -7).unwrap();
+        builder.add_string(c"string", c"value").unwrap();
+        builder.add_slice(c"bytes", &bytes).unwrap();
+        builder.add_slice(c"empty", &[]).unwrap();
+        let params = builder.build();
+
+        assert_eq!(params.len(), 5);
+        let [int, string, slice, empty, end] = params.output.as_slice() else {
+            panic!("unexpected parameter count");
+        };
+
+        assert_eq!(int.key, c"int".as_ptr());
+        assert_eq!(int.data_type, OSSL_PARAM_INTEGER.into());
+        assert_eq!(data(int), (-7 as c_int).to_ne_bytes());
+
+        assert_eq!(string.key, c"string".as_ptr());
+        assert_eq!(string.data_type, OSSL_PARAM_UTF8_STRING.into());
+        assert_eq!(data(string), b"value\0");
+
+        assert_eq!(slice.key, c"bytes".as_ptr());
+        assert_eq!(slice.data_type, OSSL_PARAM_OCTET_STRING.into());
+        assert_eq!(data(slice), bytes);
+        assert_ne!(slice.data.cast_const(), bytes.as_ptr().cast());
+
+        assert_eq!(empty.key, c"empty".as_ptr());
+        assert_eq!(empty.data_type, OSSL_PARAM_OCTET_STRING.into());
+        assert!(empty.data.is_null());
+        assert_eq!(empty.data_size, 0);
+
+        assert!(end.key.is_null());
     }
 }

@@ -3,8 +3,6 @@
 
 //! A thread-local executor backed by WaitForMultipleObjects.
 
-#![expect(clippy::undocumented_unsafe_blocks)]
-
 use super::overlapped::IoOverlapped;
 use super::overlapped::OverlappedIoDriver;
 use super::overlapped::overlapped_io_done;
@@ -215,6 +213,13 @@ impl State {
             poll_info.head.number_of_handles = poll_info.tail.len().try_into().unwrap();
             poll_info.head.timeout = i64::MAX;
             let len = poll_info.total_byte_len();
+            // SAFETY: `poll_info` is valid for `len` bytes. It and
+            // `afd_overlapped` are owned by `wait_state`, which stays locked
+            // and in place until `WaitState::wait` has waited for (or
+            // cancelled and waited for) the IO to complete, and neither is
+            // accessed until then. The AFD handle is owned by the static
+            // `AFD_FILE`, and the event handle is owned by a thread-local that
+            // outlives this wait on this thread.
             unsafe {
                 if !afd::poll(
                     afd_handle,
@@ -232,6 +237,9 @@ impl State {
         // sleeping. The thread handle will be passed to QueueUserAPC to
         // wake up this thread if the waker's `wake` method is called.
         wait_cancel.thread.get_or_init(|| {
+            // SAFETY: GetCurrentThread has no preconditions and returns a
+            // pseudo handle that is always valid on the calling thread, so it
+            // can be borrowed for the duration of the duplication.
             unsafe { BorrowedHandle::borrow_raw(GetCurrentThread()) }
                 .try_clone_to_owned()
                 .unwrap()
@@ -268,6 +276,10 @@ impl State {
             // overlapped_io_done is called on it.
             let overlapped = unsafe { &*io.overlapped.0 };
             if overlapped.io_status().is_some() {
+                // SAFETY: the IO was issued by `Io::issue` and was pending
+                // (it was added by `post_io` with `completed == false`), it
+                // has now completed, and its entry is removed so this is only
+                // called once.
                 unsafe { overlapped_io_done(overlapped.as_ptr(), wakers) };
                 false
             } else {
@@ -284,6 +296,12 @@ impl WaitState {
             let timeout =
                 timeout.map_or(INFINITE, |t| t.as_millis().min(INFINITE as u128 - 1) as u32);
 
+            // SAFETY: the current process pseudo handle is always valid.
+            // `handles` is valid for reads of `handles.len()` handles
+            // (`SendSyncRawHandle` is a transparent wrapper around a handle).
+            // Their owners cannot remove them from the state during the wait,
+            // since `LocalInner::lock_state` first interrupts the wait and
+            // waits for it to finish. (An invalid handle just fails the wait.)
             unsafe {
                 // If there are no handles, which can happen if we are just
                 // waiting on a timeout or an alert, then wait on a pseudo
@@ -311,11 +329,17 @@ impl WaitState {
             let afd_handle = AFD_FILE.get().unwrap().as_raw_handle();
             let io_complete = n as usize == self.handles.len() - 1;
             if !io_complete {
+                // SAFETY: the AFD handle is owned by the static `AFD_FILE`, and
+                // the overlapped pointer is only used to identify the IO.
                 unsafe {
                     CancelIoEx(afd_handle, self.afd_overlapped.as_ptr());
                 }
             }
             let mut returned = 0;
+            // SAFETY: the AFD handle is owned by the static `AFD_FILE`,
+            // `afd_overlapped` is the overlapped structure of the in-flight IO
+            // issued in `pre_wait`, and `returned` is a valid out pointer. If
+            // the IO has not completed, this waits for it to complete.
             unsafe {
                 if GetOverlappedResult(
                     afd_handle,
@@ -350,6 +374,8 @@ impl WaitCancel {
         // APC routine will run and do nothing, and the wait will return
         // with an error code.
         assert!(
+            // SAFETY: the thread handle is owned by `self.thread`, and `no_op`
+            // is a valid APC routine that ignores its argument.
             unsafe {
                 QueueUserAPC(
                     Some(no_op),

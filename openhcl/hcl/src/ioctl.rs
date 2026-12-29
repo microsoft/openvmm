@@ -711,7 +711,8 @@ impl Mshv {
     }
 
     fn check_extension(&self, cap: u32) -> Result<bool, Error> {
-        // SAFETY: calling IOCTL as documented, with no special requirements.
+        // SAFETY: the ioctl only reads the capability value, which is valid
+        // for the duration of the call.
         let supported = unsafe {
             hcl_check_extension(self.file.as_raw_fd(), &cap)
                 .map_err(|e| Error::CheckExtensions(cap, e))?
@@ -722,10 +723,12 @@ impl Mshv {
     /// Opens an mshv_vtl device file.
     pub fn create_vtl(&self) -> Result<MshvVtl, Error> {
         let cap = &mut 0_u8;
-        // SAFETY: calling IOCTL as documented, with no special requirements.
+        // SAFETY: the ioctl only writes a `u8` through `cap`, which is valid
+        // for the duration of the call.
         let supported =
             unsafe { mshv_create_vtl(self.file.as_raw_fd(), cap).map_err(Error::CreateVTL)? };
-        // SAFETY: calling IOCTL as documented, with no special requirements.
+        // SAFETY: on success, the ioctl returns a newly created file
+        // descriptor that is owned by nothing else.
         let vtl_file = unsafe { File::from_raw_fd(supported) };
         Ok(MshvVtl { file: vtl_file })
     }
@@ -750,7 +753,8 @@ impl MshvVtl {
             last_pfn: mem_range.end_4k_gpn(),
         };
 
-        // SAFETY: calling IOCTL as documented, with no special requirements.
+        // SAFETY: the ioctl only reads `ram_disposition`, which is valid for
+        // the duration of the call.
         unsafe {
             hcl_add_vtl0_memory(self.file.as_raw_fd(), &ram_disposition)
                 .map_err(Error::AddVtl0Memory)?;
@@ -797,7 +801,9 @@ impl MshvHvcall {
             allow_bitmap_ptr: allow_bitmap.as_ptr(),
         };
 
-        // SAFETY: following the IOCTL definition.
+        // SAFETY: the ioctl only reads `hvcall_setup` and the
+        // `allow_bitmap_size` bytes at `allow_bitmap_ptr`, which is
+        // `allow_bitmap`. Both are valid for the duration of the call.
         unsafe {
             hcl_hvcall_setup(self.0.as_raw_fd(), &hvcall_setup)
                 .expect("Hypercall setup IOCTL must be supported");
@@ -838,11 +844,10 @@ impl MshvHvcall {
             let remaining_pages = end - current_page;
             let count = remaining_pages.min(MAX_INPUT_ELEMENTS as u64);
 
-            // SAFETY: The input header and rep slice are the correct types for
-            //         this hypercall. A dummy type of u8 is provided to satisfy
-            //         the compiler for input and output rep type. The given
-            //         input and slices are valid references while this function
-            //         is called.
+            // SAFETY: The input header is the correct type for this hypercall,
+            //         which takes a rep count but no rep list, and has no
+            //         output. A dummy type of u8 is provided to satisfy the
+            //         compiler for input and output rep type.
             //
             //         The hypercall output is validated right after the hypercall is issued.
             let output = unsafe {
@@ -994,12 +999,16 @@ impl MshvHvcall {
     /// ]);
     /// ```
     /// # Safety
-    /// This function makes no guarantees that the given input header, input and output types are
-    /// valid for the given hypercall. It is the caller's responsibility to use the correct types
-    /// with the specified hypercall.
-    ///
-    /// The caller must ensure that the input and output data are valid for the lifetime of this
+    /// `call_object.input_data` must be valid for reads of `input_size` bytes,
+    /// and `call_object.output_data` must be valid for writes of `output_size`
+    /// bytes and not aliased by any live reference, for the duration of this
     /// call.
+    ///
+    /// This function makes no guarantees that the given input and output are
+    /// valid for the given hypercall. It is the caller's responsibility to use
+    /// the correct types with the specified hypercall, and to ensure that the
+    /// hypercall does not modify, remap, or change access to any memory used by
+    /// this process other than the output buffer.
     ///
     /// A caller must check the returned [HypercallOutput] for success or failure from the
     /// hypervisor.
@@ -1011,13 +1020,15 @@ impl MshvHvcall {
         mut call_object: protocol::hcl_hvcall,
     ) -> Result<HypercallOutput, HvcallError> {
         loop {
-            // SAFETY: following the IOCTL definition. The data referenced in the call
-            // lives as long as `self` does thus the lifetime elision doesn't contradict
-            // the compiler's invariants.
+            // SAFETY: the kernel reads and updates `call_object`, reads
+            // `input_size` bytes from `input_data`, and writes at most
+            // `output_size` bytes to `output_data`. The caller guarantees that
+            // these buffers are valid for that, and that the hypercall itself
+            // does not affect other memory used by this process.
             //
-            // The hypervisor is trusted to fill out the output page with a valid
-            // representation of an instance the output type, except in the case of hardware
-            // isolated VMs where the caller must validate output as needed.
+            // The callers' output types are `FromBytes`, so any output is a
+            // valid value; in hardware isolated VMs the caller must validate it
+            // as needed.
             unsafe {
                 hcl_hvcall(self.0.as_raw_fd(), &mut call_object)
                     .map_err(HvcallError::HypercallIoctlFailed)?;
@@ -1086,7 +1097,9 @@ impl MshvHvcall {
     /// ```
     /// # Safety
     /// This function makes no guarantees that the given input header, input and output types are valid for the
-    /// given hypercall. It is the caller's responsibility to use the correct types with the specified hypercall.
+    /// given hypercall. It is the caller's responsibility to use the correct types with the specified hypercall,
+    /// and to ensure that the hypercall does not modify, remap, or change access to any memory used by this
+    /// process other than `output`.
     ///
     /// A caller must check the returned [HypercallOutput] for success or failure from the hypervisor.
     ///
@@ -1119,11 +1132,13 @@ impl MshvHvcall {
             input_data: input.as_bytes().as_ptr().cast(),
             input_size: size_of::<I>(),
             status: FromZeros::new_zeroed(),
-            output_data: output.as_bytes().as_ptr().cast(),
+            output_data: output.as_mut_bytes().as_mut_ptr().cast(),
             output_size: size_of::<O>(),
         };
 
-        // SAFETY: The data referenced in the call lives as long as `self` does.
+        // SAFETY: `input` and `output` are borrowed for the duration of the
+        // call, and the output pointer is derived from the exclusive `output`
+        // borrow. The caller guarantees the hypercall requirements.
         unsafe { self.invoke_hvcall_ioctl(call_object) }
     }
 
@@ -1149,7 +1164,9 @@ impl MshvHvcall {
     /// This function makes no guarantees that the given input header, input rep
     /// and output rep types are valid for the given hypercall. It is the
     /// caller's responsibility to use the correct types with the specified
-    /// hypercall.
+    /// hypercall, and to ensure that the hypercall does not modify, remap, or
+    /// change access to any memory used by this process other than
+    /// `output_rep`.
     ///
     /// A caller must check the returned [HypercallOutput] for success or
     /// failure from the hypervisor and processed rep count.
@@ -1194,11 +1211,11 @@ impl MshvHvcall {
         }
 
         let (output_data, output_size) = match output_rep {
-            Some(output_rep) => (
-                output_rep.as_bytes().as_ptr().cast(),
-                output_rep.as_bytes().len(),
-            ),
-            None => (std::ptr::null(), 0),
+            Some(output_rep) => {
+                let output_rep = output_rep.as_mut_bytes();
+                (output_rep.as_mut_ptr().cast(), output_rep.len())
+            }
+            None => (std::ptr::null_mut(), 0),
         };
 
         let control = hvdef::hypercall::Control::new()
@@ -1214,7 +1231,10 @@ impl MshvHvcall {
             output_size,
         };
 
-        // SAFETY: The data referenced in the call lives as long as `self` does.
+        // SAFETY: `input` is a local buffer and `output_rep` is borrowed for
+        // the duration of the call, and the output pointer is derived from the
+        // exclusive `output_rep` borrow. The caller guarantees the hypercall
+        // requirements.
         unsafe { self.invoke_hvcall_ioctl(call_object) }
     }
 
@@ -1232,7 +1252,9 @@ impl MshvHvcall {
     ///
     /// # Safety
     /// This function makes no guarantees that the given input header, input and output types are valid for the
-    /// given hypercall. It is the caller's responsibility to use the correct types with the specified hypercall.
+    /// given hypercall. It is the caller's responsibility to use the correct types with the specified hypercall,
+    /// and to ensure that the hypercall does not modify, remap, or change access to any memory used by this
+    /// process other than `output`.
     ///
     /// A caller must check the returned [HypercallOutput] for success or failure from the hypervisor.
     ///
@@ -1274,11 +1296,14 @@ impl MshvHvcall {
             input_data: input.as_bytes().as_ptr().cast(),
             input_size: input.len(),
             status: FromZeros::new_zeroed(),
-            output_data: output.as_bytes().as_ptr().cast(),
+            output_data: output.as_mut_bytes().as_mut_ptr().cast(),
             output_size: size_of::<O>(),
         };
 
-        // SAFETY: The data referenced in the call lives as long as `self` does.
+        // SAFETY: `input` is a local buffer and `output` is borrowed for the
+        // duration of the call, and the output pointer is derived from the
+        // exclusive `output` borrow. The caller guarantees the hypercall
+        // requirements.
         unsafe { self.invoke_hvcall_ioctl(call_object) }
     }
 
@@ -1470,7 +1495,6 @@ impl MshvHvcall {
 }
 
 /// The HCL device and collection of fds.
-#[derive(Debug)]
 pub struct Hcl {
     mshv_hvcall: MshvHvcall,
     mshv_vtl: MshvVtl,
@@ -1523,14 +1547,12 @@ impl Hcl {
     }
 }
 
-#[derive(Debug)]
 struct HclVp {
     state: Mutex<VpState>,
     run: MappedPage<hcl_run>,
     backing: BackingState,
 }
 
-#[derive(Debug)]
 enum BackingState {
     MshvAarch64 {
         reg_page: Option<MappedPage<HvAarch64RegisterPage>>,
@@ -1608,7 +1630,9 @@ impl HclVp {
             },
             IsolationType::Snp => {
                 // SAFETY: The run page is not accessed by any other VPs/kernel at this point
-                // (`HclVp` creation), so we know we have exclusive access.
+                // (`HclVp` creation), so we know we have exclusive access. This
+                // is an SNP partition, so the context is an `snp_vp_context`,
+                // which fits in and is aligned within the context field.
                 unsafe {
                     let context: &mut protocol::snp_vp_context =
                         &mut *(&raw mut (*run.as_ptr()).context).cast();
@@ -1786,15 +1810,16 @@ impl<'a, T: Backing<'a>> ProcessorRunner<'a, T> {
     /// Update the `proxy_irr_blocked` for VTL 0 in the run page
     pub fn update_proxy_irr_filter_vtl0(&mut self, irr_filter: &[u32; 8]) {
         // SAFETY: `proxy_irr_blocked` is accessed by current VP only, but could
-        // be concurrently accessed by kernel too, hence accessing as Atomic
-        let proxy_irr_blocked = unsafe {
-            &mut *((&raw mut (*self.run.get()).proxy_irr_blocked).cast::<[AtomicU32; 8]>())
-        };
+        // be concurrently accessed by kernel too, hence accessing it as atomic
+        // through a shared reference. The run page is mapped for 'a, and
+        // `AtomicU32` has the same size and alignment as `u32`.
+        let proxy_irr_blocked =
+            unsafe { &*(&raw mut (*self.run.get()).proxy_irr_blocked).cast::<[AtomicU32; 8]>() };
 
         // `irr_filter` bitmap has bits set for all allowed vectors (i.e. SINT and device interrupts)
         // Replace current `proxy_irr_blocked` with the given `irr_filter` bitmap.
         // By default block all (i.e. set all), and only allow (unset) given vectors from `irr_filter`.
-        for (filter, irr) in proxy_irr_blocked.iter_mut().zip(irr_filter.iter()) {
+        for (filter, irr) in proxy_irr_blocked.iter().zip(irr_filter.iter()) {
             filter.store(!irr, Ordering::Relaxed);
             tracing::debug!(irr, "update_proxy_irr_filter");
         }
@@ -1838,7 +1863,9 @@ impl<'a, T: Backing<'a>> ProcessorRunner<'a, T> {
 
         // N.B. cpu_context and exit_context are mutated by this call.
         //
-        // SAFETY: no safety requirements for this ioctl.
+        // SAFETY: the ioctl takes no arguments. The kernel updates the run page
+        // (and register page) during the call, but `&mut self` ensures that
+        // no references into them handed out by this runner are live.
         let r = unsafe { hcl_return_to_lower_vtl(self.hcl.mshv_vtl.file.as_raw_fd()) };
 
         let has_intercept = match r {
@@ -2100,8 +2127,11 @@ impl Hcl {
             None
         };
 
-        // SAFETY: The run page is guaranteed to be mapped and valid.
-        // While the exit message might not be filled in yet we're only computing its address.
+        // SAFETY: The run page (or sidecar page) is mapped for 'a, and the
+        // exit message within it is suitably aligned and sized for `HvMessage`,
+        // which is valid for any bit pattern. It is only mutated by the kernel
+        // (or sidecar kernel) while the VP runs, which requires `&mut` access
+        // to the runner.
         let intercept_message = unsafe {
             &*sidecar
                 .as_ref()
@@ -2235,9 +2265,10 @@ impl Hcl {
     /// Sets a file to poll during run. When the file's poll state changes, the
     /// run will be automatically cancelled.
     pub fn set_poll_file(&self, vp: u32, file: RawFd) -> Result<(), Error> {
-        // SAFETY: calling the IOCTL as defined. This is safe even if the caller
-        // does not own `file` since all this does is register the file for
-        // polling.
+        // SAFETY: the ioctl only reads the `hcl_set_poll_file` argument, which
+        // is valid for the duration of the call. This is safe even if the
+        // caller does not own `file` since all this does is register the file
+        // for polling (the kernel takes its own reference to the file).
         unsafe {
             hcl_set_poll_file(
                 self.mshv_vtl.file.as_raw_fd(),
@@ -2310,11 +2341,11 @@ impl Hcl {
         let mut ranges_processed = 0;
 
         for chunk in gpa_ranges.chunks(MAX_INPUT_ELEMENTS) {
-            // SAFETY: This unsafe block is valid because:
-            // 1. The code and header going to match the expected input for the hypercall.
+            // SAFETY: The code, header, and rep slice match the expected input
+            // for the hypercall, which has no output. Pinning or unpinning
+            // GPA ranges does not change the contents or mapping of memory.
             //
-            // 2. Hypercall result is checked right after the hypercall is issued.
-            //
+            // The hypercall result is checked right after the hypercall is issued.
             let output = unsafe {
                 self.mshv_hvcall
                     .hvcall_rep(
@@ -2541,9 +2572,9 @@ impl Hcl {
     pub fn vtl1_vmsa_pfn(&self, cpu_index: u32) -> u64 {
         let mut vp_pfn = cpu_index as u64; // input vp, output pfn
 
-        // SAFETY: The ioctl requires no prerequisites other than the VTL 1 VMSA
-        // should be mapped. This ioctl should never fail as long as the vtl 1
-        // VMSA was mapped.
+        // SAFETY: The ioctl only reads and writes the `u64` at `vp_pfn`, which
+        // is valid for the duration of the call. This ioctl should never fail
+        // as long as the vtl 1 VMSA was mapped.
         unsafe {
             hcl_read_guest_vsm_page_pfn(self.mshv_vtl.file.as_raw_fd(), &mut vp_pfn)
                 .expect("should always succeed");
@@ -2562,9 +2593,9 @@ impl Hcl {
     pub fn secure_avic_vtl0_pfn(&self, cpu_index: u32) -> u64 {
         let mut savic_pfn = cpu_index as u64; // input vp, output pfn
 
-        // SAFETY: The ioctl requires no prerequisites other than the Secure AVIC VTL 0
-        // should be mapped. This ioctl should never fail as long as the VTL 0
-        // Secure AVIC was mapped.
+        // SAFETY: The ioctl only reads and writes the `u64` at `savic_pfn`,
+        // which is valid for the duration of the call. This ioctl should never
+        // fail as long as the VTL 0 Secure AVIC was mapped.
         unsafe {
             hcl_read_secure_avic_vtl0_pfn(self.mshv_vtl.file.as_raw_fd(), &mut savic_pfn)
                 .expect("should always succeed");
@@ -2668,12 +2699,12 @@ impl Hcl {
         use x86defs::snp::SevRmpAdjust;
 
         let page_count = 1u64;
-        let flags = [u64::from(SevRmpAdjust::new().with_target_vmpl(match vtl {
+        let mut flags = [u64::from(SevRmpAdjust::new().with_target_vmpl(match vtl {
             GuestVtl::Vtl0 => 2,
             GuestVtl::Vtl1 => 1,
         }))];
-        let page_size = [0u64];
-        let pages_processed = 0;
+        let mut page_size = [0u64];
+        let mut pages_processed = 0;
 
         debug_assert!(flags.len() == page_count as usize);
         debug_assert!(page_size.len() == page_count as usize);
@@ -2684,12 +2715,15 @@ impl Hcl {
             terminate_on_failure: 0,
             ram: 0,
             padding: Default::default(),
-            flags: flags.as_ptr().cast_mut(),
-            page_size: page_size.as_ptr().cast_mut(),
-            pages_processed: core::ptr::from_ref(&pages_processed).cast_mut(),
+            flags: flags.as_mut_ptr(),
+            page_size: page_size.as_mut_ptr(),
+            pages_processed: &mut pages_processed,
         };
 
-        // SAFETY: the input query is the correct type for this ioctl
+        // SAFETY: the input query is the correct type for this ioctl. The
+        // kernel writes `page_count` elements to `flags` and `page_size`, and
+        // a single value to `pages_processed`, all of which are mutable locals
+        // that outlive the call. Querying the RMP does not modify memory.
         unsafe {
             hcl_rmpquery_pages(self.mshv_vtl.file.as_raw_fd(), &query)
                 .expect("should always succeed");
@@ -2708,7 +2742,8 @@ impl Hcl {
             _pad0: 0,
             _pad1: 0,
         };
-        // SAFETY: ioctl has no prerequisites.
+        // SAFETY: the ioctl only reads `data`, which is valid for the duration
+        // of the call. Flushing TLB entries does not affect memory safety.
         unsafe {
             hcl_invlpgb(self.mshv_vtl.file.as_raw_fd(), &data).expect("should always succeed");
         }
@@ -2716,7 +2751,8 @@ impl Hcl {
 
     /// Issues a TLBSYNC instruction.
     pub fn tlbsync(&self) {
-        // SAFETY: ioctl has no prerequisites.
+        // SAFETY: the ioctl takes no arguments, and waiting for TLB flushes
+        // to complete does not affect memory safety.
         unsafe {
             hcl_tlbsync(self.mshv_vtl.file.as_raw_fd()).expect("should always succeed");
         }
@@ -2742,7 +2778,9 @@ impl Hcl {
                 .with_wait_for_other_cpus(wait_for_other_cpus),
         };
 
-        // SAFETY: ioctl has no prerequisites.
+        // SAFETY: the ioctl only reads `data` and the `len` bits at
+        // `cpu_mask`, which is the buffer of `cpu_bitmap`. Both are valid for
+        // the duration of the call.
         unsafe {
             hcl_kickcpus(self.mshv_vtl.file.as_raw_fd(), &data).expect("should always succeed");
         }
@@ -2762,7 +2800,8 @@ impl Hcl {
             padding: [0; 7],
         };
 
-        // SAFETY: following the IOCTL definition.
+        // SAFETY: the ioctl only reads and writes `param`, which is valid for
+        // the duration of the call.
         unsafe {
             hcl_map_redirected_device_interrupt(self.mshv_vtl.file.as_raw_fd(), &mut param)
                 .map_err(Error::MapRedirectedDeviceInterrupt)?;
@@ -2786,7 +2825,8 @@ impl Hcl {
             tsc,
         };
 
-        // SAFETY: ioctl has no prerequisites.
+        // SAFETY: the ioctl only reads `partition_time`, which is valid for
+        // the duration of the call.
         unsafe {
             hcl_restore_partition_time(self.mshv_vtl.file.as_raw_fd(), &partition_time)
                 .map_err(Error::RestorePartitionTime)?;

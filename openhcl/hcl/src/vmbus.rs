@@ -114,7 +114,9 @@ impl HclVmbus {
             payload: message.as_ptr(),
         };
 
-        // SAFETY: calling IOCTL as documented, with no special requirements.
+        // SAFETY: the ioctl only reads `post_message` and the
+        // `payload_size` bytes at `payload`, which is `message`. Both are valid
+        // for the duration of the call.
         let result = unsafe { ioctl::hcl_post_message(self.file.as_raw_fd(), &post_message) };
         HypercallError::check(result)
     }
@@ -128,7 +130,8 @@ impl HclVmbus {
             flag,
         };
 
-        // SAFETY: calling IOCTL as documented, with no special requirements.
+        // SAFETY: the ioctl only reads `signal_event`, which is valid for the
+        // duration of the call.
         let result = unsafe { ioctl::hcl_signal_event(self.file.as_raw_fd(), &signal_event) };
         HypercallError::check(result)
     }
@@ -166,7 +169,8 @@ impl HclVmbus {
             _reserved: [0; 7],
         };
 
-        // SAFETY: ioctl has no prerequisites.
+        // SAFETY: the ioctl only reads `pause_message_stream`, which is valid
+        // for the duration of the call.
         unsafe {
             ioctl::hcl_pause_message_stream(self.file.as_raw_fd(), &pause_message_stream)
                 .map_err(IoctlError)?;

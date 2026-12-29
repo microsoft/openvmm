@@ -3,9 +3,6 @@
 
 //! Handler for the mount request (Linux only).
 
-// UNSAFETY: Required for libc::mount() syscall.
-#![expect(unsafe_code)]
-
 use std::ffi::CString;
 
 pub fn handle_mount(request: pipette_protocol::MountRequest) -> anyhow::Result<()> {

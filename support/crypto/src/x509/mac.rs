@@ -8,9 +8,6 @@
 //! normalization, and common-name lookup are delegated to
 //! Security.framework via the `SecCertificate` API.
 
-// UNSAFETY: calling Security.framework and CoreFoundation C APIs via FFI.
-#![expect(unsafe_code)]
-
 use super::X509Error;
 use super::X509PublicKey;
 use super::X509VerifyError;
@@ -62,6 +59,7 @@ fn null_err(op: &'static str) -> X509Error {
 /// bytes. The Security.framework handle is used for public-key extraction
 /// and DN normalization; the parsed view is used for everything else.
 pub struct X509CertificateInner {
+    /// Invariant: holds a non-null `SecCertificateRef`.
     cert: CfHandle,
     parsed: Certificate,
 }
@@ -104,7 +102,7 @@ impl X509CertificateInner {
             }));
         }
         let data = CfHandle(data);
-        // SAFETY: data.0 is a valid CFDataRef.
+        // SAFETY: `data` owns a valid CFDataRef that nothing else mutates.
         let pkcs1_der = unsafe { cf_data_to_vec(data.0) };
         let rsa = crate::rsa::RsaPublicKey::from_pkcs1_der(&pkcs1_der)
             .map_err(|crate::rsa::RsaError(e)| X509Error(e))?;
@@ -297,6 +295,6 @@ fn copy_normalized(cert: SecCertificateRef, subject: bool) -> Result<Vec<u8>, X5
         }));
     }
     let data = CfHandle(data);
-    // SAFETY: data.0 is a valid CFDataRef.
+    // SAFETY: `data` owns a valid CFDataRef that nothing else mutates.
     Ok(unsafe { cf_data_to_vec(data.0) })
 }

@@ -7,6 +7,8 @@
 //! [`VmStream`] and [`VmListener`] types.
 
 #![cfg(any(windows, target_os = "linux"))]
+// UNSAFETY: Creating and managing raw platform sockets.
+#![expect(unsafe_code)]
 
 cfg_select! {
     windows => {

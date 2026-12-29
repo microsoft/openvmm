@@ -18,16 +18,17 @@ spent discussing or reviewing stylistic issues in pull requests.
 The CI will run `rustfmt --check` to enforce consistent formatting, and will
 fail if it notices any discrepancies.
 
-Unfortunately, `rustfmt` isn't infinitely customizable, and there are several
-rules that are must be manually enforced:
+The `xtask` rustfmt pass also checks that each module-level `use` statement
+imports one item. `cargo xtask fmt --fix` splits grouped imports before
+rustfmt sorts them. It keeps the braces in `use path::{self};` so the import
+only brings `path` into the type namespace. Split imports manually if the
+tool can't preserve comments or attributes.
 
-- All lines must end with LF, not CRLF.
-- Top-level `use` imports should be non-nested.
+All lines must end with LF, not CRLF.
 
 ```admonish note
-Some of these manually-enforced conventions were introduced late into
-OpenVMM's development, and there may be chunks of the codebase that do not
-adhere to these conventions.
+Some of these conventions were introduced late in OpenVMM's development,
+so parts of the codebase may not follow them.
 
 If you're working in a file and notice that it isn't following a certain
 convention, please take a moment to fix it!

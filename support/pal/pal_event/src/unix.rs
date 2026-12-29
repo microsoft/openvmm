@@ -4,9 +4,11 @@
 #![cfg(unix)]
 
 use crate::Event;
+use std::fs::File;
+use std::io::Write;
 use std::os::unix::prelude::*;
 
-pub type Inner = OwnedFd;
+pub type Inner = File;
 
 /// Runs f() until it stop failing with EINTR (as indicated by errno).
 fn while_eintr<F, R>(mut f: F) -> std::io::Result<R>
@@ -34,34 +36,29 @@ mod eventfd {
     use super::syscall_result;
     use super::while_eintr;
     use crate::Event;
+    use std::io::Read;
 
     use std::os::unix::prelude::*;
 
     impl Event {
         pub(crate) fn new_inner() -> std::io::Result<Self> {
             // Create an event fd.
-            // SAFETY: calling C APIs as documented, with no special requirements, and validating its
-            // return value before passing it to from_raw_fd.
+            // SAFETY: eventfd only takes integer arguments, and its return
+            // value is validated before passing it to from_raw_fd, so `fd` is
+            // a newly created, open file descriptor that nothing else owns.
             let fd = unsafe {
                 let fd = syscall_result(libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC))?;
                 OwnedFd::from_raw_fd(fd)
             };
-            Ok(Self(fd))
+            Ok(Self(fd.into()))
         }
 
         pub(crate) fn try_wait_inner(&self) -> bool {
-            let mut c: u64 = 0;
-            // SAFETY: fd holds a valid and open file descriptor.
-            let n = while_eintr(|| unsafe {
-                syscall_result(libc::read(
-                    self.0.as_raw_fd(),
-                    std::ptr::from_mut(&mut c).cast::<std::ffi::c_void>(),
-                    size_of_val(&c),
-                ))
-            });
+            let mut c = [0; 8];
+            let n = while_eintr(|| (&self.0).read(&mut c));
             match n {
                 Ok(n) => {
-                    assert!(n == size_of_val(&c) as isize);
+                    assert_eq!(n, c.len());
                     true
                 }
                 Err(err) => {
@@ -79,6 +76,7 @@ mod fifo {
     use super::while_eintr;
     use crate::Event;
     use std::fs::File;
+    use std::io::Read;
 
     use std::os::unix::prelude::*;
 
@@ -93,7 +91,8 @@ mod fifo {
 
             // Create the FIFO.
             let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-            // SAFETY: calling C APIs as documented, with no special requirements.
+            // SAFETY: `cpath` is a valid NUL-terminated string that outlives
+            // the call, and mkfifo does not retain the pointer.
             syscall_result(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) })?;
 
             // Open the FIFO.
@@ -105,7 +104,7 @@ mod fifo {
 
             // Unlink it so that it can't be opened again.
             let _ = std::fs::remove_file(&path);
-            Ok(Self(fifo.into()))
+            Ok(Self(fifo))
         }
 
         /// Consumes the ready state of an emulated eventfd on non-Linux platforms.
@@ -114,14 +113,7 @@ mod fifo {
         /// times.
         pub(crate) fn try_wait_inner(&self) -> bool {
             let mut c = [0u8; 512];
-            // SAFETY: fd holds a valid and open file descriptor.
-            let n = while_eintr(|| unsafe {
-                syscall_result(libc::read(
-                    self.0.as_raw_fd(),
-                    c.as_mut_ptr().cast::<std::ffi::c_void>(),
-                    size_of_val(&c),
-                ))
-            });
+            let n = while_eintr(|| (&self.0).read(&mut c));
             match n {
                 Ok(_) => true,
                 Err(err) => {
@@ -135,17 +127,9 @@ mod fifo {
 
 impl Event {
     pub(crate) fn signal_inner(&self) {
-        let c: u64 = 1;
-        // SAFETY: fd holds a valid and open file descriptor.
-        let r = unsafe {
-            syscall_result(libc::write(
-                self.0.as_raw_fd(),
-                std::ptr::from_ref::<u64>(&c).cast::<libc::c_void>(),
-                size_of_val(&c),
-            ))
-        };
-        match r {
-            Ok(n) if n == size_of_val(&c) as isize => {}
+        let c = 1u64.to_ne_bytes();
+        match (&self.0).write(&c) {
+            Ok(n) if n == c.len() => {}
             Err(err) if err.raw_os_error() == Some(libc::EAGAIN) => {}
             r => {
                 panic!("unexpected event write result: {:?}", r);
@@ -159,7 +143,8 @@ impl Event {
             events: libc::POLLIN,
             revents: 0,
         }];
-        // SAFETY: fd holds a valid and open file descriptor.
+        // SAFETY: `pollfds` is a valid, writable array of one `pollfd` for the
+        // duration of the call, and the fd it names is owned by `self`.
         while_eintr(|| unsafe { syscall_result(libc::poll(pollfds.as_mut_ptr(), 1, !0)) }).unwrap();
     }
 
@@ -178,13 +163,13 @@ impl Clone for Event {
 
 impl From<OwnedFd> for Event {
     fn from(fd: OwnedFd) -> Self {
-        Self(fd)
+        Self(fd.into())
     }
 }
 
 impl From<Event> for OwnedFd {
     fn from(event: Event) -> Self {
-        event.0
+        event.0.into()
     }
 }
 

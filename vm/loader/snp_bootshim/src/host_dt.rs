@@ -242,6 +242,7 @@ pub(crate) mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
     use test_with_tracing::test;
+    use zerocopy::IntoBytes;
 
     pub(crate) const RAM_END: u64 = 0x1000_0000;
     pub(crate) const C_BIT: u64 = 1 << 47;
@@ -303,9 +304,24 @@ pub(crate) mod tests {
             .1 = value;
     }
 
+    /// A device tree in an 8-byte-aligned buffer, which the FDT parser
+    /// requires. A `Vec<u8>` need not be aligned, and is not under Miri.
+    pub(crate) struct DeviceTree {
+        words: Vec<u64>,
+        len: usize,
+    }
+
+    impl core::ops::Deref for DeviceTree {
+        type Target = [u8];
+
+        fn deref(&self) -> &[u8] {
+            &self.words.as_bytes()[..self.len]
+        }
+    }
+
     /// Builds a device tree like the one that OpenVMM gives an SNP image,
     /// with the given COM ports and PCIe bridges.
-    pub(crate) fn device_tree(com_ports: [bool; 4], bridges: &[Properties]) -> Vec<u8> {
+    pub(crate) fn device_tree(com_ports: [bool; 4], bridges: &[Properties]) -> DeviceTree {
         let mut nodes: Vec<TestNode> = vec![(
             "cpus".into(),
             vec![
@@ -368,9 +384,9 @@ pub(crate) mod tests {
             nodes.push((alloc::format!("pcie@{index:x}"), properties.clone(), vec![]));
         }
 
-        let mut bytes = vec![0; loader_defs::linux::SNP_BOOT_SHIM_DT_SIZE as usize];
+        let mut words = vec![0; loader_defs::linux::SNP_BOOT_SHIM_DT_SIZE as usize / 8];
         let mut builder = fdt::builder::Builder::new(fdt::builder::BuilderConfig {
-            blob_buffer: &mut bytes,
+            blob_buffer: words.as_mut_bytes(),
             string_table_cap: 1024,
             memory_reservations: &[],
         })
@@ -400,9 +416,8 @@ pub(crate) mod tests {
             }
             root = node.end_node().unwrap();
         }
-        let length = root.end_node().unwrap().build(0).unwrap();
-        bytes.truncate(length);
-        bytes
+        let len = root.end_node().unwrap().build(0).unwrap();
+        DeviceTree { words, len }
     }
 
     #[test]

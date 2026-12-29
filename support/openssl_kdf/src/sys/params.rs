@@ -46,7 +46,7 @@ unsafe extern "C" {
     pub fn OSSL_PARAM_set_time_t(p: *mut OSSL_PARAM, val: time_t) -> c_int;
 
     pub fn OSSL_PARAM_get_BN(p: *const OSSL_PARAM, val: *mut *mut BIGNUM) -> c_int;
-    pub fn OSSL_PARAM_set_BN(p: *mut OSSL_PARAM, val: *const *mut BIGNUM) -> c_int;
+    pub fn OSSL_PARAM_set_BN(p: *mut OSSL_PARAM, val: *const BIGNUM) -> c_int;
 
     pub fn OSSL_PARAM_get_utf8_string(
         p: *const OSSL_PARAM,
@@ -73,7 +73,7 @@ unsafe extern "C" {
     pub fn OSSL_PARAM_get_octet_ptr(
         p: *const OSSL_PARAM,
         val: *mut *const c_void,
-        used_len: *const size_t,
+        used_len: *mut size_t,
     ) -> c_int;
     pub fn OSSL_PARAM_set_octet_ptr(
         p: *mut OSSL_PARAM,

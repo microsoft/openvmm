@@ -37,12 +37,20 @@ impl<T> Deref for SingleThreaded<T> {
 pub struct OffStackRef<'a, T>(&'a mut T, BorrowRef<'a>);
 
 impl<'a, T> OffStackRef<'a, T> {
+    /// Used by [`off_stack`]. Panics if `used` is already set.
+    ///
+    /// # Safety
+    ///
+    /// `used` must be the only flag guarding `value`: `value` must only ever
+    /// be accessed through an `OffStackRef` created by this function with the
+    /// same `used`, and only from a single thread.
     #[track_caller]
     #[doc(hidden)]
     pub unsafe fn new_internal(value: &'a UnsafeCell<T>, used: &'a Cell<bool>) -> Self {
         let r = BorrowRef::try_new(used).expect("function recursed");
-        // SAFETY: we just set `used` to true, so we know that we are the only
-        // one accessing `value`.
+        // SAFETY: we just set `used` to true, and the caller guarantees that
+        // `used` guards all accesses to `value` from this single thread, so
+        // there are no other references to `value` until `r` is dropped.
         let value = unsafe { &mut *value.get() };
         OffStackRef(value, r)
     }

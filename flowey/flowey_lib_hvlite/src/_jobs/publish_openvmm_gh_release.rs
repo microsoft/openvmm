@@ -11,7 +11,8 @@
 //! GitHub automatically provides source archives for the release tag. The only
 //! uploaded asset is the vendor archive required for offline Cargo builds.
 
-use crate::assemble_openvmm_vendor_release::{VendorReleaseOutput, read_vendor_identity};
+use crate::assemble_openvmm_vendor_release::VendorReleaseOutput;
+use crate::assemble_openvmm_vendor_release::read_vendor_identity;
 use flowey::node::prelude::*;
 
 flowey_request! {
@@ -207,7 +208,8 @@ fn vendor_release_files(assets: &Path) -> anyhow::Result<Vec<(PathBuf, Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assemble_openvmm_vendor_release::{IDENTITY_FILE, VendorReleaseIdentity};
+    use crate::assemble_openvmm_vendor_release::IDENTITY_FILE;
+    use crate::assemble_openvmm_vendor_release::VendorReleaseIdentity;
 
     #[test]
     fn identity_stays_private_when_enumerating_release_assets() {

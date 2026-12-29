@@ -144,7 +144,10 @@ pub enum ShutdownResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{ShutdownParams, ShutdownText, ShutdownTextError, ShutdownType};
+    use super::ShutdownParams;
+    use super::ShutdownText;
+    use super::ShutdownTextError;
+    use super::ShutdownType;
     use test_with_tracing::test;
 
     #[test]

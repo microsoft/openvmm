@@ -551,7 +551,7 @@ exit 1
                     .split_whitespace()
                     .eq(["14", "14", "ba", "00"])
             );
-            wait_for_acpi_eject_timeout(&mut vm, &sh, PORT).await?;
+            disable_target_acpi_hotplug_notifications(&sh).await?;
             let backend = vm.backend();
             let mut timer = PolledTimer::new(&driver);
             futures::select! {
@@ -766,14 +766,7 @@ done
             write_marker(&disk, serial).await?;
         }
 
-        let error = vm
-            .backend()
-            .force_remove_pcie_device(PORT.into())
-            .await
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("requires a timed out orderly ACPI PCIe eject"));
-
-        wait_for_acpi_eject_timeout(&mut vm, &sh, PORT).await?;
+        disable_target_acpi_hotplug_notifications(&sh).await?;
         if let Some((backing, mut delay)) = backing {
             delay.set(Duration::from_secs(10)).await;
             force_remove_with_pending_write(&driver, &mut vm, &agent, PORT, &disk, backing, target)
@@ -944,10 +937,8 @@ done
     Ok(())
 }
 
-async fn wait_for_acpi_eject_timeout(
-    vm: &mut petri::PetriVm<OpenVmmPetriBackend>,
+async fn disable_target_acpi_hotplug_notifications(
     sh: &pipette_client::shell::UnixShell<'_>,
-    port: &str,
 ) -> anyhow::Result<()> {
     // Linux GED numbering can vary.
     let unbind_target_ged = r#"
@@ -966,12 +957,6 @@ exit 1
         .run()
         .await
         .context("disabling ACPI hotplug notifications for the target slot")?;
-    let error = vm
-        .backend()
-        .eject_pcie_device(port.into(), Duration::from_secs(1))
-        .await
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("timed out waiting for guest ACPI PCIe eject"));
     Ok(())
 }
 

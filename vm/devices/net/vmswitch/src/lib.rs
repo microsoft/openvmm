@@ -8,7 +8,6 @@
 #![expect(missing_docs)]
 // UNSAFETY: Calling Win32 VMS and HCN APIs.
 #![expect(unsafe_code)]
-#![expect(clippy::undocumented_unsafe_blocks)]
 
 pub mod dio;
 pub mod hcn;

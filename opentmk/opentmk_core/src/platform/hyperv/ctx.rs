@@ -26,14 +26,17 @@ type CommandTable = BTreeMap<u32, LinkedList<(Box<dyn FnOnce(&mut HvTestCtx) + '
 static mut CMD: Mutex<CommandTable> = Mutex::new(BTreeMap::new());
 static VP_SET: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
-#[expect(static_mut_refs)]
 pub(crate) fn cmdt() -> &'static Mutex<CommandTable> {
-    // SAFETY: CMD is only mutated through safe APIs and is protected by a Mutex.
-    unsafe { &CMD }
+    // SAFETY: No code creates a mutable reference to `CMD`, so shared
+    // references to it never alias a mutable one, and all access to the table
+    // goes through the `Mutex`. `CMD` is `static mut` only because the queued
+    // closures are not `Send`, so the `Mutex` is not `Sync`. The VPs run
+    // closures that other VPs queued, so the tests must not capture state in
+    // them that is unsafe to use from another VP.
+    unsafe { (&raw const CMD).as_ref_unchecked() }
 }
 
 pub(crate) fn get_vp_set() -> &'static Mutex<BTreeSet<u32>> {
-    // SAFETY: VP_SET is only mutated through safe APIs and is protected by a Mutex.
     &VP_SET
 }
 

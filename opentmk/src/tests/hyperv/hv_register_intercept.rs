@@ -9,6 +9,7 @@ use crate::create_function_with_restore;
 use crate::tmk_assert;
 use opentmk_core::context::InterruptPlatformTrait;
 use opentmk_core::context::SecureInterceptPlatformTrait;
+use opentmk_core::context::StartVpFlags;
 use opentmk_core::context::VirtualProcessorPlatformTrait;
 use opentmk_core::context::VtlPlatformTrait;
 
@@ -16,10 +17,18 @@ static FAULT_CALLED: Mutex<bool> = Mutex::new(false);
 
 // Without inline the compiler may optimize away the call and the VTL switch may
 // distort the architectural registers
+/// Writes the APIC base MSR, which VTL1 intercepts.
+///
+/// # Safety
+///
+/// VTL1 must intercept writes to the APIC base MSR, so that this write, of
+/// arbitrary register contents, does not take effect.
 #[inline(never)]
 #[cfg(target_arch = "x86_64")]
-fn violate_reg_rule() {
-    // SAFETY: we are writing to a valid MSR
+unsafe fn violate_reg_rule() {
+    // SAFETY: The caller guarantees that VTL1 intercepts this write to the
+    // APIC base MSR (0x1B), so it does not move the APIC. WRMSR does not
+    // change its input registers, which are declared clobbered anyway.
     unsafe {
         asm!(
             "mov ecx, 0x1B",
@@ -57,10 +66,10 @@ where
     tmk_assert!(r.is_ok(), "setup_interrupt_handler should succeed");
     log::info!("set intercept handler successfully!");
 
-    let r = ctx.setup_partition_vtl(Vtl::Vtl1);
+    let r = ctx.setup_partition_vtl(Vtl::Vtl1, None);
     tmk_assert!(r.is_ok(), "setup_partition_vtl should succeed");
 
-    let r = ctx.start_on_vp(VpExecToken::new(0, Vtl::Vtl1).command(move |ctx: &mut T| {
+    let r = ctx.start_on_vp(StartVpFlags::new(), VpExecToken::new(0, Vtl::Vtl1).command(move |ctx: &mut T| {
         log::info!("successfully started running VTL1 on vp0.");
         let r = ctx.setup_secure_intercept(0x30);
         tmk_assert!(r.is_ok(), "setup_secure_intercept should succeed");
@@ -94,7 +103,8 @@ where
         ctx.switch_to_low_vtl();
     }));
 
-    f_violate_reg_rule();
+    // SAFETY: VTL1 enabled the secure intercept on the APIC base MSR above.
+    unsafe { f_violate_reg_rule() };
 
     let fault_called = *FAULT_CALLED.lock();
     tmk_assert!(fault_called, "Secure intercept should be received");

@@ -16,7 +16,8 @@
 //! This crate is used by OpenVMM to launch worker processes and by OpenHCL to
 //! run device emulators in isolated child processes.
 
-// UNSAFETY: Needed to accept a raw Fd/Handle from our spawning process.
+// UNSAFETY: Needed to remove the invitation from the environment and to accept
+// a raw Fd/Handle from our spawning process.
 #![expect(unsafe_code)]
 
 cfg_select! {
@@ -60,6 +61,8 @@ use mesh::rpc::FailableRpc;
 use mesh::rpc::RpcSend;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
+#[cfg(feature = "trace")]
+use pal_tracer::TraceConfig;
 use plat::IpcNode;
 use plat::IpcNodeDriver;
 use slab::Slab;
@@ -105,6 +108,10 @@ static PROCESS_NAME: DebugPtr<String> = DebugPtr::new();
 /// If a mesh invitation is available, this function joins the mesh and runs the
 /// future returned by `f` until `f` returns or the parent process shuts down
 /// the mesh.
+///
+/// This removes the invitation from the process environment, so it should be
+/// called early in `main`, before any threads that might access the
+/// environment (other than through `std::env`) are created.
 pub fn try_run_mesh_host<U, F, T>(base_name: &str, f: F) -> anyhow::Result<()>
 where
     U: 'static + MeshPayload + Send,
@@ -177,14 +184,18 @@ async fn node_from_environment() -> anyhow::Result<Option<NodeResult>> {
     // Clear the string to avoid leaking the invitation information into child
     // processes.
     //
-    // TODO: this function is unsafe because
-    // it can cause UB if non-Rust code is concurrently accessing the
-    // environment in another thread. To be completely sound,
-    // either this function and its callers need to become
+    // TODO: `remove_var` is unsafe because it can cause UB if non-Rust code
+    // is concurrently accessing the environment in another thread. To be
+    // completely sound, either this function and its callers need to become
     // `unsafe`, or we need to avoid using the environment to propagate the
     // invitation so that we can avoid this call.
     //
-    // SAFETY: Seems to work so far.
+    // SAFETY: `remove_var` requires that no other thread concurrently accesses
+    // the environment other than through `std::env` (which is internally
+    // synchronized). This is NOT enforced: it relies on
+    // `try_run_mesh_host` being called early in process startup, before
+    // threads that might access the environment via libc are created (see the
+    // TODO above).
     unsafe {
         std::env::remove_var(INVITATION_ENV_NAME);
     }
@@ -283,6 +294,8 @@ pub struct ProcessConfig {
     skip_worker_arg: bool,
     sandbox_profile: Option<Box<sandbox::Profile>>,
     env_vars: Vec<(OsString, OsString)>,
+    #[cfg(feature = "trace")]
+    trace_config: Option<Box<TraceConfig>>,
 }
 
 impl ProcessConfig {
@@ -297,6 +310,8 @@ impl ProcessConfig {
             skip_worker_arg: false,
             sandbox_profile: None,
             env_vars: Vec::new(),
+            #[cfg(feature = "trace")]
+            trace_config: None,
         }
     }
 
@@ -321,6 +336,8 @@ impl ProcessConfig {
             skip_worker_arg: false,
             sandbox_profile: Some(Box::new(sandbox_profile)),
             env_vars: Vec::new(),
+            #[cfg(feature = "trace")]
+            trace_config: None,
         }
     }
 
@@ -366,6 +383,20 @@ impl ProcessConfig {
         self.stderr = file;
         self
     }
+
+    /// Enables structured syscall tracing for this process on Linux.
+    #[cfg(feature = "trace")]
+    pub fn trace(mut self, trace_config: TraceConfig) -> Self {
+        self.trace_config = Some(Box::new(trace_config));
+        self
+    }
+}
+
+#[cfg(unix)]
+enum UnixMeshChild {
+    Normal(pal_async::process::PolledChild<pal::unix::process::Child>),
+    #[cfg(all(target_os = "linux", feature = "trace"))]
+    Traced(pal_tracer::TracedChild),
 }
 
 struct MeshInner {
@@ -924,6 +955,14 @@ impl MeshInner {
                     command.stderr(process::Stdio::Fd(log_file.as_fd()));
                 }
 
+                #[cfg(all(target_os = "linux", feature = "trace"))]
+                if let Some(trace_config) = config.trace_config.as_ref() {
+                    command.set_trace_seccomp_filter(
+                        pal_tracer::build_seccomp_filter(trace_config)
+                            .context("failed to build worker trace filter")?,
+                    );
+                }
+
                 if let Some(profile) = &config.sandbox_profile {
                     let preparation = sandbox::prepare(
                         profile,
@@ -943,8 +982,32 @@ impl MeshInner {
                 pid = child.id();
                 tracing::Span::current().record("pid", pid);
 
-                pal_async::process::PolledChild::<process::Child>::new(&self.node_driver, child)
-                    .expect("failed to create process wait")
+                #[cfg(all(target_os = "linux", feature = "trace"))]
+                if let Some(trace_config) = config.trace_config {
+                    UnixMeshChild::Traced(
+                        pal_tracer::TracedChild::start(child, &name, *trace_config)
+                            .context("failed to start worker tracer")?,
+                    )
+                } else {
+                    UnixMeshChild::Normal(
+                        pal_async::process::PolledChild::<process::Child>::new(
+                            &self.node_driver,
+                            child,
+                        )
+                        .expect("failed to create process wait"),
+                    )
+                }
+
+                #[cfg(not(all(target_os = "linux", feature = "trace")))]
+                {
+                    UnixMeshChild::Normal(
+                        pal_async::process::PolledChild::<process::Child>::new(
+                            &self.node_driver,
+                            child,
+                        )
+                        .expect("failed to create process wait"),
+                    )
+                }
             }}
         };
 
@@ -969,7 +1032,8 @@ impl MeshInner {
 
 #[cfg(windows)]
 async fn wait_mesh_child(mut child: pal_async::windows::PolledProcess, name: &str, pid: i32) {
-    match child.wait().await {
+    let result = child.wait().await;
+    match result {
         Ok(0) => {
             tracing::info!(pid, name, "mesh child exited successfully");
         }
@@ -988,12 +1052,13 @@ async fn wait_mesh_child(mut child: pal_async::windows::PolledProcess, name: &st
 }
 
 #[cfg(unix)]
-async fn wait_mesh_child(
-    mut child: pal_async::process::PolledChild<pal::unix::process::Child>,
-    name: &str,
-    pid: i32,
-) {
-    match child.wait().await {
+async fn wait_mesh_child(mut child: UnixMeshChild, name: &str, pid: i32) {
+    let result = match &mut child {
+        UnixMeshChild::Normal(child) => child.wait().await,
+        #[cfg(all(target_os = "linux", feature = "trace"))]
+        UnixMeshChild::Traced(child) => child.wait().await,
+    };
+    match result {
         Ok(status) if status.code() == Some(0) => {
             tracing::info!(pid, name, "mesh child exited successfully");
         }

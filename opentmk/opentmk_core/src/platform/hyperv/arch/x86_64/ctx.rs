@@ -22,6 +22,7 @@ use minimal_rt::arch::msr::write_msr;
 use crate::context::InterruptPlatformTrait;
 use crate::context::MsrPlatformTrait;
 use crate::context::SecureInterceptPlatformTrait;
+use crate::context::StartVpFlags;
 use crate::context::VirtualProcessorPlatformTrait;
 use crate::context::VpExecToken;
 use crate::context::VtlPlatformTrait;
@@ -32,6 +33,7 @@ use crate::platform::hyperv::ctx::get_vp_set;
 use crate::platform::hyperv::ctx::vtl_transform;
 use crate::tmkdefs::TmkError;
 use crate::tmkdefs::TmkResult;
+use hvdef::hypercall::EnablePartitionVtlFlags;
 
 impl SecureInterceptPlatformTrait for HvTestCtx {
     /// Configure the Secure Interrupt Message Page (SIMP) and the first
@@ -40,24 +42,31 @@ impl SecureInterceptPlatformTrait for HvTestCtx {
     fn setup_secure_intercept(&mut self, interrupt_idx: u8) -> TmkResult<()> {
         let layout = Layout::from_size_align(4096, 4096).map_err(|_| TmkError::AllocationFailed)?;
 
-        // SAFETY: the pointer is managed carefully and is not deallocated until the end of the test.
+        // SAFETY: `layout` has a non-zero size.
         let ptr = unsafe { alloc(layout) };
+        if ptr.is_null() {
+            return Err(TmkError::AllocationFailed);
+        }
         let gpn = (ptr as u64) >> 12;
         // toggle the enable bit of the SIMP register
         let reg = (gpn << 12) | 0x1;
 
-        // SAFETY: we are writing to a valid MSR.
+        // SAFETY: This points the SynIC message page at `ptr`, a page-aligned
+        // page that is never freed and that nothing else uses (UEFI identity
+        // maps memory, so its address is its GPA). The hypervisor's message
+        // writes therefore land only in memory that this context owns.
         unsafe { self.write_msr(hvdef::HV_X64_MSR_SIMP, reg)? };
         log::info!("Successfully set the SIMP register.");
 
-        // SAFETY: we are writing to a valid MSR.
+        // SAFETY: Reading a synthetic MSR has no side effects.
         let reg = unsafe { self.read_msr(hvdef::HV_X64_MSR_SINT0)? };
         let mut reg: hvdef::HvSynicSint = reg.into();
         reg.set_vector(interrupt_idx);
         reg.set_masked(false);
         reg.set_auto_eoi(true);
 
-        // SAFETY: we are writing to a valid MSR.
+        // SAFETY: Configuring SINT0's vector and masking only changes which
+        // interrupt the SynIC delivers, which does not affect memory.
         unsafe { self.write_msr(hvdef::HV_X64_MSR_SINT0, reg.into())? };
         log::info!("Successfully set the SINT0 register.");
         Ok(())
@@ -74,13 +83,16 @@ impl SecureInterceptPlatformTrait for HvTestCtx {
 
         let simp_page_address = (simp_page & 0xFFFFFFFFFFFFF000) as *mut hvdef::HvMessage;
 
-        // SAFETY: we are creating a mutable reference to a valid memory region
-        // which is populated with valid data by a paravisor/hypervisor.
-        let messages: &mut [hvdef::HvMessage] =
-            unsafe { core::slice::from_raw_parts_mut(simp_page_address, 16) };
-
-        // on hyper-v the hypervisor messages are received on SINT0
-        messages[0].header.typ = hvdef::HvMessageType::HvMessageTypeNone;
+        // On Hyper-V, the hypervisor messages are received on SINT0, the first
+        // slot of the message page.
+        // SAFETY: The SIMP is enabled, so its address is the page-aligned,
+        // identity-mapped message page that `setup_secure_intercept`
+        // allocated. Only the message-type field is written, without
+        // creating a reference to memory that the hypervisor also writes.
+        unsafe {
+            (&raw mut (*simp_page_address).header.typ)
+                .write_volatile(hvdef::HvMessageType::HvMessageTypeNone)
+        };
         Ok(())
     }
 }
@@ -181,7 +193,7 @@ impl VirtualProcessorPlatformTrait<HvTestCtx> for HvTestCtx {
     ///   executor loop can pick the command up.  
     /// in short every VP acts as an executor engine and
     /// spins in `exec_handler` waiting for work.
-    fn start_on_vp(&mut self, cmd: VpExecToken<HvTestCtx>) -> TmkResult<()> {
+    fn start_on_vp(&mut self, flags: StartVpFlags, cmd: VpExecToken<HvTestCtx>) -> TmkResult<()> {
         let (vp_index, vtl, cmd) = cmd.get();
         let cmd = cmd.ok_or(TmkError::InvalidParameter)?;
         if vtl >= Vtl::Vtl2 {
@@ -192,8 +204,10 @@ impl VirtualProcessorPlatformTrait<HvTestCtx> for HvTestCtx {
             log::debug!("both vtl0 and vtl1 are running for VP: {:?}", vp_index);
         } else {
             if vp_index == 0 {
-                let vp_context = self.get_default_context(Vtl::Vtl1)?;
-                self.hvcall.enable_vp_vtl(0, Vtl::Vtl1, Some(vp_context))?;
+                if !flags.skip_enable_vp_vtl() {
+                    let vp_context = self.get_default_context(Vtl::Vtl1)?;
+                    self.hvcall.enable_vp_vtl(0, Vtl::Vtl1, Some(vp_context))?;
+                }
 
                 cmdt().lock().get_mut(&vp_index).unwrap().push_back((
                     Box::new(move |ctx| {
@@ -209,13 +223,15 @@ impl VirtualProcessorPlatformTrait<HvTestCtx> for HvTestCtx {
                 cmdt().lock().get_mut(&self_vp_idx).unwrap().push_back((
                     Box::new(move |ctx| {
                         log::debug!("starting VP{} in VTL1 of vp{}", vp_index, self_vp_idx);
-                        let r = ctx.enable_vp_vtl_with_default_context(vp_index, Vtl::Vtl1);
-                        if r.is_err() {
-                            log::error!("failed to enable VTL1 for VP{}: {:?}", vp_index, r);
-                            let _ = tx.send(r);
-                            return;
+                        if !flags.skip_enable_vp_vtl() {
+                            let r = ctx.enable_vp_vtl_with_default_context(vp_index, Vtl::Vtl1);
+                            if r.is_err() {
+                                log::error!("failed to enable VTL1 for VP{}: {:?}", vp_index, r);
+                                let _ = tx.send(r);
+                                return;
+                            }
+                            log::debug!("successfully enabled VTL1 for VP{}", vp_index);
                         }
-                        log::debug!("successfully enabled VTL1 for VP{}", vp_index);
                         let r = ctx.start_running_vp_with_default_context(VpExecToken::new(
                             vp_index,
                             Vtl::Vtl0,
@@ -315,9 +331,19 @@ impl VtlPlatformTrait for HvTestCtx {
     }
 
     /// Enable VTL support for the entire partition.
-    fn setup_partition_vtl(&mut self, vtl: Vtl) -> TmkResult<()> {
+    fn setup_partition_vtl(
+        &mut self,
+        vtl: Vtl,
+        flags: Option<EnablePartitionVtlFlags>,
+    ) -> TmkResult<()> {
+        let flags = flags.unwrap_or_else(|| {
+            EnablePartitionVtlFlags::new()
+                .with_enable_mbec(false)
+                .with_enable_supervisor_shadow_stack(false)
+        });
+
         self.hvcall
-            .enable_partition_vtl(hvdef::HV_PARTITION_ID_SELF, vtl)?;
+            .enable_partition_vtl(hvdef::HV_PARTITION_ID_SELF, vtl, flags)?;
         log::info!("enabled vtl protections for the partition.");
         Ok(())
     }
@@ -333,8 +359,10 @@ impl VtlPlatformTrait for HvTestCtx {
     /// one (`vtl_call`).
     #[inline(never)]
     fn switch_to_high_vtl(&mut self) {
-        // SAFETY: we are calling a valid function that switches to high VTL. With valid instructions
-        // to save restore register states.
+        // SAFETY: `HvCall::vtl_call` takes no arguments and returns nothing.
+        // The GPRs that the VTL switch may change are saved and restored
+        // around the call, the stack is aligned and has shadow space for the
+        // call, and the remaining volatile registers are declared clobbered.
         unsafe {
             asm!(
                 "
@@ -353,7 +381,9 @@ impl VtlPlatformTrait for HvTestCtx {
                 push r13
                 push r14
                 push r15
+                sub rsp, 40
                 call {call_address}
+                add rsp, 40
                 pop r15
                 pop r14
                 pop r13
@@ -370,6 +400,7 @@ impl VtlPlatformTrait for HvTestCtx {
                 pop rbx
                 pop rax",
                 call_address = sym HvCall::vtl_call,
+                clobber_abi("C"),
             );
         }
     }
@@ -377,8 +408,11 @@ impl VtlPlatformTrait for HvTestCtx {
     /// Return from a high VTL back to the low VTL (`vtl_return`).
     #[inline(never)]
     fn switch_to_low_vtl(&mut self) {
-        // SAFETY: we are calling a valid function that switches to low VTL. With valid instructions
-        // to save restore register states.
+        // SAFETY: `HvCall::vtl_return` takes no arguments and returns
+        // nothing. The GPRs that the VTL switch may change are saved and
+        // restored around the call, the stack is aligned and has shadow space
+        // for the call, and the remaining volatile registers are declared
+        // clobbered.
         unsafe {
             asm!(
                 "
@@ -397,7 +431,9 @@ impl VtlPlatformTrait for HvTestCtx {
                 push r13
                 push r14
                 push r15
+                sub rsp, 40
                 call {call_address}
+                add rsp, 40
                 pop r15
                 pop r14
                 pop r13
@@ -414,6 +450,7 @@ impl VtlPlatformTrait for HvTestCtx {
                 pop rbx
                 pop rax",
                 call_address = sym HvCall::vtl_return,
+                clobber_abi("C"),
             );
         }
     }
@@ -475,7 +512,8 @@ impl HvTestCtx {
             .expect("Failed to get current VTL context");
         let stack_layout = Layout::from_size_align(1024 * 1024, 16)
             .expect("Failed to create layout for stack allocation");
-        // SAFETY: the pointer is managed carefully and is not deallocated until the end of the test.
+        // SAFETY: `stack_layout` has a non-zero size. The stack is never
+        // freed, because the new VP uses it until the test ends.
         let allocated_stack_ptr = unsafe { alloc(stack_layout) };
         if allocated_stack_ptr.is_null() {
             return Err(TmkError::AllocationFailed);

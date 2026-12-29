@@ -35,7 +35,8 @@ pub fn write_ioport_u8(
 
     if let Some(port) = port {
         unsafe {
-            // SAFETY: this is called within a fuzzer context. We assume all unsafe risks
+            // SAFETY: `validate_ioport` limits `port` to the COM2-COM4 UART
+            // registers, whose state does not affect memory.
             arch::io::outb(port, value);
         }
     }
@@ -52,7 +53,8 @@ pub fn read_ioport_u8(
     if let Some(port) = port {
         // Perform and write inb result
         let res = unsafe {
-            // SAFETY: this is called within a fuzzer context. We assume all unsafe risks
+            // SAFETY: `validate_ioport` limits `port` to the COM2-COM4 UART
+            // registers, whose state does not affect memory.
             arch::io::inb(port)
         };
 
@@ -73,7 +75,8 @@ pub fn write_ioport_u16(
 
     if let Some(port) = port {
         unsafe {
-            // SAFETY: this is called within a fuzzer context. We assume all unsafe risks
+            // SAFETY: `validate_ioport` limits `port` to the COM2-COM4 UART
+            // registers, whose state does not affect memory.
             arch::io::outw(port, value);
         }
     }
@@ -91,7 +94,8 @@ pub fn read_ioport_u16(
     if let Some(port) = port {
         // Perform and write inw result
         let res = unsafe {
-            // SAFETY: this is called within a fuzzer context. We assume all unsafe risks
+            // SAFETY: `validate_ioport` limits `port` to the COM2-COM4 UART
+            // registers, whose state does not affect memory.
             arch::io::inw(port)
         };
 
@@ -112,7 +116,8 @@ pub fn write_ioport_u32(
 
     if let Some(port) = port {
         unsafe {
-            // SAFETY: this is called within a fuzzer context. We assume all unsafe risks
+            // SAFETY: `validate_ioport` limits `port` to the COM2-COM4 UART
+            // registers, whose state does not affect memory.
             arch::io::outl(port, value);
         }
     }
@@ -130,7 +135,8 @@ pub fn read_ioport_u32(
     if let Some(port) = port {
         // Perform and write inl result
         let res = unsafe {
-            // SAFETY: this is called within a fuzzer context. We assume all unsafe risks
+            // SAFETY: `validate_ioport` limits `port` to the COM2-COM4 UART
+            // registers, whose state does not affect memory.
             arch::io::inl(port)
         };
 

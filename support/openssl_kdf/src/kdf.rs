@@ -209,7 +209,10 @@ pub fn derive<P: KdfParams>(kdf_params: P, output: &mut [u8]) -> Result<(), KdfE
     let mut params = kdf_params.to_params()?;
 
     // TODO: Check EVP_KDF_CTX_get_kdf_size ?
-    // SAFETY: All parameters are guaranteed to be valid, and we immediately validate the return value.
+    // SAFETY: `ctx` owns a valid EVP_KDF_CTX; `output` is writable for its
+    // length; and `params` is an OSSL_PARAM array terminated by
+    // OSSL_PARAM_END whose keys and data point to memory owned by `params`,
+    // which outlives the call.
     unsafe {
         cvt(EVP_KDF_derive(
             ctx.as_mut_ptr(),
@@ -233,11 +236,14 @@ impl Drop for Kdf {
     }
 }
 
+/// Invariant: the pointer is a non-null EVP_KDF_CTX from EVP_KDF_CTX_new,
+/// owned by this value.
 struct KdfContext(*mut EVP_KDF_CTX);
 
 impl KdfContext {
     fn new(kdf: Kdf) -> Result<Self, ErrorStack> {
-        // SAFETY: kdf is guaranteed to be valid, and we immediately validate the return value.
+        // SAFETY: `kdf` holds a valid EVP_KDF. The new context takes its own
+        // reference to it, so `kdf` may be dropped afterwards.
         let ctx = unsafe { cvt_p(EVP_KDF_CTX_new(kdf.0))? };
         Ok(KdfContext(ctx))
     }
@@ -257,4 +263,42 @@ impl Drop for KdfContext {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+
+    struct Named(&'static str);
+
+    impl KdfParams for Named {
+        fn kdf_name(&self) -> String {
+            self.0.into()
+        }
+
+        fn to_params(&self) -> Result<Params, KdfError> {
+            Ok(ParamsBuilder::with_capacity(0).build())
+        }
+    }
+
+    #[test]
+    fn derive_rejects_unknown_kdf_names() {
+        let mut output = [0; 16];
+        assert!(matches!(
+            derive(Named("NO-SUCH-KDF"), &mut output),
+            Err(KdfError::NoSuchKdf)
+        ));
+        assert!(matches!(
+            derive(Named("KB\0KDF"), &mut output),
+            Err(KdfError::NulError(_))
+        ));
+    }
+
+    #[test]
+    fn derive_reports_missing_parameters() {
+        // An empty, terminated parameter list reaches OpenSSL, which reports
+        // the missing key as an error.
+        let mut output = [0; 16];
+        assert!(matches!(
+            derive(Named("KBKDF"), &mut output),
+            Err(KdfError::Ssl(_))
+        ));
+    }
+}

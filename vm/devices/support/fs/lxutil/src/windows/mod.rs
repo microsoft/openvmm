@@ -1,10 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// UNSAFETY: Calling Windows API.
-#![expect(unsafe_code)]
-#![expect(clippy::undocumented_unsafe_blocks, clippy::missing_safety_doc)]
-
 mod macros;
 
 mod fs;
@@ -16,7 +12,6 @@ mod xattr;
 
 use super::PathExt;
 use super::SetAttributes;
-use parking_lot::Mutex;
 use std::ffi;
 use std::os::windows::prelude::*;
 use std::path::Component;
@@ -302,7 +297,7 @@ impl LxVolume {
             enumerator: None,
             access: desired_access,
             kill_priv: AtomicBool::new(true),
-            is_app_exec_alias: Mutex::new(is_app_exec_alias),
+            is_app_exec_alias: AtomicBool::new(is_app_exec_alias),
         })
     }
 
@@ -1254,7 +1249,7 @@ pub struct LxFile {
     enumerator: Option<readdir::DirectoryEnumerator>,
     access: W32Fs::FILE_ACCESS_RIGHTS,
     kill_priv: AtomicBool,
-    is_app_exec_alias: Mutex<bool>,
+    is_app_exec_alias: AtomicBool,
 }
 
 impl LxFile {
@@ -1264,7 +1259,8 @@ impl LxFile {
 
     pub fn fstat(&self) -> lx::Result<lx::StatEx> {
         let mut info = self.state.get_attributes_by_handle(&self.handle)?;
-        *self.is_app_exec_alias.lock() = info.is_app_execution_alias;
+        self.is_app_exec_alias
+            .store(info.is_app_execution_alias, Ordering::Relaxed);
         util::file_info_to_stat(
             &self.state.fs_context,
             &mut info,
@@ -1332,9 +1328,13 @@ impl LxFile {
         let buffer_ptr = buffer.as_mut_ptr().cast::<ffi::c_void>();
         let buffer_len: u32 = buffer.len().try_into().map_err(|_| lx::Error::EINVAL)?;
 
-        if *self.is_app_exec_alias.lock() {
+        if self.is_app_exec_alias.load(Ordering::Relaxed) {
             Ok(fs::read_app_exec_link(offset, buffer))
         } else {
+            // SAFETY: The handle is owned by `self` and was opened for
+            // synchronous I/O, so the read completes before the call returns.
+            // `iosb` and `offset` are valid, and `buffer` is writable for
+            // `buffer_len` bytes.
             unsafe {
                 // TODO: Async I/O.
                 let _ = util::check_status_rw(FileSystem::NtReadFile(
@@ -1360,30 +1360,33 @@ impl LxFile {
         offset: lx::off_t,
         thread_uid: lx::uid_t,
     ) -> lx::Result<usize> {
-        unsafe {
-            // When metadata is enabled, the Linux behavior of clearing set-user-ID and set-group-ID
-            // on write must be emulated. This should actually be based on CAP_FSETID, but that
-            // information is not available so simply check for the root user instead.
-            // For performance, this is not checked every time, so if the mode is changed external
-            // to this LxFile, it will not be reset.
-            if self.state.options.metadata
-                && thread_uid != 0
-                && self.kill_priv.swap(false, Ordering::AcqRel)
-            {
-                let stat = self.fstat()?;
-                if stat.mode as u32 & (lx::S_ISUID | lx::S_ISGID) != 0 {
-                    let mut attr = SetAttributes::default();
-                    attr.mode = Some(stat.mode as u32 & !(lx::S_ISUID | lx::S_ISGID));
-                    self.set_attr(attr)?;
-                }
+        // When metadata is enabled, the Linux behavior of clearing set-user-ID and set-group-ID
+        // on write must be emulated. This should actually be based on CAP_FSETID, but that
+        // information is not available so simply check for the root user instead.
+        // For performance, this is not checked every time, so if the mode is changed external
+        // to this LxFile, it will not be reset.
+        if self.state.options.metadata
+            && thread_uid != 0
+            && self.kill_priv.swap(false, Ordering::AcqRel)
+        {
+            let stat = self.fstat()?;
+            if stat.mode as u32 & (lx::S_ISUID | lx::S_ISGID) != 0 {
+                let mut attr = SetAttributes::default();
+                attr.mode = Some(stat.mode as u32 & !(lx::S_ISUID | lx::S_ISGID));
+                self.set_attr(attr)?;
             }
+        }
 
-            let mut iosb = Default::default();
-            let buffer_ptr = buffer.as_ptr() as *mut ffi::c_void;
-            let buffer_len = buffer.len().try_into().map_err(|_| lx::Error::EINVAL)?;
+        let mut iosb = Default::default();
+        let buffer_len = buffer.len().try_into().map_err(|_| lx::Error::EINVAL)?;
+        let nt_offset: i64 = offset;
 
-            let nt_offset: i64 = offset;
-
+        // SAFETY: The handle is owned by `self` and was opened for synchronous
+        // I/O, so the write completes before the call returns. `iosb` and
+        // `nt_offset` are valid, and `buffer` is readable for `buffer_len`
+        // bytes (the API does not write to it, despite the mutable pointer
+        // type).
+        unsafe {
             // TODO: Async I/O.
             let _ = util::check_status_rw(FileSystem::NtWriteFile(
                 Foundation::HANDLE(self.handle.as_raw_handle()),
@@ -1391,14 +1394,14 @@ impl LxFile {
                 None,
                 None,
                 &mut iosb,
-                buffer_ptr,
+                buffer.as_ptr().cast_mut().cast(),
                 buffer_len,
                 Some(&nt_offset),
                 None,
             ))?;
-
-            Ok(iosb.Information)
         }
+
+        Ok(iosb.Information)
     }
 
     pub fn read_dir<F>(&mut self, offset: lx::off_t, mut callback: F) -> lx::Result<()>
@@ -1461,6 +1464,8 @@ impl LxFile {
         };
 
         let mut iosb = Default::default();
+        // SAFETY: The handle is owned by `self.handle` or `_reopened`, there
+        // are no flush parameters, and `iosb` is a valid out pointer.
         unsafe {
             let _ = util::check_status(FileSystem::NtFlushBuffersFileEx(
                 Foundation::HANDLE(handle.as_raw_handle()),

@@ -1,9 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// UNSAFETY: This module contains unsafe code to perform low-level operations such as invoking hypercalls
-#![expect(unsafe_code)]
-
 use core::arch::asm;
 
 use hvdef::Vtl;
@@ -16,17 +13,23 @@ use crate::platform::hyperv::arch::hypercall::HvCall;
 #[inline(never)]
 /// Invokes a hypercall specifically for switching to a VTL context.
 ///
-///  # Safety
-///  The caller must ensure that the hypercall is invoked in a context where it is safe to do so.
+/// # Safety
+///
+/// `control` must be a VTL call or VTL return, and the caller must be prepared
+/// for the other VTL to run and change the registers that the VTLs share
+/// before this returns.
 unsafe fn invoke_hypercall_vtl(control: hvdef::hypercall::Control) {
-    // SAFETY: the caller guarantees the safety of this operation.
+    // SAFETY: The caller guarantees that switching VTLs here is safe. The
+    // hypercall takes its input in registers and does not access memory.
+    // Until the hypervisor overlays the hypercall page, it holds `ud2`, so a
+    // call before initialization faults instead of running arbitrary code.
     unsafe {
         core::arch::asm! {
             "call {hypercall_page}",
             hypercall_page = sym minimal_rt::arch::hypercall::HYPERCALL_PAGE,
             inout("rcx") u64::from(control) => _,
-            in("rdx") 0,
-            in("rax") 0,
+            inout("rdx") 0u64 => _,
+            inout("rax") 0u64 => _,
         }
     }
 }
@@ -81,7 +84,18 @@ impl HvCall {
 
     /// Retrieves the current VTL context by reading the necessary registers.
     pub fn get_current_vtl_vp_context(&mut self) -> Result<InitialVpContextX64, hvdef::HvError> {
-        use minimal_rt::arch::msr::read_msr;
+        use x86_64::registers::control::Cr0;
+        use x86_64::registers::control::Cr3;
+        use x86_64::registers::control::Cr4;
+        use x86_64::registers::model_specific::Efer;
+        use x86_64::registers::rflags;
+        use x86_64::registers::segmentation::CS;
+        use x86_64::registers::segmentation::DS;
+        use x86_64::registers::segmentation::ES;
+        use x86_64::registers::segmentation::FS;
+        use x86_64::registers::segmentation::GS;
+        use x86_64::registers::segmentation::SS;
+        use x86_64::registers::segmentation::Segment;
         use zerocopy::FromZeros;
         let mut context: InitialVpContextX64 = FromZeros::new_zeroed();
 
@@ -89,55 +103,24 @@ impl HvCall {
         // SAFETY: we are reading the stack pointer register.
         unsafe { asm!("mov {0:r}, rsp", out(reg) rsp, options(nomem, nostack)) };
 
-        let cr0;
-        // SAFETY: we are reading the control register.
-        unsafe { asm!("mov {0:r}, cr0", out(reg) cr0, options(nomem, nostack)) };
-        let cr3;
-        // SAFETY: we are reading the control register.
-        unsafe { asm!("mov {0:r}, cr3", out(reg) cr3, options(nomem, nostack)) };
-        let cr4;
-        // SAFETY: we are reading the control register.
-        unsafe { asm!("mov {0:r}, cr4", out(reg) cr4, options(nomem, nostack)) };
-
-        let rflags: u64;
-        // SAFETY: we are reading the rflags register.
-        unsafe {
-            asm!(
-                "pushfq",
-                "pop {0}",
-                out(reg) rflags,
-            );
-        }
-
-        context.cr0 = cr0;
-        context.cr3 = cr3;
-        context.cr4 = cr4;
+        let (cr3_frame, cr3_low_bits) = Cr3::read_raw();
+        context.cr0 = Cr0::read_raw();
+        context.cr3 = cr3_frame.start_address().as_u64() | u64::from(cr3_low_bits);
+        context.cr4 = Cr4::read_raw();
 
         context.rsp = rsp;
         context.rip = 0;
 
-        context.rflags = rflags;
+        context.rflags = rflags::read_raw();
 
         // load segment registers
 
-        let cs: u16;
-        let ss: u16;
-        let ds: u16;
-        let es: u16;
-        let fs: u16;
-        let gs: u16;
-
-        // SAFETY: we are reading the segment registers.
-        unsafe {
-            asm!("
-                mov {0:x}, cs
-                mov {1:x}, ss
-                mov {2:x}, ds
-                mov {3:x}, es
-                mov {4:x}, fs
-                mov {5:x}, gs
-            ", out(reg) cs, out(reg) ss, out(reg) ds, out(reg) es, out(reg) fs, out(reg) gs, options(nomem, nostack))
-        }
+        let cs = CS::get_reg().0;
+        let ss = SS::get_reg().0;
+        let ds = DS::get_reg().0;
+        let es = ES::get_reg().0;
+        let fs = FS::get_reg().0;
+        let gs = GS::get_reg().0;
 
         context.cs.selector = cs;
         context.cs.attributes = 0xA09B;
@@ -175,9 +158,7 @@ impl HvCall {
         context.gdtr.base = gdtr.base.as_u64();
         context.gdtr.limit = gdtr.limit;
 
-        // SAFETY: we are reading a valid MSR.
-        let efer = unsafe { read_msr(0xC0000080) };
-        context.efer = efer;
+        context.efer = Efer::read_raw();
 
         Ok(context)
     }
@@ -185,22 +166,34 @@ impl HvCall {
     // avoiding inline for debuggability in release builds.
     #[inline(never)]
     /// Invokes the VtlCall hypercall.
-    pub(crate) fn vtl_call() {
+    ///
+    /// # Safety
+    ///
+    /// Must be called only from assembly that saves and restores the
+    /// registers that the other VTL may change, as `switch_to_high_vtl` does.
+    pub(crate) unsafe fn vtl_call() {
         let control: hvdef::hypercall::Control = hvdef::hypercall::Control::new()
             .with_code(hvdef::HypercallCode::HvCallVtlCall.0)
             .with_rep_count(0);
-        // SAFETY: This is safe because we are calling a hypercall with a valid control structure.
+        // SAFETY: This is a VTL call, and the caller guarantees that the
+        // registers the other VTL may change are saved around it.
         unsafe { invoke_hypercall_vtl(control) };
     }
 
     // avoiding inline for debuggability in release builds.
     #[inline(never)]
     /// Invokes the VtlReturn hypercall.
-    pub(crate) fn vtl_return() {
+    ///
+    /// # Safety
+    ///
+    /// Must be called only from assembly that saves and restores the
+    /// registers that the other VTL may change, as `switch_to_low_vtl` does.
+    pub(crate) unsafe fn vtl_return() {
         let control: hvdef::hypercall::Control = hvdef::hypercall::Control::new()
             .with_code(hvdef::HypercallCode::HvCallVtlReturn.0)
             .with_rep_count(0);
-        // SAFETY: This is safe because we are calling a hypercall with a valid control structure.
+        // SAFETY: This is a VTL return, and the caller guarantees that the
+        // registers the other VTL may change are saved around it.
         unsafe { invoke_hypercall_vtl(control) };
     }
 }

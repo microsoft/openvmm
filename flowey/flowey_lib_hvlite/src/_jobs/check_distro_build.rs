@@ -13,9 +13,10 @@
 //! checkout, both because that is the tree a packager gets from the tag source
 //! archive and because the checkout may be a developer's working tree.
 
-use crate::assemble_openvmm_vendor_release::{
-    CARGO_CONFIG_FILE, VendorReleaseOutput, read_vendor_identity, resolve_identity,
-};
+use crate::assemble_openvmm_vendor_release::CARGO_CONFIG_FILE;
+use crate::assemble_openvmm_vendor_release::VendorReleaseOutput;
+use crate::assemble_openvmm_vendor_release::read_vendor_identity;
+use crate::assemble_openvmm_vendor_release::resolve_identity;
 use flowey::node::prelude::*;
 use std::io::Write;
 

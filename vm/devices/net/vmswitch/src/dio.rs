@@ -81,6 +81,9 @@ impl DioNic {
         let full_nic_name = format!("{}--{}", vm_id, nic_name);
         let path = format!(r#"\\.\VmSwitch\{}"#, full_nic_name);
 
+        // SAFETY: all strings are NUL-terminated and, like `mac_address` and
+        // `raw_handle`, outlive the calls. On success, VmsIfNicCreateEmulated
+        // returns a new handle that is owned by the caller.
         let handle = unsafe {
             let mut raw_handle = ptr::null_mut();
             vmsif::chk(vmsif::VmsIfNicCreateEmulated(
@@ -114,6 +117,8 @@ impl DioNic {
     /// Connects the NIC to a port on the given switch.
     pub fn connect(&mut self, id: &SwitchPortId) -> io::Result<()> {
         let (switch16, port16) = id.c_ids();
+        // SAFETY: the NIC handle is open, and all strings are NUL-terminated
+        // and outlive the call.
         unsafe {
             vmsif::chk(vmsif::VmsIfNicConnect(
                 self.f.as_raw_handle(),
@@ -192,6 +197,11 @@ impl DioQueue {
 
     /// Initiates a read to vmswitch.
     fn start_read(&mut self, buf_index: usize) {
+        // SAFETY: the NIC handle is open. The buffer and overlapped structure
+        // are boxed and owned by `self.state`, so they do not move, and they
+        // are not reused or freed until the read completes (`QueueState`'s
+        // drop cancels and waits for outstanding IO). The buffer is only read
+        // once `io_status` reports completion.
         unsafe {
             let buf = &mut self.state.in_buf[buf_index];
             ReadFile(
@@ -262,6 +272,10 @@ impl DioQueue {
                     }
                     len = MINIMUM_FRAME_SIZE;
                 }
+                // SAFETY: the NIC handle is open, and `len <= buf.len()`. The
+                // buffer and overlapped structure are boxed and owned by
+                // `self.state`, and are not written or freed until this write
+                // completes (`QueueState`'s drop waits for outstanding IO).
                 unsafe {
                     WriteFile(
                         self.nic.f.as_raw_handle(),
@@ -315,6 +329,8 @@ impl Drop for QueueState {
     fn drop(&mut self) {
         // Cancel and wait on any outstanding IO to release the overlapped
         // structures and buffers.
+        // SAFETY: the NIC handle is still open, since `DioQueue` drops its
+        // state before the NIC, and a null overlapped pointer cancels all IO.
         unsafe {
             CancelIoEx(self.handle.0, ptr::null_mut());
         }
@@ -327,6 +343,7 @@ impl Drop for QueueState {
         }
         for o in self.out_overlapped.iter() {
             while o.io_status().is_none() {
+                // SAFETY: the NIC handle is still open, as above.
                 unsafe {
                     // Writes are started without an event but will signal the
                     // file object on completion.

@@ -88,13 +88,16 @@ mod tap_tests {
 
     /// Create a `sockaddr` from an IPv4 address (for use in `ifreq` unions).
     fn sockaddr_in4(addr: std::net::Ipv4Addr) -> libc::sockaddr {
-        // SAFETY: All-zero is a valid `sockaddr_in`.
-        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        sa.sin_family = libc::AF_INET as libc::sa_family_t;
-        sa.sin_addr.s_addr = u32::from(addr).to_be();
-        // SAFETY: `sockaddr_in` and `sockaddr` have compatible layout — this is
-        // the standard C idiom for socket address casting.
-        unsafe { std::ptr::from_ref(&sa).cast::<libc::sockaddr>().read() }
+        // `sockaddr_in` overlays `sa_data` with a 2-byte port followed by the
+        // 4-byte address in network byte order.
+        let mut sa_data = [0; 14];
+        for (dst, src) in sa_data[2..6].iter_mut().zip(addr.octets()) {
+            *dst = src as libc::c_char;
+        }
+        libc::sockaddr {
+            sa_family: libc::AF_INET as libc::sa_family_t,
+            sa_data,
+        }
     }
 
     /// Bring up a TAP interface and assign an IP address using ioctls.
@@ -111,16 +114,9 @@ mod tap_tests {
             !0u32 << (32 - prefix_len)
         };
 
-        // SAFETY: Creating an AF_INET/SOCK_DGRAM socket for ioctls.
-        let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-        assert!(
-            sock >= 0,
-            "socket() failed: {}",
-            std::io::Error::last_os_error()
-        );
-        // Wrap in OwnedFd so the socket is closed even on panic.
-        // SAFETY: `sock` is a valid, newly created file descriptor.
-        let sock = unsafe { std::os::fd::OwnedFd::from_raw_fd(sock) };
+        // Any AF_INET socket can issue the interface configuration ioctls.
+        let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+            .expect("failed to create AF_INET socket");
         let fd = sock.as_raw_fd();
 
         let mut ifr = new_ifreq(name);
@@ -946,21 +942,13 @@ mod tap_tests {
         // was not fixed up, the kernel drops the packet in ip_rcv_core
         // and recv() returns EAGAIN/EWOULDBLOCK after the timeout.
         let mut buf = [0u8; 4096];
-        // SAFETY: recv on a valid raw socket fd with a valid buffer.
-        let n = unsafe {
-            libc::recv(
-                raw_sock.as_raw_fd(),
-                buf.as_mut_ptr().cast::<libc::c_void>(),
-                buf.len(),
-                0,
-            )
-        };
+        // read(2) on a socket is recv(2) with no flags.
+        let n = std::io::Read::read(&mut std::fs::File::from(raw_sock), &mut buf);
         assert!(
-            n > 0,
+            matches!(n, Ok(n) if n > 0),
             "expected to receive TCP segment(s) from TSO packet; \
              kernel likely dropped the packet due to invalid IPv4 header \
-             checksum (recv returned {n}, errno={})",
-            std::io::Error::last_os_error()
+             checksum (recv returned {n:?})",
         );
     }
 

@@ -668,8 +668,9 @@ impl Vhd {
     }
 
     fn info_static(&self, info_type: u32) -> std::io::Result<virtdisk::GET_VIRTUAL_DISK_INFO> {
-        // SAFETY: We are guaranteed to be holding an open handle, and we
-        // validate the result immediately.
+        // SAFETY: `self.0` is an open virtual disk handle, `info` is a
+        // writable buffer of `size` bytes, and `size` is a valid in/out
+        // pointer, all for the duration of this synchronous call.
         unsafe {
             let mut info = virtdisk::GET_VIRTUAL_DISK_INFO {
                 Version: info_type,
@@ -972,7 +973,8 @@ mod tests {
     use scsi_buffers::OwnedRequestBuffers;
     use std::io::Write;
     use std::os::windows::io::AsRawHandle;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    use std::path::PathBuf;
     use tempfile::TempPath;
     use windows_sys::Win32::Storage::Vhd as native;
 

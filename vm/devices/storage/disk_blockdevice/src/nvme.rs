@@ -80,6 +80,7 @@ fn nvme_command(
     data: &mut (impl IntoBytes + FromBytes + ?Sized + Immutable + KnownLayout),
     command: &NvmeCommand,
 ) -> io::Result<u32> {
+    let data = data.as_mut_bytes();
     let mut cmd = ioctl::NvmeCmd {
         opcode: match opcode {
             Opcode::Admin(nvme_spec::AdminOpcode(code)) | Opcode::Io(nvm::NvmOpcode(code)) => code,
@@ -90,9 +91,9 @@ fn nvme_command(
         cdw2: command.cdw2,
         cdw3: command.cdw3,
         metadata: 0,
-        addr: data.as_mut_bytes().as_mut_ptr() as u64,
+        addr: data.as_mut_ptr() as u64,
         metadata_len: 0,
-        data_len: data.as_mut_bytes().len() as u32,
+        data_len: data.len() as u32,
         cdw10: command.cdw10,
         cdw11: command.cdw11,
         cdw12: command.cdw12,
@@ -103,9 +104,12 @@ fn nvme_command(
         result: !0,
     };
 
-    // SAFETY: The FD is owned by the corresponding File, and this IOCTL is
-    //         legal to call on any valid FD. More documentation on this
-    //         specific ioctl can be found in nvme_ioctl.h.
+    // SAFETY: The fd is kept open by `file`, and `cmd` matches the kernel's
+    // `struct nvme_passthru_cmd` (see nvme_ioctl.h). Its `addr`/`data_len`
+    // describe `data`, which is exclusively borrowed for this call and not
+    // otherwise accessed during it; the kernel transfers at most `data_len`
+    // bytes to or from it and does not retain the address. No metadata buffer
+    // is passed.
     let result = unsafe {
         match opcode {
             Opcode::Admin(_) => ioctl::nvme_ioctl_admin_cmd(file.as_raw_fd(), &mut cmd),

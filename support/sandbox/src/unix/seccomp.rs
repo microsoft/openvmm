@@ -131,11 +131,10 @@ fn survival_syscall_nrs() -> [i64; 4] {
 /// dropped deny entry makes the installed filter *less* restrictive than the
 /// author intended, silently leaving a syscall reachable.
 ///
-/// The recognized set is intentionally limited to syscalls that exist on every
-/// Linux architecture this project targets, expressed in their modern spelling
-/// (`openat` not `open`, `ppoll` not `poll`, `dup3` not `dup2`, `newfstatat`
-/// not `stat`). Legacy aliases can be added behind an architecture `cfg` when a
-/// worker genuinely needs them.
+/// The recognized set primarily uses syscalls available on every supported
+/// Linux architecture, expressed in their modern spelling (`ppoll` rather than
+/// `poll`, `newfstatat` rather than `stat`). Legacy syscalls such as `open` and
+/// `dup2` are recognized behind architecture-specific `cfg` guards.
 pub fn nr_for_name(name: &str) -> Option<i64> {
     let nr = match name {
         // Process lifecycle
@@ -167,7 +166,10 @@ pub fn nr_for_name(name: &str) -> Option<i64> {
         "writev" => libc::SYS_writev,
         "pwrite64" => libc::SYS_pwrite64,
         "close" => libc::SYS_close,
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        "open" => libc::SYS_open,
         "openat" => libc::SYS_openat,
+        "openat2" => libc::SYS_openat2,
         "fstat" => libc::SYS_fstat,
         "newfstatat" => libc::SYS_newfstatat,
         "statx" => libc::SYS_statx,
@@ -921,10 +923,9 @@ mod tests {
             0
         }
 
+        // clone's stack grows down from the end of this 16-byte-aligned buffer.
         let mut stack = vec![0u128; 4096];
-        // SAFETY: The aligned buffer stays alive until each child is reaped.
-        // clone's stack grows down from the end of the allocation.
-        let stack_top = unsafe { stack.as_mut_ptr().add(stack.len()).cast() };
+        let stack_top = stack.as_mut_ptr_range().end.cast();
         for flags in [
             libc::SIGCHLD,
             libc::CLONE_VM | libc::SIGCHLD,
@@ -932,7 +933,9 @@ mod tests {
             libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
         ] {
             // SAFETY: The callback needs no Rust runtime or TLS and returns
-            // directly to libc's child exit path, using its own valid stack.
+            // directly to libc's child exit path. Its stack is `stack`, which
+            // is not otherwise accessed and stays alive until any child that
+            // was unexpectedly created has been reaped below.
             let result = unsafe { libc::clone(child, stack_top, flags, std::ptr::null_mut()) };
             let error = io::Error::last_os_error().raw_os_error();
             if result > 0 {
@@ -1026,12 +1029,15 @@ mod tests {
     fn nr_for_name_resolves_known_and_rejects_unknown() {
         assert_eq!(nr_for_name("read"), Some(libc::SYS_read));
         assert_eq!(nr_for_name("openat"), Some(libc::SYS_openat));
+        assert_eq!(nr_for_name("openat2"), Some(libc::SYS_openat2));
         assert_eq!(nr_for_name("kill"), Some(libc::SYS_kill));
         assert_eq!(nr_for_name("tkill"), Some(libc::SYS_tkill));
         assert_eq!(nr_for_name("tgkill"), Some(libc::SYS_tgkill));
         assert_eq!(nr_for_name("exit_group"), Some(libc::SYS_exit_group));
         assert_eq!(nr_for_name("definitely_not_a_syscall"), None);
-        // Legacy spellings are intentionally not recognized.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        assert_eq!(nr_for_name("open"), Some(libc::SYS_open));
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         assert_eq!(nr_for_name("open"), None);
         assert_eq!(nr_for_name("poll"), None);
     }

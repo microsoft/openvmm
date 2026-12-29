@@ -60,12 +60,17 @@ pub fn nvme_interrupt_state(state: Option<&NvmeManagerSavedState>) -> VPInterrup
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nvme_manager::save_restore::{NvmeManagerSavedState, NvmeSavedDiskConfig};
-    use nvme_driver::save_restore::{
-        CompletionQueueSavedState, IoQueueSavedState, NvmeDriverSavedState,
-        NvmeDriverWorkerSavedState, PendingCommandSavedState, PendingCommandsSavedState,
-        QueueHandlerSavedState, QueuePairSavedState, SubmissionQueueSavedState,
-    };
+    use crate::nvme_manager::save_restore::NvmeManagerSavedState;
+    use crate::nvme_manager::save_restore::NvmeSavedDiskConfig;
+    use nvme_driver::save_restore::CompletionQueueSavedState;
+    use nvme_driver::save_restore::IoQueueSavedState;
+    use nvme_driver::save_restore::NvmeDriverSavedState;
+    use nvme_driver::save_restore::NvmeDriverWorkerSavedState;
+    use nvme_driver::save_restore::PendingCommandSavedState;
+    use nvme_driver::save_restore::PendingCommandsSavedState;
+    use nvme_driver::save_restore::QueueHandlerSavedState;
+    use nvme_driver::save_restore::QueuePairSavedState;
+    use nvme_driver::save_restore::SubmissionQueueSavedState;
     use nvme_spec as spec;
     use zerocopy::FromZeros;
 

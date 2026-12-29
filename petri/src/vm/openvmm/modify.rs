@@ -25,6 +25,7 @@ use openvmm_defs::config::Config;
 use openvmm_defs::config::DeviceVtl;
 use openvmm_defs::config::LoadMode;
 use openvmm_defs::config::PcieDeviceConfig;
+use openvmm_defs::config::PcieHotplugMode;
 use openvmm_defs::config::PcieIommuConfig;
 use openvmm_defs::config::PcieMmioRangeConfig;
 use openvmm_defs::config::PciePortConfig;
@@ -568,8 +569,7 @@ impl PetriVmConfigOpenVmm {
                     .map(|i| PciePortConfig {
                         name: format!("s{}rc{}rp{}", segment, rc_index_in_segment, i),
                         devfn: None,
-                        hotplug: true,
-                        acpi_hotplug: false,
+                        hotplug: Some(PcieHotplugMode::Native),
                         acs_capabilities_supported: Some(0),
                         cxl: false,
                         pasid: false,
@@ -654,8 +654,7 @@ impl PetriVmConfigOpenVmm {
                 .push(PciePortConfig {
                     name: port_name.clone(),
                     devfn: None,
-                    hotplug: false,
-                    acpi_hotplug: false,
+                    hotplug: None,
                     acs_capabilities_supported: Some(0),
                     cxl: false,
                     pasid: false,
@@ -678,7 +677,7 @@ impl PetriVmConfigOpenVmm {
             .flat_map(|rc| &mut rc.ports)
             .find(|port| port.name == port_name)
             .unwrap_or_else(|| panic!("PCIe root port '{port_name}' must be configured first"))
-            .acpi_hotplug = true;
+            .hotplug = Some(PcieHotplugMode::Acpi);
         self
     }
 
@@ -697,8 +696,7 @@ impl PetriVmConfigOpenVmm {
                 .map(|i| PciePortConfig {
                     name: format!("{switch_name}-downstream-{i}"),
                     devfn: None,
-                    hotplug,
-                    acpi_hotplug: false,
+                    hotplug: hotplug.then_some(PcieHotplugMode::Native),
                     acs_capabilities_supported: Some(0),
                     cxl: false,
                     pasid: false,

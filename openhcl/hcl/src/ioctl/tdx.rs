@@ -222,7 +222,9 @@ impl<'a> ProcessorRunner<'a, Tdx<'a>> {
     fn tdx_vp_context(&self) -> &tdx_vp_context {
         // SAFETY: the VP context will not be concurrently accessed by the
         // processor while this VP is in VTL2. This is a TDX partition so the
-        // context union should be interpreted as a `tdx_vp_context`.
+        // context union should be interpreted as a `tdx_vp_context`, which
+        // fits in and is aligned within the context field and is valid for
+        // any bit pattern.
         unsafe { &*(&raw mut (*self.run.get()).context).cast() }
     }
 
@@ -231,7 +233,9 @@ impl<'a> ProcessorRunner<'a, Tdx<'a>> {
     fn tdx_vp_context_mut(&mut self) -> &mut tdx_vp_context {
         // SAFETY: the VP context will not be concurrently accessed by the
         // processor while this VP is in VTL2. This is a TDX partition so the
-        // context union should be interpreted as a `tdx_vp_context`.
+        // context union should be interpreted as a `tdx_vp_context`, which
+        // fits in and is aligned within the context field and is valid for
+        // any bit pattern.
         unsafe { &mut *(&raw mut (*self.run.get()).context).cast() }
     }
 
@@ -613,8 +617,11 @@ impl<'a> super::private::BackingPrivate<'a> for Tdx<'a> {
         )
         .expect("failed registering VTL1 APIC page");
 
-        // SAFETY: The mapping is held for the appropriate lifetime, and the
-        // APIC page is never accessed as any other type, or by any other location.
+        // SAFETY: The page-aligned, page-sized DMA allocation is owned by `vp`
+        // and so stays mapped for 'a. `VmxApicPage` fits in a page and is
+        // valid for any bit pattern. The APIC page is never accessed as any
+        // other type, or by any other location, and all mutation goes through
+        // the `UnsafeCell`.
         let vtl1_apic_page = unsafe { &*vtl1_apic_page.base().cast() };
 
         Ok(Self {
@@ -738,7 +745,9 @@ impl Tdcall for MshvVtlTdcall<'_> {
             }
         };
 
-        // SAFETY: Calling tdcall ioctl with the correct arguments.
+        // SAFETY: the ioctl only reads and writes `mshv_tdcall_args`, which is
+        // valid for the duration of the call. The kernel only issues TD module
+        // calls on behalf of user mode (checked above).
         unsafe {
             // NOTE: This ioctl should never fail, as the tdcall itself failing
             // is returned as output in the structure given by the kernel.

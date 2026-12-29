@@ -12,7 +12,7 @@
 //! registration and dispatch macros, assertions, the `#[uefi::entry]`
 //! entrypoint, the panic handler, and the build-time-patchable config region.
 
-// UNSAFETY: This crate contains unsafe code to perform low-level operations such as managing memory, handling interrupts, and invoking hypercalls.
+// UNSAFETY: Managing memory, handling interrupts, and invoking hypercalls.
 #![expect(unsafe_code)]
 #![cfg_attr(not(test), no_std)]
 

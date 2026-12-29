@@ -182,8 +182,9 @@ impl<'a, T: Backing<'a>> ProcessorRunner<'a, T> {
                     count: 1,
                     regs: &mut reg,
                 };
-                // SAFETY: we know that our file is a vCPU fd, we know the kernel will only read the
-                // correct amount of memory from our pointer, and we verify the return result.
+                // SAFETY: the ioctl reads `mshv_vp_register_args` and reads and
+                // writes the `count` (one) register at `regs`, which is `reg`.
+                // Both are valid for the duration of the call.
                 unsafe {
                     hcl_get_vp_register(
                         self.hcl.mshv_vtl.file.as_raw_fd(),

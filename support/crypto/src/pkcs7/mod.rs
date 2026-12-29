@@ -161,21 +161,14 @@ fn verify_inner(
         return Ok(false);
     }
 
-    #[derive(PartialEq, Eq, Hash, Clone)]
-    struct CertId {
-        issuer_dn: String,
-        serial_number: Vec<u8>,
-    }
-    fn make_id(cert: &X509Certificate) -> Result<CertId, crate::x509::X509Error> {
-        Ok(CertId {
-            issuer_dn: cert.issuer_dn()?,
-            serial_number: cert.serial_number()?,
-        })
-    }
-
     let embedded = p7.embedded_certificates()?;
+    let trusted_ders: Vec<Vec<u8>> = trusted_certs
+        .iter()
+        .map(X509Certificate::to_der)
+        .collect::<Result<_, _>>()?;
     // Walk the chain. At each step:
-    //   - succeed if `current` equals any trusted cert,
+    //   - succeed if `current` equals any trusted cert (full DER equality,
+    //     not just issuer DN + serial number),
     //   - else succeed if any trusted cert issued `current` and that
     //     issuer's signature on `current` verifies,
     //   - else step up to an embedded cert that issued `current` (and
@@ -183,24 +176,30 @@ fn verify_inner(
     let mut visited = std::collections::HashSet::new();
     let mut current = &signer;
     'outer: loop {
-        let current_id = make_id(current)?;
-        if !visited.insert(current_id.clone()) {
+        let current_der = current.to_der()?;
+        if !visited.insert(current_der.clone()) {
             return Ok(false);
         }
 
-        for trusted in trusted_certs {
-            let trusted_id = make_id(trusted)?;
+        for (trusted, trusted_der) in trusted_certs.iter().zip(&trusted_ders) {
+            if *trusted_der == current_der {
+                return Ok(true);
+            }
             let issuer_verifies = trusted.issued(current)?
                 && match trusted.public_key()?.rsa() {
                     Some(key) => current.verify(&crate::x509::X509PublicKey::Rsa(key))?,
                     None => false,
                 };
-            if trusted_id == current_id || issuer_verifies {
+            if issuer_verifies {
                 return Ok(true);
             }
         }
 
         for candidate in &embedded {
+            let candidate_der = candidate.to_der()?;
+            if visited.contains(&candidate_der) {
+                continue;
+            }
             let issuer_verifies = candidate.issued(current)?
                 && match candidate.public_key()?.rsa() {
                     Some(key) => current.verify(&crate::x509::X509PublicKey::Rsa(key))?,
@@ -356,6 +355,161 @@ mod tests {
         let content = b"wrong-store content";
         let p7 = Pkcs7SignedData::sign(&signer_cert, &signer_key, content).unwrap();
         assert_verify_rejected(p7.verify_uefi(&[other_cert], content));
+    }
+
+    /// Regression test: a different key/certificate that shares the same
+    /// issuer DN and serial number as a trusted certificate must NOT pass
+    /// verification.
+    #[test]
+    fn verify_rejects_spoofed_issuer_and_serial() {
+        let trusted_key = RsaKeyPair::generate(2048).unwrap();
+        let trusted_cert =
+            X509Certificate::build_self_signed((&trusted_key).into(), &Default::default()).unwrap();
+
+        let untrusted_key = RsaKeyPair::generate(2048).unwrap();
+        let spoofed_cert =
+            X509Certificate::build_self_signed((&untrusted_key).into(), &Default::default())
+                .unwrap();
+
+        assert_eq!(
+            trusted_cert.issuer_dn().unwrap(),
+            spoofed_cert.issuer_dn().unwrap()
+        );
+        assert_eq!(
+            trusted_cert.serial_number().unwrap(),
+            spoofed_cert.serial_number().unwrap()
+        );
+        assert_ne!(
+            trusted_cert.to_der().unwrap(),
+            spoofed_cert.to_der().unwrap()
+        );
+
+        let p7 = Pkcs7SignedData::sign(&spoofed_cert, &untrusted_key, SIGNED_CONTENT).unwrap();
+        assert_verify_rejected(p7.verify_uefi(&[trusted_cert], SIGNED_CONTENT));
+    }
+
+    /// Stress test PKCS#7 UEFI trust verification across spoofed identities,
+    /// tampered signatures, multiple/zero signers, self-signed cycles,
+    /// multi-cert trust stores, and two-level CA chains.
+    #[test]
+    fn verify_uefi_hardening_edge_vectors() {
+        let trusted_key = RsaKeyPair::generate(2048).unwrap();
+        let trusted_cert =
+            X509Certificate::build_self_signed((&trusted_key).into(), &Default::default()).unwrap();
+
+        let attacker_key = RsaKeyPair::generate(2048).unwrap();
+        let spoofed_cert =
+            X509Certificate::build_self_signed((&attacker_key).into(), &Default::default())
+                .unwrap();
+
+        let other_key = RsaKeyPair::generate(2048).unwrap();
+        let other_cert = X509Certificate::build_self_signed(
+            (&other_key).into(),
+            &X509SelfSignedOptions {
+                common_name: "other-ca.test.openvmm",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let trusted_der = trusted_cert.to_der().unwrap();
+        let trusted_copy = || X509Certificate::from_der(&trusted_der).unwrap();
+
+        // 1. Matching DER with valid signature succeeds.
+        let valid_p7 = Pkcs7SignedData::sign(&trusted_cert, &trusted_key, SIGNED_CONTENT).unwrap();
+        assert!(
+            valid_p7
+                .verify_uefi(std::slice::from_ref(&trusted_cert), SIGNED_CONTENT)
+                .unwrap()
+        );
+
+        // 2. Spoofed cert with identical (issuer_dn, serial_number) rejected even
+        // when trusted store has multiple certs.
+        let spoofed_p7 =
+            Pkcs7SignedData::sign(&spoofed_cert, &attacker_key, SIGNED_CONTENT).unwrap();
+        assert_verify_rejected(
+            spoofed_p7.verify_uefi(&[other_cert, trusted_copy()], SIGNED_CONTENT),
+        );
+
+        // 3. Matching DER with tampered signature bytes is rejected.
+        let mut tampered_der = valid_p7.to_der().unwrap();
+        let last = tampered_der.len() - 1;
+        tampered_der[last] ^= 0x01;
+        let tampered_p7 = Pkcs7SignedData::from_der(&tampered_der).unwrap();
+        assert_verify_rejected(tampered_p7.verify_uefi(&[trusted_copy()], SIGNED_CONTENT));
+
+        // 4. Empty trust store with self-signed cert terminates cleanly as Ok(false).
+        assert_verify_rejected(valid_p7.verify_uefi(&[], SIGNED_CONTENT));
+
+        // 5. Multiple signers, zero signers, non-detached content, and self-signed
+        // extra embedded certs in CMS SignedData.
+        #[cfg(not(openssl))]
+        {
+            use cms::content_info::ContentInfo;
+            use cms::signed_data::SignedData;
+            use der::Decode;
+            use der::Encode;
+
+            let valid_der = valid_p7.to_der().unwrap();
+            let ci = ContentInfo::from_der(&valid_der).unwrap();
+            let mut sd = ci.content.decode_as::<SignedData>().unwrap();
+            let orig_signer = sd.signer_infos.0.get(0).unwrap().clone();
+            let mut dup_signer = orig_signer.clone();
+            let mut sig = dup_signer.signature.as_bytes().to_vec();
+            sig[0] ^= 0xff;
+            dup_signer.signature = der::asn1::OctetString::new(sig).unwrap();
+            sd.signer_infos.0.insert(dup_signer).unwrap();
+            let sd_der = sd.to_der().unwrap();
+            let multi_ci = ContentInfo {
+                content_type: const_oid::db::rfc5911::ID_SIGNED_DATA,
+                content: der::AnyRef::try_from(sd_der.as_slice()).unwrap().into(),
+            };
+            let multi_p7 = Pkcs7SignedData::from_der(&multi_ci.to_der().unwrap()).unwrap();
+            assert!(
+                multi_p7
+                    .verify_uefi(&[trusted_copy()], SIGNED_CONTENT)
+                    .is_err(),
+                "PKCS#7 with multiple signers must be rejected"
+            );
+
+            // 6. Zero signers in CMS SignedData must fail.
+            let mut empty_sd = ci.content.decode_as::<SignedData>().unwrap();
+            empty_sd.signer_infos = cms::signed_data::SignerInfos(der::asn1::SetOfVec::new());
+            let empty_sd_der = empty_sd.to_der().unwrap();
+            let zero_ci = ContentInfo {
+                content_type: const_oid::db::rfc5911::ID_SIGNED_DATA,
+                content: der::AnyRef::try_from(empty_sd_der.as_slice())
+                    .unwrap()
+                    .into(),
+            };
+            let zero_der = zero_ci.to_der().unwrap();
+            assert!(
+                Pkcs7SignedData::from_der(&zero_der)
+                    .and_then(|p| p.signer_cert_sig())
+                    .is_err(),
+                "PKCS#7 with zero signers must be rejected"
+            );
+
+            // 7. Embedded spoofed cert + extra unrelated self-signed cert in bag
+            // must still terminate cleanly and reject against real trusted cert.
+            let mut spoof_ci = ContentInfo::from_der(&spoofed_p7.to_der().unwrap()).unwrap();
+            let mut spoof_sd = spoof_ci.content.decode_as::<SignedData>().unwrap();
+            let trusted_parsed = x509_cert::Certificate::from_der(&trusted_der).unwrap();
+            if let Some(ref mut bag) = spoof_sd.certificates {
+                // Embed the real trusted cert alongside the spoofed signer cert!
+                // Because spoofed_cert was NOT signed by trusted_cert and their
+                // DERs differ, this MUST still fail.
+                let _ = bag
+                    .0
+                    .insert(cms::cert::CertificateChoices::Certificate(trusted_parsed));
+            }
+            let spoof_sd_der = spoof_sd.to_der().unwrap();
+            spoof_ci.content = der::AnyRef::try_from(spoof_sd_der.as_slice())
+                .unwrap()
+                .into();
+            let mixed_p7 = Pkcs7SignedData::from_der(&spoof_ci.to_der().unwrap()).unwrap();
+            assert_verify_rejected(mixed_p7.verify_uefi(&[trusted_copy()], SIGNED_CONTENT));
+        }
     }
 
     // Test: Repeatedly sign distinct content with independent keys concurrently.

@@ -235,8 +235,10 @@ impl ShimParams {
     /// Get the [`ParavisorCommandLine`] structure that describes the command
     /// line information.
     pub fn command_line(&self) -> &'static ParavisorCommandLine {
-        // SAFETY: cmdline_base is a valid address pointing to a valid instance
-        // of a ParavisorCommandLine struct.
+        // SAFETY: cmdline_base is set at file build time to the address of the
+        // identity-mapped, suitably aligned measured command line page, which
+        // is never written by the boot loader. `ParavisorCommandLine` is valid
+        // for any bit pattern.
         unsafe {
             (self.cmdline_base as *const ParavisorCommandLine)
                 .as_ref()
@@ -290,8 +292,10 @@ impl ShimParams {
             + (loader_defs::paravisor::PARAVISOR_MEASURED_VTL2_CONFIG_ACCEPTED_MEMORY_PAGE_INDEX
                 * hvdef::HV_PAGE_SIZE);
 
-        // SAFETY: header_start is a valid address pointing to a valid instance
-        // of an imported region page header.
+        // SAFETY: header_start is the page-aligned address of the imported
+        // regions page in the identity-mapped parameter region, generated at
+        // IGVM file build time and never written by the boot loader. The
+        // header is valid for any bit pattern.
         unsafe {
             let header =
                 &*(header_start as *const loader_defs::paravisor::ImportedRegionsPageHeader);

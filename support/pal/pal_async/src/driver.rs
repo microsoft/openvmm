@@ -3,9 +3,6 @@
 
 //! Driver trait.
 
-// UNSAFETY: Needed to define and implement the unsafe new_dyn_overlapped_file method.
-#![cfg_attr(any(windows, target_os = "linux"), expect(unsafe_code))]
-
 cfg_select! {
     unix => {
         use crate::fd::FdReadyDriver;
@@ -96,8 +93,14 @@ pub trait Driver: 'static + Send + Sync {
     ///
     /// # Safety
     ///
-    /// All memory referenced by the SQE must remain valid for the lifetime of
-    /// the returned future.
+    /// The SQE must be valid for the kernel to execute, and all memory
+    /// referenced by the SQE must remain valid for the lifetime of the returned
+    /// future.
+    ///
+    /// The SQE must produce exactly one completion: multishot operations and
+    /// flags that suppress or add completions (such as
+    /// `IOSQE_CQE_SKIP_SUCCESS`) are not allowed. The SQE's `user_data` is
+    /// overwritten by the implementation.
     ///
     /// This can be hard to do safely; in particular, if this future can be
     /// leaked (via [`std::mem::forget`] or otherwise) then the caller must
@@ -214,7 +217,9 @@ where
         use crate::io_uring::IoUringSubmit as _;
 
         Box::pin(async move {
-            // SAFETY: caller guarantees contract
+            // SAFETY: `IoUringSubmit::submit` has the same contract as this
+            // function, which the caller upholds; the returned future awaits
+            // the submission future to completion.
             unsafe {
                 self.io_uring_submitter()
                     .ok_or(io::ErrorKind::Unsupported)?
@@ -246,7 +251,8 @@ where
         &self,
         handle: RawHandle,
     ) -> io::Result<PollImpl<dyn IoOverlapped>> {
-        // SAFETY: caller guarantees contract
+        // SAFETY: `OverlappedIoDriver::new_overlapped_file` has the same
+        // contract as this function, which the caller upholds.
         Ok(smallbox::smallbox!(unsafe {
             self.new_overlapped_file(handle)
         }?))
@@ -286,7 +292,8 @@ impl Driver for Box<dyn Driver> {
         &self,
         sqe: crate::io_uring::Entry,
     ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<i32>> + Send + '_>> {
-        // SAFETY: caller guarantees contract
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
         unsafe { self.as_ref().io_uring_submit(sqe) }
     }
 }
@@ -309,7 +316,8 @@ impl Driver for Box<dyn Driver> {
         &self,
         handle: RawHandle,
     ) -> io::Result<PollImpl<dyn IoOverlapped>> {
-        // SAFETY: caller guarantees contract
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
         unsafe { self.as_ref().new_dyn_overlapped_file(handle) }
     }
 }
@@ -347,7 +355,8 @@ impl Driver for Arc<dyn Driver> {
         &self,
         sqe: crate::io_uring::Entry,
     ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<i32>> + Send + '_>> {
-        // SAFETY: caller guarantees contract
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
         unsafe { self.as_ref().io_uring_submit(sqe) }
     }
 }
@@ -370,7 +379,8 @@ impl Driver for Arc<dyn Driver> {
         &self,
         handle: RawHandle,
     ) -> io::Result<PollImpl<dyn IoOverlapped>> {
-        // SAFETY: caller guarantees contract
+        // SAFETY: forwarding to the same method with the same contract, which
+        // the caller upholds.
         unsafe { self.as_ref().new_dyn_overlapped_file(handle) }
     }
 }

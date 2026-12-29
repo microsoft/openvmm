@@ -538,7 +538,10 @@ fn shim_main(shim_params_raw_offset: isize) -> ! {
     arch::initialize_serial_io(&p);
 
     // Enable the in-memory log.
-    boot_logger_memory_init(p.log_buffer);
+    //
+    // SAFETY: The log buffer range comes from the measured shim parameters. It
+    // is identity mapped and reserved at file build time for the log only.
+    unsafe { boot_logger_memory_init(p.log_buffer) };
 
     // Enable global log crate.
     log::set_logger(&boot_logger::BOOT_LOGGER).unwrap();
@@ -770,13 +773,17 @@ fn shim_main(shim_params_raw_offset: isize) -> ! {
 
     cfg_select! {
         target_arch = "x86_64" => {
-            // SAFETY: the parameter blob is trusted.
+            // SAFETY: The kernel entry address comes from the measured shim
+            // parameters and points to the loaded kernel's 64-bit entry point,
+            // which takes the boot parameters in RSI and never returns.
             let kernel_entry: extern "C" fn(u64, &loader_defs::linux::boot_params) -> ! =
                 unsafe { core::mem::transmute(p.kernel_entry_address) };
             kernel_entry(0, &boot_params.0)
         }
         target_arch = "aarch64" => {
-            // SAFETY: the parameter blob is trusted.
+            // SAFETY: The kernel entry address comes from the measured shim
+            // parameters and points to the loaded kernel's entry point, which
+            // takes the device tree address in X0 and never returns.
             let kernel_entry: extern "C" fn(
                 fdt_data: *const u8,
                 mbz0: u64,
@@ -785,7 +792,11 @@ fn shim_main(shim_params_raw_offset: isize) -> ! {
             ) -> ! = unsafe { core::mem::transmute(p.kernel_entry_address) };
             // Disable MMU for kernel boot without EFI, as required by the boot protocol.
             // Flush (and invalidate) the caches, as that is required for disabling MMU.
-            // SAFETY: Just changing a bit in the register and then jumping to the kernel.
+            // SAFETY: The boot loader runs identity mapped, so disabling the MMU
+            // does not change the addresses of the code, stack, or data in use.
+            // The asm only clobbers its temporary register, and the TLB
+            // invalidation and barriers complete the change before the jump
+            // to the kernel.
             unsafe {
                 core::arch::asm!(
                     "

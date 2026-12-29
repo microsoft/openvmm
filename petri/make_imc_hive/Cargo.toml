@@ -11,6 +11,7 @@ windows-sys = { workspace = true, features = ["Wdk_System_OfflineRegistry", "Win
 
 anyhow.workspace = true
 widestring.workspace = true
+zerocopy.workspace = true
 
 [lints]
 workspace = true

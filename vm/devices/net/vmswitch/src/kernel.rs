@@ -38,6 +38,10 @@ impl KernelVmNic {
         let mut partition_id = [0; 8];
         getrandom::fill(&mut partition_id).expect("rng failure");
 
+        // SAFETY: `vmbus_handle` is open, and all strings are NUL-terminated
+        // and, like `mac_address` and `raw_handle`, outlive the calls. On
+        // success, VmsIfNicCreateSynthetic returns a new handle that is owned
+        // by the caller.
         let handle = unsafe {
             let mut raw_handle = null_mut();
             vmsif::chk(vmsif::VmsIfNicCreateSynthetic(
@@ -80,6 +84,8 @@ impl KernelVmNic {
     /// Connects the NIC to a port on the given switch.
     pub fn connect(&mut self, id: &SwitchPortId) -> io::Result<()> {
         let (switch16, port16) = id.c_ids();
+        // SAFETY: the NIC handle is open, and all strings are NUL-terminated
+        // and outlive the call.
         unsafe {
             vmsif::chk(vmsif::VmsIfNicConnect(
                 self.nic.as_raw_handle(),
@@ -94,6 +100,8 @@ impl KernelVmNic {
     }
 
     pub fn suspend(&self) -> io::Result<()> {
+        // SAFETY: the NIC handle is open, and the empty NUL-terminated name
+        // outlives the call.
         unsafe {
             vmsif::chk(vmsif::VmsIfNicSuspendSynthetic(
                 self.nic.as_raw_handle(),
@@ -103,6 +111,9 @@ impl KernelVmNic {
     }
 
     pub fn resume(&self) -> io::Result<()> {
+        // SAFETY: the NIC handle is open, the empty NUL-terminated name
+        // outlives the call, and a null overlapped pointer requests a
+        // synchronous call.
         unsafe {
             vmsif::chk(vmsif::VmsIfNicResumeSynthetic(
                 self.nic.as_raw_handle(),
@@ -123,7 +134,10 @@ impl SwitchPort {
         let mut raw_handle = null_mut();
         let (switch16, port16) = id.c_ids();
 
-        // SAFETY: no special considerations to call this API
+        // SAFETY: the strings are NUL-terminated and outlive the call, a null
+        // friendly name is permitted, and `raw_handle` is a valid out pointer.
+        // On success, VmsIfPortCreateWithHandle returns a new handle that is
+        // owned by the caller.
         unsafe {
             vmsif::chk(vmsif::VmsIfPortCreateWithHandle(
                 &mut raw_handle,

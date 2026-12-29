@@ -3,10 +3,6 @@
 
 //! A worker that runs chipset devices in a separate process.
 
-// UNSAFETY: The guest_memory_proxy module implements GuestMemoryAccess which
-// requires unsafe code to work with raw pointers for reading/writing guest memory.
-#![expect(unsafe_code)]
-
 use mesh::MeshPayload;
 
 mod guestmem;

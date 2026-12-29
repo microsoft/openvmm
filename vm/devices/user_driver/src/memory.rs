@@ -20,7 +20,11 @@ pub const PAGE_SIZE64: u64 = PAGE_SIZE as u64;
 ///
 /// # Safety
 /// The implementor must ensure that the VA region from `base()..base() + len()`
-/// remains mapped for the lifetime.
+/// is non-null and remains mapped, readable, and writable for the lifetime of
+/// the object, that `base()` and `len()` always return the same values, and
+/// that the region is never accessed through non-atomic Rust references (it is
+/// shared with the device and accessed via [`MemoryBlock`]'s atomic
+/// accessors).
 pub unsafe trait MappedDmaTarget: Send + Sync {
     /// The virtual address of the mapped memory.
     fn base(&self) -> *const u8;
@@ -66,8 +70,8 @@ impl RestrictedView {
 // (which were validated in `new`).
 unsafe impl MappedDmaTarget for RestrictedView {
     fn base(&self) -> *const u8 {
-        // SAFETY: verified in `new` to be in bounds.
-        unsafe { self.mem.base().add(self.offset) }
+        // In bounds of `mem`'s region, as verified in `new`.
+        self.mem.base().wrapping_add(self.offset)
     }
 
     fn len(&self) -> usize {
@@ -86,6 +90,8 @@ unsafe impl MappedDmaTarget for RestrictedView {
     }
 
     fn view(&self, offset: usize, len: usize) -> Option<MemoryBlock> {
+        // Keep nested views within this view, not just within `mem`.
+        assert!(self.len >= offset && self.len - offset >= len);
         Some(MemoryBlock::new(RestrictedView::new(
             self.mem.clone(),
             self.offset.strict_add(offset),
@@ -121,10 +127,14 @@ unsafe impl Sync for MemoryBlock {}
 impl MemoryBlock {
     /// Creates a new memory block backed by `mem`.
     pub fn new<T: 'static + MappedDmaTarget>(mem: T) -> Self {
+        // Query the region only after `mem` has reached its final location, so
+        // that the pointer stays valid even if `mem` owns the memory through a
+        // `Box` (moving which would invalidate earlier pointers).
+        let mem = Arc::new(mem);
         Self {
             base: mem.base(),
             len: mem.len(),
-            mem: Arc::new(mem),
+            mem,
         }
     }
 
@@ -172,7 +182,11 @@ impl MemoryBlock {
 
     /// Gets the buffer as an atomic slice.
     pub fn as_slice(&self) -> &[AtomicU8] {
-        // SAFETY: the underlying memory is valid for the lifetime of `mem`.
+        // SAFETY: Per the `MappedDmaTarget` contract, `base..base + len` (as
+        // captured from `mem`) is non-null, mapped readable and writable while
+        // `mem` (owned by `self`) is alive, and only accessed atomically.
+        // `AtomicU8` has the size and alignment of `u8` and permits the shared
+        // mutation that the device and other threads perform.
         unsafe { std::slice::from_raw_parts(self.base.cast(), self.len) }
     }
 
@@ -205,5 +219,103 @@ impl MemoryBlock {
     /// returned by [`Self::pfns`].
     pub fn offset_in_page(&self) -> u32 {
         self.base.addr() as u32 % PAGE_SIZE as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[repr(C, align(4096))]
+    struct Page([AtomicU8; PAGE_SIZE]);
+
+    /// Page-aligned heap memory with fake PFNs.
+    struct HeapDmaTarget {
+        pages: Box<[Page]>,
+        pfns: Vec<u64>,
+    }
+
+    impl HeapDmaTarget {
+        fn new(pfns: Vec<u64>) -> Self {
+            let pages = pfns
+                .iter()
+                .map(|_| Page([const { AtomicU8::new(0) }; PAGE_SIZE]))
+                .collect();
+            Self { pages, pfns }
+        }
+    }
+
+    // SAFETY: The boxed pages are a non-null, readable and writable heap
+    // allocation with a fixed address that lives as long as `self`, and they
+    // are only accessed through atomics.
+    unsafe impl MappedDmaTarget for HeapDmaTarget {
+        fn base(&self) -> *const u8 {
+            self.pages.as_ptr().cast()
+        }
+
+        fn len(&self) -> usize {
+            self.pages.len() * PAGE_SIZE
+        }
+
+        fn pfns(&self) -> &[u64] {
+            &self.pfns
+        }
+
+        fn pfn_bias(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn subblock_views_share_memory_and_pfns() {
+        let block = MemoryBlock::new(HeapDmaTarget::new(vec![10, 20, 30]));
+        let sub = block.subblock(0x1800, 0x1000);
+        assert_eq!(sub.len(), 0x1000);
+        assert_eq!(sub.base(), block.base().wrapping_add(0x1800));
+        assert_eq!(sub.offset_in_page(), 0x800);
+        assert_eq!(sub.pfns(), &[20, 30]);
+
+        sub.write_obj(0xffc, &0x1234_5678u32);
+        assert_eq!(block.read_obj::<u32>(0x27fc), 0x1234_5678);
+        block.write_at(0x1800, &[1, 2, 3]);
+        let mut buf = [0; 3];
+        sub.read_at(0, &mut buf);
+        assert_eq!(buf, [1, 2, 3]);
+
+        // A view of a view accumulates offsets against the original block.
+        let nested = sub.subblock(0x10, 0x20);
+        assert_eq!(nested.base(), block.base().wrapping_add(0x1810));
+        assert_eq!(nested.pfns(), &[20]);
+        // Fill the view and one guard byte on each side, then check that only
+        // the view is cleared.
+        block.write_at(0x180f, &[0xff; 0x22]);
+        nested.write_zeros(0, 0x20);
+        let bytes: Vec<u8> = block.as_slice()[0x180f..0x1831]
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .collect();
+        let mut expected = [0; 0x22];
+        expected[0] = 0xff;
+        expected[0x21] = 0xff;
+        assert_eq!(bytes, expected);
+        assert_eq!(block.as_slice()[0x1800].load(Ordering::Relaxed), 1);
+
+        // Empty views at the end are allowed.
+        assert_eq!(block.subblock(0x3000, 0).len(), 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn subblock_past_end_panics() {
+        let block = MemoryBlock::new(HeapDmaTarget::new(vec![10, 20, 30]));
+        block.subblock(0x2000, 0x1001);
+    }
+
+    #[test]
+    #[should_panic]
+    fn nested_subblock_past_end_panics() {
+        let block = MemoryBlock::new(HeapDmaTarget::new(vec![10, 20, 30]));
+        block.subblock(0x1000, 0x1000).subblock(0x800, 0x801);
     }
 }

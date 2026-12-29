@@ -15,7 +15,6 @@ use crate::win::encode_object;
 use std::sync::LazyLock;
 use windows::Win32::Foundation::STATUS_INVALID_SIGNATURE;
 use windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE;
-use windows::Win32::Security::Cryptography::BCRYPT_ECCKEY_BLOB;
 use windows::Win32::Security::Cryptography::BCRYPT_ECCPUBLIC_BLOB;
 use windows::Win32::Security::Cryptography::BCRYPT_ECDSA_P384_ALGORITHM;
 use windows::Win32::Security::Cryptography::BCRYPT_ECDSA_PUBLIC_P384_MAGIC;
@@ -43,6 +42,16 @@ use windows::Win32::Security::Cryptography::X509_OBJECT_IDENTIFIER;
 use windows::Win32::Security::Cryptography::X509_PUBLIC_KEY_INFO;
 use windows::Win32::Security::Cryptography::szOID_ECC_CURVE_P384;
 use windows::Win32::Security::Cryptography::szOID_ECC_PUBLIC_KEY;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
+
+/// Native-endian header of a `BCRYPT_ECCKEY_BLOB`.
+#[repr(C)]
+#[derive(IntoBytes, Immutable)]
+struct EccKeyBlobHeader {
+    magic: u32,
+    key_size: u32,
+}
 
 static ECDSA_P384: LazyLock<Result<AlgHandle, EcdsaError>> = LazyLock::new(|| {
     let mut handle = BCRYPT_ALG_HANDLE::default();
@@ -75,10 +84,13 @@ pub struct EcdsaSignatureInner(Vec<u8>);
 
 impl EcdsaSignatureInner {
     pub fn from_der(curve: EcdsaCurve, der: &[u8]) -> Result<Self, EcdsaError> {
-        let decoded =
-            decode_object::<CERT_ECC_SIGNATURE>(X509_ECC_SIGNATURE, der).map_err(EcdsaError)?;
+        // SAFETY: X509_ECC_SIGNATURE decodes to a CERT_ECC_SIGNATURE.
+        let decoded = unsafe { decode_object::<CERT_ECC_SIGNATURE>(X509_ECC_SIGNATURE, der) }
+            .map_err(EcdsaError)?;
         let components = decoded.get();
-        let canonical = encode_object(X509_ECC_SIGNATURE, components)
+        // SAFETY: `components` is a CERT_ECC_SIGNATURE whose blobs point into
+        // the decoded allocation owned by `decoded`.
+        let canonical = unsafe { encode_object(X509_ECC_SIGNATURE, components) }
             .map_err(|e| err(e, "encoding the ECDSA signature as DER"))?;
         if canonical != der {
             return Err(invalid_err("ECDSA signature is not unsigned canonical DER"));
@@ -143,7 +155,9 @@ impl EcdsaSignatureInner {
                 pbData: s.as_mut_ptr(),
             },
         };
-        encode_object(X509_ECC_SIGNATURE, &components)
+        // SAFETY: `components` is a CERT_ECC_SIGNATURE whose blobs point to
+        // the live local buffers `r` and `s` with matching lengths.
+        unsafe { encode_object(X509_ECC_SIGNATURE, &components) }
             .map_err(|e| err(e, "encoding the ECDSA signature as DER"))
     }
 }
@@ -254,21 +268,14 @@ impl EcdsaPublicKeyInner {
             return Err(invalid_err("unexpected EC public key coordinate lengths"));
         }
 
-        let header = BCRYPT_ECCKEY_BLOB {
-            dwMagic: match curve {
+        let header = EccKeyBlobHeader {
+            magic: match curve {
                 EcdsaCurve::P384 => BCRYPT_ECDSA_PUBLIC_P384_MAGIC,
             },
-            cbKey: key_size as u32,
+            key_size: key_size as u32,
         };
-        let mut blob = Vec::with_capacity(size_of::<BCRYPT_ECCKEY_BLOB>() + key_size * 2);
-        // SAFETY: `BCRYPT_ECCKEY_BLOB` is a `repr(C)` plain-old-data struct of
-        // two `u32`s, so reading its bytes is well-defined.
-        blob.extend_from_slice(unsafe {
-            std::slice::from_raw_parts(
-                std::ptr::from_ref(&header).cast::<u8>(),
-                size_of::<BCRYPT_ECCKEY_BLOB>(),
-            )
-        });
+        let mut blob = Vec::with_capacity(size_of::<EccKeyBlobHeader>() + key_size * 2);
+        blob.extend_from_slice(header.as_bytes());
         blob.extend_from_slice(&public_key.qx);
         blob.extend_from_slice(&public_key.qy);
 
@@ -285,14 +292,20 @@ impl EcdsaPublicKeyInner {
     }
 
     pub fn from_public_key_der(spki_der: &[u8]) -> Result<Self, EcdsaError> {
-        let decoded = decode_object::<CERT_PUBLIC_KEY_INFO>(X509_PUBLIC_KEY_INFO, spki_der)
-            .map_err(EcdsaError)?;
-        Self::from_cert_public_key_info(decoded.get())
+        // SAFETY: X509_PUBLIC_KEY_INFO decodes to a CERT_PUBLIC_KEY_INFO.
+        let decoded =
+            unsafe { decode_object::<CERT_PUBLIC_KEY_INFO>(X509_PUBLIC_KEY_INFO, spki_der) }
+                .map_err(EcdsaError)?;
+        // SAFETY: `decoded` owns the allocation that the decoded structure's
+        // pointers reference.
+        unsafe { Self::from_cert_public_key_info(decoded.get()) }
     }
 
     pub fn to_public_key_der(&self) -> Result<Vec<u8>, EcdsaError> {
         let info = self.to_public_key_info()?;
-        encode_object(X509_PUBLIC_KEY_INFO, &info.as_info())
+        // SAFETY: `as_info` describes the static OID and the buffers owned by
+        // `info`, which outlives the call.
+        unsafe { encode_object(X509_PUBLIC_KEY_INFO, &info.as_info()) }
             .map_err(|e| err(e, "encoding the SubjectPublicKeyInfo"))
     }
 
@@ -301,9 +314,12 @@ impl EcdsaPublicKeyInner {
         let curve_oid = match self.curve {
             EcdsaCurve::P384 => szOID_ECC_CURVE_P384,
         };
-        let parameters = encode_object(X509_OBJECT_IDENTIFIER, &curve_oid)
+        // SAFETY: X509_OBJECT_IDENTIFIER takes a pointer to an OID string
+        // pointer; `curve_oid` is a static NUL-terminated string.
+        let parameters = unsafe { encode_object(X509_OBJECT_IDENTIFIER, &curve_oid) }
             .map_err(|e| err(e, "encoding the EC named-curve OID"))?;
-        Ok(PublicKeyInfo::new(szOID_ECC_PUBLIC_KEY, parameters, point))
+        // SAFETY: szOID_ECC_PUBLIC_KEY is a static NUL-terminated string.
+        Ok(unsafe { PublicKeyInfo::new(szOID_ECC_PUBLIC_KEY, parameters, point) })
     }
 
     /// Import a `CERT_PUBLIC_KEY_INFO` (SubjectPublicKeyInfo) as an ECDSA public
@@ -311,7 +327,13 @@ impl EcdsaPublicKeyInner {
     /// determined from the imported key. This lets the `x509` module hand a
     /// certificate's already-parsed public-key info directly to the ECDSA
     /// backend rather than re-serializing it.
-    pub(crate) fn from_cert_public_key_info(
+    ///
+    /// # Safety
+    ///
+    /// The OID string and blobs in `info` must be null or describe memory
+    /// that is valid for reads for the duration of the call (as is the case
+    /// for structures decoded by CryptoAPI while their allocation is alive).
+    pub(crate) unsafe fn from_cert_public_key_info(
         info: &CERT_PUBLIC_KEY_INFO,
     ) -> Result<Self, EcdsaError> {
         // Reject non-EC keys. The OID is a null-terminated ASCII PSTR.
@@ -379,7 +401,9 @@ impl EcdsaPublicKeyInner {
 
     pub fn public_key_bytes(&self) -> Result<EcdsaPublicKeyComponents, EcdsaError> {
         let mut blob_len: u32 = 0;
-        // SAFETY: FFI call to query the required buffer size.
+        // SAFETY: `self.handle` is a valid key handle, BCRYPT_ECCPUBLIC_BLOB
+        // is a static NUL-terminated wide string, and with no output buffer
+        // the call only writes the required size to `blob_len`.
         unsafe {
             BCryptExportKey(
                 self.handle.0,
@@ -409,7 +433,7 @@ impl EcdsaPublicKeyInner {
         .map_err(|e| err(e, "exporting the public key"))?;
 
         // BCrypt ECC public blob layout: BCRYPT_ECCKEY_BLOB header + X + Y
-        let header_size = size_of::<BCRYPT_ECCKEY_BLOB>();
+        let header_size = size_of::<EccKeyBlobHeader>();
         let key_size = self.curve.key_size();
 
         Ok(EcdsaPublicKeyComponents {
