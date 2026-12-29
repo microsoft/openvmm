@@ -4692,7 +4692,6 @@ dependencies = [
  "libc",
  "lx",
  "pal",
- "parking_lot",
  "static_assertions",
  "tempfile",
  "test_with_tracing",
