@@ -34,7 +34,12 @@ impl PolledPipe {
     /// end of a [`std::io::pipe`].
     pub fn new(driver: &(impl ?Sized + Driver), file: impl Into<OwnedFd>) -> io::Result<Self> {
         let file = File::from(file.into());
-        let fd_ready = driver.new_dyn_fd_ready(file.as_raw_fd())?;
+        // SAFETY: `self` owns `file` and provides no way to replace or close it
+        // while `fd_ready` is alive (there is intentionally no `get_mut`).
+        // `fd_ready` is declared first so it is dropped before `file`, and
+        // `into_inner` moves the file out to the caller, so `fd_ready` is
+        // dropped while the file is still open.
+        let fd_ready = unsafe { driver.new_dyn_fd_ready(file.as_raw_fd())? };
         set_nonblocking(&file, true)?;
         Ok(Self { fd_ready, file })
     }
@@ -52,6 +57,13 @@ impl PolledPipe {
     }
 
     /// Returns the inner file.
+    //
+    // There is intentionally no `get_mut`. With `&mut File`, safe code could
+    // replace the file, closing the fd that `fd_ready` is registered on while
+    // the registration is still live. That violates the safety contract of
+    // `new_dyn_fd_ready` and can cause a use-after-free in the epoll backend
+    // if the fd number is reused. Do not add one; use `get()` (`&File`
+    // implements `Read` and `Write`) or `poll_io`.
     pub fn get(&self) -> &File {
         &self.file
     }
@@ -76,7 +88,19 @@ impl PolledPipe {
         )
     }
 
-    fn poll_io<F, R>(
+    /// Calls nonblocking operation `f` when the file has at least one event in
+    /// `events` ready.
+    ///
+    /// Uses interest slot `slot` to allow multiple concurrent operations.
+    ///
+    /// If `f` returns `Err(err)` with `err.kind() ==
+    /// io::ErrorKind::WouldBlock`, then this re-polls the file for readiness
+    /// and returns `Poll::Pending`.
+    ///
+    /// This is useful for files with nonstandard read or write semantics, or
+    /// for issuing operations other than `read` and `write` (such as ioctls)
+    /// that are gated on readiness.
+    pub fn poll_io<F, R>(
         &mut self,
         cx: &mut Context<'_>,
         slot: InterestSlot,

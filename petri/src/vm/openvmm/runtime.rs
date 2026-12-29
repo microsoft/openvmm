@@ -814,9 +814,8 @@ impl PetriVmInner {
                 socket
                     .set_connect_timeout(Duration::from_secs(5))
                     .context("failed to set AF_VSOCK connect timeout")?;
-                let mut socket = PolledSocket::new(&self.resources.driver, socket)
-                    .context("failed to create polled AF_VSOCK socket")?
-                    .convert();
+                let mut socket = PolledSocket::new(&self.resources.driver, socket.into())
+                    .context("failed to create polled AF_VSOCK socket")?;
                 socket
                     .connect(&VmAddress::vsock(guest_cid, PIPETTE_PORT).into())
                     .await

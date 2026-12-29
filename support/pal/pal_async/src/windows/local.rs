@@ -393,7 +393,7 @@ impl WaitCancel {
 impl WaitDriver for LocalDriver {
     type Wait = Wait;
 
-    fn new_wait(&self, handle: RawHandle) -> io::Result<Self::Wait> {
+    unsafe fn new_wait(&self, handle: RawHandle) -> io::Result<Self::Wait> {
         let id = self.inner.lock_sys_state().add_handle(handle);
         Ok(Wait {
             inner: self.inner.clone(),
@@ -431,7 +431,7 @@ impl PollWait for Wait {
 impl SocketReadyDriver for LocalDriver {
     type SocketReady = SocketReady;
 
-    fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady> {
+    unsafe fn new_socket_ready(&self, socket: RawSocket) -> io::Result<Self::SocketReady> {
         // Ensure the AFD file has been opened.
         AFD_FILE.get_or_try_init(afd::open_afd)?;
 

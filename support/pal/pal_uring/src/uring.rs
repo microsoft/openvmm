@@ -67,7 +67,7 @@ impl<T: Initiate> FdReady<T> {
 impl FdReadyDriver for IoInitiator {
     type FdReady = FdReady<Self>;
 
-    fn new_fd_ready(&self, fd: RawFd) -> io::Result<Self::FdReady> {
+    unsafe fn new_fd_ready(&self, fd: RawFd) -> io::Result<Self::FdReady> {
         Ok(FdReady::new(self.clone(), fd))
     }
 }
@@ -147,7 +147,7 @@ enum FdWaitInner<T: Initiate> {
 impl WaitDriver for IoInitiator {
     type Wait = FdWait<Self>;
 
-    fn new_wait(&self, fd: RawFd, read_size: usize) -> io::Result<Self::Wait> {
+    unsafe fn new_wait(&self, fd: RawFd, read_size: usize) -> io::Result<Self::Wait> {
         Ok(FdWait::new(self.clone(), fd, read_size))
     }
 }
