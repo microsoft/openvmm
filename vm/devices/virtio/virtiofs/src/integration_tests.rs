@@ -117,9 +117,10 @@ impl TestHarness {
     async fn enable(&mut self) {
         let resources = self.resources();
         self.device
-            .start_queue(0, resources, &VirtioDeviceFeatures::new(), None)
+            .configure_queue(0, resources, &VirtioDeviceFeatures::new(), None)
             .await
             .unwrap();
+        self.device.start_queue(0).await;
     }
 
     /// Returns the resources for a queue backed by this harness's rings.
@@ -623,7 +624,7 @@ async fn start_thread_backed_device(
     let mut queues: Vec<_> = (0..3).map(|_| TestHarness::new(driver)).collect();
     for (index, queue) in queues.iter().enumerate() {
         device
-            .start_queue(
+            .configure_queue(
                 index as u16,
                 queue.resources(),
                 &VirtioDeviceFeatures::new(),
@@ -631,6 +632,7 @@ async fn start_thread_backed_device(
             )
             .await
             .unwrap();
+        device.start_queue(index as u16).await;
     }
     queues[1].fuse_init(0).await;
     (device, queues)
@@ -674,7 +676,7 @@ async fn each_queue_uses_its_own_thread(driver: DefaultDriver) {
     complete_getattr(&mut queues[2], request).await;
     assert_eq!(threads.lock().last(), Some(&served_by[2]));
     device
-        .start_queue(
+        .configure_queue(
             0,
             queues[0].resources(),
             &VirtioDeviceFeatures::new(),
@@ -682,6 +684,7 @@ async fn each_queue_uses_its_own_thread(driver: DefaultDriver) {
         )
         .await
         .unwrap();
+    device.start_queue(0).await;
     let request = post_getattr(&mut queues[0], 2, FUSE_ROOT_ID);
     complete_getattr(&mut queues[0], request).await;
     assert_eq!(threads.lock().last(), Some(&served_by[0]));

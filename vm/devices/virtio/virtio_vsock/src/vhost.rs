@@ -454,7 +454,7 @@ impl VhostMemory {
 
 struct QueueRuntime {
     params: QueueParams,
-    _kick: Option<Event>,
+    kick: Option<Event>,
     _call: Option<Event>,
     _proxy: Option<EventProxy>,
 }
@@ -463,7 +463,7 @@ impl QueueRuntime {
     fn event_queue(params: QueueParams) -> Self {
         Self {
             params,
-            _kick: None,
+            kick: None,
             _call: None,
             _proxy: None,
         }
@@ -473,6 +473,8 @@ impl QueueRuntime {
 /// A virtio-vsock device whose data path is handled by Linux `vhost_vsock`.
 #[derive(InspectMut)]
 pub struct VhostVsockDevice {
+    #[inspect(skip)]
+    control: virtio::VirtioDeviceControl,
     guest_cid: u32,
     #[inspect(skip)]
     driver: VmTaskDriver,
@@ -486,9 +488,12 @@ pub struct VhostVsockDevice {
     memory: Option<VhostMemory>,
     #[inspect(skip)]
     queues: [Option<QueueRuntime>; QUEUE_COUNT],
+    #[inspect(iter_by_index)]
+    enabled_queues: [bool; QUEUE_COUNT],
     negotiated_features: VirtioDeviceFeatures,
     features_set: bool,
     running: bool,
+    activation_failed: bool,
 }
 
 impl VhostVsockDevice {
@@ -497,18 +502,22 @@ impl VhostVsockDevice {
         driver_source: &VmTaskDriverSource,
         vhost: OwnedFd,
         guest_cid: u32,
+        control: virtio::VirtioDeviceControl,
     ) -> anyhow::Result<Self> {
         let (backend, kernel_features) = VhostBackend::new(vhost, guest_cid)?;
         Ok(Self {
+            control,
             guest_cid,
             driver: driver_source.simple(),
             backend,
             kernel_features,
             memory: None,
             queues: [const { None }; QUEUE_COUNT],
+            enabled_queues: [false; QUEUE_COUNT],
             negotiated_features: VirtioDeviceFeatures::new(),
             features_set: false,
             running: false,
+            activation_failed: false,
         })
     }
 
@@ -608,7 +617,7 @@ impl VhostVsockDevice {
 
         Ok(QueueRuntime {
             params,
-            _kick: Some(kick),
+            kick: Some(kick),
             _call: Some(call),
             _proxy: proxy,
         })
@@ -651,7 +660,7 @@ impl VirtioDevice for VhostVsockDevice {
         tracelimit::warn_ratelimited!(offset, val, "vhost-vsock: unexpected config write");
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         index: u16,
         resources: QueueResources,
@@ -661,9 +670,12 @@ impl VirtioDevice for VhostVsockDevice {
         let queue_index = usize::from(index);
         anyhow::ensure!(queue_index < QUEUE_COUNT, "invalid queue index {index}");
         anyhow::ensure!(
-            self.queues[queue_index].is_none(),
-            "virtio queue {index} is already started"
+            !self.enabled_queues[queue_index],
+            "virtio queue {index} is enabled"
         );
+        if self.queues[queue_index].take().is_some() && index != EVENT_QUEUE {
+            self.backend.unbind_vring_events(index);
+        }
 
         if index == EVENT_QUEUE {
             self.queues[queue_index] = Some(QueueRuntime::event_queue(resources.params));
@@ -675,40 +687,46 @@ impl VirtioDevice for VhostVsockDevice {
         let runtime = self.configure_data_queue(index, resources, initial_state)?;
         self.queues[queue_index] = Some(runtime);
 
-        if self.queues[RX_QUEUE as usize].is_some()
-            && self.queues[TX_QUEUE as usize].is_some()
+        Ok(())
+    }
+
+    async fn start_queue(&mut self, index: u16) {
+        self.enabled_queues[usize::from(index)] = true;
+        if self.activation_failed {
+            return;
+        }
+        if self.enabled_queues[RX_QUEUE as usize]
+            && self.enabled_queues[TX_QUEUE as usize]
             && !self.running
         {
             if let Err(error) = self.backend.set_running(true) {
-                for data_queue in [RX_QUEUE, TX_QUEUE] {
-                    if self.queues[data_queue as usize].take().is_some() {
-                        let _ = self.backend.get_vring_base(data_queue);
-                        self.backend.unbind_vring_events(data_queue);
-                    }
-                }
-                return Err(error);
+                self.activation_failed = true;
+                tracelimit::error_ratelimited!(%error, "vhost-vsock activation failed");
+                self.control.request_reset();
+                return;
             }
             self.running = true;
+            // A kick handled while stopped returns without processing TX.
+            self.queues[TX_QUEUE as usize]
+                .as_ref()
+                .and_then(|queue| queue.kick.as_ref())
+                .expect("enabled TX queue has a kick event")
+                .signal();
         }
-
-        Ok(())
     }
 
     async fn stop_queue(&mut self, index: u16) -> Option<QueueState> {
         let queue_index = usize::from(index);
-        let runtime = self.queues.get_mut(queue_index)?.take()?;
+        *self.enabled_queues.get_mut(queue_index)? = false;
+        if index != EVENT_QUEUE {
+            self.stop_running();
+        }
+        let runtime = self.queues.get(queue_index)?.as_ref()?;
         if index == EVENT_QUEUE {
             return Some(QueueState::default());
         }
 
-        self.stop_running();
         let base = self.backend.get_vring_base(index);
-        self.backend.unbind_vring_events(index);
-
-        // TODO: Remove once the trait shape supports it
-        drop(runtime._kick);
-        drop(runtime._call);
-        drop(runtime._proxy);
 
         match base {
             Ok(base) => {
@@ -728,6 +746,7 @@ impl VirtioDevice for VhostVsockDevice {
                 ))
             }
             Err(error) => {
+                self.control.request_reset();
                 tracelimit::warn_ratelimited!(
                     error = &*error as &dyn std::error::Error,
                     index,
@@ -739,6 +758,7 @@ impl VirtioDevice for VhostVsockDevice {
     }
 
     async fn reset(&mut self) {
+        self.activation_failed = false;
         self.stop_running();
         for index in [RX_QUEUE, TX_QUEUE] {
             if self.queues[index as usize].is_some() {
@@ -747,6 +767,7 @@ impl VirtioDevice for VhostVsockDevice {
             }
         }
         self.queues = [const { None }; QUEUE_COUNT];
+        self.enabled_queues.fill(false);
         self.negotiated_features = VirtioDeviceFeatures::new();
         self.features_set = false;
     }
@@ -885,6 +906,160 @@ mod tests {
         assert!(validate_guest_cid(3).is_ok());
         assert!(validate_guest_cid(u32::MAX - 1).is_ok());
         assert!(validate_guest_cid(u32::MAX).is_err());
+    }
+
+    #[async_test]
+    #[ignore = "requires access to /dev/vhost-vsock"]
+    async fn retained_tx_kick_is_replayed_after_resume(driver: pal_async::DefaultDriver) {
+        use virtio::spec::queue::DescriptorFlags;
+        use virtio::test_helpers::{
+            init_avail_ring, init_used_ring, make_available, wait_for_used, write_descriptor,
+        };
+
+        let fd = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/vhost-vsock")
+            .unwrap();
+        let cid = 0x1000_0000 + std::process::id();
+        let source =
+            VmTaskDriverSource::new(vmcore::vm_task::SingleDriverBackend::new(driver.clone()));
+        let mut device =
+            VhostVsockDevice::new(&source, fd.into(), cid, virtio::VirtioDeviceControl::new())
+                .unwrap();
+        let memory = GuestMemory::new("vhost-vsock-resume", ShareableGuestMemory::new(0x10000));
+        let kicks = [Event::new(), Event::new()];
+        let calls = [Event::new(), Event::new()];
+        let features = VirtioDeviceFeatures::new().with_version_1(true);
+        for index in 0..2 {
+            let base = u64::from(index) * 0x3000;
+            init_avail_ring(&memory, base + 0x1000);
+            init_used_ring(&memory, base + 0x2000);
+            device
+                .configure_queue(
+                    index,
+                    QueueResources {
+                        params: QueueParams {
+                            size: 8,
+                            enable: true,
+                            desc_addr: base,
+                            avail_addr: base + 0x1000,
+                            used_addr: base + 0x2000,
+                        },
+                        event: kicks[usize::from(index)].clone(),
+                        notify: vmcore::interrupt::Interrupt::from_event(
+                            calls[usize::from(index)].clone(),
+                        ),
+                        guest_memory: memory.clone(),
+                    },
+                    &features,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        device.start_queue(0).await;
+        device.start_queue(1).await;
+        let mut avail = 0;
+        let mut used = 0;
+        for index in 0..2 {
+            device.stop_queue(0).await.unwrap();
+            device.stop_queue(1).await.unwrap();
+            let header = crate::spec::VsockHeader {
+                src_cid: u64::from(cid).to_le(),
+                dst_cid: 2u64.to_le(),
+                src_port: 1024u32.to_le(),
+                dst_port: 1024u32.to_le(),
+                len: 0,
+                socket_type: 1u16.to_le(),
+                op: 3u16.to_le(),
+                flags: 0,
+                buf_alloc: 0,
+                fwd_cnt: 0,
+            };
+            memory.write_at(0x9000, header.as_bytes()).unwrap();
+            write_descriptor(
+                &memory,
+                0x3000,
+                index,
+                0x9000,
+                size_of::<crate::spec::VsockHeader>() as u32,
+                DescriptorFlags::new(),
+                0,
+            );
+            make_available(&memory, 0x4000, 8, index, &mut avail);
+            kicks[1].signal();
+            pal_async::timer::PolledTimer::new(&driver)
+                .sleep(std::time::Duration::from_millis(100))
+                .await;
+            assert_eq!(virtio::test_helpers::read_used_idx(&memory, 0x5000), used);
+            device.start_queue(0).await;
+            device.start_queue(1).await;
+            assert_eq!(
+                wait_for_used(&driver, &calls[1], &memory, 0x5000, 8, &mut used).await,
+                (index, 0)
+            );
+        }
+        device.stop_queue(0).await;
+        device.stop_queue(1).await;
+        device.reset().await;
+    }
+
+    #[async_test]
+    async fn data_enable_gating_and_independent_event_configuration(
+        driver: pal_async::DefaultDriver,
+    ) {
+        let control = virtio::VirtioDeviceControl::new();
+        let remote = virtio::RemoteDeviceControl::new(control.clone());
+        let source = VmTaskDriverSource::new(vmcore::vm_task::SingleDriverBackend::new(driver));
+        let mut device = VhostVsockDevice {
+            control,
+            guest_cid: 3,
+            driver: source.simple(),
+            // Any premature kernel activation would fail and request reset.
+            backend: VhostBackend {
+                fd: std::fs::File::open("/dev/null").unwrap().into(),
+            },
+            kernel_features: 0,
+            memory: None,
+            queues: std::array::from_fn(|_| {
+                Some(QueueRuntime::event_queue(QueueParams::default()))
+            }),
+            enabled_queues: [false; QUEUE_COUNT],
+            negotiated_features: VirtioDeviceFeatures::new(),
+            features_set: false,
+            running: false,
+            activation_failed: false,
+        };
+        device.start_queue(RX_QUEUE).await;
+        assert!(!device.running);
+        assert!(!remote.needs_reset());
+        device.enabled_queues[RX_QUEUE as usize] = false;
+        device.start_queue(TX_QUEUE).await;
+        assert!(!device.running);
+        assert!(!remote.needs_reset());
+
+        // Model successfully activated data queues, without requiring the driver.
+        device.enabled_queues[RX_QUEUE as usize] = true;
+        device.running = true;
+        device
+            .configure_queue(
+                EVENT_QUEUE,
+                QueueResources {
+                    params: QueueParams::default(),
+                    event: Event::new(),
+                    notify: vmcore::interrupt::Interrupt::null(),
+                    guest_memory: GuestMemory::empty(),
+                },
+                &VirtioDeviceFeatures::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        device.start_queue(EVENT_QUEUE).await;
+        device.stop_queue(EVENT_QUEUE).await.unwrap();
+        assert!(device.running);
+        assert!(!remote.needs_reset());
     }
 
     #[test]

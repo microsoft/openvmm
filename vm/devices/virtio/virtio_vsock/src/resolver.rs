@@ -64,6 +64,7 @@ impl ResolveResource<VirtioDeviceHandle, virtio_resources::vsock::VirtioVsockVho
             input.driver_source,
             resource.vhost,
             resource.guest_cid,
+            input.control.clone(),
         )?
         .into())
     }

@@ -79,7 +79,9 @@ pub struct VirtioVsockDevice {
     #[inspect(skip)]
     worker: TaskControl<VsockWorker, VsockWorkerState>,
     #[inspect(skip)]
-    started_queues: [Option<VirtioQueue>; QUEUE_COUNT],
+    configured_queues: [Option<VirtioQueue>; QUEUE_COUNT],
+    #[inspect(iter_by_index)]
+    enabled_queues: [bool; QUEUE_COUNT],
     #[inspect(skip)]
     base_path: PathBuf,
 }
@@ -112,7 +114,8 @@ impl VirtioVsockDevice {
             guest_cid,
             driver: driver.clone(),
             worker: TaskControl::new(VsockWorker { driver, listener }),
-            started_queues: [const { None }; QUEUE_COUNT],
+            configured_queues: [const { None }; QUEUE_COUNT],
+            enabled_queues: [false; QUEUE_COUNT],
             base_path,
         })
     }
@@ -146,21 +149,16 @@ impl VirtioDevice for VirtioVsockDevice {
         tracelimit::warn_ratelimited!(offset, val, "vsock: unexpected config write");
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: virtio::QueueResources,
         features: &VirtioDeviceFeatures,
         initial_state: Option<virtio::queue::QueueState>,
     ) -> anyhow::Result<()> {
-        if self
-            .started_queues
-            .get(idx as usize)
-            .ok_or_else(|| anyhow::anyhow!("invalid queue index {idx}"))?
-            .is_some()
-        {
-            anyhow::bail!("virtio queue already started");
-        }
+        let index = usize::from(idx);
+        anyhow::ensure!(index < QUEUE_COUNT, "invalid queue index {idx}");
+        anyhow::ensure!(!self.enabled_queues[index], "virtio queue {idx} is enabled");
 
         // Spec 5.10.3.2: If no feature bit has been negotiated, the device SHOULD act as if
         // VIRTIO_VSOCK_F_STREAM has been negotiated.
@@ -186,14 +184,28 @@ impl VirtioDevice for VirtioVsockDevice {
         )
         .context("failed to create virtio queue")?;
 
-        self.started_queues[idx as usize] = Some(queue);
+        if let Some(state) = self.worker.state_mut() {
+            match index {
+                RX_QUEUE_INDEX => state.rx_queue = queue,
+                TX_QUEUE_INDEX => state.tx_queue = queue.fuse(),
+                EVENT_QUEUE_INDEX => state._event_queue = queue,
+                _ => unreachable!(),
+            }
+            state.memory = resources.guest_memory;
+            self.worker.rearm();
+            return Ok(());
+        }
+        self.configured_queues[index] = Some(queue);
 
-        // Start the worker if all queues are started.
-        if self.started_queues.iter().all(|q| q.is_some()) {
+        // Assemble the stopped worker once every queue is configured.
+        if self.configured_queues.iter().all(|q| q.is_some()) {
             let state = VsockWorkerState {
-                rx_queue: self.started_queues[RX_QUEUE_INDEX].take().unwrap(),
-                tx_queue: self.started_queues[TX_QUEUE_INDEX].take().unwrap().fuse(),
-                _event_queue: self.started_queues[EVENT_QUEUE_INDEX].take().unwrap(),
+                rx_queue: self.configured_queues[RX_QUEUE_INDEX].take().unwrap(),
+                tx_queue: self.configured_queues[TX_QUEUE_INDEX]
+                    .take()
+                    .unwrap()
+                    .fuse(),
+                _event_queue: self.configured_queues[EVENT_QUEUE_INDEX].take().unwrap(),
                 memory: resources.guest_memory.clone(),
                 connections: ConnectionManager::new(self.guest_cid, self.base_path.clone()),
                 rx_ready: FuturesUnordered::new(),
@@ -202,28 +214,41 @@ impl VirtioDevice for VirtioVsockDevice {
 
             self.worker
                 .insert(self.driver.clone(), "virtio-vsock-worker", state);
-            self.worker.start();
         }
 
         Ok(())
     }
 
-    async fn stop_queue(&mut self, idx: u16) -> Option<virtio::queue::QueueState> {
-        // Stop the worker task (cancels the run loop via until_stopped).
-        if self.worker.stop().await {
-            let state = self.worker.remove();
-
-            // Transfer the queues back, so we can return the state as each one is stopped
-            // individually.
-            self.started_queues[RX_QUEUE_INDEX] = Some(state.rx_queue);
-            self.started_queues[TX_QUEUE_INDEX] = Some(state.tx_queue.into_inner());
-            self.started_queues[EVENT_QUEUE_INDEX] = Some(state._event_queue);
+    async fn start_queue(&mut self, idx: u16) {
+        self.enabled_queues[usize::from(idx)] = true;
+        if self.enabled_queues.iter().all(|enabled| *enabled) && self.worker.has_state() {
+            self.worker.start();
         }
+    }
 
-        // Remove the queue state (drops VirtioQueue).
-        self.started_queues[idx as usize]
-            .take()
+    async fn stop_queue(&mut self, idx: u16) -> Option<virtio::queue::QueueState> {
+        self.enabled_queues[usize::from(idx)] = false;
+        // Stop the worker task (cancels the run loop via until_stopped).
+        self.worker.stop().await;
+        if let Some(state) = self.worker.state() {
+            return Some(match usize::from(idx) {
+                RX_QUEUE_INDEX => state.rx_queue.queue_state(),
+                TX_QUEUE_INDEX => state.tx_queue.get_ref().queue_state(),
+                EVENT_QUEUE_INDEX => state._event_queue.queue_state(),
+                _ => return None,
+            });
+        }
+        self.configured_queues[idx as usize]
+            .as_ref()
             .map(|queue| queue.queue_state())
+    }
+
+    async fn reset(&mut self) {
+        if self.worker.has_state() {
+            self.worker.remove();
+        }
+        self.configured_queues.fill_with(|| None);
+        self.enabled_queues.fill(false);
     }
 }
 

@@ -193,7 +193,7 @@ impl TestHarness {
     async fn enable(&mut self) {
         let interrupt = Interrupt::from_event(self.interrupt_event.clone());
         self.device
-            .start_queue(
+            .configure_queue(
                 0,
                 QueueResources {
                     params: QueueParams {
@@ -212,6 +212,7 @@ impl TestHarness {
             )
             .await
             .unwrap();
+        self.device.start_queue(0).await;
     }
 
     fn alloc_data(&mut self, size: u32) -> u64 {

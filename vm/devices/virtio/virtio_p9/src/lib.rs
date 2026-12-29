@@ -93,7 +93,7 @@ impl VirtioDevice for VirtioPlan9Device {
         tracing::warn!(offset, val, "[VIRTIO 9P] Unknown write",);
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
@@ -114,6 +114,9 @@ impl VirtioDevice for VirtioPlan9Device {
         )
         .context("failed to create virtio queue")?;
 
+        if self.worker.has_state() {
+            self.worker.remove();
+        }
         self.worker.insert(
             self.driver.clone(),
             "virtio-9p-queue",
@@ -122,8 +125,12 @@ impl VirtioDevice for VirtioPlan9Device {
                 mem: resources.guest_memory,
             },
         );
-        self.worker.start();
         Ok(())
+    }
+
+    async fn start_queue(&mut self, idx: u16) {
+        assert_eq!(idx, 0);
+        self.worker.start();
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
@@ -132,11 +139,14 @@ impl VirtioDevice for VirtioPlan9Device {
             return None;
         }
         self.worker.stop().await;
-        let state = self.worker.remove().queue.queue_state();
+        let state = self.worker.state().unwrap().queue.queue_state();
         Some(state)
     }
 
     async fn reset(&mut self) {
+        if self.worker.has_state() {
+            self.worker.remove();
+        }
         self.worker.task().fs.reset();
     }
 }

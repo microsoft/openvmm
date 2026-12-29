@@ -58,7 +58,7 @@ impl TestHarness {
 
     async fn enable(&mut self) {
         self.device
-            .start_queue(
+            .configure_queue(
                 0,
                 QueueResources {
                     params: QueueParams {
@@ -77,6 +77,7 @@ impl TestHarness {
             )
             .await
             .unwrap();
+        self.device.start_queue(0).await;
     }
 
     async fn submit_and_wait(

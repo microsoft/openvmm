@@ -271,7 +271,7 @@ impl VirtioDevice for Device {
 
     async fn write_registers_u32(&mut self, _offset: u16, _value: u32) {}
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
@@ -279,8 +279,8 @@ impl VirtioDevice for Device {
         initial_state: Option<QueueState>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            idx == 0 && !self.worker.has_state(),
-            "invalid virtio-mem queue start"
+            idx == 0 && !self.worker.is_running(),
+            "invalid virtio-mem queue configuration"
         );
         anyhow::ensure!(
             features.device_specific_low() & UNPLUGGED_INACCESSIBLE != 0,
@@ -297,6 +297,9 @@ impl VirtioDevice for Device {
             initial_state,
         )
         .context("failed to create virtio-mem queue")?;
+        if self.worker.has_state() {
+            self.worker.remove();
+        }
         self.worker.insert(
             self.driver.clone(),
             "virtio-mem",
@@ -305,8 +308,12 @@ impl VirtioDevice for Device {
                 memory: resources.guest_memory,
             },
         );
-        self.worker.start();
         Ok(())
+    }
+
+    async fn start_queue(&mut self, idx: u16) {
+        assert_eq!(idx, 0);
+        self.worker.start();
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
@@ -314,7 +321,13 @@ impl VirtioDevice for Device {
             return None;
         }
         self.worker.stop().await;
-        Some(self.worker.remove().queue.queue_state())
+        Some(self.worker.state().unwrap().queue.queue_state())
+    }
+
+    async fn reset(&mut self) {
+        if self.worker.has_state() {
+            self.worker.remove();
+        }
     }
 }
 
