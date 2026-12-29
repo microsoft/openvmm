@@ -4,7 +4,9 @@
 //! Launching `openvmm.exe`: log and runtime directories, the process, and
 //! its switch ports, up to the point where the actor takes ownership.
 
+use super::WORKER_EXIT_WAIT;
 use super::actor::ActorInit;
+use super::actor::VM_FAILED_EXIT_CODE;
 use super::endpoint::MAX_AF_UNIX_PATH_BYTES;
 use super::endpoint::RpcEndpoint;
 use crate::config::ConfigError;
@@ -13,6 +15,7 @@ use crate::config::SerialPipeRole;
 use crate::config::SerialPipeRoles;
 use crate::config::WorkerConfig;
 use crate::runtime::start_vm_driver;
+use crate::trace::VmTrace;
 use crate::win32;
 use guid::Guid;
 use openvmm_ttrpc_vmservice as vmservice;
@@ -26,6 +29,7 @@ use std::os::windows::io::AsHandle as _;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use thiserror::Error;
 use windows_sys::core::HRESULT;
 
@@ -173,6 +177,7 @@ pub(super) struct RuntimeDirGuard {
     endpoint: RpcEndpoint,
     /// `None` for test connections, which have no runtime directory.
     dir: Option<PathBuf>,
+    trace: Arc<VmTrace>,
 }
 
 impl RuntimeDirGuard {
@@ -182,6 +187,7 @@ impl RuntimeDirGuard {
         runtime_dir: &Path,
         endpoint: RpcEndpoint,
         vm_sid: Option<&str>,
+        trace: Arc<VmTrace>,
     ) -> Result<Self, LaunchError> {
         win32::create_protected_directory(runtime_dir, vm_sid).map_err(|source| {
             LaunchError::CreateRuntimeDirectory {
@@ -192,15 +198,17 @@ impl RuntimeDirGuard {
         Ok(Self {
             endpoint,
             dir: Some(runtime_dir.to_owned()),
+            trace,
         })
     }
 
     /// Returns a guard for an endpoint that has no runtime directory.
     #[cfg(test)]
-    pub(super) fn endpoint_only(endpoint: RpcEndpoint) -> Self {
+    pub(super) fn endpoint_only(endpoint: RpcEndpoint, trace: Arc<VmTrace>) -> Self {
         Self {
             endpoint,
             dir: None,
+            trace,
         }
     }
 
@@ -214,23 +222,87 @@ impl Drop for RuntimeDirGuard {
     fn drop(&mut self) {
         self.endpoint.remove();
         if let Some(dir) = &self.dir {
-            let _ = std::fs::remove_dir(dir);
+            // Nothing else removes old runtime directories, so a failure here
+            // leaves one behind. It fails if a process still has the directory
+            // open, for example as its current directory.
+            if let Err(err) = std::fs::remove_dir(dir) {
+                self.trace.warn(format_args!(
+                    "failed to remove runtime directory '{}': {err}",
+                    dir.display()
+                ));
+            }
         }
     }
 }
 
-/// RAII fallback guard that terminates a newly launched child process, closes
-/// its Job Object, releases kernel VMSwitch DIO switch ports, and removes its
-/// per-VM runtime directory if initialization fails or its future is cancelled
-/// before ownership moves into the actor task.
+/// Kills `openvmm.exe` unless it is disarmed first.
 ///
-/// The ports are released without waiting for the child to exit. That is
-/// safe because the child never received `CreateVM`, so it never opened them.
+/// Created as soon as the process is spawned and moved, through the launch,
+/// into the worker actor. The actor's `cleanup` disarms it after stopping the
+/// child. It fires when a launch step fails, or when the actor is dropped
+/// without running `cleanup`, as after a panic that `spawn_contained` caught.
+///
+/// Closing the job handle is not enough: `OpenVmmWorker` and the host can hold
+/// duplicates of it, so `KILL_ON_JOB_CLOSE` would not fire. The guard instead
+/// terminates the job and waits, bounded, for its processes to exit. That
+/// keeps the switch ports and runtime directory, which owners drop after this
+/// guard, in place until `openvmm.exe` has exited.
+pub(super) struct ChildKillGuard {
+    job: Option<Job>,
+    trace: Arc<VmTrace>,
+}
+
+impl ChildKillGuard {
+    pub(super) fn new(job: Option<Job>, trace: Arc<VmTrace>) -> Self {
+        Self { job, trace }
+    }
+
+    /// Returns the guarded job, if it is still armed.
+    fn job(&self) -> Option<&Job> {
+        self.job.as_ref()
+    }
+
+    /// Returns the job without terminating it, once the child has been
+    /// stopped.
+    pub(super) fn disarm(&mut self) -> Option<Job> {
+        self.job.take()
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        let Some(job) = self.job.take() else {
+            return;
+        };
+        self.trace
+            .error("worker ended without cleanup; terminating openvmm.exe");
+        match job.terminate(VM_FAILED_EXIT_CODE) {
+            Ok(termination) => {
+                match win32::wait_signaled(termination.as_handle(), WORKER_EXIT_WAIT) {
+                    Ok(true) => {}
+                    Ok(false) => self
+                        .trace
+                        .error("openvmm.exe did not exit after its job was terminated"),
+                    Err(err) => self.trace.error(format_args!(
+                        "waiting for the worker job to terminate failed: {err}"
+                    )),
+                }
+            }
+            Err(err) => self
+                .trace
+                .error(format_args!("failed to terminate the worker job: {err}")),
+        }
+    }
+}
+
+/// Owns a launched child's resources until the actor takes them over. If the
+/// launch fails first, dropping it releases them in field order: the child is
+/// terminated and waited for, then the switch ports are released, then the
+/// runtime directory, which is the child's current directory, is removed.
 struct ChildInitGuard {
-    process_wait: Option<PolledWait<Process>>,
-    job_handle: Option<Job>,
+    job: ChildKillGuard,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
-    dir_guard: Option<RuntimeDirGuard>,
+    dir_guard: RuntimeDirGuard,
 }
 
 impl ChildInitGuard {
@@ -256,39 +328,6 @@ impl ChildInitGuard {
         }
         Ok(())
     }
-
-    fn disarm(
-        mut self,
-    ) -> (
-        Option<PolledWait<Process>>,
-        Option<Job>,
-        Vec<vmswitch::kernel::SwitchPort>,
-        RuntimeDirGuard,
-    ) {
-        let dir_guard = self
-            .dir_guard
-            .take()
-            .expect("ChildInitGuard dir_guard missing");
-        (
-            self.process_wait.take(),
-            self.job_handle.take(),
-            std::mem::take(&mut self.switch_ports),
-            dir_guard,
-        )
-    }
-}
-
-impl Drop for ChildInitGuard {
-    fn drop(&mut self) {
-        if let Some(wait) = self.process_wait.take() {
-            let _ = wait.get().kill(1);
-            drop(wait);
-            self.job_handle.take();
-            // Release kernel VMSwitch DIO ports only after terminating child/job.
-            self.switch_ports.clear();
-            self.dir_guard.take();
-        }
-    }
 }
 
 /// The runtime directory, endpoint, and log path for one launch.
@@ -310,7 +349,7 @@ pub(super) struct WorkerLogPaths {
 pub(super) struct SpawnedWorker {
     process_id: u32,
     process_handle: OwnedHandle,
-    job_handle: Job,
+    job: ChildKillGuard,
     process_wait: PolledWait<Process>,
     driver: DefaultDriver,
 }
@@ -391,7 +430,12 @@ impl WorkerLaunchPaths {
         let run_root = ensure_runtime_root(&config.log_directory)?;
         let runtime_dir = run_root.join(&run_nonce);
         let endpoint = RpcEndpoint::new(&runtime_dir)?;
-        let dir_guard = RuntimeDirGuard::create(&runtime_dir, endpoint, vm_sid.as_deref())?;
+        let dir_guard = RuntimeDirGuard::create(
+            &runtime_dir,
+            endpoint,
+            vm_sid.as_deref(),
+            config.trace.clone(),
+        )?;
 
         win32::reject_reparse_point(&logs.worker_log_path)
             .map_err(LaunchError::LogFileReparsePoint)?;
@@ -525,26 +569,33 @@ impl SpawnedWorker {
         paths: &WorkerLaunchPaths,
     ) -> Result<Self, LaunchError> {
         let driver = start_vm_driver(config.trace.clone()).map_err(LaunchError::StartDriver)?;
-        let spawned = launch_worker_child(config, paths)?;
-        let process_id = spawned.process_id;
-        let process_handle = win32::duplicate_handle_owned(spawned.process_handle.as_handle())
+        let win32::SpawnedProcess {
+            process_handle: spawned_process,
+            process_id,
+            job_handle,
+        } = launch_worker_child(config, paths)?;
+        // Kills the child if any later launch step fails.
+        let job = ChildKillGuard::new(Some(job_handle), config.trace.clone());
+        let process_handle = win32::duplicate_handle_owned(spawned_process.as_handle())
             .map_err(LaunchError::DuplicateProcess)?;
         config
             .trace
             .info(format_args!("Launched openvmm.exe PID={process_id}"));
-        let process_wait = PolledWait::new(&driver, Process::from(spawned.process_handle))
+        let process_wait = PolledWait::new(&driver, Process::from(spawned_process))
             .map_err(LaunchError::ProcessWait)?;
         Ok(Self {
             process_id,
             process_handle,
-            job_handle: spawned.job_handle,
+            job,
             process_wait,
             driver,
         })
     }
 }
 
-fn build_vm_create_request(
+/// Resolves the serial pipe roles and builds the `CreateVM` request. Called
+/// before `openvmm.exe` is launched, so that a failure here starts no process.
+pub(super) fn build_vm_create_request(
     config: &WorkerConfig,
 ) -> Result<vmservice::CreateVmRequest, LaunchError> {
     let mode = config.serial_pipe_mode;
@@ -567,32 +618,35 @@ impl ActorStart {
         config: &WorkerConfig,
         paths: WorkerLaunchPaths,
         spawned: SpawnedWorker,
+        create_req: vmservice::CreateVmRequest,
     ) -> Result<Self, LaunchError> {
-        let create_req = build_vm_create_request(config)?;
         let mut init_guard = ChildInitGuard {
-            process_wait: Some(spawned.process_wait),
-            job_handle: Some(spawned.job_handle),
+            job: spawned.job,
             switch_ports: Vec::with_capacity(config.nics.len()),
-            dir_guard: Some(paths.dir_guard),
+            dir_guard: paths.dir_guard,
         };
         // The host can hold the job independently of the adapter to keep the
         // worker contained, so fail the launch if the job cannot be duplicated.
         let host_job_handle = init_guard
-            .job_handle
-            .as_ref()
+            .job
+            .job()
             .map(|job| win32::duplicate_handle_owned(job.as_handle()))
             .transpose()
             .map_err(LaunchError::DuplicateJob)?;
         init_guard.create_switch_ports(config)?;
-        let (process_wait, job_handle, switch_ports, runtime) = init_guard.disarm();
+        let ChildInitGuard {
+            job,
+            switch_ports,
+            dir_guard: runtime,
+        } = init_guard;
 
         Ok(Self {
             process_id: spawned.process_id,
             process_handle: spawned.process_handle,
             job_handle: host_job_handle,
             init: ActorInit {
-                process_wait,
-                job: job_handle,
+                process_wait: Some(spawned.process_wait),
+                job,
                 switch_ports,
                 create_req: Some(create_req),
                 trace: config.trace.clone(),
@@ -601,5 +655,48 @@ impl ActorStart {
             driver: spawned.driver,
             log_suffix: paths.log_suffix,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::tests::test_trace;
+    use test_with_tracing::test;
+
+    // Test: A launch fails after `openvmm.exe` started, so the init guard is
+    // dropped. The child runs in the runtime directory, and another handle to
+    // its job is open, as the host can hold one.
+    // Expected: By the time the drop returns, the child has exited and the
+    // runtime directory has been removed. Windows does not delete a directory
+    // that is still a process's current directory.
+    #[test]
+    fn failed_launch_kills_child_before_removing_runtime_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let trace = test_trace("init-guard");
+        let runtime_dir = tmp.path().join("run");
+        let endpoint = RpcEndpoint::new(&runtime_dir).expect("endpoint");
+        let dir_guard = RuntimeDirGuard::create(&runtime_dir, endpoint, None, trace.clone())
+            .expect("create runtime directory");
+
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot is set");
+        let ping = PathBuf::from(system_root).join("System32").join("ping.exe");
+        let args = ["-n", "120", "127.0.0.1"].map(OsStr::new);
+        let log = win32::create_worker_stderr_log(&tmp.path().join("child-stderr.log"))
+            .expect("create stderr log");
+        let child = win32::spawn_worker_process(&ping, &args, &runtime_dir, None, log.as_handle())
+            .expect("spawn child");
+        drop(log);
+        let _host_job =
+            win32::duplicate_handle_owned(child.job_handle.as_handle()).expect("duplicate job");
+
+        drop(ChildInitGuard {
+            job: ChildKillGuard::new(Some(child.job_handle), trace),
+            switch_ports: Vec::new(),
+            dir_guard,
+        });
+
+        assert!(win32::is_signaled(child.process_handle.as_handle()).expect("query child"));
+        assert!(!runtime_dir.exists(), "runtime directory was left behind");
     }
 }

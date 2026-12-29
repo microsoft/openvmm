@@ -1102,7 +1102,7 @@ fn armed_child_kill_guard_kills_child_despite_duplicate_job_handle() {
     let _duplicate =
         win32::duplicate_handle_owned(child.job_handle.as_handle()).expect("duplicate job handle");
 
-    drop(actor::ChildKillGuard::new(
+    drop(launch::ChildKillGuard::new(
         Some(child.job_handle),
         test_trace("kill-guard-armed"),
     ));
@@ -1124,7 +1124,7 @@ fn disarmed_child_kill_guard_leaves_child_running() {
         win32::duplicate_handle_owned(child.job_handle.as_handle()).expect("duplicate job handle");
 
     let mut guard =
-        actor::ChildKillGuard::new(Some(child.job_handle), test_trace("kill-guard-disarmed"));
+        launch::ChildKillGuard::new(Some(child.job_handle), test_trace("kill-guard-disarmed"));
     let job = guard.disarm().expect("armed guard has a job");
     drop(guard);
     drop(job);

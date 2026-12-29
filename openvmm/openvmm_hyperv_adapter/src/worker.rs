@@ -46,6 +46,7 @@ use launch::ActorStart;
 pub use launch::LaunchError;
 use launch::SpawnedWorker;
 use launch::WorkerLaunchPaths;
+use launch::build_vm_create_request;
 use launch::prepare_log_directory;
 use mesh::rpc::Rpc;
 use mesh::rpc::RpcSend as _;
@@ -123,8 +124,9 @@ impl OpenVmmWorker {
         let vm_sid = prepare_log_directory(&config)?;
         let paths = WorkerLaunchPaths::new(&config, vm_sid)?;
         paths.log_summary(&config);
+        let create_req = build_vm_create_request(&config)?;
         let spawned = SpawnedWorker::launch(&config, &paths)?;
-        let start = ActorStart::new(&config, paths, spawned)?;
+        let start = ActorStart::new(&config, paths, spawned, create_req)?;
         Ok(Self::start_actor(
             start.process_id,
             Some(start.process_handle),
@@ -189,11 +191,11 @@ impl OpenVmmWorker {
             driver,
             ActorInit {
                 process_wait: None,
-                job: None,
+                job: launch::ChildKillGuard::new(None, trace.clone()),
                 switch_ports: Vec::new(),
                 create_req: None,
+                runtime: launch::RuntimeDirGuard::endpoint_only(endpoint, trace.clone()),
                 trace,
-                runtime: launch::RuntimeDirGuard::endpoint_only(endpoint),
             },
             on_event,
             "test",

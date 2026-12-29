@@ -8,6 +8,7 @@ use super::QUIT_TIMEOUT;
 use super::WORKER_EXIT_WAIT;
 use super::WorkerControl;
 use super::WorkerRpc;
+use super::launch::ChildKillGuard;
 use super::launch::RuntimeDirGuard;
 use super::rpc::QueryClient;
 use super::rpc::call_empty;
@@ -41,7 +42,6 @@ use mesh::rpc::Rpc;
 use mesh_rpc::Client;
 use openvmm_ttrpc_vmservice as vmservice;
 use pal::windows::Process;
-use pal::windows::job::Job;
 use pal_async::DefaultDriver;
 use pal_async::task::Task;
 use pal_async::timer::PolledTimer;
@@ -185,7 +185,7 @@ fn create_event_forwarder(
 /// Everything the actor takes ownership of when it starts.
 pub(super) struct ActorInit {
     pub(super) process_wait: Option<PolledWait<Process>>,
-    pub(super) job: Option<Job>,
+    pub(super) job: ChildKillGuard,
     pub(super) switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     /// `None` when the VM already exists (test connections).
     pub(super) create_req: Option<vmservice::CreateVmRequest>,
@@ -204,62 +204,13 @@ const MAX_WAIT_VM_REARMS: u32 = 3;
 const WAIT_VM_PROBE_DELAY: Duration = Duration::from_millis(100);
 /// Exit code used to kill `openvmm.exe` when its VM fails, so the host sees
 /// `WorkerExited` as for a crash. Matches `ERROR_PROCESS_ABORTED`.
-const VM_FAILED_EXIT_CODE: u32 = 1067;
+pub(super) const VM_FAILED_EXIT_CODE: u32 = 1067;
 
 struct InFlight {
     op_id: OpId,
     op: WorkerOp,
     rpc: Rpc<(), Result<u64, OpError>>,
     fut: OpFuture,
-}
-
-/// Kills `openvmm.exe` if the actor is dropped without running `cleanup`, as
-/// after a panic that `spawn_contained` caught. Closing the actor's job handle
-/// is not enough: `OpenVmmWorker` and the host can hold duplicates of it, so
-/// `KILL_ON_JOB_CLOSE` would not fire and the guest would keep running.
-pub(super) struct ChildKillGuard {
-    job: Option<Job>,
-    trace: Arc<VmTrace>,
-}
-
-impl ChildKillGuard {
-    pub(super) fn new(job: Option<Job>, trace: Arc<VmTrace>) -> Self {
-        Self { job, trace }
-    }
-
-    /// Returns the job without terminating it, once `cleanup` has stopped the
-    /// child.
-    pub(super) fn disarm(&mut self) -> Option<Job> {
-        self.job.take()
-    }
-}
-
-impl Drop for ChildKillGuard {
-    fn drop(&mut self) {
-        let Some(job) = self.job.take() else {
-            return;
-        };
-        self.trace
-            .error("worker actor ended without cleanup; terminating openvmm.exe");
-        match job.terminate(VM_FAILED_EXIT_CODE) {
-            // Wait, bounded, so the switch ports dropped after this guard are
-            // released only once `openvmm.exe` has exited.
-            Ok(termination) => {
-                match win32::wait_signaled(termination.as_handle(), WORKER_EXIT_WAIT) {
-                    Ok(true) => {}
-                    Ok(false) => self
-                        .trace
-                        .error("openvmm.exe did not exit after its job was terminated"),
-                    Err(err) => self.trace.error(format_args!(
-                        "waiting for the worker job to terminate failed: {err}"
-                    )),
-                }
-            }
-            Err(err) => self
-                .trace
-                .error(format_args!("failed to terminate the worker job: {err}")),
-        }
-    }
 }
 
 /// The event returned by [`WorkerActor::poll_wake`] for [`WorkerActor::run`]
@@ -330,7 +281,7 @@ impl WorkerActor {
             client: Arc::new(init.runtime.endpoint().client(&resources.driver)),
             driver: resources.driver,
             process_wait: init.process_wait,
-            job: ChildKillGuard::new(init.job, init.trace.clone()),
+            job: init.job,
             switch_ports: init.switch_ports,
             create_req: init.create_req,
             status,
