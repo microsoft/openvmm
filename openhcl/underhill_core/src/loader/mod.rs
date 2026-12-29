@@ -883,6 +883,94 @@ fn determine_memory_protection_mode(general: &General, isolated: bool) -> config
     }
 }
 
+/// Supplies host ACPI overrides with other platform settings disabled.
+#[cfg(test)]
+pub(crate) fn test_platform(acpi_tables: Vec<Vec<u8>>) -> DevicePlatformSettings {
+    use guest_emulation_transport::api::platform_settings::MemoryProtectionMode;
+    use guest_emulation_transport::api::platform_settings::PcatBootDevice;
+    use guest_emulation_transport::api::platform_settings::SecureBootTemplateType;
+    use guest_emulation_transport::api::platform_settings::Smbios;
+    use guest_emulation_transport::api::platform_settings::UefiConsoleMode;
+
+    DevicePlatformSettings {
+        acpi_tables,
+        smbios: Smbios {
+            serial_number: String::new(),
+            base_board_serial_number: String::new(),
+            chassis_serial_number: String::new(),
+            chassis_asset_tag: String::new(),
+            system_manufacturer: String::new(),
+            system_product_name: String::new(),
+            system_version: String::new(),
+            system_sku_number: String::new(),
+            system_family: String::new(),
+            bios_lock_string: String::new(),
+            memory_device_serial_number: String::new(),
+            processor_manufacturer: vec![],
+            processor_version: vec![],
+            processor_id: 0,
+            external_clock: 0,
+            max_speed: 0,
+            current_speed: 0,
+            processor_characteristics: 0,
+            processor_family2: 0,
+            processor_type: 0,
+            voltage: 0,
+            status: 0,
+            processor_upgrade: 0,
+        },
+        general: General {
+            secure_boot_enabled: false,
+            secure_boot_template: SecureBootTemplateType::None,
+            bios_guid: Default::default(),
+            console_mode: UefiConsoleMode::None,
+            battery_enabled: false,
+            processor_idle_enabled: false,
+            tpm_enabled: false,
+            ipmi_enabled: false,
+            com1_enabled: false,
+            com1_debugger_mode: false,
+            com1_vmbus_redirector: false,
+            com2_enabled: false,
+            com2_debugger_mode: false,
+            com2_vmbus_redirector: false,
+            firmware_debugging_enabled: false,
+            hibernation_enabled: false,
+            suppress_attestation: None,
+            generation_id: None,
+            legacy_memory_map: false,
+            pause_after_boot_failure: false,
+            pxe_ip_v6: false,
+            measure_additional_pcrs: false,
+            disable_frontpage: false,
+            disable_sha384_pcr: false,
+            media_present_enabled_by_default: false,
+            vpci_boot_enabled: false,
+            memory_protection_mode: MemoryProtectionMode::Default,
+            default_boot_always_attempt: false,
+            num_lock_enabled: false,
+            pcat_boot_device_order: [PcatBootDevice::HardDrive; 4],
+            vpci_instance_filter: None,
+            nvdimm_count: 0,
+            psp_enabled: false,
+            vmbus_redirection_enabled: false,
+            always_relay_host_mmio: false,
+            vtl2_settings: None,
+            is_servicing_scenario: false,
+            watchdog_enabled: false,
+            firmware_mode_is_pcat: false,
+            imc_enabled: false,
+            cxl_memory_enabled: false,
+            efi_diagnostics_log_level: Default::default(),
+            guest_state_lifetime: Default::default(),
+            guest_state_encryption_policy: Default::default(),
+            management_vtl_features: Default::default(),
+            force_dma_bounce_enabled: false,
+            hardware_sealing_policy: Default::default(),
+        },
+    }
+}
+
 #[cfg(all(test, guest_arch = "x86_64"))]
 mod tests {
     use super::vtl2_config::tests::EMPTY_HEADER;
@@ -891,94 +979,8 @@ mod tests {
     use super::vtl2_config::tests::slit_bytes;
     use super::vtl2_config::tests::table;
     use super::*;
-    use guest_emulation_transport::api::platform_settings::MemoryProtectionMode;
-    use guest_emulation_transport::api::platform_settings::PcatBootDevice;
-    use guest_emulation_transport::api::platform_settings::SecureBootTemplateType;
-    use guest_emulation_transport::api::platform_settings::Smbios;
-    use guest_emulation_transport::api::platform_settings::UefiConsoleMode;
     use test_with_tracing::test;
     use vm_topology::processor::TopologyBuilder;
-
-    /// Supplies host ACPI overrides with other platform settings disabled.
-    fn platform(acpi_tables: Vec<Vec<u8>>) -> DevicePlatformSettings {
-        DevicePlatformSettings {
-            acpi_tables,
-            smbios: Smbios {
-                serial_number: String::new(),
-                base_board_serial_number: String::new(),
-                chassis_serial_number: String::new(),
-                chassis_asset_tag: String::new(),
-                system_manufacturer: String::new(),
-                system_product_name: String::new(),
-                system_version: String::new(),
-                system_sku_number: String::new(),
-                system_family: String::new(),
-                bios_lock_string: String::new(),
-                memory_device_serial_number: String::new(),
-                processor_manufacturer: vec![],
-                processor_version: vec![],
-                processor_id: 0,
-                external_clock: 0,
-                max_speed: 0,
-                current_speed: 0,
-                processor_characteristics: 0,
-                processor_family2: 0,
-                processor_type: 0,
-                voltage: 0,
-                status: 0,
-                processor_upgrade: 0,
-            },
-            general: General {
-                secure_boot_enabled: false,
-                secure_boot_template: SecureBootTemplateType::None,
-                bios_guid: Default::default(),
-                console_mode: UefiConsoleMode::None,
-                battery_enabled: false,
-                processor_idle_enabled: false,
-                tpm_enabled: false,
-                ipmi_enabled: false,
-                com1_enabled: false,
-                com1_debugger_mode: false,
-                com1_vmbus_redirector: false,
-                com2_enabled: false,
-                com2_debugger_mode: false,
-                com2_vmbus_redirector: false,
-                firmware_debugging_enabled: false,
-                hibernation_enabled: false,
-                suppress_attestation: None,
-                generation_id: None,
-                legacy_memory_map: false,
-                pause_after_boot_failure: false,
-                pxe_ip_v6: false,
-                measure_additional_pcrs: false,
-                disable_frontpage: false,
-                disable_sha384_pcr: false,
-                media_present_enabled_by_default: false,
-                vpci_boot_enabled: false,
-                memory_protection_mode: MemoryProtectionMode::Default,
-                default_boot_always_attempt: false,
-                num_lock_enabled: false,
-                pcat_boot_device_order: [PcatBootDevice::HardDrive; 4],
-                vpci_instance_filter: None,
-                nvdimm_count: 0,
-                psp_enabled: false,
-                vmbus_redirection_enabled: false,
-                always_relay_host_mmio: false,
-                vtl2_settings: None,
-                is_servicing_scenario: false,
-                watchdog_enabled: false,
-                firmware_mode_is_pcat: false,
-                imc_enabled: false,
-                cxl_memory_enabled: false,
-                efi_diagnostics_log_level: Default::default(),
-                guest_state_lifetime: Default::default(),
-                guest_state_encryption_policy: Default::default(),
-                management_vtl_features: Default::default(),
-                force_dma_bounce_enabled: false,
-                hardware_sealing_policy: Default::default(),
-            },
-        }
-    }
 
     /// Marks host override bytes so tests can distinguish their source.
     fn get_table(signature: &[u8; 4]) -> Vec<u8> {
@@ -1034,7 +1036,7 @@ mod tests {
                 dt_com_ports: [false; 4],
                 dt_pl011_uarts: false,
             },
-            &platform(get),
+            &test_platform(get),
             &caps,
             TpmVersion::V138,
             isolated,
