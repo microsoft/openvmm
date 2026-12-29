@@ -1633,6 +1633,14 @@ impl SignalMsi for SmmuSignalMsi {
             }
         }
     }
+
+    fn register_msi(&self, devid: Option<u32>, data: u32) {
+        self.inner.register_msi(devid, data);
+    }
+
+    fn unregister_msi(&self, devid: Option<u32>, data: u32) {
+        self.inner.unregister_msi(devid, data);
+    }
 }
 
 /// An [`IrqFd`] wrapper that produces SMMU-translating irqfd routes.
@@ -1858,12 +1866,14 @@ mod tests {
     /// A mock SignalMsi that records calls.
     struct MockSignalMsi {
         calls: Mutex<Vec<(Option<u32>, u64, u32)>>,
+        registered: Mutex<Option<(u32, u32)>>,
     }
 
     impl MockSignalMsi {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 calls: Mutex::new(Vec::new()),
+                registered: Mutex::new(None),
             })
         }
 
@@ -1875,6 +1885,14 @@ mod tests {
     impl SignalMsi for MockSignalMsi {
         fn signal_msi(&self, devid: Option<u32>, address: u64, data: u32) {
             self.calls.lock().push((devid, address, data));
+        }
+
+        fn register_msi(&self, devid: Option<u32>, data: u32) {
+            *self.registered.lock() = Some((devid.unwrap(), data));
+        }
+
+        fn unregister_msi(&self, devid: Option<u32>, data: u32) {
+            assert_eq!(self.registered.lock().take(), Some((devid.unwrap(), data)));
         }
     }
 
@@ -2698,6 +2716,27 @@ mod tests {
     // =========================================================================
     // SmmuSignalMsi tests
     // =========================================================================
+
+    #[test]
+    fn msi_registration_does_not_require_a_doorbell_mapping() {
+        let gm = GuestMemory::allocate(0x60_0000);
+        setup_translation(&gm, expected_sid());
+        let sink = MockSignalMsi::new();
+        let msi = SmmuSignalMsi::new(make_shared_state(&gm), TEST_STREAM_ID_BASE, sink.clone());
+
+        msi.register_msi(Some(TEST_RID), 7);
+        assert_eq!(*sink.registered.lock(), Some((TEST_RID, 7)));
+        msi.signal_msi(Some(TEST_RID), 0x1040, 7);
+        assert!(sink.take_calls().is_empty());
+
+        write_pt_desc(&gm, PT_L3_BASE + 8, page_desc(DATA_GPA + 0x1000));
+        msi.signal_msi(Some(TEST_RID), 0x1040, 7);
+        assert_eq!(sink.take_calls(), [(Some(TEST_RID), DATA_GPA + 0x1040, 7)]);
+
+        write_pt_desc(&gm, PT_L3_BASE + 8, 0);
+        msi.unregister_msi(Some(TEST_RID), 7);
+        assert!(sink.registered.lock().is_none());
+    }
 
     #[test]
     fn test_signal_msi_translated() {

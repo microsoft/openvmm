@@ -610,7 +610,7 @@ impl MmioIntercept for UefiDevice {
         IoResult::Ok
     }
 
-    fn mmio_write(&mut self, addr: u64, data: &[u8]) -> IoResult {
+    fn mmio_write(&mut self, _vp_index: u32, addr: u64, data: &[u8]) -> IoResult {
         let Ok(data) = data.try_into() else {
             return IoResult::Err(IoError::InvalidAccessSize);
         };
@@ -1175,12 +1175,14 @@ mod tests {
         let base = MMIO_RANGE_BEGIN;
         assert!(matches!(
             dev.mmio_write(
+                0,
                 base + u64::from(REGISTER_ADDRESS),
                 &UefiCommand::NVRAM.0.to_ne_bytes()
             ),
             IoResult::Ok
         ));
         let mut token = match dev.mmio_write(
+            0,
             base + u64::from(REGISTER_DATA),
             &(desc_addr as u32).to_ne_bytes(),
         ) {

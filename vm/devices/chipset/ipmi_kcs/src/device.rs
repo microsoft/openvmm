@@ -134,7 +134,7 @@ impl MmioIntercept for IpmiKcsDevice {
         IoResult::Ok
     }
 
-    fn mmio_write(&mut self, address: u64, data: &[u8]) -> IoResult {
+    fn mmio_write(&mut self, _vp_index: u32, address: u64, data: &[u8]) -> IoResult {
         let [value] = data else {
             return IoResult::Err(IoError::InvalidAccessSize);
         };
@@ -336,7 +336,7 @@ mod tests {
             IoResult::Err(IoError::InvalidAccessSize)
         ));
         assert!(matches!(
-            device.mmio_write(IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64, &[0; 4]),
+            device.mmio_write(0, IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64, &[0; 4]),
             IoResult::Err(IoError::InvalidAccessSize)
         ));
         assert!(matches!(
@@ -344,12 +344,13 @@ mod tests {
             IoResult::Err(IoError::InvalidRegister)
         ));
         assert!(matches!(
-            device.mmio_write(IPMI_KCS_MMIO_STATUS_COMMAND_ADDRESS_AARCH64 + 1, &[0]),
+            device.mmio_write(0, IPMI_KCS_MMIO_STATUS_COMMAND_ADDRESS_AARCH64 + 1, &[0]),
             IoResult::Err(IoError::InvalidRegister)
         ));
 
         device
             .mmio_write(
+                0,
                 IPMI_KCS_MMIO_STATUS_COMMAND_ADDRESS_AARCH64,
                 &[KCS_COMMAND_WRITE_START],
             )
@@ -362,6 +363,7 @@ mod tests {
 
         device
             .mmio_write(
+                0,
                 IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64,
                 &[NETFN_APPLICATION << 2],
             )
@@ -373,6 +375,7 @@ mod tests {
 
         device
             .mmio_write(
+                0,
                 IPMI_KCS_MMIO_STATUS_COMMAND_ADDRESS_AARCH64,
                 &[KCS_COMMAND_WRITE_END],
             )
@@ -382,7 +385,11 @@ mod tests {
             .unwrap();
         assert_eq!(value[0], 0);
         device
-            .mmio_write(IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64, &[COMMAND_GET_DEVICE_ID])
+            .mmio_write(
+                0,
+                IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64,
+                &[COMMAND_GET_DEVICE_ID],
+            )
             .unwrap();
 
         let mut response = Vec::new();
@@ -398,7 +405,7 @@ mod tests {
                 .unwrap();
             response.push(value[0]);
             device
-                .mmio_write(IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64, &[KCS_DATA_READ_NEXT])
+                .mmio_write(0, IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64, &[KCS_DATA_READ_NEXT])
                 .unwrap();
         }
 

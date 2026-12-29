@@ -2990,6 +2990,17 @@ registers! {
         MairEl1 = 0x0004000b,
         VbarEl1 = 0x0004000c,
         ElrEl1 = 0x00040015,
+
+        /// Notifies the hypervisor that the guest issued an ITS `INV` or
+        /// `INVALL`, so that it re-reads the guest's LPI configuration table.
+        ///
+        /// The value is the LPI interrupt ID to refresh, or `!0`
+        /// (`GIC_INVALID_INTID`) to refresh every LPI. There is no bitfield;
+        /// the two cases are distinguished purely by that sentinel.
+        ///
+        /// The write is serviced through the named processor's redistributor,
+        /// so it must target a processor that has enabled LPIs.
+        ItsInv = 0x00063001,
     }
 }
 

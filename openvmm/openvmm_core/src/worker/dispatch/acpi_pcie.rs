@@ -409,7 +409,7 @@ mod tests {
         ged.request_eject(recv.recv().await.unwrap());
         ged.mmio_read(BASE.into(), &mut data).unwrap();
         assert_ne!(u32::from_le_bytes(data) & PcieHotplugSlot::EJECT_REQUEST, 0);
-        ged.mmio_write(BASE.into(), &data).unwrap();
+        ged.mmio_write(0, BASE.into(), &data).unwrap();
         assert!((&mut orderly).now_or_never().is_none());
         assert!(cleanup.recv().now_or_never().is_none());
 
@@ -430,7 +430,7 @@ mod tests {
 
         let caller = match removal {
             Removal::GuestEject | Removal::RejectForce => {
-                ged.mmio_write(u64::from(BASE) + 8, &1u32.to_le_bytes())
+                ged.mmio_write(0, u64::from(BASE) + 8, &1u32.to_le_bytes())
                     .unwrap();
                 orderly
             }
@@ -464,7 +464,7 @@ mod tests {
         if matches!(removal, Removal::Force) {
             let (unit, endpoint, revoker, region) = add_endpoint().await;
             ged.attach(Box::new(TestEndpoint), revoker, true).unwrap();
-            ged.mmio_write(u64::from(BASE) + 8, &1u32.to_le_bytes())
+            ged.mmio_write(0, u64::from(BASE) + 8, &1u32.to_le_bytes())
                 .unwrap();
             assert!(cleanup.recv().now_or_never().is_none());
             chipset.mmio_read(0, endpoint_ecam, &mut data).await;
@@ -474,7 +474,7 @@ mod tests {
 
             let caller = send.call_failable(std::convert::identity, ());
             ged.request_eject(recv.recv().await.unwrap());
-            ged.mmio_write(u64::from(BASE) + 8, &1u32.to_le_bytes())
+            ged.mmio_write(0, u64::from(BASE) + 8, &1u32.to_le_bytes())
                 .unwrap();
             let (index, response) = cleanup.recv().await.unwrap();
             assert_eq!(index, slot.index);
@@ -516,7 +516,7 @@ impl MmioIntercept for AcpiPcieEventDevice {
         IoResult::Ok
     }
 
-    fn mmio_write(&mut self, address: u64, data: &[u8]) -> IoResult {
+    fn mmio_write(&mut self, _vp_index: u32, address: u64, data: &[u8]) -> IoResult {
         let offset = match self.register_offset(address, data.len()) {
             Ok(offset) => offset,
             Err(error) => return IoResult::Err(error),
