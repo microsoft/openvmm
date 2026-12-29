@@ -415,7 +415,7 @@ impl<F: AsyncFile> LogTask<F> {
         Ok(())
     }
 
-    /// Write a WAL entry for the given pages (no flush).
+    /// Write a WAL entry for the given pages, without flushing it.
     ///
     /// Returns `Ok(true)` if the entry was written, `Ok(false)` if the
     /// log is full (caller should drain and retry), or `Err` on I/O error.
@@ -730,7 +730,9 @@ mod tests {
         if wrap {
             // Empty entries move the next header to the last log sector,
             // so its data sectors must be written at the start of the log.
-            while writer.head() != log_size - LOG_SECTOR_SIZE as u32 {
+            // Leave a sector for record_tail(), which makes the released space
+            // reusable.
+            while writer.head() != log_size - 2 * LOG_SECTOR_SIZE as u32 {
                 assert!(
                     writer
                         .write_entry(file.as_ref(), &[], &[])
@@ -741,6 +743,7 @@ mod tests {
             }
             file.flush().await.unwrap();
             writer.advance_tail(writer.head());
+            writer.record_tail(file.as_ref()).await.unwrap();
         }
         let failed = Arc::new(FailureFlag::new());
         let mut flush_sequencer = FlushSequencer::new();
@@ -1255,7 +1258,8 @@ mod tests {
             Lsn(2),
             "the new entry must remain deferred after reclaiming log space"
         );
-        assert_eq!(client.file.inner.flush_count(), flushes + 2);
+        // One flush each for the WAL, the applied pages, and the new tail.
+        assert_eq!(client.file.inner.flush_count(), flushes + 3);
 
         client.flush(Lsn(3)).await.unwrap();
         assert!(futures::poll!(&mut logger).is_pending());

@@ -572,6 +572,11 @@ pub struct ZeroRange {
 pub struct LogWriter {
     region: LogRegion,
     tail: u32,
+    /// The newest tail known to be recorded in a durable entry. Replay needs
+    /// every entry from the recorded tail onward, so space released by
+    /// [`advance_tail`](Self::advance_tail) can't be reused until this
+    /// catches up.
+    durable_tail: u32,
     head: u32,
     sequence_number: u64,
     log_guid: Guid,
@@ -593,6 +598,7 @@ impl LogWriter {
         let mut writer = LogWriter {
             region,
             tail: 0,
+            durable_tail: 0,
             head: 0,
             sequence_number: 0,
             log_guid,
@@ -610,11 +616,12 @@ impl LogWriter {
         Ok(writer)
     }
 
-    /// Create a `LogWriter` from an existing valid log sequence.
-    ///
     /// Returns the amount of free space remaining in the log.
+    ///
+    /// This includes released space that can't be reused until the tail is
+    /// recorded.
     pub fn free_space(&self) -> u32 {
-        self.region.free_space(self.tail, self.head)
+        self.available(self.tail)
     }
 
     /// Advance the log tail by `len` bytes, reclaiming space.
@@ -640,22 +647,62 @@ impl LogWriter {
         data_pages: &[DataPage<'_>],
         zero_ranges: &[ZeroRange],
     ) -> Result<Option<u64>, std::io::Error> {
-        let data_count = data_pages.len() as u32;
-        let zero_count = zero_ranges.len() as u32;
-        let total_desc = data_count + zero_count;
-        let elen = entry_length(data_count, zero_count);
+        let elen = entry_length(data_pages.len() as u32, zero_ranges.len() as u32);
 
         // We always leave room for at least one more sector to avoid completely
         // filling the log.
         let needed = elen + SECTOR;
-        if self.tail == self.head {
-            // Empty log — the full region is free.
-            if needed > self.region.length {
+        if needed > self.available(self.durable_tail) {
+            // Recording the tail takes a sector too.
+            if needed + SECTOR > self.free_space() {
                 return Ok(None);
             }
-        } else if needed > self.free_space() {
-            return Ok(None);
+            self.record_tail(file).await?;
         }
+
+        self.append_entry(file, data_pages, zero_ranges)
+            .await
+            .map(Some)
+    }
+
+    /// Durably record the current tail, so that released space can be reused.
+    ///
+    /// This writes an empty entry, which fits in the sector that
+    /// [`write_entry`](Self::write_entry) keeps free.
+    pub async fn record_tail<F: AsyncFile>(&mut self, file: &F) -> Result<(), std::io::Error> {
+        if self.tail == self.durable_tail {
+            return Ok(());
+        }
+        self.append_entry(file, &[], &[]).await?;
+        file.flush().await?;
+        self.durable_tail = self.tail;
+        Ok(())
+    }
+
+    /// Returns the free space from the head to `tail`.
+    ///
+    /// The log is never completely full, so it is empty if they are equal.
+    fn available(&self, tail: u32) -> u32 {
+        if tail == self.head {
+            self.region.length
+        } else {
+            self.region.free_space(tail, self.head)
+        }
+    }
+
+    /// Write an entry at the head.
+    ///
+    /// The caller must check that it fits.
+    async fn append_entry<F: AsyncFile>(
+        &mut self,
+        file: &F,
+        data_pages: &[DataPage<'_>],
+        zero_ranges: &[ZeroRange],
+    ) -> Result<u64, std::io::Error> {
+        let data_count = data_pages.len() as u32;
+        let zero_count = zero_ranges.len() as u32;
+        let total_desc = data_count + zero_count;
+        let elen = entry_length(data_count, zero_count);
 
         self.sequence_number += 1;
         let seq = self.sequence_number;
@@ -769,7 +816,7 @@ impl LogWriter {
         // Advance head.
         self.head = self.region.log_add(self.head, elen);
 
-        Ok(Some(seq))
+        Ok(seq)
     }
 }
 
@@ -793,6 +840,7 @@ fn build_data_sector(source: &[u8; SECTOR as usize], sequence_number: u64) -> Lo
 mod tests {
     use super::*;
     use crate::AsyncFileExt;
+    use crate::tests::support::CrashTestFile;
     use crate::tests::support::InMemoryFile;
     use pal_async::async_test;
 
@@ -1290,6 +1338,7 @@ mod tests {
         let mut writer = LogWriter {
             region: region.clone(),
             tail: 4 * SECTOR,
+            durable_tail: 4 * SECTOR,
             head: 4 * SECTOR,
             sequence_number: 10,
             log_guid: guid,
@@ -1315,6 +1364,7 @@ mod tests {
         let _bad_writer = LogWriter {
             region: region.clone(),
             tail: 0,
+            durable_tail: 0,
             head: 0,
             sequence_number: 0,
             log_guid: guid,
@@ -1393,6 +1443,7 @@ mod tests {
         let mut writer = LogWriter {
             region: region.clone(),
             tail: 4 * SECTOR,
+            durable_tail: 4 * SECTOR,
             head: 4 * SECTOR,
             sequence_number: 20,
             log_guid: guid,
@@ -1602,6 +1653,7 @@ mod tests {
         // Let me reconsider. After init (head=1), 2 data entries (head=5).
         // Advance tail to 3 (past the init and first data entry).
         writer.tail = 3 * SECTOR;
+        writer.durable_tail = writer.tail;
         // Free space = 8 - (5*SECTOR - 3*SECTOR)/div... = using sequence_length.
         // sequence_length(3S, 5S) = 2S. Free = 8S - 2S = 6S. Next entry = 2S + 1S = 3S. Fits.
 
@@ -1681,6 +1733,7 @@ mod tests {
         let mut writer2 = LogWriter {
             region: region.clone(),
             tail: new_head,
+            durable_tail: new_head,
             head: new_head,
             sequence_number: 100, // much higher
             log_guid: guid,
@@ -1819,13 +1872,8 @@ mod tests {
         // Advance tail to head — reclaims all space.
         writer.advance_tail(writer.head);
 
-        // When tail == head, free_space returns 0 (sequence_length returns
-        // length for the full-log case). So instead of checking against
-        // region.length, verify it's more than before the advance.
-        // Actually, when tail == head AND the log is "empty" (we just
-        // advanced past everything), the writer treats it as full.
-        // The write_entry check handles this: if tail == head it uses
-        // the full region. Let's verify we can write another entry.
+        // The log is now empty, so another entry fits.
+        assert_eq!(writer.free_space(), region.length);
         writer
             .write_entry(
                 &file,
@@ -1836,7 +1884,8 @@ mod tests {
                 &[],
             )
             .await
-            .unwrap();
+            .unwrap()
+            .expect("reclaimed space should be usable");
 
         // After advancing tail and writing one more, free space should be
         // close to what it was after just the init entry + one data entry.
@@ -1844,6 +1893,66 @@ mod tests {
             writer.free_space() >= after_write,
             "after advancing tail and writing, free space should be >= previous"
         );
+    }
+
+    /// Reusing released space must leave the log replayable at every point,
+    /// whether or not an earlier entry already recorded the new tail.
+    #[async_test]
+    async fn reusing_released_space_survives_crash() {
+        for tail_already_recorded in [false, true] {
+            let file = CrashTestFile::from_durable(vec![0; 4 * 1024 * 1024]);
+            let region = LogRegion {
+                file_offset: TEST_LOG_OFFSET,
+                length: 8 * SECTOR,
+            };
+            let guid = test_guid();
+            let mut writer = LogWriter::initialize(&file, region.clone(), guid, 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            let page = [0x5A; SECTOR as usize];
+            let pages = [0, 4096].map(|offset| DataPage {
+                file_offset: LOGGABLE_OFFSET + offset,
+                payload: &page,
+            });
+
+            // Two entries fill the log. The second one records the new tail
+            // only if the tail advances first, and it isn't flushed then.
+            writer
+                .write_entry(&file, &pages, &[])
+                .await
+                .unwrap()
+                .unwrap();
+            file.flush().await.unwrap();
+            if tail_already_recorded {
+                writer.advance_tail(writer.head());
+            }
+            let second = writer
+                .write_entry(&file, &pages, &[])
+                .await
+                .unwrap()
+                .unwrap();
+            if !tail_already_recorded {
+                file.flush().await.unwrap();
+                writer.advance_tail(writer.head());
+            }
+
+            // The third entry reuses released space. Crash after only the
+            // start of the log region reaches the disk.
+            let third = writer
+                .write_entry(&file, &pages, &[])
+                .await
+                .unwrap()
+                .unwrap();
+            let start = TEST_LOG_OFFSET as usize;
+            file.persist_range(start..start + SECTOR as usize);
+            let crashed = InMemoryFile::from_snapshot(file.durable_snapshot());
+            let found = find_log_sequence(&crashed, &region, &guid).await.unwrap();
+            assert!(found.last_lsn >= second);
+
+            file.flush().await.unwrap();
+            let found = find_log_sequence(&file, &region, &guid).await.unwrap();
+            assert_eq!(found.last_lsn, third);
+        }
     }
 
     /// Write entries until the log is full, advance tail, write more.
