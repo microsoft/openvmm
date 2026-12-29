@@ -60,9 +60,9 @@ pub(crate) struct EpollUringThreadState {
 }
 
 impl EpollUringThreadState {
-    pub(crate) fn new(ring: *const EpollIoUring) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            ring: RefCell::new(ring),
+            ring: RefCell::new(std::ptr::null()),
         }
     }
 
@@ -147,8 +147,7 @@ impl EpollIoUring {
     /// Queue an SQE for deferred submission. The SQE's `user_data` must already
     /// be set to a valid `*const Mutex<CompletionState>`.
     ///
-    /// On-thread: tries to push directly into the SQ (fast path), falling back
-    /// to the thread-local overflow queue. No syscall.
+    /// On-thread: pushes directly into the SQ, submitting first if it is full.
     ///
     /// Off-thread: pushes into the remote queue and signals the wake event to
     /// break the epoll thread out of `epoll_wait`.
@@ -163,7 +162,7 @@ impl EpollIoUring {
             cell.borrow(|state| {
                 if let Some(state) = state {
                     if let Some(mut ring) = state.matching_ring(self) {
-                        // SAFETY: caller guarantees that `sqe` is valid.
+                        // SAFETY: the caller upholds the same SQE contract.
                         unsafe { ring.queue_sqe(sqe) };
                         return true;
                     }
@@ -304,16 +303,9 @@ impl<'a> LocalUring<'a> {
             ring.has_remote.store(false, Ordering::Relaxed);
             while let Some(sqe) = remote.pop_front() {
                 // SAFETY: entries are only added to the remote queue by
-                // `EpollIoUring::queue_sqe`, whose caller guarantees that the
-                // entry is valid.
-                unsafe {
-                    if self.submission().push(&sqe).is_err() {
-                        self.ring().ring.submit().expect("io_uring submit failed");
-                        self.submission()
-                            .push(&sqe)
-                            .expect("SQ still full after submit");
-                    }
-                }
+                // `EpollIoUring::queue_sqe`, which requires the same validity
+                // guarantees through completion, including time in this queue.
+                unsafe { self.queue_sqe(&sqe) };
             }
         }
 
@@ -327,20 +319,16 @@ impl<'a> LocalUring<'a> {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `sqe` is valid, including that any buffers it references
-    /// must outlive the request and `user_data` must refer to a valid completion state
-    /// buffer.
+    /// The caller must uphold the contract of [`EpollIoUring::queue_sqe`].
     unsafe fn queue_sqe(&mut self, sqe: &squeue::Entry) {
-        // Push directly into the SQ.
-        // SAFETY: The caller guarantees that `sqe` is valid.
-        unsafe {
-            if self.submission().push(sqe).is_err() {
-                // SQ full — flush it and retry.
-                self.ring().ring.submit().expect("io_uring submit failed");
-                self.submission()
-                    .push(sqe)
-                    .expect("SQ still full after submit");
-            }
+        let ring = self.ring();
+        // SAFETY: The caller guarantees that `sqe` and its buffers remain
+        // valid until completion. A failed push does not enqueue the entry.
+        let mut push = || unsafe { self.submission().push(sqe) };
+        if push().is_err() {
+            // SQ full — flush it and retry.
+            ring.ring.submit().expect("io_uring submit failed");
+            push().expect("SQ still full after submit");
         }
     }
 }

@@ -95,7 +95,8 @@ impl OverlappedFile {
     /// won't be used for asynchronous IO outside of this `OverlappedFile` until
     /// [`into_inner`](Self::into_inner) is called.
     pub unsafe fn new(driver: &(impl ?Sized + Driver), file: File) -> io::Result<Self> {
-        // SAFETY: `file` is exclusively owned by the caller.
+        // SAFETY: the caller guarantees exclusive use. `inner` is dropped
+        // before `file`, and `into_inner` disassociates it before reuse.
         let inner = unsafe { driver.new_dyn_overlapped_file(file.as_raw_handle())? };
         Ok(Self { inner, file })
     }
@@ -215,7 +216,7 @@ impl<T> Io<T> {
         Self { state }
     }
 
-    fn cancel(&mut self) {
+    fn cancel(&self) {
         if let IssueState::Pending { handle, inner } = &self.state {
             // SAFETY: the overlapped pointer is only used by the kernel to
             // identify the IO to cancel. If the file handle has since been
@@ -401,29 +402,36 @@ pub(crate) unsafe fn overlapped_io_done(overlapped: *mut OVERLAPPED, wakers: &mu
 
 impl<T> Drop for Io<T> {
     fn drop(&mut self) {
-        match &mut self.state {
-            IssueState::Taken | IssueState::Complete { .. } => {}
-            IssueState::Pending { inner, .. } => {
-                // An IO may still be pending.
-                let old_state = std::mem::replace(
-                    &mut *inner.state.lock(),
+        let IssueState::Pending { inner, .. } = &self.state else {
+            return;
+        };
+        let mut state = inner.state.lock();
+        match *state {
+            InnerState::None => {
+                drop(state);
+                let IssueState::Pending { inner, .. } =
+                    std::mem::replace(&mut self.state, IssueState::Taken)
+                else {
+                    unreachable!()
+                };
+                drop(ManuallyDrop::into_inner(inner));
+            }
+            InnerState::Waiting(_) | InnerState::Issued => {
+                // Cancel before handing ownership to the completion path:
+                // once it sees Dropped it may immediately free `inner`.
+                self.cancel();
+                let old = std::mem::replace(
+                    &mut *state,
                     InnerState::Dropped(|p| {
-                        // SAFETY: `p` is owned and is of the correct type.
+                        // SAFETY: `overlapped_io_done` passes the original
+                        // IoInner<T> allocation once, after IO has completed.
                         unsafe { drop(Box::from_raw(p.cast::<IoInner<T>>())) };
                     }),
                 );
-                match old_state {
-                    InnerState::None => {
-                        // SAFETY: inner is now exclusively owned.
-                        unsafe { ManuallyDrop::drop(inner) };
-                    }
-                    InnerState::Waiting(_) | InnerState::Issued => {
-                        // Ensure the IO completes soon so that buffers can be freed.
-                        self.cancel();
-                    }
-                    InnerState::Dropped(_) => unreachable!(),
-                }
+                drop(state);
+                drop(old);
             }
+            InnerState::Dropped(_) => unreachable!(),
         }
     }
 }

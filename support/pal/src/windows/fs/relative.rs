@@ -19,7 +19,6 @@ use std::ptr;
 use std::ptr::null_mut;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
-use widestring::U16Str;
 use widestring::U16String;
 use widestring::u16str;
 use windows_sys::Wdk::Storage::FileSystem as ntioapi;
@@ -77,6 +76,10 @@ impl PendingIoStatus {
 pub fn ensure_synchronous(file: &fs::File) -> io::Result<()> {
     let mut mode = ntioapi::FILE_MODE_INFORMATION::default();
     let io_status = PendingIoStatus::new();
+    // SAFETY: the handle is borrowed from `file` and stays open, and `mode` is
+    // writable for its size. If the query pends, the loop below waits for the
+    // kernel to publish completion in `io_status` before `mode` or `io_status`
+    // is read or goes out of scope.
     let mut status = unsafe {
         ntioapi::NtQueryInformationFile(
             file.as_raw_handle(),
@@ -193,6 +196,10 @@ fn open_relative_file(
         .attributes(OBJ_CASE_INSENSITIVE);
     let mut handle = null_mut();
     let mut io_status = IO_STATUS_BLOCK::default();
+    // SAFETY: `attributes` is a complete OBJECT_ATTRIBUTES whose name and root
+    // directory are borrowed for the call, `handle` and `io_status` are valid
+    // output locations, and there is no allocation size or EA buffer. The
+    // open is synchronous, so nothing is retained.
     let status = unsafe {
         ntioapi::NtCreateFile(
             &mut handle,
@@ -211,6 +218,8 @@ fn open_relative_file(
         )
     };
     chk_status(status)?;
+    // SAFETY: the successful open returned a new handle owned only by this
+    // process.
     Ok(unsafe { fs::File::from_raw_handle(handle) })
 }
 
@@ -295,6 +304,46 @@ fn reopen_directory_for_listing(directory: &fs::File) -> io::Result<fs::File> {
     Ok(unsafe { fs::File::from_raw_handle(handle) })
 }
 
+/// A buffer for directory queries, aligned for FILE_*_INFORMATION entries.
+#[repr(C, align(8))]
+struct DirectoryQueryBuffer([u8; 4096]);
+
+/// Parses the single FILE_NAMES_INFORMATION entry at the start of `entry`,
+/// which holds the bytes that a directory query reported returning.
+fn parse_file_names_entry(entry: &[u8]) -> io::Result<&[u8]> {
+    let header_size = std::mem::offset_of!(ntioapi::FILE_NAMES_INFORMATION, FileName);
+    let length_offset = std::mem::offset_of!(ntioapi::FILE_NAMES_INFORMATION, FileNameLength);
+    let Some(name_length) = entry
+        .get(length_offset..)
+        .and_then(|rest| rest.first_chunk())
+        .filter(|_| entry.len() >= header_size)
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "directory query returned a truncated entry",
+        ));
+    };
+    let name_length = u32::from_ne_bytes(*name_length) as usize;
+    match entry.get(header_size..header_size.saturating_add(name_length)) {
+        Some(name) if name_length.is_multiple_of(2) => Ok(name),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "directory query returned an invalid entry name",
+        )),
+    }
+}
+
+/// Decodes a UTF-16 file name stored in native byte order.
+fn decode_file_name(name: &[u8]) -> std::ffi::OsString {
+    let name: Vec<u16> = name
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&unit| u16::from_ne_bytes(unit))
+        .collect();
+    U16String::from_vec(name).to_os_string()
+}
+
 /// Enumerates the entry names of an opened directory.
 ///
 /// The names are read through a new synchronous file object opened relative
@@ -303,15 +352,16 @@ fn reopen_directory_for_listing(directory: &fs::File) -> io::Result<fs::File> {
 /// the I/O mode, search expression, or scan position of `directory`'s own file
 /// object, and none of them change.
 pub fn directory_entry_names(directory: &fs::File) -> io::Result<Vec<std::ffi::OsString>> {
-    const BUFFER_SIZE: usize = 4096;
-    const BUFFER_WORDS: usize = BUFFER_SIZE / size_of::<u64>();
-
     let directory = reopen_directory_for_listing(directory)?;
     let mut names = Vec::new();
     let mut restart_scan = true;
     loop {
-        let mut buffer = [0_u64; BUFFER_WORDS];
+        let mut buffer = DirectoryQueryBuffer([0; 4096]);
         let mut io_status = IO_STATUS_BLOCK::default();
+        // SAFETY: the reopened handle is synchronous, so the query completes
+        // before returning. `buffer` is writable for its size and suitably
+        // aligned, `io_status` is writable, and there is no event, APC, or
+        // file name filter.
         let status = unsafe {
             ntioapi::NtQueryDirectoryFile(
                 directory.as_raw_handle(),
@@ -319,8 +369,8 @@ pub fn directory_entry_names(directory: &fs::File) -> io::Result<Vec<std::ffi::O
                 None,
                 ptr::null(),
                 &mut io_status,
-                buffer.as_mut_ptr().cast(),
-                BUFFER_SIZE as u32,
+                buffer.0.as_mut_ptr().cast(),
+                size_of_val(&buffer.0) as u32,
                 ntioapi::FileNamesInformation,
                 true,
                 ptr::null(),
@@ -333,31 +383,13 @@ pub fn directory_entry_names(directory: &fs::File) -> io::Result<Vec<std::ffi::O
         }
         chk_status(status)?;
 
-        let returned = io_status.Information;
-        let header_size = std::mem::offset_of!(ntioapi::FILE_NAMES_INFORMATION, FileName);
-        if returned < header_size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "directory query returned a truncated entry",
-            ));
-        }
-        let entry = unsafe { &*buffer.as_ptr().cast::<ntioapi::FILE_NAMES_INFORMATION>() };
-        let name_length = usize::try_from(entry.FileNameLength).map_err(|_| {
+        let entry = buffer.0.get(..io_status.Information).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "directory entry name length exceeds usize",
+                "directory query returned more data than the buffer holds",
             )
         })?;
-        if !name_length.is_multiple_of(2) || header_size + name_length > returned {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "directory query returned an invalid entry name",
-            ));
-        }
-        let name = unsafe {
-            std::slice::from_raw_parts(entry.FileName.as_ptr(), name_length / size_of::<u16>())
-        };
-        let name = U16Str::from_slice(name).to_os_string();
+        let name = decode_file_name(parse_file_names_entry(entry)?);
         if name != "." && name != ".." {
             names.push(name);
         }
@@ -368,6 +400,8 @@ pub fn directory_entry_names(directory: &fs::File) -> io::Result<Vec<std::ffi::O
 /// Queries `FILE_ID_INFO` and the current EOF for an opened file.
 pub fn file_identity(file: &fs::File) -> io::Result<FileIdentity> {
     let mut identity = FILE_ID_INFO::default();
+    // SAFETY: the handle is borrowed from `file` and stays open for the call,
+    // and `identity` is writable for the supplied size of this class.
     let result = unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
@@ -381,6 +415,8 @@ pub fn file_identity(file: &fs::File) -> io::Result<FileIdentity> {
     }
 
     let mut standard = FILE_STANDARD_INFO::default();
+    // SAFETY: the handle is borrowed from `file` and stays open for the call,
+    // and `standard` is writable for the supplied size of this class.
     let result = unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
@@ -488,7 +524,7 @@ mod tests {
         restart_scan: bool,
     ) -> Option<String> {
         let filter = filter.map(|filter| UnicodeString::try_from(filter).unwrap());
-        let mut buffer = [0_u64; 512];
+        let mut buffer = DirectoryQueryBuffer([0; 4096]);
         let mut io_status = IO_STATUS_BLOCK::default();
         // SAFETY: `directory` was opened for synchronous I/O, so the query
         // completes before the buffers go out of scope.
@@ -499,8 +535,8 @@ mod tests {
                 None,
                 ptr::null(),
                 &mut io_status,
-                buffer.as_mut_ptr().cast(),
-                size_of_val(&buffer) as u32,
+                buffer.0.as_mut_ptr().cast(),
+                size_of_val(&buffer.0) as u32,
                 ntioapi::FileNamesInformation,
                 true,
                 filter
@@ -513,15 +549,51 @@ mod tests {
             return None;
         }
         chk_status(status).unwrap();
-        let entry = buffer.as_ptr().cast::<ntioapi::FILE_NAMES_INFORMATION>();
-        // SAFETY: the successful query stored one complete entry in `buffer`.
-        let name = unsafe {
-            std::slice::from_raw_parts(
-                (&raw const (*entry).FileName).cast::<u16>(),
-                (*entry).FileNameLength as usize / size_of::<u16>(),
-            )
-        };
-        Some(U16Str::from_slice(name).to_string().unwrap())
+        let name = parse_file_names_entry(&buffer.0[..io_status.Information]).unwrap();
+        Some(decode_file_name(name).into_string().unwrap())
+    }
+
+    fn file_names_entry(name_length: u32, name: &[u16]) -> Vec<u8> {
+        let mut entry = vec![0; 8];
+        entry.extend_from_slice(&name_length.to_ne_bytes());
+        for unit in name {
+            entry.extend_from_slice(&unit.to_ne_bytes());
+        }
+        entry
+    }
+
+    #[test]
+    fn file_names_entry_parsing_validates_lengths() {
+        let name = [b'a' as u16, 0xd800, b'b' as u16];
+        let entry = file_names_entry(6, &name);
+        let parsed = parse_file_names_entry(&entry).unwrap();
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(
+            decode_file_name(parsed),
+            U16String::from_vec(name).to_os_string()
+        );
+
+        // An empty name is valid, and trailing bytes beyond the name are
+        // ignored.
+        assert!(
+            parse_file_names_entry(&file_names_entry(0, &name))
+                .unwrap()
+                .is_empty()
+        );
+
+        for (entry, description) in [
+            (Vec::new(), "empty buffer"),
+            (entry[..11].to_vec(), "truncated header"),
+            (file_names_entry(5, &name), "odd name length"),
+            (file_names_entry(8, &name), "name beyond the returned bytes"),
+            (file_names_entry(u32::MAX, &name), "huge name length"),
+        ] {
+            assert_eq!(
+                parse_file_names_entry(&entry).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{description}"
+            );
+        }
     }
 
     #[test]

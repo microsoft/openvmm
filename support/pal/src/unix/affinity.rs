@@ -121,7 +121,9 @@ pub struct InvalidCpuList(String);
 
 /// Sets the current thread's affinity.
 pub fn set_current_thread_affinity(cpu_set: &CpuSet) -> io::Result<()> {
-    // SAFETY: calling as documented, with an appropriately-sized buffer.
+    // SAFETY: pid 0 selects the calling thread. `cpu_set.as_ptr()` points to
+    // `cpu_set.buffer_len()` initialized bytes owned by `cpu_set`, which the
+    // kernel only reads during the call.
     let r = unsafe { libc::sched_setaffinity(0, cpu_set.buffer_len(), cpu_set.as_ptr()) };
     if r < 0 {
         return Err(io::Error::last_os_error());
@@ -131,7 +133,9 @@ pub fn set_current_thread_affinity(cpu_set: &CpuSet) -> io::Result<()> {
 
 /// Gets the current thread's affinity.
 pub fn get_current_thread_affinity(cpu_set: &mut CpuSet) -> io::Result<()> {
-    // SAFETY: calling as documented, with an appropriately-sized buffer.
+    // SAFETY: pid 0 selects the calling thread. `cpu_set.as_mut_ptr()` points
+    // to `cpu_set.buffer_len()` bytes exclusively borrowed from `cpu_set`, and
+    // the kernel writes at most that many bytes during the call.
     let r = unsafe { libc::sched_getaffinity(0, cpu_set.buffer_len(), cpu_set.as_mut_ptr()) };
     if r < 0 {
         return Err(io::Error::last_os_error());
@@ -197,7 +201,34 @@ pub fn max_procs() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use super::CpuSet;
+    use super::get_current_thread_affinity;
     use super::max_procs;
+    use super::set_current_thread_affinity;
+
+    #[test]
+    fn thread_affinity_round_trips() {
+        // Run on a new thread so that the test does not affect other tests.
+        std::thread::spawn(|| {
+            let mut original = CpuSet::new();
+            get_current_thread_affinity(&mut original).unwrap();
+            let first = (0..max_procs()).find(|&cpu| original.is_set(cpu)).unwrap();
+
+            let mut single = CpuSet::new();
+            single.set(first);
+            set_current_thread_affinity(&single).unwrap();
+            let mut current = CpuSet::new();
+            get_current_thread_affinity(&mut current).unwrap();
+            assert_eq!(current, single);
+
+            set_current_thread_affinity(&original).unwrap();
+            let mut restored = CpuSet::new();
+            get_current_thread_affinity(&mut restored).unwrap();
+            assert_eq!(restored, original);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn test_max_procs() {
@@ -207,7 +238,7 @@ mod tests {
 
     #[test]
     fn test_cpu_list() {
-        let mut set = super::CpuSet::new();
+        let mut set = CpuSet::new();
         set.set_mask_list("0-3,5").unwrap();
         assert_eq!(set.is_set(0), true);
         assert_eq!(set.is_set(1), true);
