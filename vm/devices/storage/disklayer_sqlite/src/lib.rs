@@ -384,6 +384,7 @@ impl LayerIo for SqliteDiskLayer {
                 {
                     let tx = conn.transaction()?;
                     tx.pragma_update(None, "user_version", "0")?;
+                    tx.commit()?;
                 }
                 conn.pragma_update(None, "synchronous", "NORMAL")?;
                 Ok(())
@@ -589,6 +590,7 @@ mod tests {
     use disk_backend::Disk;
     use disk_layered::DiskLayer;
     use disk_layered::LayerConfiguration;
+    use disk_layered::LayerIo;
     use disk_layered::LayeredDisk;
     use pal_async::async_test;
 
@@ -633,6 +635,22 @@ mod tests {
     async fn layer_sector_range_conformance() {
         let dir = tempfile::tempdir().unwrap();
         storage_tests::sector_range::test_layer_sector_range(&new_layer(&dir)).await;
+    }
+
+    /// The commit of a flush is what syncs the WAL, so every flush has to append to it.
+    #[async_test]
+    async fn every_flush_commits_to_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = new_layer(&dir);
+        let wal_len = || {
+            std::fs::metadata(dir.path().join("test.dbhd-wal"))
+                .unwrap()
+                .len()
+        };
+        layer.sync_cache().await.unwrap();
+        let after_first = wal_len();
+        layer.sync_cache().await.unwrap();
+        assert!(wal_len() > after_first);
     }
 
     #[async_test]
