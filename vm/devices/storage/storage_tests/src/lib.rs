@@ -9,4 +9,5 @@
 
 #![forbid(unsafe_code)]
 
+pub mod parked;
 pub mod sector_range;

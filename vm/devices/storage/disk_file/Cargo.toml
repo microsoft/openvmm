@@ -15,6 +15,7 @@ vm_resource.workspace = true
 
 inspect = { workspace = true, features = ["filepath"] }
 blocking.workspace = true
+parking_lot.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

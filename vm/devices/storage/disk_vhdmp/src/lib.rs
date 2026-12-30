@@ -795,11 +795,12 @@ impl ResolveResource<DiskHandleKind, OpenVhdmpDiskConfig> for VhdmpDiskResolver 
 pub struct VhdmpDisk {
     #[inspect(flatten)]
     vhd: Arc<FileDisk>,
-    /// Lock uses to serialize IOs, since FileDisk currently cannot handle
+    /// Lock used to serialize IOs, since FileDisk currently cannot handle
     /// multiple concurrent IOs on files opened with FILE_FLAG_OVERLAPPED on
     /// Windows (and the VHDMP handle is opened with FILE_FLAG_OVERLAPPED).
+    /// Shared with `vhd`, which takes it for reads, writes, and flushes.
     #[inspect(skip)]
-    io_lock: Arc<futures::lock::Mutex<()>>,
+    io_lock: Arc<parking_lot::Mutex<()>>,
     disk_id: Guid,
     unmap_cap: scsi::UnmapCapabilities,
 }
@@ -851,11 +852,12 @@ impl VhdmpDisk {
             physical_sector_size: vhd.get_physical_sector_size().map_err(Error::Query)?,
             read_only,
         };
-        let vhd = FileDisk::with_metadata(vhd.0, metadata);
+        let io_lock = Arc::new(parking_lot::Mutex::new(()));
+        let vhd = FileDisk::with_metadata(vhd.0, metadata).with_io_lock(io_lock.clone());
 
         Ok(Self {
             vhd: Arc::new(vhd),
-            io_lock: Default::default(),
+            io_lock,
             disk_id,
             unmap_cap,
         })
@@ -896,7 +898,6 @@ impl DiskIo for VhdmpDisk {
         buffers: &RequestBuffers<'_>,
         sector: u64,
     ) -> Result<(), DiskError> {
-        let _locked = self.io_lock.lock().await;
         self.vhd.read(buffers, sector).await
     }
 
@@ -906,12 +907,10 @@ impl DiskIo for VhdmpDisk {
         sector: u64,
         fua: bool,
     ) -> Result<(), DiskError> {
-        let _locked = self.io_lock.lock().await;
         self.vhd.write(buffers, sector, fua).await
     }
 
     async fn sync_cache(&self) -> Result<(), DiskError> {
-        let _locked = self.io_lock.lock().await;
         self.vhd.flush().await
     }
 
@@ -934,12 +933,12 @@ impl DiskIo for VhdmpDisk {
             return Ok(());
         }
 
-        let locked = self.io_lock.clone().lock_owned().await;
+        let io_lock = self.io_lock.clone();
         let vhd = self.vhd.clone();
         let max_sectors = self.unmap_cap.max_sectors;
         blocking::unblock(move || {
             // Keep serialization and the handle alive even if the future is dropped.
-            let _locked = locked;
+            let _locked = io_lock.lock();
             while count != 0 {
                 let sectors = count.min(max_sectors.into()) as u32;
                 scsi::unmap(vhd.as_handle(), sector, sectors, block_level_only)?;
@@ -1070,6 +1069,11 @@ mod tests {
         let (_dir, path) = make_test_vhdx();
         let disk = disk_backend::Disk::new(open_disk(&path, false, true)).unwrap();
         storage_tests::sector_range::test_disk_sector_range_conformance(&disk).await;
+    }
+
+    #[async_test]
+    async fn flush_completes_with_parked_requests(driver: pal_async::DefaultDriver) {
+        storage_tests::parked::test_flush_with_parked_requests(&driver, &conformance_disk()).await;
     }
 
     #[async_test]
