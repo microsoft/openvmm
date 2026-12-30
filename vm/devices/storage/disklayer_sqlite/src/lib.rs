@@ -72,11 +72,10 @@ use disk_layered::LayerAttach;
 use disk_layered::LayerIo;
 use disk_layered::SectorMarker;
 use disk_layered::WriteNoOverwrite;
-use futures::lock::Mutex;
-use futures::lock::OwnedMutexGuard;
 use guestmem::MemoryRead;
 use guestmem::MemoryWrite;
 use inspect::Inspect;
+use parking_lot::Mutex;
 use rusqlite::Connection;
 use scsi_buffers::RequestBuffers;
 use std::path::Path;
@@ -129,6 +128,8 @@ impl FormatOnAttachSqliteDiskLayer {
 /// A disk layer backed entirely by sqlite.
 #[derive(Inspect)]
 pub struct SqliteDiskLayer {
+    /// Locked only on the blocking thread, so that a request whose future is not
+    /// being polled cannot hold up the others.
     #[inspect(skip)]
     conn: Arc<Mutex<Connection>>, // FUTURE: switch to connection-pool instead
     meta: schema::DiskMeta,
@@ -249,9 +250,9 @@ impl SqliteDiskLayer {
 
         let buf = buffers.reader().read_all()?;
         unblock({
-            let conn = self.conn.clone().lock_owned().await;
+            let conn = self.conn.clone();
             let sector_size = self.meta.sector_size;
-            move || write_sectors(conn, sector_size, sector, buf, overwrite)
+            move || write_sectors(&mut conn.lock(), sector_size, sector, buf, overwrite)
         })
         .await
         .map_err(|e| DiskError::Io(std::io::Error::other(e)))?;
@@ -335,10 +336,10 @@ impl LayerIo for SqliteDiskLayer {
         }
 
         let valid_sectors = unblock({
-            let conn = self.conn.clone().lock_owned().await;
+            let conn = self.conn.clone();
             let end_sector = sector + sector_count;
             let sector_size = self.meta.sector_size;
-            move || read_sectors(conn, sector_size, sector, end_sector)
+            move || read_sectors(&conn.lock(), sector_size, sector, end_sector)
         })
         .await
         .map_err(|e| DiskError::Io(std::io::Error::other(e)))?;
@@ -375,13 +376,15 @@ impl LayerIo for SqliteDiskLayer {
         tracing::trace!("sync_cache");
 
         unblock({
-            let mut conn = self.conn.clone().lock_owned().await;
+            let conn = self.conn.clone();
             move || -> rusqlite::Result<()> {
+                let mut conn = conn.lock();
                 // https://sqlite-users.sqlite.narkive.com/LX75NOma/forcing-a-manual-fsync-in-wal-normal-mode
                 conn.pragma_update(None, "synchronous", "FULL")?;
                 {
                     let tx = conn.transaction()?;
                     tx.pragma_update(None, "user_version", "0")?;
+                    tx.commit()?;
                 }
                 conn.pragma_update(None, "synchronous", "NORMAL")?;
                 Ok(())
@@ -404,8 +407,8 @@ impl LayerIo for SqliteDiskLayer {
         }
 
         unblock({
-            let conn = self.conn.clone().lock_owned().await;
-            move || unmap_sectors(conn, sector_offset, sector_count, next_is_zero)
+            let conn = self.conn.clone();
+            move || unmap_sectors(&mut conn.lock(), sector_offset, sector_count, next_is_zero)
         })
         .await
         .map_err(|e| DiskError::Io(std::io::Error::other(e)))?;
@@ -439,7 +442,7 @@ enum SectorKind {
 
 // FUTURE: read from sqlite directly into `RequestBuffers`.
 fn read_sectors(
-    conn: OwnedMutexGuard<Connection>,
+    conn: &Connection,
     sector_size: u32,
     start_sector: u64,
     end_sector: u64,
@@ -477,7 +480,7 @@ fn read_sectors(
 
 // FUTURE: write into sqlite directly from `RequestBuffers`.
 fn write_sectors(
-    mut conn: OwnedMutexGuard<Connection>,
+    conn: &mut Connection,
     sector_size: u32,
     mut sector: u64,
     buf: Vec<u8>,
@@ -509,7 +512,7 @@ fn write_sectors(
 }
 
 fn unmap_sectors(
-    mut conn: OwnedMutexGuard<Connection>,
+    conn: &mut Connection,
     sector_offset: u64,
     sector_count: u64,
     next_is_zero: bool,
@@ -587,6 +590,7 @@ mod tests {
     use disk_backend::Disk;
     use disk_layered::DiskLayer;
     use disk_layered::LayerConfiguration;
+    use disk_layered::LayerIo;
     use disk_layered::LayeredDisk;
     use pal_async::async_test;
 
@@ -631,5 +635,40 @@ mod tests {
     async fn layer_sector_range_conformance() {
         let dir = tempfile::tempdir().unwrap();
         storage_tests::sector_range::test_layer_sector_range(&new_layer(&dir)).await;
+    }
+
+    /// The commit of a flush is what syncs the WAL, so every flush has to append to it.
+    #[async_test]
+    async fn every_flush_commits_to_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = new_layer(&dir);
+        let wal_len = || {
+            std::fs::metadata(dir.path().join("test.dbhd-wal"))
+                .unwrap()
+                .len()
+        };
+        layer.sync_cache().await.unwrap();
+        let after_first = wal_len();
+        layer.sync_cache().await.unwrap();
+        assert!(wal_len() > after_first);
+    }
+
+    #[async_test]
+    async fn flush_completes_with_parked_requests(driver: pal_async::DefaultDriver) {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Disk::new(
+            LayeredDisk::new(
+                false,
+                vec![LayerConfiguration {
+                    layer: DiskLayer::new(new_layer(&dir)),
+                    write_through: false,
+                    read_cache: false,
+                }],
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        storage_tests::parked::test_flush_with_parked_requests(&driver, &disk).await;
     }
 }

@@ -16,6 +16,7 @@ use disk_backend_resources::FileDiskHandle;
 use guestmem::MemoryRead;
 use guestmem::MemoryWrite;
 use inspect::Inspect;
+use parking_lot::Mutex;
 use scsi_buffers::BounceBuffer;
 use scsi_buffers::RequestBuffers;
 use std::fs;
@@ -58,6 +59,8 @@ pub struct FileDisk {
     metadata: Metadata,
     sector_shift: u32,
     aligned_buffers: bool,
+    #[inspect(skip)]
+    io_lock: Option<Arc<Mutex<()>>>,
 }
 
 #[derive(Debug, Inspect)]
@@ -122,6 +125,7 @@ impl FileDisk {
             metadata,
             sector_shift,
             aligned_buffers: false,
+            io_lock: None,
         }
     }
 
@@ -152,6 +156,15 @@ impl FileDisk {
         Ok(self)
     }
 
+    /// Serializes all I/O to the file with `io_lock`.
+    ///
+    /// The lock is taken on the blocking thread that issues the I/O, so a
+    /// request whose future is not being polled cannot hold up the others.
+    pub fn with_io_lock(mut self, io_lock: Arc<Mutex<()>>) -> Self {
+        self.io_lock = Some(io_lock);
+        self
+    }
+
     pub fn into_inner(self) -> fs::File {
         Arc::try_unwrap(self.file).expect("no outstanding IOs")
     }
@@ -173,7 +186,9 @@ impl FileDisk {
         let mut buffer = self.io_buffer(buffers.len());
         let file = self.file.clone();
         let offset = sector << self.sector_shift;
+        let io_lock = self.io_lock.clone();
         let mut buffer = unblock(move || -> Result<_, std::io::Error> {
+            let _locked = io_lock.as_ref().map(|lock| lock.lock());
             let bytes = buffer.as_mut_bytes();
             let count = file.read_at(bytes, offset)?;
             if count != bytes.len() {
@@ -209,7 +224,9 @@ impl FileDisk {
         let file = self.file.clone();
         buffers.reader().read(buffer.as_mut_bytes())?;
         let offset = sector << self.sector_shift;
+        let io_lock = self.io_lock.clone();
         unblock(move || -> Result<(), std::io::Error> {
+            let _locked = io_lock.as_ref().map(|lock| lock.lock());
             let bytes = buffer.as_mut_bytes();
             let count = file.write_at(bytes, offset)?;
             if count != bytes.len() {
@@ -225,9 +242,13 @@ impl FileDisk {
 
     pub async fn flush(&self) -> Result<(), DiskError> {
         let file = self.file.clone();
-        unblock(move || file.sync_all())
-            .await
-            .map_err(DiskError::Io)?;
+        let io_lock = self.io_lock.clone();
+        unblock(move || {
+            let _locked = io_lock.as_ref().map(|lock| lock.lock());
+            file.sync_all()
+        })
+        .await
+        .map_err(DiskError::Io)?;
         Ok(())
     }
 }

@@ -9,7 +9,9 @@ rust-version.workspace = true
 [dependencies]
 disk_backend.workspace = true
 disk_layered.workspace = true
+futures.workspace = true
 guestmem.workspace = true
+pal_async.workspace = true
 scsi_buffers.workspace = true
 
 [dev-dependencies]
@@ -20,7 +22,6 @@ guid = { workspace = true, features = ["getrandom", "inspect", "mesh"] }
 nvme.workspace = true
 nvme_driver.workspace = true
 page_pool_alloc.workspace = true
-pal_async.workspace = true
 pci_core.workspace = true
 scsi_core.workspace = true
 scsi_defs.workspace = true

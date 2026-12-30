@@ -9,6 +9,8 @@ pub mod layer;
 
 use mesh::Cell;
 use mesh::MeshPayload;
+use mesh::error::RemoteError;
+use mesh::rpc::Rpc;
 use std::time::Duration;
 use vm_resource::IntoResource;
 use vm_resource::Resource;
@@ -70,6 +72,22 @@ pub struct DelayDiskHandle {
 
 impl ResourceId<DiskHandleKind> for DelayDiskHandle {
     const ID: &'static str = "delay";
+}
+
+/// Disk handle for a disk whose cache can be flushed on request, for example
+/// before a snapshot is taken of its backing storage.
+#[derive(MeshPayload)]
+pub struct FlushableDiskHandle {
+    /// The underlying disk resource.
+    pub disk: Resource<DiskHandleKind>,
+    /// Flushes the disk. Once the disk has been dropped the channel is closed,
+    /// so a call fails with `RpcError::Channel(RecvError::Closed)`; callers
+    /// should treat that as "the disk is gone", not as a failed flush.
+    pub flush: mesh::Receiver<Rpc<(), Result<(), RemoteError>>>,
+}
+
+impl ResourceId<DiskHandleKind> for FlushableDiskHandle {
+    const ID: &'static str = "flushable";
 }
 
 /// Disk handle for a fixed VHD1 disk.

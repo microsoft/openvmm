@@ -11,6 +11,7 @@
 use crate::kvp;
 use crate::storage_builder;
 use crate::vm_controller::AddVtl0ScsiDiskParams;
+use crate::vm_controller::FlushableDisks;
 use crate::vm_controller::InspectTarget;
 use crate::vm_controller::RemoveVtl0ScsiDiskByNvmeNsidParams;
 use crate::vm_controller::RemoveVtl0ScsiDiskParams;
@@ -443,6 +444,7 @@ pub(crate) struct ReplResources {
     pub kvp_ic: Option<mesh::Sender<hyperv_ic_resources::kvp::KvpConnectRpc>>,
     pub console_in: Option<Box<dyn AsyncWrite + Send + Unpin>>,
     pub has_vtl2: bool,
+    pub flushable_disks: FlushableDisks,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -494,6 +496,7 @@ pub(crate) async fn run_repl(
         kvp_ic,
         console_in,
         has_vtl2,
+        flushable_disks,
     } = resources;
 
     let (console_command_send, console_command_recv) = mesh::channel();
@@ -1029,15 +1032,18 @@ pub(crate) async fn run_repl(
                     let disk_type = match ram {
                         None => {
                             let path = file_path.context("no filename passed")?;
-                            openvmm_helpers::disk::open_disk_type(
-                                path.as_ref(),
-                                openvmm_helpers::disk::OpenDiskOptions {
-                                    read_only,
-                                    direct: false,
-                                },
+                            flushable_disks.wrap_writable(
+                                openvmm_helpers::disk::open_disk_type(
+                                    path.as_ref(),
+                                    openvmm_helpers::disk::OpenDiskOptions {
+                                        read_only,
+                                        direct: false,
+                                    },
+                                )
+                                .await
+                                .with_context(|| format!("failed to open {}", path.display()))?,
+                                read_only,
                             )
-                            .await
-                            .with_context(|| format!("failed to open {}", path.display()))?
                         }
                         Some(size) => {
                             Resource::new(disk_backend_resources::LayeredDiskHandle::single_layer(
@@ -1224,15 +1230,18 @@ pub(crate) async fn run_repl(
                 let action = async {
                     let nvme = nvme_vtl2_rpc.as_ref().context("no vtl2 nvme controller")?;
                     let disk_type = match (ram, file_path) {
-                        (None, Some(path)) => openvmm_helpers::disk::open_disk_type(
-                            path.as_ref(),
-                            openvmm_helpers::disk::OpenDiskOptions {
-                                read_only,
-                                direct: false,
-                            },
-                        )
-                        .await
-                        .with_context(|| format!("failed to open {}", path.display()))?,
+                        (None, Some(path)) => flushable_disks.wrap_writable(
+                            openvmm_helpers::disk::open_disk_type(
+                                path.as_ref(),
+                                openvmm_helpers::disk::OpenDiskOptions {
+                                    read_only,
+                                    direct: false,
+                                },
+                            )
+                            .await
+                            .with_context(|| format!("failed to open {}", path.display()))?,
+                            read_only,
+                        ),
                         (Some(size), None) => {
                             Resource::new(disk_backend_resources::LayeredDiskHandle::single_layer(
                                 RamDiskLayerHandle {

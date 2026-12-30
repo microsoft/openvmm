@@ -86,6 +86,7 @@ use std::future::Future;
 use std::future::ready;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Weak;
 use thiserror::Error;
 
 /// A disk operation error.
@@ -301,6 +302,23 @@ impl Disk {
 impl Debug for Disk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Disk").finish_non_exhaustive()
+    }
+}
+
+/// A reference to a [`Disk`] that does not keep it alive.
+#[derive(Clone)]
+pub struct WeakDisk(Weak<DiskInner>);
+
+impl WeakDisk {
+    /// Returns the disk if any [`Disk`] still refers to it.
+    pub fn upgrade(&self) -> Option<Disk> {
+        self.0.upgrade().map(Disk)
+    }
+}
+
+impl Debug for WeakDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("WeakDisk").finish_non_exhaustive()
     }
 }
 
@@ -531,6 +549,11 @@ impl Disk {
     ) -> Result<(), DiskError> {
         self.check_representable(sector, self.buffer_sectors(buffers))?;
         self.0.disk.write_vectored(buffers, sector, fua).await
+    }
+
+    /// Returns a reference to the disk that does not keep it alive.
+    pub fn downgrade(&self) -> WeakDisk {
+        WeakDisk(Arc::downgrade(&self.0))
     }
 
     /// Issues an asynchronous flush operation to the disk.
