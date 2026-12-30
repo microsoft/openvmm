@@ -303,12 +303,15 @@ impl SimpleFlowNode for Node {
             .transpose()?;
 
         let mut build_openvmm = |target| {
+            let target = modify_and_validate_target(target);
             let output = ctx.reqv(|v| crate::build_openvmm::Request {
                 params: crate::build_openvmm::OpenvmmBuildParams {
-                    target: CommonTriple::Custom(modify_and_validate_target(target)),
                     profile: CommonProfile::from_release(release),
                     // FIXME: this relies on openvmm default features
-                    features: [].into(),
+                    features: crate::build_openvmm::OpenvmmFeature::tpm_for_target(&target)
+                        .into_iter()
+                        .collect(),
+                    target: CommonTriple::Custom(target),
                 },
                 openvmm: v,
             });

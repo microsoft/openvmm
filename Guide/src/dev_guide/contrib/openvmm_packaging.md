@@ -83,8 +83,8 @@ In addition to the Rust toolchain required by the workspace, the distribution bu
 | `pkg-config` | `pkg-config` | `pkgconf-pkg-config` |
 | `protoc` | `protobuf-compiler`, `libprotobuf-dev` | `protobuf-compiler` |
 
-Building with the optional `tpm` feature additionally requires CMake, provided
-by the `cmake` package on both Debian / Ubuntu and Fedora.
+Building with the optional `tpm` or `tpm_1_85` features additionally requires
+CMake, provided by the `cmake` package on both Debian / Ubuntu and Fedora.
 
 Do not use `cargo xflowey restore-packages` when building a distribution
 package. That command restores prebuilt native dependencies intended for

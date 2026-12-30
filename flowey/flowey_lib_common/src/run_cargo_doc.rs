@@ -91,8 +91,12 @@ impl CargoDocCommands {
 /// Packages that can be documented
 #[derive(Serialize, Deserialize)]
 pub enum DocPackageKind {
-    /// Document an entire workspace workspace (with exclusions)
-    Workspace { exclude: Vec<String> },
+    /// Document an entire workspace (with exclusions and extra features)
+    Workspace {
+        exclude: Vec<String>,
+        /// Features to enable, e.g. `crate_name/feature`.
+        features: Vec<String>,
+    },
     /// Document a specific crate.
     Crate(String),
     /// Document a specific no_std crate.
@@ -129,6 +133,7 @@ struct ResolvedDocPackages {
     // where each (bool, bool) represents (no_deps, document_private_items)
     workspace: Option<(bool, bool)>,
     exclude: Vec<String>,
+    features: Vec<String>,
     crates: BTreeMap<(bool, bool), Vec<String>>,
     crates_no_std: BTreeMap<(bool, bool), Vec<String>>,
 }
@@ -167,11 +172,12 @@ impl FlowNode for Node {
             } in packages
             {
                 match kind {
-                    DocPackageKind::Workspace { exclude } => {
+                    DocPackageKind::Workspace { exclude, features } => {
                         if targets.workspace.is_some() {
                             anyhow::bail!("cannot pass Workspace variant multiple times")
                         }
                         targets.exclude.extend(exclude);
+                        targets.features.extend(features);
                         targets.workspace = Some((no_deps, document_private_items))
                     }
                     DocPackageKind::Crate(name) => targets
@@ -210,6 +216,7 @@ impl FlowNode for Node {
                     let ResolvedDocPackages {
                         workspace,
                         exclude,
+                        features,
                         mut crates,
                         crates_no_std,
                     } = doc_targets;
@@ -248,6 +255,10 @@ impl FlowNode for Node {
                         let mut v = base_cmd(no_deps, document_private_items);
 
                         v.push("--workspace".into());
+                        if !features.is_empty() {
+                            v.push("--features".into());
+                            v.push(features.join(","));
+                        }
 
                         for crates_no_std in crates_no_std.values() {
                             for c in crates_no_std.iter().chain(exclude.iter()) {

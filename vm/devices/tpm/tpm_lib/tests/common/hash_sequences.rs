@@ -86,7 +86,7 @@ pub(super) fn execute_command_status(
         .unwrap()
         .into();
     let mut command = [header.as_bytes(), payload].concat();
-    let mut response = [0u8; 4096];
+    let mut response = vec![0u8; crate::test_tpm_backend::BUFFER_SIZE];
     let response_size = tpm
         .tpm_engine
         .execute_command(&mut command, &mut response)

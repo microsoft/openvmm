@@ -29,12 +29,16 @@ use tpm_protocol::tpm20proto::protocol::Tpm2bPublic;
 use tpm_protocol::tpm20proto::protocol::TpmtPublic;
 
 /// Microsoft TPM reference implementation version.
+///
+/// Defaults to 1.38 when the `tpm_1_38` feature is enabled, and 1.85 otherwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TpmVersion {
     /// TPM reference implementation version 1.38.
+    #[cfg(feature = "tpm_1_38")]
     #[default]
     V138,
     /// TPM reference implementation version 1.85.
+    #[cfg_attr(not(feature = "tpm_1_38"), default)]
     V185,
 }
 

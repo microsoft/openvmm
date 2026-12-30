@@ -17,9 +17,11 @@ enum KeyAlgorithm {
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 enum TpmVersion {
+    #[cfg(feature = "tpm_1_38")]
     #[default]
     #[value(name = "1.38")]
     V138,
+    #[cfg_attr(not(feature = "tpm_1_38"), default)]
     #[value(name = "1.85")]
     V185,
 }
@@ -27,6 +29,7 @@ enum TpmVersion {
 impl From<TpmVersion> for vtpm_util::TpmVersion {
     fn from(value: TpmVersion) -> Self {
         match value {
+            #[cfg(feature = "tpm_1_38")]
             TpmVersion::V138 => Self::V138,
             TpmVersion::V185 => Self::V185,
         }
@@ -163,6 +166,7 @@ mod tests {
         assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
+    #[cfg(feature = "tpm_1_38")]
     #[test]
     fn create_blob_defaults_to_tpm_138() {
         let args = CmdArgs::try_parse_from(["vtpm-util", "create-vtpm-blob", "vtpm.blob"])
@@ -175,6 +179,36 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[cfg(not(feature = "tpm_1_38"))]
+    #[test]
+    fn create_blob_defaults_to_tpm_185_without_tpm_138() {
+        let args = CmdArgs::try_parse_from(["vtpm-util", "create-vtpm-blob", "vtpm.blob"])
+            .expect("arguments should parse");
+
+        assert!(matches!(
+            args.command,
+            Command::CreateVtpmBlob {
+                tpm_version: TpmVersion::V185,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(not(feature = "tpm_1_38"))]
+    #[test]
+    fn create_blob_rejects_tpm_138_without_tpm_138() {
+        let error = CmdArgs::try_parse_from([
+            "vtpm-util",
+            "create-vtpm-blob",
+            "vtpm.blob",
+            "--tpm-version",
+            "1.38",
+        ])
+        .expect_err("1.38 should be rejected without the tpm_1_38 feature");
+
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
     #[test]

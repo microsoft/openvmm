@@ -8,7 +8,7 @@
 //! buffers, as well as the IO Port interface for performing PPI requests and
 //! configuring MMIO request/response regions.
 
-#![cfg(feature = "tpm")]
+#![cfg(any(feature = "tpm_1_38", feature = "tpm_1_85"))]
 #![expect(missing_docs)]
 #![forbid(unsafe_code)]
 
@@ -42,7 +42,9 @@ use guestmem::GuestMemory;
 use guid::Guid;
 use inspect::Inspect;
 use inspect::InspectMut;
+#[cfg(feature = "tpm_1_85")]
 use ms_tcg_tpm_sys::MsTpm185Platform;
+#[cfg(feature = "tpm_1_38")]
 use ms_tpm_20_ref::MsTpm20RefPlatform;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -104,10 +106,12 @@ const AK_CERT_RENEW_PERIOD: std::time::Duration = std::time::Duration::from_hour
 const LEGACY_VTPM_SIZE: usize = 16 * 1024;
 const STANDARD_VTPM_SIZE: usize = 32 * 1024;
 
+#[cfg(feature = "tpm_1_38")]
 static_assertions::const_assert_eq!(
     ms_tpm_20_ref::NV_MEMORY_SIZE,
     default_vtpm_size(TpmVersion::V138)
 );
+#[cfg(feature = "tpm_1_85")]
 static_assertions::const_assert_eq!(
     ms_tcg_tpm_sys::NV_MEMORY_SIZE,
     default_vtpm_size(TpmVersion::V185)
@@ -334,28 +338,39 @@ pub type MonotonicTimer = Box<dyn Send + FnMut() -> std::time::Duration>;
 
 #[derive(Debug, Error)]
 pub enum TpmLibraryError {
+    #[cfg(feature = "tpm_1_38")]
     #[error(transparent)]
     V138(#[from] ms_tpm_20_ref::Error),
+    #[cfg(feature = "tpm_1_85")]
     #[error(transparent)]
     V185(#[from] ms_tcg_tpm_sys::Error),
+    #[error("TPM version {0:?} is not supported by this build")]
+    UnsupportedVersion(TpmVersion),
 }
 
 impl TpmLibraryError {
     fn is_mismatched_blob_size(&self) -> bool {
-        matches!(
-            self,
-            Self::V138(ms_tpm_20_ref::Error::NvMem(
-                ms_tpm_20_ref::NvError::MismatchedBlobSize
-            )) | Self::V185(ms_tcg_tpm_sys::Error::NvMem(
-                ms_tcg_tpm_sys::NvError::MismatchedBlobSize { .. }
-            ))
-        )
+        match self {
+            #[cfg(feature = "tpm_1_38")]
+            Self::V138(e) => matches!(
+                e,
+                ms_tpm_20_ref::Error::NvMem(ms_tpm_20_ref::NvError::MismatchedBlobSize)
+            ),
+            #[cfg(feature = "tpm_1_85")]
+            Self::V185(e) => matches!(
+                e,
+                ms_tcg_tpm_sys::Error::NvMem(ms_tcg_tpm_sys::NvError::MismatchedBlobSize { .. })
+            ),
+            Self::UnsupportedVersion(_) => false,
+        }
     }
 }
 
 /// Wrapper around TPM libraries that implements [`TpmEngine`].
 enum TpmRefLib {
+    #[cfg(feature = "tpm_1_38")]
     V138(MsTpm20RefPlatform),
+    #[cfg(feature = "tpm_1_85")]
     V185(MsTpm185Platform),
 }
 
@@ -366,52 +381,69 @@ impl TpmRefLib {
         nvram_size: usize,
     ) -> Result<Self, TpmLibraryError> {
         match version {
+            #[cfg(feature = "tpm_1_38")]
             TpmVersion::V138 => MsTpm20RefPlatform::initialize(
                 Box::new(callbacks),
                 ms_tpm_20_ref::InitKind::ColdInitWithSize(nvram_size),
             )
             .map(Self::V138)
             .map_err(Into::into),
+            #[cfg(feature = "tpm_1_85")]
             TpmVersion::V185 => MsTpm185Platform::initialize(
                 Box::new(callbacks),
                 ms_tcg_tpm_sys::InitKind::ColdInitWithSize(nvram_size),
             )
             .map(Self::V185)
             .map_err(Into::into),
+            #[cfg_attr(
+                all(feature = "tpm_1_38", feature = "tpm_1_85"),
+                expect(unreachable_patterns)
+            )]
+            _ => Err(TpmLibraryError::UnsupportedVersion(version)),
         }
     }
 
     fn reset(&mut self, nvram: Option<&[u8]>) -> Result<(), TpmLibraryError> {
         match self {
+            #[cfg(feature = "tpm_1_38")]
             Self::V138(inner) => inner.reset(nvram).map_err(Into::into),
+            #[cfg(feature = "tpm_1_85")]
             Self::V185(inner) => inner.reset(nvram).map_err(Into::into),
         }
     }
 
     fn save_state(&self) -> Vec<u8> {
         match self {
+            #[cfg(feature = "tpm_1_38")]
             Self::V138(inner) => inner.save_state(),
+            #[cfg(feature = "tpm_1_85")]
             Self::V185(inner) => inner.save_state(),
         }
     }
 
     fn restore_state(&mut self, state: Vec<u8>) -> Result<(), TpmLibraryError> {
         match self {
+            #[cfg(feature = "tpm_1_38")]
             Self::V138(inner) => inner.restore_state(state).map_err(Into::into),
+            #[cfg(feature = "tpm_1_85")]
             Self::V185(inner) => inner.restore_state(state).map_err(Into::into),
         }
     }
 
     fn set_cancel_flag(&mut self, enabled: bool) {
         match self {
+            #[cfg(feature = "tpm_1_38")]
             Self::V138(inner) => inner.set_cancel_flag(enabled),
+            #[cfg(feature = "tpm_1_85")]
             Self::V185(inner) => inner.set_cancel_flag(enabled),
         }
     }
 
     fn version(&self) -> TpmVersion {
         match self {
+            #[cfg(feature = "tpm_1_38")]
             Self::V138(_) => TpmVersion::V138,
+            #[cfg(feature = "tpm_1_85")]
             Self::V185(_) => TpmVersion::V185,
         }
     }
@@ -424,9 +456,11 @@ impl TpmEngine for TpmRefLib {
         response: &mut [u8],
     ) -> Result<(), TpmEngineError> {
         match self {
+            #[cfg(feature = "tpm_1_38")]
             TpmRefLib::V138(inner) => MsTpm20RefPlatform::execute_command(inner, command, response)
                 .map(|_| ())
                 .map_err(TpmEngineError::from_error),
+            #[cfg(feature = "tpm_1_85")]
             TpmRefLib::V185(inner) => MsTpm185Platform::execute_command(inner, command, response)
                 .map(|_| ())
                 .map_err(TpmEngineError::from_error),
@@ -435,14 +469,18 @@ impl TpmEngine for TpmRefLib {
 
     fn command_response_buffer_size(&self) -> usize {
         match self {
+            #[cfg(feature = "tpm_1_38")]
             TpmRefLib::V138(_) => tpm_lib::TPM_V138_BUFFER_SIZE,
+            #[cfg(feature = "tpm_1_85")]
             TpmRefLib::V185(_) => tpm_lib::TPM_V185_BUFFER_SIZE,
         }
     }
 
     fn max_nv_index_size(&self) -> u16 {
         match self {
+            #[cfg(feature = "tpm_1_38")]
             TpmRefLib::V138(_) => tpm_lib::TPM_V138_MAX_NV_INDEX_SIZE,
+            #[cfg(feature = "tpm_1_85")]
             TpmRefLib::V185(_) => tpm_lib::TPM_V185_MAX_NV_INDEX_SIZE,
         }
     }
@@ -551,6 +589,7 @@ struct TpmPlatformCallbacks {
     monotonic_timer: MonotonicTimer,
 }
 
+#[cfg(feature = "tpm_1_38")]
 impl ms_tpm_20_ref::PlatformCallbacks for TpmPlatformCallbacks {
     fn commit_nv_state(&mut self, state: &[u8]) -> ms_tpm_20_ref::DynResult<()> {
         *self.pending_nvram.lock() = state.to_vec();
@@ -571,6 +610,7 @@ impl ms_tpm_20_ref::PlatformCallbacks for TpmPlatformCallbacks {
     }
 }
 
+#[cfg(feature = "tpm_1_85")]
 impl ms_tcg_tpm_sys::PlatformCallbacks for TpmPlatformCallbacks {
     fn commit_nv_state(&mut self, state: &[u8]) -> ms_tcg_tpm_sys::DynResult<()> {
         *self.pending_nvram.lock() = state.to_vec();
@@ -2446,6 +2486,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::task::Context;
     use std::task::Wake;
+    #[cfg(feature = "tpm_1_38")]
     use tpm_protocol::TPM_NV_INDEX_MITIGATED;
     use tpm_protocol::tpm20proto::AlgIdEnum;
     use tpm_protocol::tpm20proto::SessionTagEnum;
@@ -2459,6 +2500,15 @@ mod tests {
     use tpm_resources::RequestAkCert;
     use tpm_resources::TpmRegisterLayout;
     use vmcore::non_volatile_store::EphemeralNonVolatileStore;
+
+    /// The TPM versions enabled in this build.
+    const VERSIONS: &[TpmVersion] = &[
+        #[cfg(feature = "tpm_1_38")]
+        TpmVersion::V138,
+        #[cfg(feature = "tpm_1_85")]
+        TpmVersion::V185,
+    ];
+
     #[derive(Default)]
     struct TestRequestAkCertHelper {
         expected_input: Option<(bool, Option<Vec<u8>>)>,
@@ -2513,6 +2563,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tpm_1_38")]
     #[async_test]
     async fn test_fix_corrupted_vmgs() {
         let tpm_state_blob = include_bytes!("../../test_data/vTpmState-corrupt.blob");
@@ -2573,6 +2624,7 @@ mod tests {
         assert!(tpm.waker.is_some());
     }
 
+    #[cfg(feature = "tpm_1_38")]
     #[async_test]
     async fn test_recovery_mitigation_survives_seed_refresh() {
         let mut blob = include_bytes!("../../test_data/vTpmState-corrupt.blob").to_vec();
@@ -2618,7 +2670,7 @@ mod tests {
             }
         }
 
-        for version in [TpmVersion::V138, TpmVersion::V185] {
+        for &version in VERSIONS {
             let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
                 .await
                 .unwrap();
@@ -2676,7 +2728,7 @@ mod tests {
     async fn test_ak_cert_renewal_lifecycle() {
         use tpm_protocol::tpm20proto::TPM20_RH_PLATFORM;
 
-        for version in [TpmVersion::V138, TpmVersion::V185] {
+        for &version in VERSIONS {
             let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
                 .await
                 .unwrap();
@@ -2798,7 +2850,7 @@ mod tests {
             }
         }
 
-        for version in [TpmVersion::V138, TpmVersion::V185] {
+        for &version in VERSIONS {
             let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
                 .await
                 .unwrap();
@@ -2891,7 +2943,7 @@ mod tests {
 
     #[async_test]
     async fn test_ak_cert_write_failure_preserves_renewal_time() {
-        for version in [TpmVersion::V138, TpmVersion::V185] {
+        for &version in VERSIONS {
             let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
                 .await
                 .unwrap();
@@ -2945,6 +2997,7 @@ mod tests {
     }
 
     /// Each library validates NVRAM against its compiled-in size.
+    #[cfg(feature = "tpm_1_85")]
     #[async_test]
     async fn test_legacy_nvram_size_rejected_for_v185() {
         let Err(err) = new_test_tpm(
@@ -2967,6 +3020,7 @@ mod tests {
 
     /// A 16kB blob can be present even when the reported NVRAM size is correct,
     /// due to a previous size-reporting bug. The library must reject it on reset.
+    #[cfg(feature = "tpm_1_85")]
     #[async_test]
     async fn test_legacy_nvram_blob_rejected_for_v185() {
         let Err(err) = new_test_tpm(
@@ -2988,6 +3042,7 @@ mod tests {
     }
 
     /// The 1.38 implementation must keep accepting legacy state.
+    #[cfg(feature = "tpm_1_38")]
     #[async_test]
     async fn test_legacy_nvram_size_allowed_for_v138() {
         for refresh_tpm_seeds in [false, true] {
@@ -3014,6 +3069,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tpm_1_38")]
     #[async_test]
     async fn test_ak_cert_creation_from_existing_nvram() {
         for nvram_size in [LEGACY_VTPM_SIZE, STANDARD_VTPM_SIZE] {
@@ -3084,7 +3140,7 @@ mod tests {
     /// different one, so the per-version default must match the library in use.
     #[async_test]
     async fn test_default_nvram_size_initializes_both_versions() {
-        for version in [TpmVersion::V138, TpmVersion::V185] {
+        for &version in VERSIONS {
             assert!(
                 new_test_tpm(version, None, None, TpmAkCertType::None, false)
                     .await
@@ -3096,6 +3152,7 @@ mod tests {
 
     /// The 1.85 library is compiled for a 128kB region. A 32kB one does not fail
     /// cleanly inside the library, so it must be rejected rather than used.
+    #[cfg(feature = "tpm_1_85")]
     #[async_test]
     async fn test_standard_nvram_size_rejected_for_v185() {
         let Err(err) = new_test_tpm(
@@ -3112,6 +3169,26 @@ mod tests {
 
         match err.0 {
             TpmErrorKind::InstantiateTpm(ref e) if e.is_mismatched_blob_size() => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    /// Requesting a TPM version that is not compiled in must fail cleanly.
+    #[cfg(not(all(feature = "tpm_1_38", feature = "tpm_1_85")))]
+    #[async_test]
+    async fn test_disabled_version_rejected() {
+        let disabled = if cfg!(feature = "tpm_1_38") {
+            TpmVersion::V185
+        } else {
+            TpmVersion::V138
+        };
+        let Err(err) = new_test_tpm(disabled, None, None, TpmAkCertType::None, false).await else {
+            panic!("{disabled:?} is not enabled and must be rejected");
+        };
+
+        match err.0 {
+            TpmErrorKind::InstantiateTpm(TpmLibraryError::UnsupportedVersion(version))
+                if version == disabled => {}
             other => panic!("unexpected error: {other:?}"),
         }
     }
@@ -3152,7 +3229,12 @@ mod tests {
         use tpm_protocol::tpm20proto::protocol::SelfTestCmd;
         use tpm_protocol::tpm20proto::protocol::TpmCommand;
 
-        for (version, buffer_size) in [(TpmVersion::V138, 4096), (TpmVersion::V185, 8192)] {
+        for (version, buffer_size) in [
+            #[cfg(feature = "tpm_1_38")]
+            (TpmVersion::V138, 4096),
+            #[cfg(feature = "tpm_1_85")]
+            (TpmVersion::V185, 8192),
+        ] {
             let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
                 .await
                 .unwrap();
@@ -3278,7 +3360,7 @@ mod tests {
         let gm = GuestMemory::allocate(0x10000);
 
         let tpm = Tpm::new(
-            TpmVersion::V138,
+            VERSIONS[0],
             TpmRegisterLayout::IoPort,
             gm.clone(),
             gated(StoreKind::Ppi, ppi_recv),
