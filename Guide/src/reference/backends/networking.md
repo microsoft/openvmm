@@ -131,24 +131,23 @@ complete frame no larger than `ETH_MAX_MTU` plus the Ethernet VLAN header. Its
 read buffer is sized to exactly that contract rather than adding truncation
 detection or recovery for frames the kernel must not produce; correctness
 depends on that size guarantee. A missing vnet header, invalid checksum or GSO
-metadata, or an unexpected offload is an internal kernel or configuration
-violation and fails fast rather than being handled as a recoverable packet
-error. The Ethernet frame contents remain untrusted input and are forwarded to
-the guest without protocol parsing.
+metadata, or an unexpected offload other than the stale ones described below is
+an internal kernel or configuration violation and fails fast rather than being
+handled as a recoverable packet error. The Ethernet frame contents remain
+untrusted input and are forwarded to the guest without protocol parsing.
 
 TAP offloads are reset when the endpoint attaches because a persistent device
-can retain state from an earlier user. Packets already queued before that reset
-can still carry any inherited checksum or GSO metadata, including ECN or UDP
-segmentation enabled by the earlier user, so the first queue drops such packets
-until the retained queue is observed to drain. The TAP file descriptor also
-persists across queue recreation. After a capability downgrade, TAP temporarily
-accepts only the capabilities removed from that configuration. It consumes and
-drops a matching stale packet without completing a frontend buffer, then retries
-the oldest buffer with the next frame. Unfinished recovery is preserved across
-another queue recreation. The recovery window closes only after a successful
-read is followed by a read that reaches `EAGAIN`; an initial asynchronous
-`Pending` does not prove that the queue drained. Steady-state and other vnet
-metadata violations still fail fast.
+can retain state from an earlier user, and they are set again each time the
+queue is recreated. A packet built under the earlier offloads can still arrive
+after such a change, and an empty read does not prove that none is left:
+changing the TAP offloads does not wait for transmits already in progress, and a
+GSO packet validated under the old offloads is queued to the TAP one segment at
+a time. The queue therefore drops any packet whose offload metadata a TAP can
+produce but the current configuration does not enable (checksum, TCP or UDP
+segmentation, or ECN on TCP segmentation), and counts it in its
+`rx_stale_offload_drops` inspect value. The dropped packet does not use up a
+frontend buffer; the next frame takes it. A GSO type a TAP never writes and the
+other vnet metadata violations still fail fast.
 
 Virtio-net receive GSO is disabled by default. Advertising guest TCP
 segmentation offload without mergeable receive buffers causes Linux guests to
