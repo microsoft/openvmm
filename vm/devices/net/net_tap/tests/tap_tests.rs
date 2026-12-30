@@ -727,12 +727,12 @@ mod tap_tests {
     }
 
     /// A segment built under offloads a queue restart turned off can still reach the TAP
-    /// after the restarted queue's recovery window closed. It is dropped, not delivered and
-    /// not a panic.
+    /// after the restarted queue has read it empty. It is dropped, not delivered and not a
+    /// panic.
     ///
     /// The late arrival cannot be timed from here, so a second fd on the same TAP puts the
-    /// old offloads back after the window closed.
-    async fn test_tap_rx_late_stale_offload_frame_is_dropped(driver: DefaultDriver) {
+    /// old offloads back.
+    async fn test_tap_rx_stale_offload_frame_is_dropped(driver: DefaultDriver) {
         let name = "tap0";
         let fd = tap::open_tap(name).unwrap();
         let old_offloads = tap::Tap::new(fd.try_clone().unwrap()).unwrap();
@@ -773,8 +773,8 @@ mod tap_tests {
         assert_eq!(meta.len, 3054);
         assert!(meta.offload.gso().is_some());
 
-        // Restart with the offloads off, and close the new queue's recovery window with a
-        // read followed by an empty read.
+        // Restart with the offloads off, and have the new queue read one frame and then
+        // nothing.
         queues.clear();
         endpoint.stop().await;
         endpoint
@@ -802,13 +802,13 @@ mod tap_tests {
         for _ in 0..500 {
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(queue.poll_ready(&mut cx, &mut pool).is_pending());
-            if queue_counter(queue.as_mut(), "rx_late_stale_offload_drops").await == Some(1) {
+            if queue_counter(queue.as_mut(), "rx_stale_offload_drops").await == Some(1) {
                 dropped = true;
                 break;
             }
             timer.sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(dropped, "the late GSO frame was never dropped");
+        assert!(dropped, "the stale GSO frame was never dropped");
 
         // The buffer the dropped frame did not take goes to the next frame.
         old_offloads.set_offloads(0).unwrap();
@@ -1146,8 +1146,8 @@ mod tap_tests {
                 test_tap_rx_vlan_strip_moves_a_partial_checksum,
             ),
             async_trial(
-                "tap_rx_late_stale_offload_frame_is_dropped",
-                test_tap_rx_late_stale_offload_frame_is_dropped,
+                "tap_rx_stale_offload_frame_is_dropped",
+                test_tap_rx_stale_offload_frame_is_dropped,
             ),
             async_trial("tap_tx_wouldblock_drops", test_tap_tx_wouldblock_drops),
             async_trial("tap_tx_with_offloads", test_tap_tx_with_offloads),
