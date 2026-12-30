@@ -78,8 +78,11 @@ The relevant files are:
    is unavailable. Strip the leading `v` for version strings in code.
    Never reuse a release number from an earlier invocation without checking.
 3. Inspect the release assets and downloader before choosing URLs. Keep the
-   existing firmware flavor: legacy C core with `CLANGPDB` for X64 and AARCH64,
-   not Patina or VS2022. Do not assume historical asset names still exist.
+   existing firmware flavor: Patina core with `CLANGPDB` for X64 and AARCH64,
+   not the legacy C core or VS2022. Follow
+   `FirmwareFlavor::default_for_arch`; do not change the default to
+   `LegacyClangPdb` unless the user explicitly requests legacy firmware. Do not
+   assume historical asset names still exist.
 4. Check both `MU_MSVM` and the Nix derivation before deciding there is no
    update. Report a no-op only when both versions match the latest release
    and the Nix asset URLs and both unpacked hashes are verified current using
@@ -104,10 +107,12 @@ The relevant files are:
 3. Set the Nix derivation's `version` to the same version. Calculate both new
    hashes as described below and replace them together; there is no need for
    an intermediate edit that clears the hashes.
-4. Match the Nix URL to the actual release assets. Recent releases use
+4. Match the Nix URL to the actual Patina release assets. Recent releases use
    `firmware-RELEASE-${archToolchain}.tar.gz`; older releases used
-   `RELEASE-${archToolchain}-artifacts.tar.gz`. If Flowey also needs an asset
-   naming change, update it consistently rather than leaving restore broken.
+   `RELEASE-${archToolchain}-artifacts.tar.gz`. Do not add a `-legacy` suffix
+   unless the user explicitly requests legacy firmware. If Flowey also needs
+   an asset naming change, update it consistently rather than leaving restore
+   broken.
 
 ## 4. Compute and verify both Nix hashes
 
