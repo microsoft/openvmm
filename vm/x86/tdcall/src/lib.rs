@@ -9,7 +9,6 @@
 #[cfg(feature = "tracing")]
 use cvm_tracing::CVM_ALLOWED;
 use hvdef::hypercall::HypercallOutput;
-use memory_range::AlignedSubranges;
 use memory_range::MemoryRange;
 use thiserror::Error;
 use x86defs::tdx::DmarTarget;
@@ -1185,30 +1184,24 @@ fn for_each_tdcall_page<E>(
     range: MemoryRange,
     mut op: impl FnMut(u64, bool) -> Result<TdcallPageOperationOutcome, E>,
 ) -> Result<(), E> {
-    let range = AlignedSubranges::new(range).with_max_range_len(x86defs::X64_LARGE_PAGE_SIZE);
-
-    for mut subrange in range {
-        let mut is_large_page = subrange.alignment(0) == x86defs::X64_LARGE_PAGE_SIZE;
-
-        while !subrange.is_empty() {
-            match op(subrange.start_4k_gpn(), is_large_page)? {
+    const PAGES_PER_2MB: u64 = x86defs::X64_LARGE_PAGE_SIZE / x86defs::X64_PAGE_SIZE;
+    let mut gpn = range.start_4k_gpn();
+    let end = range.end_4k_gpn();
+    while gpn < end {
+        if gpn.is_multiple_of(PAGES_PER_2MB) && end - gpn >= PAGES_PER_2MB {
+            match op(gpn, true)? {
                 TdcallPageOperationOutcome::Advance => {
-                    let page_size = if is_large_page {
-                        x86defs::X64_LARGE_PAGE_SIZE
-                    } else {
-                        x86defs::X64_PAGE_SIZE
-                    };
-
-                    subrange = MemoryRange::new(subrange.start() + page_size..subrange.end())
+                    gpn += PAGES_PER_2MB;
+                    continue;
                 }
-                TdcallPageOperationOutcome::Retry4k => {
-                    assert!(
-                        is_large_page,
-                        "Retry4k requested while already retrying as 4K — would loop forever",
-                    );
-                    is_large_page = false;
-                }
+                // Fall back to 4K pages until the next 2MB boundary.
+                TdcallPageOperationOutcome::Retry4k => {}
             }
+        }
+
+        match op(gpn, false)? {
+            TdcallPageOperationOutcome::Advance => gpn += 1,
+            TdcallPageOperationOutcome::Retry4k => unreachable!("already using 4K pages"),
         }
     }
 
@@ -1220,6 +1213,28 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
     use x86defs::tdx::TdispInterfaceState;
+
+    #[test]
+    fn large_pages_resume_after_unaligned_start_and_size_mismatch() {
+        // One 4K page on each side of two aligned 2MB pages. Only the first
+        // large page needs to be retried as 4K pages.
+        let range = MemoryRange::from_4k_gpn_range(511..1537);
+        let mut expected = [(511, false), (512, true)]
+            .into_iter()
+            .chain((512..1024).map(|gpn| (gpn, false)))
+            .chain([(1024, true), (1536, false)]);
+
+        for_each_tdcall_page(range, |gpn, large| {
+            assert_eq!(expected.next(), Some((gpn, large)));
+            Ok::<_, ()>(if large && gpn == 512 {
+                TdcallPageOperationOutcome::Retry4k
+            } else {
+                TdcallPageOperationOutcome::Advance
+            })
+        })
+        .unwrap();
+        assert_eq!(expected.next(), None);
+    }
 
     struct PageOperationTdcall {
         leaf: TdCallLeaf,
