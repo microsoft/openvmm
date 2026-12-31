@@ -586,7 +586,13 @@ impl CommandBufferAccess {
     }
 }
 
-struct Io(Pin<Box<dyn Send + Future<Output = Result<(), disk_backend::DiskError>>>>);
+struct Io {
+    future: Pin<Box<dyn Send + Future<Output = Result<(), disk_backend::DiskError>>>>,
+    /// Set when the guest resets the controller while the IO is in flight. A
+    /// disk IO can't be canceled by dropping it (with io-uring that aborts the
+    /// process), so it runs to completion and its result is thrown away.
+    discard: bool,
+}
 
 impl ChangeDeviceState for FloppyDiskController {
     fn start(&mut self) {}
@@ -594,6 +600,12 @@ impl ChangeDeviceState for FloppyDiskController {
     async fn stop(&mut self) {}
 
     async fn reset(&mut self) {
+        // The IO can't be dropped while it's in flight, so wait for it. It
+        // stays in `self.io` until then, in case this future is dropped.
+        if let Some(io) = &mut self.io {
+            let _ = io.future.as_mut().await;
+            self.io = None;
+        }
         self.reset(false);
     }
 }
@@ -611,9 +623,14 @@ impl ChipsetDevice for FloppyDiskController {
 impl PollDevice for FloppyDiskController {
     fn poll_device(&mut self, cx: &mut Context<'_>) {
         if let Some(io) = self.io.as_mut() {
-            if let Poll::Ready(result) = io.0.as_mut().poll(cx) {
+            if let Poll::Ready(result) = io.future.as_mut().poll(cx) {
+                let discard = io.discard;
                 self.io = None;
-                self.handle_io_completion(result);
+                if discard {
+                    self.finish_reset();
+                } else {
+                    self.handle_io_completion(result);
+                }
             }
         }
         self.waker = Some(cx.waker().clone());
@@ -1037,10 +1054,23 @@ impl FloppyDiskController {
 
         let fut = (f)(disk.clone());
         assert!(self.io.is_none());
-        self.io = Some(Io(Box::pin(fut)));
+        self.io = Some(Io {
+            future: Box::pin(fut),
+            discard: false,
+        });
         // Ensure poll_device gets called again.
         if let Some(waker) = self.waker.take() {
             waker.wake();
+        }
+    }
+
+    /// Finishes a guest reset that had to wait for a disk IO: the controller
+    /// becomes ready, and raises the reset interrupt unless the guest is still
+    /// holding it in reset.
+    fn finish_reset(&mut self) {
+        self.state.main_status.set_main_request(true);
+        if self.state.digital_output.controller_enabled() {
+            self.raise_interrupt(true);
         }
     }
 
@@ -1148,6 +1178,11 @@ impl FloppyDiskController {
     }
 
     fn raise_interrupt(&mut self, is_reset: bool) {
+        // A driver sends commands as soon as it sees the reset interrupt, so
+        // hold it back until the controller can take them: see `finish_reset`.
+        if self.io.as_ref().is_some_and(|io| io.discard) {
+            return;
+        }
         if self.state.digital_output.dma_enabled() || is_reset {
             self.rt.interrupt.set_level(true);
             self.state.interrupt_level = true;
@@ -1164,6 +1199,9 @@ impl FloppyDiskController {
     // but will preserve contents of DOR register itself
     fn reset(&mut self, preserve_digital_output: bool) {
         self.lower_interrupt();
+        if let Some(io) = &mut self.io {
+            io.discard = true;
+        }
         self.state = FloppyState {
             digital_output: if preserve_digital_output {
                 self.state.digital_output
@@ -1176,9 +1214,10 @@ impl FloppyDiskController {
             )
         };
 
-        // At the end of a reset we always do want to set RQM bit in MSR high,
-        // so this is fine
-        self.state.main_status = protocol::MainStatusRegister::new().with_main_request(true);
+        // The controller is ready at the end of a reset, unless a disk IO from
+        // before it is still in flight.
+        self.state.main_status =
+            protocol::MainStatusRegister::new().with_main_request(self.io.is_none());
 
         tracing::trace!(
             preserve_digital_output,
@@ -1365,7 +1404,21 @@ impl FloppyDiskController {
             return;
         }
 
-        self.state.input_bytes.push(data);
+        // RQM is clear while a disk IO is in flight: the controller takes no
+        // bytes.
+        if self.io.is_some() {
+            tracelimit::warn_ratelimited!(?data, "floppy data write while a command executes");
+            return;
+        }
+
+        if self.state.input_bytes.try_push(data).is_err() {
+            tracelimit::warn_ratelimited!(?data, "floppy command is longer than the FIFO");
+            self.state.input_bytes.clear();
+            self.state.output_bytes.clear();
+            self.state.output_bytes.push(INVALID_COMMAND_STATUS);
+            self.complete_command(false);
+            return;
+        }
         let command = FloppyCommand(self.state.input_bytes[0]);
 
         // we want this to be below update of input buffer so that we
@@ -2156,6 +2209,15 @@ mod save_restore {
                 end_of_track,
                 pending_command,
             } = self.state;
+
+            // An IO that a reset discarded isn't saved. Save the controller as
+            // it will be once that IO has finished: see `finish_reset`.
+            let mut main_status = main_status;
+            let mut interrupt_level = interrupt_level;
+            if self.io.as_ref().is_some_and(|io| io.discard) {
+                main_status.set_main_request(true);
+                interrupt_level = digital_output.controller_enabled();
+            }
 
             let saved_state = state::SavedState {
                 digital_output: digital_output.into(),
