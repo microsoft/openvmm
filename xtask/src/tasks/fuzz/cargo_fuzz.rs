@@ -101,6 +101,18 @@ impl CargoFuzzCommand {
             cmd = cmd.env("RUSTC_BOOTSTRAP", "1");
         }
 
+        // cargo-fuzz sets `RUSTFLAGS`, which replaces the rustflags from
+        // `.cargo/config.toml`, and aarch64 does not build without the target
+        // features set there. cargo-fuzz keeps the `RUSTFLAGS` it is given, so
+        // pass on the flags xtask was built with. A `RUSTFLAGS` set by the user
+        // is inherited as it is, and another target gets no host flags.
+        let native =
+            target_arg(extra).is_none_or(|target| target.starts_with(std::env::consts::ARCH));
+        // xtask-fmt allow-target-arch dependency
+        if cfg!(target_arch = "aarch64") && native && std::env::var_os("RUSTFLAGS").is_none() {
+            cmd = cmd.env("RUSTFLAGS", env!("XTASK_RUSTFLAGS"));
+        }
+
         cmd = cmd.args(extra);
         if self.supports_target_options() && !target_options.is_empty() {
             if !extra.iter().any(|x| x == "--") {
@@ -117,4 +129,18 @@ impl CargoFuzzCommand {
     fn supports_target_options(&self) -> bool {
         matches!(self, CargoFuzzCommand::Run { .. })
     }
+}
+
+/// The target passed to `cargo fuzz` in `args`, if any.
+fn target_arg(args: &[String]) -> Option<&str> {
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    while let Some(arg) = args.next() {
+        if arg == "--target" {
+            return args.next().map(String::as_str);
+        }
+        if let Some(target) = arg.strip_prefix("--target=") {
+            return Some(target);
+        }
+    }
+    None
 }

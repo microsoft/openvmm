@@ -9,8 +9,6 @@ Under-the-hood, `cargo-fuzz` hooks into LLVM's
 
 ```admonish important
 Fuzzing only works on **Linux**. libfuzzer-sys doesn't support Windows.
-On **aarch64**, set `RUSTFLAGS="-Ctarget-feature=+lse,+neon"` before any
-cargo-fuzz command, or builds will fail with atomics errors.
 ```
 
 OpenVMM fuzzers target several categories of code:
