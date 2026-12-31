@@ -1236,6 +1236,22 @@ mod tests {
         assert_eq!(expected.next(), None);
     }
 
+    #[test]
+    fn exact_large_page_range_uses_large_page() {
+        let range = MemoryRange::from_4k_gpn_range(512..1024);
+        let mut calls = 0;
+
+        for_each_tdcall_page(range, |gpn, large| {
+            assert_eq!(gpn, 512);
+            assert!(large);
+            calls += 1;
+            Ok::<_, ()>(TdcallPageOperationOutcome::Advance)
+        })
+        .unwrap();
+
+        assert_eq!(calls, 1);
+    }
+
     struct PageOperationTdcall {
         leaf: TdCallLeaf,
         rcx: u64,
