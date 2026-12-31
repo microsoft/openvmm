@@ -5,9 +5,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // The flags stay separated by `\x1f`, so a flag with a space stays one flag.
     let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap();
-    println!(
-        "cargo:rustc-env=XTASK_RUSTFLAGS={}",
-        flags.replace('\x1f', " ")
-    );
+    println!("cargo:rustc-env=XTASK_RUSTFLAGS={flags}");
 }

@@ -211,7 +211,10 @@ ls -l coverage.profdata
 ```
 
 OR if you have a large number of inputs (5k+) the below will collect and merge
-coverage significantly faster:
+coverage significantly faster.
+
+On **aarch64**, a direct `cargo fuzz` call also needs
+`-Ctarget-feature=+lse,+neon` in `RUSTFLAGS`, next to any flags of your own.
 
 ```bash
 # rebuild the fuzzer with coverage instrumentation

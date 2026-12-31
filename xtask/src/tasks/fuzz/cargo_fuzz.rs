@@ -110,7 +110,7 @@ impl CargoFuzzCommand {
             target_arg(extra).is_none_or(|target| target.starts_with(std::env::consts::ARCH));
         // xtask-fmt allow-target-arch dependency
         if cfg!(target_arch = "aarch64") && native && std::env::var_os("RUSTFLAGS").is_none() {
-            cmd = cmd.env("RUSTFLAGS", env!("XTASK_RUSTFLAGS"));
+            cmd = cmd.env("RUSTFLAGS", to_rustflags(env!("XTASK_RUSTFLAGS"))?);
         }
 
         cmd = cmd.args(extra);
@@ -131,6 +131,21 @@ impl CargoFuzzCommand {
     }
 }
 
+/// The value of `RUSTFLAGS` for the flags in `encoded`, which are separated as
+/// in `CARGO_ENCODED_RUSTFLAGS`. Cargo splits `RUSTFLAGS` at each space and has
+/// no quoting, so a flag with a space is an error.
+fn to_rustflags(encoded: &str) -> anyhow::Result<String> {
+    let flags: Vec<&str> = encoded.split('\x1f').collect();
+    if let Some(flag) = flags.iter().find(|flag| flag.contains(' ')) {
+        anyhow::bail!(
+            "cannot pass xtask's rustflags to cargo fuzz: `RUSTFLAGS` cannot hold \
+             the space in `{flag}`. Set `RUSTFLAGS` yourself, with the target \
+             features of `.cargo/config.toml`."
+        );
+    }
+    Ok(flags.join(" "))
+}
+
 /// The target passed to `cargo fuzz` in `args`, if any.
 fn target_arg(args: &[String]) -> Option<&str> {
     let mut args = args.iter().take_while(|arg| *arg != "--");
@@ -143,4 +158,20 @@ fn target_arg(args: &[String]) -> Option<&str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_rustflags;
+
+    #[test]
+    fn rustflags_with_a_space_are_an_error() {
+        assert_eq!(
+            to_rustflags("-Ctarget-feature=+lse\x1f--cfg\x1ffoo").unwrap(),
+            "-Ctarget-feature=+lse --cfg foo"
+        );
+        let flag = "--remap-path-prefix=/tmp/source checkout=/src";
+        let error = to_rustflags(&format!("--cfg\x1ffoo\x1f{flag}")).unwrap_err();
+        assert!(error.to_string().contains(&format!("`{flag}`")));
+    }
 }
