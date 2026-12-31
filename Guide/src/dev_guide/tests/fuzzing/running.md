@@ -31,10 +31,6 @@ improve the likelihood of finding bugs and the reproducibility of testcases.
 
 ```admonish warning
 Fuzzing only works on **Linux**. libfuzzer-sys doesn't support Windows.
-
-On **aarch64**, you must set `RUSTFLAGS="-Ctarget-feature=+lse,+neon"` before
-any cargo-fuzz command (build, run, coverage), or builds will fail with
-atomics errors. This is not needed on x86_64.
 ```
 
 ## Running
@@ -215,7 +211,10 @@ ls -l coverage.profdata
 ```
 
 OR if you have a large number of inputs (5k+) the below will collect and merge
-coverage significantly faster:
+coverage significantly faster.
+
+On **aarch64**, a direct `cargo fuzz` call also needs
+`-Ctarget-feature=+lse,+neon` in `RUSTFLAGS`, next to any flags of your own.
 
 ```bash
 # rebuild the fuzzer with coverage instrumentation

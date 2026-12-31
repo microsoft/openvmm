@@ -101,6 +101,18 @@ impl CargoFuzzCommand {
             cmd = cmd.env("RUSTC_BOOTSTRAP", "1");
         }
 
+        // cargo-fuzz sets `RUSTFLAGS`, which replaces the rustflags from
+        // `.cargo/config.toml`, and aarch64 does not build without the target
+        // features set there. cargo-fuzz keeps the `RUSTFLAGS` it is given, so
+        // pass on the flags xtask was built with. A `RUSTFLAGS` set by the user
+        // is inherited as it is, and another target gets no host flags.
+        let native =
+            target_arg(extra).is_none_or(|target| target.starts_with(std::env::consts::ARCH));
+        // xtask-fmt allow-target-arch dependency
+        if cfg!(target_arch = "aarch64") && native && std::env::var_os("RUSTFLAGS").is_none() {
+            cmd = cmd.env("RUSTFLAGS", to_rustflags(env!("XTASK_RUSTFLAGS"))?);
+        }
+
         cmd = cmd.args(extra);
         if self.supports_target_options() && !target_options.is_empty() {
             if !extra.iter().any(|x| x == "--") {
@@ -116,5 +128,50 @@ impl CargoFuzzCommand {
 
     fn supports_target_options(&self) -> bool {
         matches!(self, CargoFuzzCommand::Run { .. })
+    }
+}
+
+/// The value of `RUSTFLAGS` for the flags in `encoded`, which are separated as
+/// in `CARGO_ENCODED_RUSTFLAGS`. Cargo splits `RUSTFLAGS` at each space and has
+/// no quoting, so a flag with a space is an error.
+fn to_rustflags(encoded: &str) -> anyhow::Result<String> {
+    let flags: Vec<&str> = encoded.split('\x1f').collect();
+    if let Some(flag) = flags.iter().find(|flag| flag.contains(' ')) {
+        anyhow::bail!(
+            "cannot pass xtask's rustflags to cargo fuzz: `RUSTFLAGS` cannot hold \
+             the space in `{flag}`. Set `RUSTFLAGS` yourself, with the target \
+             features of `.cargo/config.toml`."
+        );
+    }
+    Ok(flags.join(" "))
+}
+
+/// The target passed to `cargo fuzz` in `args`, if any.
+fn target_arg(args: &[String]) -> Option<&str> {
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    while let Some(arg) = args.next() {
+        if arg == "--target" {
+            return args.next().map(String::as_str);
+        }
+        if let Some(target) = arg.strip_prefix("--target=") {
+            return Some(target);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_rustflags;
+
+    #[test]
+    fn rustflags_with_a_space_are_an_error() {
+        assert_eq!(
+            to_rustflags("-Ctarget-feature=+lse\x1f--cfg\x1ffoo").unwrap(),
+            "-Ctarget-feature=+lse --cfg foo"
+        );
+        let flag = "--remap-path-prefix=/tmp/source checkout=/src";
+        let error = to_rustflags(&format!("--cfg\x1ffoo\x1f{flag}")).unwrap_err();
+        assert!(error.to_string().contains(&format!("`{flag}`")));
     }
 }

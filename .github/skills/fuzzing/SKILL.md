@@ -20,7 +20,6 @@ management rules, and choose output paths appropriate to that environment.
 - **Linux only** — libfuzzer-sys doesn't support Windows.
 - **cargo-fuzz**: `cargo install cargo-fuzz`
 - **lldb** (for debugging): `sudo apt-get install -y lldb`
-- **aarch64 RUSTFLAGS**: On aarch64, set `RUSTFLAGS="-Ctarget-feature=+lse,+neon"` or builds fail with atomics errors. Not needed on x86_64.
 
 ## Fuzz targets
 
@@ -280,8 +279,6 @@ cargo xtask fuzz coverage fuzz_ide --with-html-report
 # Skip rebuild, just regenerate report from existing profdata
 cargo xtask fuzz coverage fuzz_ide --with-html-report --only-report
 ```
-
-On aarch64, set `RUSTFLAGS="-Ctarget-feature=+lse,+neon"` as usual.
 
 Coverage artifacts land in:
 
