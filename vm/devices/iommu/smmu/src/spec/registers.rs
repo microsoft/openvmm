@@ -346,28 +346,31 @@ pub struct Cr2 {
 #[bitfield(u32)]
 #[derive(PartialEq, Eq, Inspect)]
 pub struct Gbpa {
-    #[bits(1)]
+    /// Memory attributes override.
+    #[bits(4)]
+    pub memattr: u8,
+    /// Memory type override enable.
+    pub mtcfg: bool,
+    #[bits(3)]
     _reserved0: u32,
-    /// Abort all incoming transactions.
-    pub abort: bool,
-    #[bits(3)]
-    _reserved1: u32,
-    /// Instruction/data type override.
-    #[bits(2)]
-    pub instcfg: u8,
-    /// Privilege override.
-    #[bits(2)]
-    pub privcfg: u8,
-    #[bits(3)]
-    _reserved2: u32,
+    /// Allocation hints override.
+    #[bits(4)]
+    pub alloccfg: u8,
     /// Shareability configuration.
     #[bits(2)]
     pub shcfg: u8,
-    /// Memory type config.
-    #[bits(4)]
-    pub alloccfg: u8,
-    #[bits(13)]
-    _reserved3: u32,
+    #[bits(2)]
+    _reserved1: u32,
+    /// Privilege override.
+    #[bits(2)]
+    pub privcfg: u8,
+    /// Instruction/data type override.
+    #[bits(2)]
+    pub instcfg: u8,
+    /// Abort all incoming transactions.
+    pub abort: bool,
+    #[bits(10)]
+    _reserved2: u32,
     /// Update in progress (cleared by SMMU on completion).
     pub update: bool,
 }

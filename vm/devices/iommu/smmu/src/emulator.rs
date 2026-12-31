@@ -1217,7 +1217,11 @@ impl SaveRestore for SmmuDevice {
             cr0: cr0.into(),
             cr1: cr1.into(),
             cr2: cr2.into(),
-            gbpa: gbpa.into(),
+            gbpa: if gbpa.abort() {
+                state::SAVED_GBPA_ABORT
+            } else {
+                0
+            },
             irq_ctrl: irq_ctrl.into(),
             strtab_base,
             strtab_base_cfg: strtab_base_cfg.into(),
@@ -1284,7 +1288,7 @@ impl SaveRestore for SmmuDevice {
         let restored_cr0 = Self::sanitize_cr0(cr0, self.idr0.ats());
         let restored_cr1 = registers::Cr1::from(cr1);
         let restored_cr2 = registers::Cr2::from(cr2);
-        let restored_gbpa = Self::sanitize_gbpa(gbpa);
+        let restored_gbpa = registers::Gbpa::new().with_abort(gbpa & state::SAVED_GBPA_ABORT != 0);
         let restored_irq_ctrl = registers::IrqCtrl::from(irq_ctrl);
         let restored_strtab_base_cfg = registers::StrtabBaseCfg::from(strtab_base_cfg);
 
@@ -1342,6 +1346,10 @@ enum SmmuRestoreError {
 mod state {
     use mesh::payload::Protobuf;
     use vmcore::save_restore::SavedStateRoot;
+
+    // The saved `gbpa` value keeps ABORT in bit 1, which is not its position in
+    // the SMMU_GBPA register, so that saved state stays compatible.
+    pub(super) const SAVED_GBPA_ABORT: u32 = 1 << 1;
 
     #[derive(Protobuf, SavedStateRoot)]
     #[mesh(package = "iommu.smmu")]
@@ -1846,6 +1854,57 @@ mod tests {
         let mut dev = make_test_device();
         write32(&mut dev, GBPA, Gbpa::new().with_abort(true).into());
         assert_eq!(read32(&mut dev, GBPA), u32::from(Gbpa::new()));
+    }
+
+    #[test]
+    fn test_gbpa_abort_is_bit_20() {
+        let mut dev = make_test_device();
+        // Raw values, as a guest writes them: UPDATE is bit 31, ABORT bit 20.
+        write32(&mut dev, GBPA, 0x8010_0000);
+        assert_eq!(read32(&mut dev, GBPA), 0x0010_0000);
+    }
+
+    #[test]
+    fn test_gbpa_abort_written_by_guest_stops_dma() {
+        use pci_core::bus_range::AssignedBusRange;
+
+        let gm = GuestMemory::allocate(0x1000);
+        let mut dev =
+            SmmuDevice::new(TEST_MMIO_BASE, gm.clone(), &test_config(), None, None).unwrap();
+        let bus_range = AssignedBusRange::new();
+        bus_range.set_bus_range(0, 0);
+        let dma = iommu_common::TranslatingMemory::new_guest_memory(
+            "smmu-gbpa-abort",
+            dev.shared_state().translator(0),
+            bus_range,
+            gm,
+        );
+        let mut buf = [0; 4];
+        dma.read_at(0, &mut buf).unwrap();
+
+        write32(&mut dev, GBPA, 0x8010_0000);
+        dma.read_at(0, &mut buf).unwrap_err();
+    }
+
+    // Saved state holds ABORT in bit 1 of `gbpa`: state saved here must read that
+    // way elsewhere, and state saved that way must restore here.
+    #[pal_async::async_test]
+    async fn test_save_writes_gbpa_abort_in_bit_1() {
+        let mut dev = make_test_device();
+        assert_eq!(dev.save().expect("save").gbpa, 0);
+
+        write32(&mut dev, GBPA, 0x8010_0000);
+        assert_eq!(dev.save().expect("save").gbpa, 0x2);
+    }
+
+    #[pal_async::async_test]
+    async fn test_restore_reads_gbpa_abort_from_bit_1() {
+        let mut dev = make_test_device();
+        let mut saved = dev.save().expect("save");
+        saved.gbpa = 0x2;
+        dev.reset().await;
+        dev.restore(saved).expect("restore");
+        assert_eq!(read32(&mut dev, GBPA), 0x0010_0000);
     }
 
     #[test]
