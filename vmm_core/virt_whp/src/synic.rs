@@ -382,16 +382,14 @@ impl WhpDoorbellEntry {
                 break;
             }
             tracing::debug!(?vtl, guest_address, value, length, "registering doorbell");
-            unsafe {
-                vtlp.whp.register_doorbell(
-                    &whp::DoorbellMatch {
-                        guest_address,
-                        value,
-                        length,
-                    },
-                    event.as_handle().as_raw_handle(),
-                )?;
-            };
+            vtlp.whp.register_doorbell(
+                &whp::DoorbellMatch {
+                    guest_address,
+                    value,
+                    length,
+                },
+                event.as_handle(),
+            )?;
 
             this.get_or_insert_with(|| Self {
                 partition: Arc::downgrade(partition),

@@ -4,32 +4,49 @@
 //! WHP primitive operation performance tests.
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-// UNSAFETY: Manual memory management to prepare the testing environment and
-// calling WHP APIs.
+// UNSAFETY: Mapping host memory into WHP partitions.
 #[expect(unsafe_code)]
-#[expect(clippy::undocumented_unsafe_blocks)]
 mod windows {
     use criterion::BenchmarkId;
     use criterion::Criterion;
     use criterion::Throughput;
     use criterion::criterion_group;
-    use std::os::windows::io::RawHandle;
+    use pal_event::Event;
+    use std::os::windows::io::AsHandle;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU8;
     use std::sync::atomic::Ordering;
-    use windows_sys::Win32::System::Memory::MEM_COMMIT;
-    use windows_sys::Win32::System::Memory::MEM_RESERVE;
-    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
-    use windows_sys::Win32::System::Memory::VirtualAlloc;
-    use windows_sys::Win32::System::Threading::CreateEventW;
-    use windows_sys::Win32::System::Threading::SetEvent;
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    use zerocopy::Immutable;
+    use zerocopy::IntoBytes;
 
     const MAP_RWX: whp::abi::WHV_MAP_GPA_RANGE_FLAGS = whp::abi::WHV_MAP_GPA_RANGE_FLAGS(
         whp::abi::WHvMapGpaRangeFlagRead.0
             | whp::abi::WHvMapGpaRangeFlagWrite.0
             | whp::abi::WHvMapGpaRangeFlagExecute.0,
     );
+
+    /// A page of guest memory. The guest accesses it concurrently, so all
+    /// host accesses are atomic.
+    #[repr(C, align(4096))]
+    struct Page([AtomicU8; 4096]);
+
+    impl Page {
+        /// Allocates a zeroed page that lives for the rest of the process, so
+        /// it can stay mapped into a partition indefinitely.
+        fn leak() -> &'static Self {
+            Box::leak(Box::new(Page([const { AtomicU8::new(0) }; 4096])))
+        }
+
+        fn write(&self, offset: usize, data: &[u8]) {
+            for (b, &v) in self.0[offset..offset + data.len()].iter().zip(data) {
+                b.store(v, Ordering::Relaxed);
+            }
+        }
+
+        fn as_ptr(&self) -> *mut u8 {
+            self.0.as_ptr().cast_mut().cast()
+        }
+    }
 
     fn mmio_exit(c: &mut Criterion) {
         let mut pc = whp::PartitionConfig::new().unwrap();
@@ -64,48 +81,28 @@ mod windows {
 
         p.create_vp(0).create().unwrap();
 
-        let memp = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                4096,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-            .cast::<u8>()
-        };
-        let stackp = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                4096,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-            .cast::<u8>()
-        };
-        {
-            let mem = unsafe { std::slice::from_raw_parts_mut(memp, 4096) };
-            /*
-                a: mov byte ptr [bx], al
-                hlt
-                jmp a
-            */
-            let code = b"\x88\x07\xf4\xeb\xfb";
-            mem[0xff0..0xff0 + code.len()].copy_from_slice(code);
-            /*
-                iret
-            */
-            let icode = b"\xcf";
-            mem[0xf00..0xf00 + icode.len()].copy_from_slice(icode);
-        }
-        {
-            let mem16 = unsafe { std::slice::from_raw_parts_mut(memp.cast::<u16>(), 2048) };
-            mem16[64 * 2] = 0xff00;
-            mem16[64 * 2 + 1] = 0xf000;
-        }
+        let mem = Page::leak();
+        let stack = Page::leak();
+        /*
+            a: mov byte ptr [bx], al
+            hlt
+            jmp a
+        */
+        mem.write(0xff0, b"\x88\x07\xf4\xeb\xfb");
+        /*
+            iret
+        */
+        mem.write(0xf00, b"\xcf");
+        // Real-mode IVT entry for vector 64: offset 0xff00, segment 0xf000.
+        mem.write(64 * 4, [0xff00u16, 0xf000].as_bytes());
+        // SAFETY: the pages are leaked, so they remain valid for as long as
+        // they are mapped.
         unsafe {
-            p.map_range(None, memp, 4096, 0xff000, MAP_RWX).unwrap();
-            p.map_range(None, memp, 4096, 0, MAP_RWX).unwrap();
-            p.map_range(None, stackp, 4096, 0xf000, MAP_RWX).unwrap();
+            p.map_range(None, mem.as_ptr(), 4096, 0xff000, MAP_RWX)
+                .unwrap();
+            p.map_range(None, mem.as_ptr(), 4096, 0, MAP_RWX).unwrap();
+            p.map_range(None, stack.as_ptr(), 4096, 0xf000, MAP_RWX)
+                .unwrap();
         }
 
         let vp = p.vp(0);
@@ -119,7 +116,7 @@ mod windows {
         )
         .unwrap();
 
-        let cell: &AtomicU8 = unsafe { &*(memp.add(0x400) as *const AtomicU8) };
+        let cell = &mem.0[0x400];
 
         let mut runner = vp.runner();
         c.bench_function("hlt_exit", |b| {
@@ -180,26 +177,24 @@ mod windows {
     }
 
     fn event_signal(c: &mut Criterion) {
-        let ea = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()) };
-        let eb = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()) };
+        let ea = Event::new();
+        let eb = Event::new();
 
         {
-            let an = ea.addr();
-            let bn = eb.addr();
+            let ea = ea.clone();
+            let eb = eb.clone();
             std::thread::spawn(move || {
                 loop {
-                    unsafe {
-                        assert!(WaitForSingleObject(an as RawHandle, 0xffffffff) == 0);
-                        assert!(SetEvent(bn as RawHandle) != 0);
-                    }
+                    ea.wait();
+                    eb.signal();
                 }
             })
         };
 
         c.bench_function("event_roundtrip_no_direct_switch", |b| {
-            b.iter(|| unsafe {
-                assert!(SetEvent(ea) != 0);
-                assert!(WaitForSingleObject(eb, 0xffffffff) == 0);
+            b.iter(|| {
+                ea.signal();
+                eb.wait();
             });
         });
     }
@@ -217,44 +212,11 @@ mod windows {
         let p = Arc::new(pc.create().unwrap());
         p.create_vp(0).create().unwrap();
 
-        let codep = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                4096,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-            .cast::<u8>()
-        };
-        let datap = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                4096,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-            .cast::<u8>()
-        };
-        let stackp = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                4096,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-            .cast::<u8>()
-        };
-        let tablep = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                4096,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-            .cast::<u8>()
-        };
+        let code_page = Page::leak();
+        let data_page = Page::leak();
+        let stack_page = Page::leak();
+        let table_page = Page::leak();
         {
-            let mem = unsafe { std::slice::from_raw_parts_mut(codep, 4096) };
             /*
                 mov dword ptr 0xf0[ecx], 0x1ff /* configure APIC */
                 a:
@@ -265,7 +227,7 @@ mod windows {
                 jmp a
             */
             let code = b"\xc7\x81\xf0\x00\x00\x00\xff\x01\x00\x00\xfb\xf4\xfa\x88\x03\xeb\xf9";
-            mem[..code.len()].copy_from_slice(code);
+            code_page.write(0, code);
 
             /*
                 mov dword ptr 0xf0[ecx], 0x1ff /* configure APIC */
@@ -275,15 +237,14 @@ mod windows {
                 jmp a
             */
             let tight_loop_code = b"\xc7\x81\xf0\x00\x00\x00\xff\x01\x00\x00\xfb\xf3\x90\xeb\xfc";
-            mem[TIGHT_LOOP_OFFSET..TIGHT_LOOP_OFFSET + tight_loop_code.len()]
-                .copy_from_slice(tight_loop_code);
+            code_page.write(TIGHT_LOOP_OFFSET, tight_loop_code);
 
             /*
                 mov dword ptr 0xb0[ecx], 0 /* apic EOI */
                 iretd
             */
             let icode = b"\xc7\x81\xb0\x00\x00\x00\x00\x00\x00\x00\xcf";
-            mem[ISR_OFFSET..ISR_OFFSET + icode.len()].copy_from_slice(icode);
+            code_page.write(ISR_OFFSET, icode);
 
             /*
                 mov dword ptr 0xb0[ecx], 0 /* apic EOI */
@@ -291,11 +252,11 @@ mod windows {
                 iretd
             */
             let iscode = b"\xc7\x81\xb0\x00\x00\x00\x00\x00\x00\x00\x88\x03\xcf";
-            mem[SIGNAL_ISR_OFFSET..SIGNAL_ISR_OFFSET + iscode.len()].copy_from_slice(iscode);
+            code_page.write(SIGNAL_ISR_OFFSET, iscode);
         }
         {
             #[repr(C)]
-            #[derive(Clone, Copy, Default)]
+            #[derive(Clone, Copy, Default, IntoBytes, Immutable)]
             pub struct GdtEntry {
                 pub limit_low: u16,
                 pub base_low: u16,
@@ -305,10 +266,7 @@ mod windows {
                 pub base_high: u8,
             }
 
-            let gdt = unsafe {
-                std::slice::from_raw_parts_mut(tablep.add(GDT_OFFSET).cast::<GdtEntry>(), 4)
-            };
-            gdt.copy_from_slice(&[
+            let gdt = [
                 Default::default(),
                 GdtEntry {
                     limit_low: 0xffff,
@@ -323,10 +281,11 @@ mod windows {
                     ..Default::default()
                 },
                 Default::default(),
-            ]);
+            ];
+            table_page.write(GDT_OFFSET, gdt.as_bytes());
 
             #[repr(C)]
-            #[derive(Clone, Copy, Default)]
+            #[derive(Clone, Copy, Default, IntoBytes, Immutable)]
             pub struct IdtEntry {
                 pub offset_low: u16,
                 pub selector: u16,
@@ -335,9 +294,7 @@ mod windows {
                 pub offset_high: u16,
             }
 
-            let idt = unsafe {
-                std::slice::from_raw_parts_mut(tablep.add(IDT_OFFSET).cast::<IdtEntry>(), 256)
-            };
+            let mut idt = [IdtEntry::default(); 256];
             fn entry(addr: u64) -> IdtEntry {
                 IdtEntry {
                     offset_low: addr as u16,
@@ -349,15 +306,18 @@ mod windows {
             }
             idt[ISR_VECTOR as usize] = entry(CODE_ADDRESS + ISR_OFFSET as u64);
             idt[SIGNAL_ISR_VECTOR as usize] = entry(CODE_ADDRESS + SIGNAL_ISR_OFFSET as u64);
+            table_page.write(IDT_OFFSET, idt.as_bytes());
         }
+        // SAFETY: the pages are leaked, so they remain valid for as long as
+        // they are mapped.
         unsafe {
-            p.map_range(None, codep, 4096, CODE_ADDRESS, MAP_RWX)
+            p.map_range(None, code_page.as_ptr(), 4096, CODE_ADDRESS, MAP_RWX)
                 .unwrap();
-            p.map_range(None, datap, 4096, DATA_ADDRESS, MAP_RWX)
+            p.map_range(None, data_page.as_ptr(), 4096, DATA_ADDRESS, MAP_RWX)
                 .unwrap();
-            p.map_range(None, tablep, 4096, TABLE_ADDRESS, MAP_RWX)
+            p.map_range(None, table_page.as_ptr(), 4096, TABLE_ADDRESS, MAP_RWX)
                 .unwrap();
-            p.map_range(None, stackp, 4096, STACK_ADDRESS, MAP_RWX)
+            p.map_range(None, stack_page.as_ptr(), 4096, STACK_ADDRESS, MAP_RWX)
                 .unwrap();
         }
 
@@ -410,9 +370,9 @@ mod windows {
         apic[0xf0..0xf4].copy_from_slice(&0x1ffu32.to_ne_bytes());
         vp.set_apic(&apic).unwrap();
 
-        let cell: &AtomicU8 = unsafe { &*(datap as *const AtomicU8) };
+        let cell = &data_page.0[0];
 
-        let run = |offset: usize, event: Option<RawHandle>| {
+        let run = |offset: usize, event: Option<Event>| {
             assert!(cell.load(Ordering::Relaxed) == 0);
             whp::set_registers!(
                 vp,
@@ -425,7 +385,6 @@ mod windows {
             .unwrap();
 
             let p = p.clone();
-            let event = event.map(|e| e.addr());
             std::thread::spawn(move || {
                 let vp = p.vp(0);
                 let mut runner = vp.runner();
@@ -433,13 +392,13 @@ mod windows {
                     let exit = runner.run().unwrap();
                     match exit.reason {
                         whp::ExitReason::Canceled => break,
-                        whp::ExitReason::MemoryAccess(_) if let Some(event) = event => {
+                        whp::ExitReason::MemoryAccess(_) if let Some(event) = &event => {
                             vp.set_register(
                                 whp::Register64::Rip,
                                 exit.vp_context.Rip.wrapping_add(2) & 0xffffffff,
                             )
                             .unwrap();
-                            assert!(unsafe { SetEvent(event as *mut std::ffi::c_void) } != 0);
+                            event.signal();
                         }
                         _ => panic!("{:#x?}", exit),
                     }
@@ -453,7 +412,7 @@ mod windows {
             assert!(cell.load(Ordering::Relaxed) == 0);
         };
 
-        let event = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()) };
+        let event = Event::new();
 
         let mut group = c.benchmark_group("apic");
         group.throughput(Throughput::Elements(1));
@@ -503,7 +462,7 @@ mod windows {
                                 p.unmap_range(DATA_ADDRESS, 4096).unwrap();
                             }
                             Method::Doorbell => {
-                                unsafe { p.register_doorbell(m, event) }.unwrap();
+                                p.register_doorbell(m, event.as_handle()).unwrap();
                             }
                             Method::Poll => (),
                         };
@@ -511,7 +470,7 @@ mod windows {
                         let thread = run(
                             if *halt { 0 } else { TIGHT_LOOP_OFFSET },
                             if *method == Method::Emulate {
-                                Some(event)
+                                Some(event.clone())
                             } else {
                                 None
                             },
@@ -532,7 +491,7 @@ mod windows {
                                 while cell.load(Ordering::Acquire) == 0 {}
                                 cell.store(0, Ordering::Relaxed);
                             } else {
-                                assert!(unsafe { WaitForSingleObject(event, 0xffffffff) } == 0);
+                                event.wait();
                             }
                         });
 
@@ -555,8 +514,18 @@ mod windows {
                         // Restore the partition state.
                         match method {
                             Method::Emulate => {
-                                unsafe { p.map_range(None, datap, 4096, DATA_ADDRESS, MAP_RWX) }
-                                    .unwrap();
+                                // SAFETY: the page is leaked, so it remains
+                                // valid for as long as it is mapped.
+                                unsafe {
+                                    p.map_range(
+                                        None,
+                                        data_page.as_ptr(),
+                                        4096,
+                                        DATA_ADDRESS,
+                                        MAP_RWX,
+                                    )
+                                }
+                                .unwrap();
                             }
                             Method::Doorbell => {
                                 p.unregister_doorbell(m).unwrap();
