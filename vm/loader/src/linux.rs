@@ -110,7 +110,8 @@ fn build_zero_page(
     //   [additional_end, 0xe0000)    RAM
     //   [0xe0000, 0x100000)     RESERVED  legacy BIOS region holding the RSDP at
     //                                     0xe0000 (found by the kernel's legacy
-    //                                     scan) and the SMBIOS _SM3_ anchor at
+    //                                     scan), the VM Generation ID buffer at
+    //                                     0xef000, and the SMBIOS _SM3_ anchor at
     //                                     0xf0000 (found by the kernel's DMI scan)
     //   [0x100000, end)         RAM
     //
@@ -269,7 +270,8 @@ pub struct AcpiTables {
 //   [ACPI_TABLES_BASE, acpi_end)   ACPI      RSDT/XSDT and all ACPI tables
 //   [acpi_end, smbios_end)         RESERVED  SMBIOS structure table
 //   [smbios_end, RSDP_BASE)        RAM
-//   [RSDP_BASE, 0x100000)          RESERVED  RSDP (0xe0000) + _SM3_ anchor (0xf0000)
+//   [RSDP_BASE, 0x100000)          RESERVED  RSDP (0xe0000), VM Generation ID
+//                                            buffer (0xef000) + _SM3_ anchor (0xf0000)
 //   [0x100000, end)                RAM       kernel and beyond
 const GDT_BASE: u64 = 0x1000;
 pub const ZERO_PAGE_BASE: u64 = 0x2000;
@@ -290,6 +292,14 @@ pub const RSDP_BASE: u64 = 0xe0000;
 /// 64-bit structure-table pointer lets the (potentially large) structure table
 /// live in the low reserved area instead — see [`smbios_struct_table_base`].
 const SMBIOS_FSEGMENT_BASE: u64 = 0xf0000;
+/// A page of the reserved legacy BIOS region for the VM Generation ID buffer,
+/// between the RSDP page and the F-segment scanned for the SMBIOS anchor. The
+/// platform writes the ID there and publishes the address in the DSDT.
+pub const GENERATION_ID_BASE: u64 = 0xef000;
+const _: () = assert!(
+    GENERATION_ID_BASE >= RSDP_BASE + HV_PAGE_SIZE
+        && GENERATION_ID_BASE + HV_PAGE_SIZE <= SMBIOS_FSEGMENT_BASE
+);
 /// The Linux x86 kernel loads at the conventional 1 MB mark.
 const KERNEL_BASE: u64 = 0x100000;
 

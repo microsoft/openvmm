@@ -302,16 +302,17 @@ impl OpenVmmRelaunchConfig {
     }
 
     /// Launch a new worker using this VM recipe and restore its state from
-    /// serialized snapshot bytes.
+    /// serialized snapshot bytes, as the saved VM or as a clone of it.
     pub async fn restore(
         &self,
         memory_backing_file: impl Into<PathBuf>,
         saved_state: &[u8],
+        kind: openvmm_defs::worker::RestoreKind,
     ) -> anyhow::Result<PetriVmOpenVmm> {
         let (vm, _) = self
             .config(memory_backing_file)
             .await?
-            .run_restore(saved_state)
+            .run_restore(saved_state, kind)
             .await?;
         Ok(vm)
     }

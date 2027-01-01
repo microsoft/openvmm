@@ -226,6 +226,47 @@ pub mod pit {
     }
 }
 
+pub mod generation_id {
+    //! Resource definitions for the standalone VM Generation ID device, used
+    //! when no firmware hosts the generation ID (e.g. Linux direct boot).
+
+    use mesh::MeshPayload;
+    use vm_resource::ResourceId;
+    use vm_resource::kind::ChipsetDeviceHandleKind;
+
+    /// The x86_64 ACPI GPE0 bit used to notify the guest of a generation ID
+    /// change, the same bit the UEFI and PCAT firmware devices use.
+    pub const GENERATION_ID_GPE0_BIT_X64: u32 = 0;
+
+    /// The AArch64 GIC SPI index (INTID 35) used to notify the guest of a
+    /// generation ID change, the same line the UEFI firmware device uses.
+    pub const GENERATION_ID_SPI_AARCH64: u32 = 3;
+
+    /// How the standalone generation ID device notifies the guest.
+    #[derive(MeshPayload)]
+    pub enum GenerationIdNotify {
+        /// An ACPI GPE0 bit (x86_64).
+        Gpe0(u32),
+        /// A line in the platform's IRQ line set (a GIC SPI index on AArch64).
+        Irq(u32),
+    }
+
+    /// A handle to a standalone VM Generation ID device.
+    #[derive(MeshPayload)]
+    pub struct GenerationIdDeviceHandle {
+        /// The generation ID for a fresh boot.
+        pub initial_generation_id: [u8; 16],
+        /// Channel to receive host-requested generation ID updates.
+        pub generation_id_recv: mesh::Receiver<[u8; 16]>,
+        /// The interrupt used to notify the guest of a new generation ID.
+        pub notify: GenerationIdNotify,
+    }
+
+    impl ResourceId<ChipsetDeviceHandleKind> for GenerationIdDeviceHandle {
+        const ID: &'static str = "generation_id";
+    }
+}
+
 pub mod battery {
     //! Resource definitions for the battery device
 

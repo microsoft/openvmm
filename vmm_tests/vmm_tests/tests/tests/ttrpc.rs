@@ -1774,6 +1774,25 @@ async fn test_ttrpc_interface(
                 shell
                     .run("COW_MARKER=original; echo PRE-$((40+2))", "PRE-42")
                     .await?;
+                shell
+                    .run(
+                        "mount -t sysfs sys /sys; mount -t devtmpfs dev /dev; \
+                         test -e /sys/bus/acpi/devices/MSFT1002:00 && echo GENID-DEVICE-$((40+5))",
+                        "GENID-DEVICE-45",
+                    )
+                    .await?;
+                let mut generation_id = if petri_artifacts_common::tags::MachineArch::host()
+                    == petri_artifacts_common::tags::MachineArch::X86_64
+                {
+                    let generation_id = read_generation_id(shell).await?;
+                    anyhow::ensure!(
+                        generation_id.0 != "0".repeat(32),
+                        "the generation ID was not published"
+                    );
+                    Some(generation_id)
+                } else {
+                    None
+                };
 
                 // An existing destination is rejected before the VM is paused.
                 std::fs::create_dir_all(&snapshot_path).unwrap();
@@ -1995,6 +2014,7 @@ async fn test_ttrpc_interface(
                 // Both clones must start from the saved shell state, not the
                 // preceding clone's writes. The in-place restore below must
                 // still start from the original snapshot too.
+                let mut clone_generation_ids = Vec::new();
                 for clone in 0..2 {
                     let restored = client
                         .call()
@@ -2052,6 +2072,14 @@ async fn test_ttrpc_interface(
                                 "COW-clone-47",
                             )
                             .await?;
+                        let original = generation_id.as_ref().unwrap();
+                        let (clone_id, _) =
+                            wait_for_new_generation_id(&mut shell, &driver, original).await?;
+                        anyhow::ensure!(
+                            !clone_generation_ids.contains(&clone_id),
+                            "clones got the same generation ID {clone_id}"
+                        );
+                        clone_generation_ids.push(clone_id);
                         assert!(
                             !shell.output.contains("Linux version"),
                             "the CoW clone rebooted"
@@ -2122,6 +2150,9 @@ async fn test_ttrpc_interface(
                             "POST-43",
                         )
                         .await?;
+                    let original = generation_id.as_ref().unwrap();
+                    generation_id =
+                        Some(wait_for_new_generation_id(&mut shell, &driver, original).await?);
                     assert!(
                         !shell.output.contains("Linux version"),
                         "the restored guest rebooted"
@@ -2181,6 +2212,11 @@ async fn test_ttrpc_interface(
                         params.log_source.log_file("linux-restored-resume")?,
                     );
                     shell.run("echo RESUME-$((40+4))", "RESUME-44").await?;
+                    assert_eq!(
+                        read_generation_id(&mut shell).await?,
+                        generation_id.unwrap(),
+                        "a SameVm restore must keep the generation ID without notifying the guest"
+                    );
                     assert!(
                         !shell.output.contains("Linux version"),
                         "the guest restored with resume rebooted"
@@ -2586,6 +2622,56 @@ impl SerialShell {
         let end = start + self.output[start..].find(expected).unwrap();
         self.wait_for("\n", end, timeout).await
     }
+}
+
+/// Reads the x64 VM generation ID, which the Linux loader places at 0xEF000,
+/// and how many notifications (ACPI GPE 0) the guest has handled.
+async fn read_generation_id(shell: &mut SerialShell) -> anyhow::Result<(String, u64)> {
+    let start = shell.output.len();
+    shell
+        .run(
+            "echo GENID:$(dd if=/dev/mem bs=16 skip=$((0xef000 / 16)) count=1 2>/dev/null \
+             | od -An -tx1 | tr -d ' \\n'):$(read n _ < /sys/firmware/acpi/interrupts/gpe00; \
+             echo $n):END-$((40+6))",
+            "END-46",
+        )
+        .await?;
+    let output = &shell.output[start..];
+    let output = &output[..output.find("END-46").unwrap()];
+    let (id, count) = output
+        .rsplit_once("GENID:")
+        .and_then(|(_, fields)| fields.trim_end_matches(':').split_once(':'))
+        .context("malformed generation ID output")?;
+    anyhow::ensure!(
+        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid generation ID {id:?}"
+    );
+    Ok((id.to_owned(), count.parse().context("invalid GPE count")?))
+}
+
+/// Waits until a clone's guest sees a generation ID other than `previous` and
+/// exactly one more notification. Linux counts the notification when it
+/// handles the interrupt, so this polls briefly.
+async fn wait_for_new_generation_id(
+    shell: &mut SerialShell,
+    driver: &DefaultDriver,
+    previous: &(String, u64),
+) -> anyhow::Result<(String, u64)> {
+    let mut timer = pal_async::timer::PolledTimer::new(driver);
+    let mut current = None;
+    for attempt in 0..10 {
+        if attempt > 0 {
+            timer.sleep(Duration::from_secs(1)).await;
+        }
+        let sample = read_generation_id(shell).await?;
+        if sample.0 != previous.0 && sample.1 == previous.1 + 1 {
+            return Ok(sample);
+        }
+        current = Some(sample);
+    }
+    anyhow::bail!(
+        "expected a new generation ID and one notification after {previous:?}, got {current:?}"
+    )
 }
 
 /// Logs everything read from `reader` until the stream ends, signalling

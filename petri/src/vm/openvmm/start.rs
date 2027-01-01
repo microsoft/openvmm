@@ -39,19 +39,16 @@ impl PetriVmConfigOpenVmm {
 
     /// Launch a fresh worker that restores from `saved_state`, mirroring
     /// production `--restore`. Exercises the path the in-process
-    /// pulse (`verify_save_restore`) cannot reach. The restored VM is the VM
-    /// that was saved, not a clone of it.
+    /// pulse (`verify_save_restore`) cannot reach.
     pub(crate) async fn run_restore(
         self,
         saved_state: &[u8],
+        kind: RestoreKind,
     ) -> anyhow::Result<(PetriVmOpenVmm, PetriVmRuntimeConfig)> {
         let saved_state: ProtobufMessage = mesh::payload::decode(saved_state)
             .context("failed to decode serialized saved state")?;
-        self.run_core_inner(Some(RestoreParameters {
-            saved_state,
-            kind: RestoreKind::SameVm,
-        }))
-        .await
+        self.run_core_inner(Some(RestoreParameters { saved_state, kind }))
+            .await
     }
 
     async fn run_core_inner(
