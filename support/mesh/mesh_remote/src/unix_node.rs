@@ -1125,7 +1125,16 @@ impl UnixSocket {
                 format!("unsupported socket type {ty:?}"),
             ));
         };
-        if !fd.peer_addr()?.is_unix() {
+        let addr = match fd.peer_addr() {
+            // macOS reports EINVAL once the peer has closed its end, even while
+            // packets that the peer sent are still waiting to be read. A socket that
+            // was never connected reports ENOTCONN. Both ends have the same family.
+            Err(err) if cfg!(target_os = "macos") && err.raw_os_error() == Some(libc::EINVAL) => {
+                fd.local_addr()?
+            }
+            addr => addr?,
+        };
+        if !addr.is_unix() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "socket peer is not AF_UNIX",
@@ -1492,6 +1501,15 @@ mod tests {
             let err = super::UnixSocket::new(&driver, socket).err().unwrap();
             assert_eq!(err.kind(), kind);
         }
+    }
+
+    /// A peer may send its packets and close its end before this end is wrapped.
+    #[async_test]
+    async fn test_socket_accepts_closed_peer(driver: DefaultDriver) {
+        let (socket, peer) = super::new_socket_pair().unwrap();
+        peer.send(&[0; 8]).unwrap();
+        drop(peer);
+        super::UnixSocket::new(&driver, socket).unwrap();
     }
 
     #[async_test]
