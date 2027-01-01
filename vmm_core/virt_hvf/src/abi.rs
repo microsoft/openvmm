@@ -114,6 +114,14 @@ unsafe extern "C" {
 unsafe extern "C" {
     /// Reads the host's monotonic clock; it has no preconditions.
     pub safe fn mach_absolute_time() -> u64;
+    /// Apple `mach_time.h`: returns the factor from ticks to nanoseconds.
+    pub fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+}
+
+#[repr(C)]
+pub struct MachTimebaseInfo {
+    pub numer: u32,
+    pub denom: u32,
 }
 
 open_enum! {

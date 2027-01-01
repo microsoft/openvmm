@@ -887,17 +887,26 @@ fn vtimer_wait_duration(counter: u64, compare: u64, frequency: NonZeroU64) -> Op
     )
 }
 
-fn read_cntfrq() -> u64 {
-    let freq: u64;
-    // SAFETY: CNTFRQ_EL0 is unprivileged-readable and has no side effects.
-    unsafe {
-        core::arch::asm!(
-            "mrs {}, cntfrq_el0",
-            out(reg) freq,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    freq
+/// Returns the frequency of `mach_absolute_time`, which is also the guest's
+/// counter.
+///
+/// Do not use `CNTFRQ_EL0`: on macOS 27 it describes the `CNTVCT_EL0` that host
+/// processes see, which runs at 1 GHz, while `mach_absolute_time` still runs at
+/// 24 MHz on an M3.
+fn counter_frequency() -> anyhow::Result<NonZeroU64> {
+    let mut timebase = abi::MachTimebaseInfo { numer: 0, denom: 0 };
+    // SAFETY: `timebase` is a valid out parameter.
+    let result = unsafe { abi::mach_timebase_info(&mut timebase) };
+    anyhow::ensure!(result == 0, "mach_timebase_info failed: {result}");
+    frequency_from_timebase(&timebase)
+}
+
+/// Converts the factor from ticks to nanoseconds into ticks per second.
+fn frequency_from_timebase(timebase: &abi::MachTimebaseInfo) -> anyhow::Result<NonZeroU64> {
+    (u64::from(timebase.denom) * 1_000_000_000)
+        .checked_div(timebase.numer.into())
+        .and_then(NonZeroU64::new)
+        .context("invalid host timebase")
 }
 
 /// Decodes `ESR_EL2.ISS.Rt` for a trapped system-register instruction.
@@ -1002,7 +1011,7 @@ impl HvfProcessor<'_> {
             .chk()
             .context("failed to read the virtual timer offset")?;
         let guest_now = abi::mach_absolute_time().wrapping_sub(offset);
-        let frequency = NonZeroU64::new(read_cntfrq()).context("CNTFRQ_EL0 reported zero")?;
+        let frequency = counter_frequency()?;
 
         Ok(Some(
             vtimer_wait_duration(guest_now, cval, frequency)
@@ -1561,6 +1570,19 @@ mod tests {
             );
         }
         assert_eq!(IntermPhysAddrSize::from_ipa_bit_length(39), None);
+    }
+
+    #[test]
+    fn timebase_converts_to_frequency() {
+        let frequency = |numer, denom| {
+            frequency_from_timebase(&abi::MachTimebaseInfo { numer, denom })
+                .ok()
+                .map(NonZeroU64::get)
+        };
+        assert_eq!(frequency(125, 3), Some(24_000_000));
+        assert_eq!(frequency(1, 1), Some(1_000_000_000));
+        assert_eq!(frequency(0, 1), None);
+        assert_eq!(frequency(1, 0), None);
     }
 
     #[test]
