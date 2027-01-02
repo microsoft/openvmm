@@ -164,7 +164,7 @@ impl SaveRestore for VgaDevice {
     type SavedState = SavedStateNotSupported;
 
     fn save(&mut self) -> Result<Self::SavedState, vmcore::save_restore::SaveError> {
-        todo!()
+        Err(vmcore::save_restore::SaveError::NotSupported)
     }
 
     fn restore(
